@@ -2,9 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { sameMachineKey } from "../../../shared/machineAddress";
+import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
+import { connectMachine } from "../../lib/machineConnect";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 
@@ -53,6 +56,12 @@ function connectionFor(
   return connections.find((connection) => match(connection) && connectionOnline(connection))
     ?? connections.find(match)
     ?? null;
+}
+
+/** The account's saved copy of a scout. A project's scout keeps its copy under its repository. */
+export function botCopyCall(bot: Pick<BotSummary, "id" | "kind" | "project">): { call: "botCopy"; botId: string; origin?: string } {
+  const origin = bot.kind === "cto" ? bot.project?.origin : null;
+  return { call: "botCopy", botId: bot.id, ...(origin ? { origin } : {}) };
 }
 
 /** The view of one scout's home from this computer's identity and its connections. */
@@ -104,6 +113,51 @@ export function resolveBotHome(
   };
 }
 
+/** The account's row of an `offline` home that is on and only not connected here; null when it is off. */
+export function awakeHomeMachine(
+  bot: Pick<BotSummary, "home">,
+  home: BotHomeView,
+  machines: readonly AdeAccountMachine[],
+): AdeAccountMachine | null {
+  if (!home.offline || bot.home?.kind !== "machine") return null;
+  const deviceId = bot.home.deviceId.trim();
+  return machines.find((machine) => machine.online && machine.deviceId?.trim() === deviceId) ?? null;
+}
+
+/** Waits between tries to join a cloud home on its way up; the last one repeats while the scout is at work. */
+const JOIN_HOME_WAITS_MS = [3_000, 5_000, 8_000, 15_000, 30_000, 60_000];
+
+/**
+ * Joins a scout's cloud computer while the scout is at work or a message is on
+ * its way to it: until this window is connected, the page has only the saved
+ * copy of the chat, with no cards and no screen. Nothing here wakes the
+ * computer (`background`): the queued message does. A scout that only waits for
+ * the person can wait for days while its computer sleeps: those tries end, and
+ * its next status (`statusAt`) starts them again.
+ */
+export function useJoinBusyCloudHome(home: BotHomeView, { busy, waiting, statusAt }: { busy: boolean; waiting: boolean; statusAt: string | null }): void {
+  const machineKey = home.resting && (busy || waiting) ? home.machineKey : null;
+  const againAt = busy ? null : statusAt;
+  useEffect(() => {
+    if (!machineKey) return undefined;
+    let stopped = false;
+    let timer: number | null = null;
+    let tries = 0;
+    const join = async () => {
+      // A connect that worked turns the home live, which ends this effect.
+      await connectMachine(machineKey, { background: true }).catch(() => undefined);
+      if (stopped || (!busy && tries >= JOIN_HOME_WAITS_MS.length)) return;
+      timer = window.setTimeout(() => void join(), JOIN_HOME_WAITS_MS[Math.min(tries, JOIN_HOME_WAITS_MS.length - 1)]);
+      tries += 1;
+    };
+    void join();
+    return () => {
+      stopped = true;
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [againAt, busy, machineKey]);
+}
+
 /**
  * This computer's id as the last window read it: a scout that lives here opens
  * without waiting for the brain to say it again. The read still runs and corrects it.
@@ -126,9 +180,64 @@ function keepLocalDeviceId(id: string | null): void {
   }
 }
 
+const LOCAL_DEVICE_ID_RETRY_INITIAL_MS = 2_000;
+const LOCAL_DEVICE_ID_RETRY_MAX_MS = 15_000;
+const LOCAL_DEVICE_ID_MAX_ERROR_RETRIES = 3;
+
 let localDeviceIdCache: string | null = null;
 const localDeviceIdListeners = new Set<(id: string | null) => void>();
 let localDeviceIdRead: Promise<void> | null = null;
+let localDeviceIdRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let localDeviceIdRetryDelayMs = LOCAL_DEVICE_ID_RETRY_INITIAL_MS;
+let localDeviceIdErrorRetries = 0;
+
+function requestLocalDeviceId(): void {
+  if (
+    localDeviceIdCache
+    || localDeviceIdRead
+    || localDeviceIdRetryTimer != null
+    || typeof window === "undefined"
+    || typeof window.ade?.sync?.getLocalStatus !== "function"
+  ) {
+    return;
+  }
+  const scheduleRetry = () => {
+    localDeviceIdRead = null;
+    if (localDeviceIdListeners.size === 0 || localDeviceIdRetryTimer != null) return;
+    const wait = localDeviceIdRetryDelayMs;
+    localDeviceIdRetryDelayMs = Math.min(localDeviceIdRetryDelayMs * 2, LOCAL_DEVICE_ID_RETRY_MAX_MS);
+    localDeviceIdRetryTimer = setTimeout(() => {
+      localDeviceIdRetryTimer = null;
+      if (localDeviceIdListeners.size > 0) requestLocalDeviceId();
+    }, wait);
+  };
+  localDeviceIdRead = readLocalSyncStatus().then(
+    (status) => {
+      // A machine too busy to answer names no device: back off and retry while
+      // a scout screen still waits, so mounted scout pages never hang forever
+      // in the pending ("Opening…") state.
+      if (isDegradedSyncSnapshot(status)) {
+        scheduleRetry();
+        return;
+      }
+      localDeviceIdRetryDelayMs = LOCAL_DEVICE_ID_RETRY_INITIAL_MS;
+      localDeviceIdErrorRetries = 0;
+      localDeviceIdCache = status?.localDevice?.deviceId?.trim() || null;
+      keepLocalDeviceId(localDeviceIdCache);
+      for (const listener of localDeviceIdListeners) listener(localDeviceIdCache);
+    },
+    (error) => {
+      console.warn("[bots] failed to read local sync status for device id", error);
+      // Only retry transient connectivity/timeout errors (capped); never loop forever on deterministic IPC failures.
+      if (isRemoteMachineAwayError(error) && localDeviceIdErrorRetries < LOCAL_DEVICE_ID_MAX_ERROR_RETRIES) {
+        localDeviceIdErrorRetries += 1;
+        scheduleRetry();
+        return;
+      }
+      localDeviceIdRead = null;
+    },
+  );
+}
 
 /** This computer's sync device id, read once per window (null until it answers, or on the web client). */
 export function useLocalDeviceId(): string | null {
@@ -139,28 +248,32 @@ export function useLocalDeviceId(): string | null {
       return undefined;
     }
     localDeviceIdListeners.add(setId);
-    if (!localDeviceIdRead && typeof window !== "undefined" && typeof window.ade?.sync?.getLocalStatus === "function") {
-      localDeviceIdRead = readLocalSyncStatus().then(
-        (status) => {
-          // A machine too busy to answer names no device: the next page asks again.
-          if (isDegradedSyncSnapshot(status)) {
-            localDeviceIdRead = null;
-            return;
-          }
-          localDeviceIdCache = status?.localDevice?.deviceId?.trim() || null;
-          keepLocalDeviceId(localDeviceIdCache);
-          for (const listener of localDeviceIdListeners) listener(localDeviceIdCache);
-        },
-        () => {
-          localDeviceIdRead = null;
-        },
-      );
-    }
+    requestLocalDeviceId();
     return () => {
       localDeviceIdListeners.delete(setId);
+      if (localDeviceIdListeners.size === 0) {
+        if (localDeviceIdRetryTimer != null) {
+          clearTimeout(localDeviceIdRetryTimer);
+          localDeviceIdRetryTimer = null;
+        }
+        localDeviceIdRetryDelayMs = LOCAL_DEVICE_ID_RETRY_INITIAL_MS;
+        localDeviceIdErrorRetries = 0;
+      }
     };
   }, []);
   return id;
+}
+
+/** Flips true once a Scout or CTO loading screen has waited longer than `delayMs`. */
+export function useSlowWaitHint(waiting: boolean, resetKey: string, delayMs = 6_000): boolean {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return undefined;
+    const timer = setTimeout(() => setSlow(true), delayMs);
+    return () => clearTimeout(timer);
+  }, [delayMs, resetKey, waiting]);
+  return slow;
 }
 
 /**

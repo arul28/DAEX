@@ -10,7 +10,7 @@ import {
 } from "../../../shared/chatLaunch";
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
 import { adoptBrainLaunchSnapshot, failingChatLaunchStage, markCloudLaunchCancelled, setChatLaunchStage, withKeptComputerSentence } from "../../../shared/cloudLaunchCard";
-import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal } from "../../../shared/cloudLaneLaunch";
+import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal, daexCloudClone } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { deriveDeterministicLaneNameFromPrompt, deriveDeterministicLaneTitleFromPrompt } from "../../../shared/laneNameFallback";
 import { requireNormalizedUuid } from "../../../shared/uuid";
@@ -860,7 +860,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const existing = records.get(launchId);
     if (existing) return served(existing);
     const problem = cloudLaneLaunchStartRefusal(input)?.message;
-    // The launch the person asked for can't run on ADE Cloud (no GitHub
+    // The launch the person asked for can't run on ADE Cloud (no synced
     // origin, no size, uncommitted start): the sentence says why.
     if (problem) throw new AdeExpectedError(problem, "user");
     if (!deps.uploadAttachment && (hasLocalAttachments(args.attachments) || hasLocalAttachments(args.chat?.message?.attachments))) {
@@ -873,14 +873,14 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const currentAddress = rawProject ? currentRepositoryAddressHere(rawProject.identity) : null;
     const project = (currentAddress && currentAddress !== rawProject?.identity
       ? githubClone(`https://${currentAddress}.git`)
-      : null) ?? rawProject;
+      : null) ?? rawProject ?? daexCloudClone(input.originUrl);
     const cloud = args.cloud;
     if (!project || !cloud) throw new Error(`${BRAND.CLOUD_NAME} can't start this launch.`);
     // C4: a private repository needs a GitHub sign-in that follows the
     // account, checked before any computer is made (and hours spent).
     // No answer from GitHub goes on, and the card says what may happen.
     let gitWarning: string | null = null;
-    if (deps.gitPreflight && project.cloneUrl) {
+    if (rawProject && deps.gitPreflight && project.cloneUrl) {
       const git = await deps.gitPreflight(project.cloneUrl);
       if (!git.ok) {
         logger.info("cloud_lane_launch.git_refused", { launchId, reason: git.reason });
@@ -897,7 +897,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     // A chat, a tracked CLI session the launching window starts after the
     // hand-off (as on this computer), or the lane alone.
     const kind = chatLaunchKindOf(args.kind);
-    const laneId = args.laneId?.trim() ? requireNormalizedUuid(args.laneId, "laneId must be a UUID.") : randomUUID();
+    const checkoutMode = args.checkoutMode ?? (args.laneConfig?.mode === "primary" ? "primary" : undefined);
+    const laneId = checkoutMode === "primary" ? launchId : args.laneId?.trim() ? requireNormalizedUuid(args.laneId, "laneId must be a UUID.") : randomUUID();
     const prompt = String(args.prompt ?? "");
     const laneName = args.laneName?.trim()
       || deriveDeterministicLaneTitleFromPrompt(prompt)
@@ -930,7 +931,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
           ...(gitWarning ? { warning: gitWarning } : {}),
         },
       },
-      launch: { ...launch, launchId, kind, laneId, laneName },
+      launch: { ...launch, launchId, kind, laneId, laneName, checkoutMode },
       project,
       tier: null,
       computerName: normalizeCloudMachineName(laneName),

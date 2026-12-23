@@ -261,7 +261,7 @@ export const CLOUD_PATHS = {
   mentions: "/cloud/mentions",
   /** Fork capsules saved at rest (`forkCapsules.ts`). */
   capsules: "/cloud/capsules",
-  /** Lane backups saved at rest: the work of each lane that is not on GitHub yet (`laneBackups.ts`). */
+  /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
   snapshots: "/cloud/snapshots",
@@ -457,7 +457,7 @@ export const CLOUD_LANE_METADATA = {
   laneId: "ade_lane_id",
   /** The lane's name when the computer was made. The lane may be renamed later; this is not kept in step. */
   laneName: "ade_lane_name",
-  /** The project's normalized git origin (`github.com/owner/repo`). */
+  /** The project's normalized GitHub or DAEX origin. */
   projectOrigin: "ade_project_origin",
   /** The lane's branch, once the computer's ADE named it. */
   branch: "ade_lane_branch",
@@ -624,6 +624,14 @@ export type CloudInstance = {
    * and never as asleep. Absent from an older server: null.
    */
   botId?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for
+   * (`CloudRunnerLaunchRequest`); null for any other computer. Shown in that
+   * chat's header card and Settings › DAEX Cloud, never as a lane.
+   */
+  runnerChatId?: string | null;
+  /** Optional repository origin cloned into this borrowed runner at boot. */
+  runnerProjectOrigin?: string | null;
 };
 
 /* ---- The DAEX Cloud Mac ---- */
@@ -1235,6 +1243,7 @@ export type CloudExtraDiskState = "off" | "asked" | "on";
 export type CloudDiskRefusalReason = "plan_disk" | "needs_approval" | "extra_off" | "monthly_limit" | "tier_limit" | "unavailable";
 
 export type CloudAccountState = {
+  freeGithubGate?: "on" | "open";
   /**
    * DAEX Upstream reaches this account (`upstream.ts`): the client shows its
    * page. `chats` are its latest tasks, so a click on one of their chats
@@ -1522,7 +1531,7 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
 export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
   switch (state) {
     case "no_github":
-      return `${CLOUD_CONNECT_GITHUB_TITLE}. ${BRAND.CLOUD_NAME} clones your code from GitHub.`;
+      return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
         ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
@@ -1754,7 +1763,7 @@ export const CLOUD_IDLE_CLEANUP_DAYS: Readonly<Record<"free" | "paid", number>> 
 
 /** What happens before the delete, in ADE and the emails. ADE never commits or pushes for the person: it saves the lane's work in ADE Cloud. */
 export function idleCleanupSaveSentence(branch: string | null | undefined): string {
-  return `DAEX deletes it only once its work that isn't on GitHub is saved in DAEX Cloud; it never commits or pushes for you. The lane and its chats stay, and your next message makes a new computer from ${branch ? `the lane's branch, ${branch},` : "the lane's branch"} with that work back on it.`;
+  return `DAEX deletes the computer only after saving its unpushed work in DAEX Cloud. DAEX never commits or pushes for you. The lane and its chats stay, and your next message makes a new computer from ${branch ? `the lane's branch, ${branch},` : "the lane's branch"} with that work back on it.`;
 }
 
 /* ---- A computer the idle cleanup kept because its work isn't saved ---- */
@@ -1765,7 +1774,7 @@ export function idleCleanupSaveSentence(branch: string | null | undefined): stri
 export const CLOUD_BACKUP_STAGED_ONLY_SENTENCE = `This lane has staged changes that its files no longer hold. Commit or unstage them, then ${BRAND.NAME} saves it.`;
 export const CLOUD_BACKUP_SUBMODULE_SENTENCE = `This lane has changes inside a submodule. Commit and push them in the submodule, then ${BRAND.NAME} saves it.`;
 export const CLOUD_BACKUP_NO_COMMIT_SENTENCE = `This lane has no commit yet, so ${BRAND.NAME} can't save it. Commit once, then it saves.`;
-export const CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE = `${BRAND.NAME} couldn't reach GitHub to check this lane's work. It checks again at the next rest.`;
+export const CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE = `${BRAND.NAME} couldn't reach the repository to check this lane's work. It checks again at the next rest.`;
 export const CLOUD_BACKUP_MISSING_FOLDER_SENTENCE = `This lane's folder is missing on the computer, and ${BRAND.NAME} has no saved copy of its work.`;
 export const CLOUD_BACKUP_SAVE_STOPPED_SENTENCE = `The save stopped before this lane; ${BRAND.NAME} saves it at the next rest.`;
 /** Ends a refusal that names what to fix in the lane's files (a path git can't carry, for one). */
@@ -1812,6 +1821,9 @@ export function idleHeldReasonNow(reason: string): string {
  */
 let idleHeldMarks: ReadonlyArray<readonly [string, CloudIdleHeldKind]> | null = null;
 const idleHeldMarksNow = (): ReadonlyArray<readonly [string, CloudIdleHeldKind]> => (idleHeldMarks ??= ([
+  // Older computers report these holds using the previous GitHub-specific messages.
+  ["This lane's work that isn't on GitHub is over", "too_large"],
+  [`${BRAND.NAME} couldn't reach GitHub to check this lane's work.`, "none"],
   [CLOUD_BACKUP_TOO_LARGE_SENTENCE, "too_large"],
   [CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE, "account_full"],
   [CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "staged_only"],
@@ -1843,7 +1855,7 @@ export function idleHeldKindOf(reason: string): CloudIdleHeldKind {
 /** The action line for each kind: what ends the hold, then the way out. Each is 20 words or fewer. */
 function idleHeldAction(kind: CloudIdleHeldKind, hasLane: boolean): string {
   switch (kind) {
-    case "too_large": return "Push its work to GitHub, or delete it anyway.";
+    case "too_large": return "Push its work to the repository, or delete it anyway.";
     case "account_full": return "Push or delete other lanes you don't need, or delete it anyway.";
     case "staged_only": return "Open the lane and commit or unstage its staged changes, or delete it anyway.";
     case "submodule": return "Open the lane and push the changes in its submodule, or delete it anyway.";
@@ -1906,9 +1918,9 @@ export function idleHeldWords(
   const branch = entry.branch?.trim() || null;
   const lost = !ignored || (!list && ignored.incomplete) ? "such as .env" : list;
   const body = laneName
-    ? `Its work that isn't on GitHub is lost for good: changes not pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
+    ? `You permanently lose changes you haven't pushed to ${branch ?? "the lane's branch"}${lost ? `, and files git ignores (${lost})` : ""}. `
       + "The lane and its chats stay."
-    : `Its work that isn't on GitHub is lost for good${lost ? `, with files git ignores (${lost})` : ""}.`;
+    : `You permanently lose any unpushed work${lost ? `, with files git ignores (${lost})` : ""}.`;
   return {
     title: `${BRAND.NAME} didn't delete ${subject} because it couldn't save its work.`,
     action: idleHeldAction(kind, laneName != null),
@@ -2091,6 +2103,14 @@ export function cloudChatProofKindOf(bytes: Uint8Array): CloudChatProofKind | nu
   return null;
 }
 
+/**
+ * The `spawnKind` of a saved row that is no chat of its own: the transcript of
+ * a subagent inside a chat (Claude's Agent tool, a workflow). An awake computer
+ * lists no such row, so no chat list shows one; the parent chat's subagent view
+ * reads it, and it moves and is deleted with the parent chat.
+ */
+export const CLOUD_NATIVE_SUBAGENT_SPAWN_KIND = "native_subagent";
+
 /** What the computer sends with a part: the chat's row in the list. */
 export type CloudChatRowInput = {
   title: string | null;
@@ -2112,7 +2132,7 @@ export type CloudChatRowInput = {
    * it. Older computers leave it out.
    */
   parentChatId?: string | null;
-  /** How the chat came from its parent: `subagent`, `cto_child`, `fork` or another short word. */
+  /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
@@ -2132,6 +2152,10 @@ export type CloudChatRowInput = {
    * Omitted by older computers; null when unsettled.
    */
   settledAt?: string | null;
+  /** Pinned in Work. Older computers leave it out. */
+  pinned?: boolean;
+  /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
+  snoozedUntil?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2295,6 +2319,60 @@ export type CloudChatSettleResponse = {
   settledAt: string | null;
 };
 
+/**
+ * What a client does to a chat, CLI or shell whose computer is not awake. The
+ * saved lists show it at once, and the computer does the same to its own
+ * session at its next wake. A key left out is no change.
+ */
+export type CloudSessionEdit = {
+  title?: string;
+  pinned?: boolean;
+  /** ISO timestamp the snooze ends; null wakes it. */
+  snoozedUntil?: string | null;
+  /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
+  settled?: boolean;
+  /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
+  deleted?: boolean;
+  /**
+   * With `deleted`: the person was told it can't be undone. A delete whose
+   * computer is gone needs it (else 409 `computer_gone`): only the saved copy
+   * is left. With a computer it changes nothing.
+   */
+  permanent?: boolean;
+};
+
+/** `POST /cloud/chats/:machine/edits` request: one edit for up to `CLOUD_SESSION_EDIT_MAX_IDS` sessions. */
+export type CloudSessionEditRequest = { sessionIds: string[]; edit: CloudSessionEdit };
+
+export const CLOUD_SESSION_EDIT_MAX_IDS = 200;
+
+/**
+ * Its answer: the sessions that changed. An undo (`deleted: false`) names only
+ * the deletes it took back; one left out was read by the computer already, so
+ * it comes back from that computer's Recently deleted.
+ */
+export type CloudSessionEditResponse = { ok: true; sessionIds: string[] };
+
+/** One change the computer has yet to make (`GET /cloud/chats/:machine/edits`). */
+export type CloudPendingSessionEdit = {
+  sessionId: string;
+  title?: string;
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  /** A CLI's settle; a chat's travels on its saved row. */
+  settledAt?: string | null;
+  deleted?: true;
+  /** Names this version of the edit in the computer's answer. */
+  updatedAt: number;
+};
+
+/** `GET /cloud/chats/:machine/edits?after=`: at most `CLOUD_PENDING_EDITS_MAX`; `nextCursor` is the next page's `after`, null on the last. */
+export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
+export const CLOUD_PENDING_EDITS_MAX = 500;
+
+/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
+
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
   /** Newest part first. Each `text` is JSON lines of chat events. */
@@ -2311,6 +2389,9 @@ export type CloudChatTranscriptPage = {
  * session and name itself with `instanceId` in the body or `x-ade-instance`):
  *
  *   GET    /cloud/projects/overview?origin=          CloudProjectOverview   (never wakes)
+ *   POST   /cloud/chats/:m/edits                     CloudSessionEditResponse   (never wakes: CloudSessionEditRequest)
+ *   GET    /cloud/chats/:m/edits                     CloudPendingSessionEdits   (from the computer)
+ *   POST   /cloud/chats/:m/edits/applied             { ok: true }   (from the computer: CloudSessionEditsAppliedRequest)
  *   POST   /cloud/chats/:m/:c/messages               CloudChatMessageAddResult   (201 new, 200 the same id again)
  *   GET    /cloud/chats/:m/:c/messages               { messages: CloudChatQueuedMessage[] }
  *   DELETE /cloud/chats/:m/:c/messages/:msg          CloudChatQueuedMessage   (cancel while queued; 409 `message_taken`)
@@ -2789,11 +2870,12 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * (`POST /cloud/instances/:id/booted` `features`). `chat_queue`: it drains
  * the chat message queue. `chat_controls`: it applies a queued message's
  * `settings.controls` before sending it, and never sends one whose required
- * controls it could not apply. A computer that reported no list is an older
+ * controls it could not apply. `session_edits`: it does what a client did to
+ * its chats while it rested. A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -2819,7 +2901,7 @@ export type CloudSaveForRestReport = {
 /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
 
 /**
- * A lane backup is everything of one lane that is not on GitHub yet: the
+ * A lane backup is everything of one lane that has not been pushed yet: the
  * commits the lane has that no `origin` branch has, and a snapshot commit of
  * its uncommitted work (staged, unstaged and untracked files that git does
  * not ignore). It is one `git bundle` (the exact restore) and one
@@ -2838,7 +2920,7 @@ export type CloudSaveForRestReport = {
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)
  *   PUT    /cloud/backups/:m/:lane/uploads/:id/:kind/:part { ok, bytes }   (from the computer)
  *   POST   /cloud/backups/:m/:lane/uploads/:id/commit     CloudLaneBackup   (from the computer: CloudBackupUploadCommit)
- *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work is on GitHub)
+ *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work has been pushed)
  *   POST   /cloud/backups/:m/:lane/restored               { ok }   (from the computer that applied it)
  *   POST   /cloud/backups/report                          { state }   (from the computer: CloudBackupReport)
  *
@@ -2853,9 +2935,9 @@ export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */
-export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's work that isn't on GitHub is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to GitHub, or remove large files that git doesn't ignore. The computer is kept until then.`;
+export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's unpushed work is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to the repository, or remove large files that git doesn't ignore. The computer is kept until then.`;
 /** Said when the account's backups are over `CLOUD_BACKUP_MAX_ACCOUNT_BYTES`. */
-export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane work is over ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB, so DAEX can't save more. Push lanes to GitHub or delete lanes you don't need. The computer is kept until then.`;
+export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane work is over ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB, so DAEX can't save more. Push your changes or delete lanes you don't need. The computer is kept until then.`;
 /**
  * What lane backups are, for people: Settings › DAEX Cloud on the desktop and
  * the web (`CloudSavedLaneWorkCard`) and the website's /security page say these
@@ -2863,11 +2945,11 @@ export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane wor
  * Every fact here is the code's: change both together.
  */
 export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
-  "Before a DAEX Cloud computer rests, DAEX saves each lane's work that isn't on GitHub yet: commits you haven't pushed, plus uncommitted changes and new files that git doesn't ignore.",
+  "Before a DAEX Cloud computer rests, DAEX saves each lane's unpushed commits, uncommitted changes and new files that git doesn't ignore.",
   "Files git ignores, such as an ignored .env, are not saved.",
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "Saved work stays until the lane's work is all on GitHub, or until you delete it or its lane. Push your work to GitHub and there is nothing to save.",
+  "DAEX keeps the backup until you push all your work to the repository, delete the backup or delete the lane.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";
@@ -2885,7 +2967,7 @@ export type CloudLaneBackupFacts = {
   headSha: string;
   /** The snapshot commit of the uncommitted work (parent `headSha`); null when nothing is uncommitted. */
   snapshotSha: string | null;
-  /** The commit the patch starts from (on GitHub, or the empty tree). */
+  /** The commit the patch starts from (on the remote, or the empty tree). */
   baseSha: string;
   /** Commits on the lane that no `origin` branch has. */
   commits: number;
@@ -2904,7 +2986,7 @@ export type CloudLaneBackup = CloudLaneBackupFacts & {
   bundleParts: number;
   patchParts: number;
   savedAt: number;
-  /** A computer applied it to the lane (`restoredByMachineKey`); the backup stays until that lane's work is on GitHub or a newer backup replaces it. */
+  /** A computer applied it to the lane (`restoredByMachineKey`); the backup stays until that lane's work has been pushed or a newer backup replaces it. */
   restoredAt: number | null;
   restoredByMachineKey: string | null;
 };
@@ -2920,7 +3002,7 @@ export type CloudBackupUploadStarted = { uploadId: string; partBytes: number };
 export type CloudBackupUploadCommit = { instanceId: string; bundleParts: number; patchParts: number };
 
 /**
- * One lane in a save's report. `clean`: nothing of it is off GitHub.
+ * One lane in a save's report. `clean`: all work has been pushed.
  * `saved`: a backup was saved now. `unchanged`: the backup the server has is
  * of the same work. `failed` and `too_large` keep the computer.
  */
@@ -3017,6 +3099,10 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
+  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  settledAt?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -3501,6 +3587,8 @@ export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
+/** Extra join window for a DAEX Cloud Mac, which may wait in line for a free Mac up to an hour before booting. */
+export const CLOUD_MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
 /** A started launch's record stays this long; a draft (files, no start) one day. */
 export const CLOUD_LAUNCH_RECORD_TTL_MS = 7 * 24 * 60 * 60_000;
 export const CLOUD_LAUNCH_DRAFT_TTL_MS = 24 * 60 * 60_000;
@@ -3522,7 +3610,7 @@ export const CLOUD_LAUNCH_MAX_PROMPT_CHARS = 100_000;
  * `launch.kind`: a server or computer that predates it runs the lane alone
  * instead of refusing the launch.
  */
-export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot";
+export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot" | "runner";
 /**
  * The most an ADE app's full launch args (`CloudServerLaunchRequest.launch`)
  * may weigh, as JSON. The whole start is one request body of at most 256 KB,
@@ -3606,6 +3694,7 @@ export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): stri
 }
 
 export type CloudServerLaunchRequest = {
+  checkoutMode?: "primary" | "new-lane";
   launchId: string;
   /** A computer with nothing on it is its own request (`CloudMachineLaunchRequest`), and so is a bot's (`CloudBotLaunchRequest`). */
   kind: Exclude<CloudLaunchKind, "machine" | "bot">;
@@ -3619,8 +3708,8 @@ export type CloudServerLaunchRequest = {
   sizeId: CloudTierId;
   /** How `sizeId` was chosen (`CloudLaunchSizeChoice`); left out is `picked`. */
   sizeChoice?: CloudLaunchSizeChoice;
-  /** A GitHub origin, `github.com/owner/repo` (any spelling a git remote has). */
-  project: { origin: string };
+  /** Canonical GitHub or DAEX origin. Keep the account id across a rename or publish. */
+  project: { origin: string; accountProjectId?: string };
   /**
    * `from` is the branch a new lane starts from (its pushed copy); `existingBranch` works on that branch instead.
    * `autoName`: `name` is only the name from the prompt; the computer's brain renames the lane and its branch with
@@ -3725,7 +3814,7 @@ export type CloudServerLaunchRequest = {
 /**
  * `POST /cloud/launches` as the web and the phone may send it: the same as
  * `CloudServerLaunchRequest`, with less to fill in.
- * - `project`: a GitHub origin, or the id of one of the account's projects
+ * - `project`: a GitHub or DAEX origin, or the id of one of the account's projects
  *   (`accountProjectId`, from `/account/projects`), or both (they must agree).
  * - `lane`: left out, the lane is new, its id comes from the launch id, and
  *   its name from the first message (renamed by the computer, `autoName`).
@@ -3801,6 +3890,8 @@ export type CloudLaunchRecord = {
   machine?: CloudMachineLaunchFacts | null;
   /** A `bot` launch's bot; null for any other kind. Absent from an older server. */
   bot?: CloudBotLaunchFacts | null;
+  /** A `runner` launch's owning chat & spec; null for any other kind. Absent from an older server. */
+  runner?: CloudRunnerLaunchFacts | null;
   /**
    * Someone used this launch's computer before its chat started (a terminal,
    * another chat, an outside agent's turn). The server never deletes it for
@@ -3928,6 +4019,54 @@ export const CLOUD_BOT_COMPUTER_GONE_CODE = "bot_computer_gone";
  */
 export const CLOUD_BOT_HAS_COMPUTER_CODE = "bot_has_computer";
 export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
+
+/* ---- A borrowed DAEX Cloud runner for a local chat (`kind: "runner"`) ---- */
+
+/**
+ * `POST /cloud/launches` with `kind: "runner"`: a private DAEX Cloud computer
+ * (Linux in any tier, or Mac) borrowed by an existing local chat to offload
+ * App Control, screens, shells, or emulators while the agent stays local.
+ * Counts toward the account's plan computer limit per tier (no 1-per-account cap).
+ */
+export type CloudRunnerLaunchRequest = {
+  launchId: string;
+  kind: "runner";
+  /** The local chat session id that owns this borrowed runner. */
+  chatSessionId: string;
+  /** `"linux"` (default) or `"mac"` (when Cloud Mac is offered to the account). */
+  os?: CloudComputerOs;
+  /** Linux tier size (`small`, `medium`, `large`, `xlarge`); defaults to `small`. Ignored for Mac. */
+  sizeId?: CloudTierId;
+  /** Optional GitHub origin (`github.com/owner/repo`) to warm-clone from a per-repo snapshot at boot. */
+  projectOrigin?: string | null;
+  /** Optional display label (e.g. chat title or project name). */
+  name?: string | null;
+  channel?: CloudUpdateChannel;
+  /** Optional Pricing v3 proof from the user's message that asked for this runner. */
+  adProof?: { chatId: string; messageId: string };
+  /** Recorded on the created computer's metadata so daily agent limits and delete ownership stay accurate across restarts. */
+  madeBy?:
+    | { kind: "person" }
+    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+};
+
+/** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
+export type CloudRunnerLaunchFacts = {
+  chatSessionId: string;
+  os: CloudComputerOs;
+  sizeId: CloudTierId | null;
+  projectOrigin: string | null;
+  name: string;
+};
+
+/** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
+export const CLOUD_RUNNER_METADATA = {
+  chatId: "ade_runner_chat_id",
+  projectOrigin: "ade_runner_project_origin",
+} as const;
+export const CLOUD_RUNNER_ENV = { chatId: "ADE_CLOUD_RUNNER_CHAT_ID" } as const;
+/** 409 on a create that would give a chat a second live runner for the same OS. */
+export const CLOUD_RUNNER_HAS_COMPUTER_CODE = "runner_has_computer";
 
 /* ---- A computer moved to the other kind, run by the server ---- */
 
@@ -4302,6 +4441,8 @@ export type CloudLaunchJoinResult =
 
 /** `PUT /cloud/launches/:launch/stages`, from the computer once signed in: a handful of writes per launch. */
 export type CloudLaunchStagesUpdate = {
+  /** Actual checkout id reported by a primary-aware brain. */
+  laneId?: string;
   state?: "joined" | "waiting_for_sign_in" | "running" | "done" | "failed";
   stages?: CloudLaunchStage[];
   sessionId?: string | null;
@@ -4733,7 +4874,123 @@ export const CLOUD_EDGE_PATHS = {
   internalEventWake: "/cloud/internal/event-wake",
   /** The webhook relay's read of the accounts deleted in the last day (`accountErasure.ts`). */
   internalDeletedAccounts: "/cloud/internal/deleted-accounts",
+  /** `GET` / `POST` / `DELETE`: texting a scout from the phone's Messages app (`CloudScoutTexts`). */
+  scoutTexts: "/cloud/scout-texts",
+  /** `POST`: the scout's home computer picks up the line its texts arrive on (`CloudScoutTextsConnected`). */
+  scoutTextsConnect: "/cloud/scout-texts/connect",
+  /** `POST`: the scout's home computer texts the person (`CloudScoutTextSend`). */
+  scoutTextsSend: "/cloud/scout-texts/send",
+  /** `POST`: Photon's signed events (`photon.ts`). */
+  scoutTextsWebhook: "/cloud/scout-texts/webhook",
 } as const;
+/** `/cloud/scout-texts/files/:id`: a picture or file the person texted. */
+export const cloudScoutTextFilePath = (fileId: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}/files/${encodeURIComponent(fileId)}`;
+
+/* ---- Texting a scout from Messages (`scoutTexts.ts`) ---- */
+
+/** Days with no text before the number is taken back, and the two days a warning email goes out. */
+export const CLOUD_SCOUT_TEXTS_QUIET_DAYS = { firstWarning: 10, lastWarning: 14, release: 15 } as const;
+/** Texts one account may send its scout in a UTC day, and texts its scout may send back. Photon allows 5,000 a day for everyone together. */
+export const CLOUD_SCOUT_TEXTS_PER_DAY = 200;
+/** The longest single text; the scout's home splits a longer answer. */
+export const CLOUD_SCOUT_TEXT_MAX_CHARS = 4_000;
+/** The largest contact photo a client may send (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES = 96 * 1024;
+/** The largest file a scout may text (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** A question's choices to tap: how many, and the longest one. */
+export const CLOUD_SCOUT_TEXT_CHOICES = { min: 2, max: 12, labelChars: 100 } as const;
+
+/**
+ * `GET /cloud/scout-texts`: what this account sees.
+ * - `hidden`: texting isn't offered (switched off, or every spot is taken). Show nothing.
+ * - `off`: not set up.
+ * - `pending`: set up, waiting for the person's first text (`link` opens it).
+ * - `on`: texting `botId` at `number`.
+ */
+export type CloudScoutTexts =
+  | { state: "hidden" }
+  | { state: "off"; problem?: CloudScoutTextsProblem }
+  | {
+    state: "pending";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens Messages with the first text typed (`sms:`): it carries the code that proves the phone is theirs. */
+    link: string;
+    problem?: CloudScoutTextsProblem;
+  }
+  | {
+    state: "on";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens the chat in Messages. */
+    link: string;
+    lastTextAt: number | null;
+    problem?: CloudScoutTextsProblem;
+  };
+
+/**
+ * What last kept texting from working, for the setup screens and the scout's
+ * own check (`daex scouts texting`). Gone once a text gets through.
+ * - `not_imessage`: it came as a green text, whose sender can be faked.
+ * - `wrong_code`: the first text didn't carry the code.
+ * - `wrong_sender`: the first text came from an email address or another number.
+ * - `expired`: nobody sent the first text in time.
+ * - `limit`: the day's texts are used up.
+ */
+export type CloudScoutTextsProblem = { kind: "not_imessage" | "wrong_code" | "wrong_sender" | "expired" | "limit"; at: number };
+
+/** `DELETE /cloud/scout-texts`. `bot`: only while that scout is still the one texted. */
+export const cloudScoutTextsOffPath = (bot?: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}${bot ? `?bot=${encodeURIComponent(bot)}` : ""}`;
+
+/** `POST /cloud/scout-texts`: set up texting, or move it to another scout. */
+export type CloudScoutTextsSetup = {
+  botId: string;
+  /** The scout's name, for its contact. */
+  name: string;
+  /** The person's own mobile number. May be left out when only the scout changes. */
+  phone?: string | null;
+  /** The scout's face, base64 JPEG, for its contact. */
+  photo?: string | null;
+};
+
+/** `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted. */
+export type CloudScoutTextsConnected = { hookId: string | null };
+
+/** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
+export type CloudScoutTextSend =
+  | { botId: string; kind: "typing" }
+  | { botId: string; kind: "text"; text: string; key: string }
+  /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
+  | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
+  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string };
+
+/** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
+export type CloudScoutTextSent = { ok: true; messageId: string | null };
+
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. */
+export type CloudScoutTextEvent =
+  | {
+    v: 1;
+    type: "text";
+    id: string;
+    botId: string;
+    text: string;
+    files: Array<{ id: string }>;
+  }
+  | {
+    v: 1;
+    type: "choice";
+    id: string;
+    botId: string;
+    /** The `choices` message that was answered. */
+    messageId: string;
+    choice: string;
+  };
+
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */
 export const cloudBotCopyPath = (botId: string): string => `/cloud/bots/${encodeURIComponent(botId)}/copy`;
 /** `/cloud/instances/:id/event-wakes`: the topics that wake this computer at rest. */
@@ -4939,9 +5196,9 @@ export const CLOUD_EVENT_WAKE_TOPIC_KINDS = ["linear-org", "linear-account", "ho
 export type CloudEventWakeTopicKind = (typeof CLOUD_EVENT_WAKE_TOPIC_KINDS)[number];
 /**
  * Event filter checks the server runs for one account in a day
- * (`routineEventFiltersMatch` per listening computer per delivery). Past it,
- * that account's listeners wake on every event of their topics, as with no
- * filter: the bound caps the server's work, never a routine.
+ * (`routineEventFiltersMatch` per listening computer per delivery of an event
+ * type one of its filters names). Past it, that account's listeners with
+ * filters stay asleep until the next UTC day.
  */
 export const CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY = 20_000;
 /** One event wake per computer in this long, however many deliveries arrive. */
@@ -4960,8 +5217,14 @@ export const CLOUD_EVENT_WAKE_HEADER = "x-ade-event-wake-secret";
  * its facts. A topic with no entry (or a server that predates filters) wakes
  * on every event, as before; an entry the server cannot read counts as none.
  */
-export type CloudEventWakesRequest = { topics: string[]; filters?: Record<string, RoutineEventFilter[]> };
-export type CloudEventWakesResult = { topics: string[] };
+export type CloudEventWakesRequest = {
+  topics: string[];
+  filters?: Record<string, RoutineEventFilter[]>;
+  /** Separate, independently bounded filters. Older servers see only the saved rules, never a broadened wait. */
+  waitFilters?: Record<string, RoutineEventFilter[]>;
+};
+/** Topics actually installed, with explicit support for wait restrictions and expiry. */
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is
@@ -5995,6 +6258,8 @@ export type CloudSponsoredSidebarContext = {
   instanceId: string | null;
   phoneId?: string | null;
   laneName: string | null;
+  /** Non-null when this background computer is a borrowed chat runner. */
+  runnerChatId?: string | null;
   /** Total background computers/phones due. */
   count?: number;
 };

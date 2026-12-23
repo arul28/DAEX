@@ -28,12 +28,14 @@ extension WindowControl {
         }
         if !alreadyWatching {
             installObserver(pid: pid)
+            if !launched { requestPageContents(pid: pid) }
         }
         ensurePollTimer()
     }
 
     func stopWatching(pid: pid_t) {
         newWindows.unwatch(pid: pid)
+        endPageRequest(pid: pid)
         lock.lock()
         defer { lock.unlock() }
         offLaneWindows = offLaneWindows.filter { $0.value.pid != pid }

@@ -17,6 +17,7 @@
 import { remoteMachineHostPlatform } from "../machineIdentity";
 import { BRAND } from "../brand";
 import { PRODUCT_NAME_PATTERN } from "../brandNames";
+import { CLOUD_TIER_IDS, isCloudTierId, type CloudTierId } from "../cloudTiers";
 
 export const DEVICE_KINDS = ["ios", "android", "screen", "app"] as const;
 export type DeviceKind = (typeof DEVICE_KINDS)[number];
@@ -135,19 +136,25 @@ export type DevicesSubcommand = {
   rest: string[];
   /** `--kind`'s value, or null. */
   kind: string | null;
+  /** `--os`'s value for `@cloud` runner selection (`linux` or `mac`), or null. */
+  os: string | null;
+  /** `--size`'s value for `@cloud` runner selection (`auto`, `small`, `medium`, `large`, `xlarge`), or null. */
+  size: string | null;
   /** Every other flag, as typed. */
   otherFlags: string[];
 };
 
 /**
  * The words of `ade devices …` after the command word: the subcommand, its
- * other words and `--kind`. The CLI and ADE MCP's command check both read
- * it, so they never disagree on what a call does.
+ * other words and `--kind` / `--os` / `--size`. The CLI and ADE MCP's command
+ * check both read it, so they never disagree on what a call does.
  */
 export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
   const words: string[] = [];
   const otherFlags: string[] = [];
   let kind: string | null = null;
+  let os: string | null = null;
+  let size: string | null = null;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
     if (token === "--kind") {
@@ -155,6 +162,26 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
       index += 1;
     } else if (token.startsWith("--kind=")) {
       kind = token.slice("--kind=".length);
+    } else if (token === "--os") {
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        os = next;
+        index += 1;
+      } else {
+        os = "";
+      }
+    } else if (token.startsWith("--os=")) {
+      os = token.slice("--os=".length);
+    } else if (token === "--size") {
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        size = next;
+        index += 1;
+      } else {
+        size = "";
+      }
+    } else if (token.startsWith("--size=")) {
+      size = token.slice("--size=".length);
     } else if (token.startsWith("-")) {
       otherFlags.push(token);
     } else {
@@ -162,15 +189,91 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
     }
   }
   const first = words[0]?.toLowerCase() ?? null;
-  if (first === null) return { sub: "list", first, rest: [], kind, otherFlags };
+  if (first === null) return { sub: "list", first, rest: [], kind, os, size, otherFlags };
   const sub = Object.hasOwn(DEVICES_SUBCOMMANDS, first) ? DEVICES_SUBCOMMANDS[first]! : null;
-  return { sub, first, rest: words.slice(1), kind, otherFlags };
+  return { sub, first, rest: words.slice(1), kind, os, size, otherFlags };
+}
+
+export type CloudDeviceRunnerOs = "linux" | "mac";
+export type CloudDeviceRunnerSize = CloudTierId;
+
+export type CloudRunnerSpecResult =
+  | { ok: true; kind: "iphone" }
+  | { ok: true; kind: "runner"; os: CloudDeviceRunnerOs; size: CloudDeviceRunnerSize | null }
+  | { ok: false; error: string };
+
+/**
+ * Normalizes and validates one `<kind>@cloud [--os ...] [--size ...]` selection.
+ * Shared across `daex devices use`, `--machine cloud`, and `@DAEX Cloud` mention
+ * hints so every surface agrees on valid OS/size combinations.
+ */
+export function cloudRunnerSpecFor(
+  kind: DeviceKind,
+  rawOs: string | null | undefined,
+  rawSize: string | null | undefined,
+): CloudRunnerSpecResult {
+  if (rawOs !== null && rawOs !== undefined && !rawOs.trim()) {
+    return { ok: false, error: "--os takes linux or mac." };
+  }
+  const osNorm = rawOs?.trim().toLowerCase() || null;
+  if (osNorm && osNorm !== "linux" && osNorm !== "mac") {
+    return { ok: false, error: "--os takes linux or mac." };
+  }
+  if (rawSize !== null && rawSize !== undefined && !rawSize.trim()) {
+    return { ok: false, error: `--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.` };
+  }
+  const sizeRaw = rawSize?.trim().toLowerCase().replace(/[\s-]+/g, "") || null;
+  let explicitSize: CloudDeviceRunnerSize | null = null;
+  if (sizeRaw && sizeRaw !== "auto") {
+    if (!isCloudTierId(sizeRaw)) {
+      return { ok: false, error: `--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.` };
+    }
+    explicitSize = sizeRaw;
+  }
+
+  if (kind === "ios") {
+    if (osNorm === "linux") {
+      return { ok: false, error: `ios@cloud runs on the ${BRAND.CLOUD_NAME} iPhone or a ${BRAND.CLOUD_NAME} Mac (--os mac), not Linux.` };
+    }
+    if (osNorm === "mac") {
+      if (explicitSize) {
+        return { ok: false, error: `A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.` };
+      }
+      return { ok: true, kind: "runner", os: "mac", size: null };
+    }
+    if (explicitSize) {
+      return { ok: false, error: `The ${BRAND.CLOUD_NAME} iPhone has one spec: leave out --size (or add --os mac for a ${BRAND.CLOUD_NAME} Mac).` };
+    }
+    return { ok: true, kind: "iphone" };
+  }
+
+  if (kind === "android") {
+    if (osNorm === "mac") {
+      return { ok: false, error: "android@cloud runs on Linux (Large or X-Large), not Mac." };
+    }
+    if (explicitSize && explicitSize !== "large" && explicitSize !== "xlarge") {
+      return { ok: false, error: "android@cloud needs a full Linux computer (--size large or xlarge; KVM isn't on Small or Medium)." };
+    }
+    return { ok: true, kind: "runner", os: "linux", size: explicitSize ?? "large" };
+  }
+
+  // `app` and `screen` support Linux (any tier) and Mac (fixed spec).
+  const os: CloudDeviceRunnerOs = osNorm === "mac" ? "mac" : "linux";
+  if (os === "mac") {
+    if (explicitSize) {
+      return { ok: false, error: `A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.` };
+    }
+    return { ok: true, kind: "runner", os: "mac", size: null };
+  }
+  return { ok: true, kind: "runner", os: "linux", size: explicitSize };
 }
 
 /**
  * A chat's chosen source for one kind, as its brain keeps it: another machine
- * (its key routes; its name is what the chat is shown), or ADE Cloud for an
- * iPhone (`ios@cloud`, the account's cloud iPhone). `here` is no entry.
+ * (its key routes; its name is what the chat is shown), or DAEX Cloud
+ * (`ios@cloud` for Cloud iPhone, or a borrowed cloud runner with optional
+ * `os` and `size` for `app@cloud`, `screen@cloud`, `android@cloud`, and
+ * `ios@cloud --os mac`). `here` is no entry.
  */
 export type ChatDeviceSourceChoice =
   | {
@@ -179,10 +282,12 @@ export type ChatDeviceSourceChoice =
     machineName: string;
     chosenAt: string;
   }
-  | { kind: "cloud"; chosenAt: string };
-
-/** Which kinds ADE Cloud has: only the iPhone. */
-export const deviceKindRunsOnCloud = (kind: DeviceKind): boolean => kind === "ios";
+  | {
+    kind: "cloud";
+    os?: CloudDeviceRunnerOs;
+    size?: CloudDeviceRunnerSize;
+    chosenAt: string;
+  };
 
 export type ChatDeviceSources = Partial<Record<DeviceKind, ChatDeviceSourceChoice>>;
 
@@ -195,8 +300,11 @@ export type ChatDeviceSourcesResult = {
 export type ChatSetDeviceSourceArgs = {
   sessionId: string;
   kind: DeviceKind;
-  /** `here` clears the kind's choice; `cloud` is the account's cloud iPhone (ios only). */
-  source: { kind: "here" } | { kind: "machine"; machineKey: string; machineName: string } | { kind: "cloud" };
+  /** `here` clears the kind's choice; `cloud` targets DAEX Cloud (Cloud iPhone or a borrowed runner). */
+  source:
+    | { kind: "here" }
+    | { kind: "machine"; machineKey: string; machineName: string }
+    | { kind: "cloud"; os?: CloudDeviceRunnerOs; size?: CloudDeviceRunnerSize };
 };
 
 /** A stored record read back: unknown kinds and malformed entries are dropped. */
@@ -207,7 +315,16 @@ export function normalizeChatDeviceSources(value: unknown): ChatDeviceSources | 
     if (!isDeviceKind(kind) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
     if (record.kind === "cloud") {
-      if (deviceKindRunsOnCloud(kind)) out[kind] = { kind: "cloud", chosenAt: typeof record.chosenAt === "string" ? record.chosenAt : new Date(0).toISOString() };
+      const os = record.os === "linux" || record.os === "mac" ? record.os : undefined;
+      const size = os !== "mac" && typeof record.size === "string" && isCloudTierId(record.size)
+        ? record.size
+        : undefined;
+      out[kind] = {
+        kind: "cloud",
+        ...(os ? { os } : {}),
+        ...(size ? { size } : {}),
+        chosenAt: typeof record.chosenAt === "string" ? record.chosenAt : new Date(0).toISOString(),
+      };
       continue;
     }
     const machineKey = typeof record.machineKey === "string" ? record.machineKey.trim() : "";

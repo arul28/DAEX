@@ -902,9 +902,11 @@ export function createBrowserPointFrameInput(deps: BrowserFocusedFrameInputDeps)
     wc: WebContents,
     point: BrowserViewportPoint,
     send: (target: BrowserPointFrameTarget | null) => Promise<T>,
+    /** To read the frame, not to send input: a focused tab routes a click itself but cannot look inside. */
+    inspect = false,
   ): Promise<T> => {
     const focused = typeof wc.isFocused === "function" ? wc.isFocused() : false;
-    if (focused) return send(null);
+    if (focused && !inspect) return send(null);
     const releases: Array<() => Promise<void>> = [];
     try {
       const target = await searchFrameWithinDeadline(

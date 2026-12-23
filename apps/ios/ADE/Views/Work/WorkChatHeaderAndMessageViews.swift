@@ -1200,14 +1200,16 @@ func workChipPill(
 }
 
 /// Where a chip tap lands. A lane opens its section in Work; every other
-/// `ade://` target goes through the app's deep-link router; a web address goes
-/// to the system.
+/// `ade://` target goes through the app's deep-link router; a GitHub pull
+/// request or issue opens in the app; any other web address goes to the system.
 @MainActor
 func workOpenChipURL(_ url: URL) -> OpenURLAction.Result {
   // A skill chip on a surface without the instructions sheet: nothing to
   // open, and the system must never be handed the app-internal scheme.
   if workSkillName(from: url) != nil { return .handled }
-  guard ADEDeepLinkURLParsing.isADELinkScheme(url.scheme) else { return .systemAction }
+  guard ADEDeepLinkURLParsing.isADELinkScheme(url.scheme) else {
+    return workOpenGitHubLink(url) ? .handled : .systemAction
+  }
   if url.host?.lowercased() == "lane",
      let laneId = url.pathComponents.first(where: { $0 != "/" })?.removingPercentEncoding,
      UUID(uuidString: laneId) != nil,
@@ -1516,7 +1518,9 @@ private func workChatMentionIdIsValid(_ id: String) -> Bool {
 @MainActor
 private var workChipOpenURLAction: OpenURLAction {
   OpenURLAction { url in
-    guard ADEDeepLinkURLParsing.isADELinkScheme(url.scheme) else { return .systemAction }
+    guard ADEDeepLinkURLParsing.isADELinkScheme(url.scheme) else {
+      return workOpenGitHubLink(url) ? .handled : .systemAction
+    }
     DeepLinkRouter.shared.handle(url)
     return .handled
   }
@@ -3350,6 +3354,7 @@ func workAdeMessageReasonLabel(_ reason: String) -> String {
   case "cto_child_report": return "A chat it started reported back"
   case "cto_review": return "Reviewed a correction"
   case "cto_reaction_wake": return "Noted your reaction"
+  case "tool_hold": return "Told the agent who has the tool"
   default: return "Sent a message for you"
   }
 }

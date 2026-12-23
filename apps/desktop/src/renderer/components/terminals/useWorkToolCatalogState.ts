@@ -3,6 +3,7 @@ import { activeRemoteWorkOnRow } from "../../../shared/chatRemoteWork";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { deviceKindRunsOnPlatform, type DeviceKind } from "../../../shared/types/deviceSources";
 import { useRemoteWorkPinResolver } from "../../lib/remoteWorkPins";
+import { useAdeCloudLaneComputers, useCloudRunnersForChat } from "../../state/adeCloudLaneIndex";
 import { setChatDeviceSource, useChatDeviceSources } from "./chatDeviceSources";
 import { cleanUpRemoteWork } from "./remoteWorkCleanup";
 import type { ToolMachine } from "./useToolMachines";
@@ -39,6 +40,8 @@ export function useWorkToolCatalogState(args: {
 }) {
   const { sessionId, chatPin, active, machines, session } = args;
   const deviceSources = useChatDeviceSources(sessionId, chatPin, active);
+  const chatRunners = useCloudRunnersForChat(sessionId);
+  const cloudIndex = useAdeCloudLaneComputers();
   const chatPinKey = chatPin?.key ?? null;
   const chatPinRef = useRef(chatPin);
   chatPinRef.current = chatPin;
@@ -63,7 +66,7 @@ export function useWorkToolCatalogState(args: {
   const [unkeptCloudPicks, setUnkeptCloudPicks] = useState<Partial<Record<DeviceKind, ToolMachine>>>({});
   useEffect(() => { setUnkeptCloudPicks({}); }, [sessionId, chatPinKey]);
   const chosenRemote = useMemo(() => {
-    const out = currentRemoteDeviceMachines(deviceSources.sources, machines, activeRemoteUses, pickedHere);
+    const out = currentRemoteDeviceMachines(deviceSources.sources, machines, activeRemoteUses, pickedHere, session?.remoteWork, chatRunners);
     for (const [kind, pick] of Object.entries(unkeptCloudPicks) as Array<[DeviceKind, ToolMachine]>) out[kind] = pick;
     if (!viewOnly) return out;
     for (const [kind, pick] of Object.entries(viewPicks) as Array<[DeviceKind, ToolMachine]>) {
@@ -71,7 +74,7 @@ export function useWorkToolCatalogState(args: {
       else if (deviceKindRunsOnPlatform(kind, pick.platform)) out[kind] = pick;
     }
     return out;
-  }, [activeRemoteUses, deviceSources.sources, machines, pickedHere, unkeptCloudPicks, viewOnly, viewPicks]);
+  }, [activeRemoteUses, chatRunners, deviceSources.sources, machines, pickedHere, session?.remoteWork, unkeptCloudPicks, viewOnly, viewPicks]);
 
   // One switch per kind at a time, per chat and machine: a click while one is
   // out is ignored, so a slow or dropped link answers once, not once per
@@ -114,7 +117,17 @@ export function useWorkToolCatalogState(args: {
       sessionId,
       pin: chatPinRef.current,
       kind,
-      machine: machine.isCloudIphone ? "cloud" : machine.isChat ? null : { key: machine.key, name: machine.name },
+      machine: machine.isCloudIphone
+        ? "cloud"
+        : machine.isCloudRunner
+          ? {
+              kind: "cloud",
+              os: machine.cloudRunnerOs ?? (machine.platform === "darwin" ? "mac" : "linux"),
+              ...(machine.cloudRunnerSize ? { size: machine.cloudRunnerSize } : {}),
+            }
+          : machine.isChat
+            ? null
+            : { key: machine.key, name: machine.name },
     }).then((kept) => {
       if (kept && kind === "ios") {
         const prefValue = machine.isCloudIphone
@@ -163,10 +176,16 @@ export function useWorkToolCatalogState(args: {
   const remoteWork = session?.remoteWork;
   const [cleanedMachines, setCleanedMachines] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => { setCleanedMachines(new Set()); }, [sessionId, chatPinKey]);
-  const activeMachineKeys = useMemo(() => activeRemoteUses.map((use) => use.machineKey), [activeRemoteUses]);
+  const activeMachineKeys = useMemo(() => {
+    const keys = activeRemoteUses.map((use) => use.machineKey);
+    for (const machine of Object.values(chosenRemote)) {
+      if (machine?.adeCloud && !machine.isCloudIphone && machine.key) keys.push(machine.key);
+    }
+    return keys;
+  }, [activeRemoteUses, chosenRemote]);
   const leftovers = useMemo(
-    () => leftoverMachines(remoteWork, deviceSources.sources, activeMachineKeys, cleanedMachines),
-    [activeMachineKeys, cleanedMachines, deviceSources.sources, remoteWork],
+    () => leftoverMachines(remoteWork, deviceSources.sources, activeMachineKeys, cleanedMachines, chatRunners, cloudIndex.known),
+    [activeMachineKeys, chatRunners, cleanedMachines, cloudIndex.known, deviceSources.sources, remoteWork],
   );
   const resolveLeftoverPin = useRemoteWorkPinResolver(active && leftovers.length > 0);
   const [cleaningUp, setCleaningUp] = useState(false);

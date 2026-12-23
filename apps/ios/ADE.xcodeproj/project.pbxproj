@@ -339,11 +339,14 @@
 		BD72E25379D5281737F3308A /* WorkToolsBrowserPreviewFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */; };
 		70C8970411A89B854EEF21C9 /* DevicePaneControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */; };
 		E2000000000000000000AD02 /* AndroidDeviceViewerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */; };
+		E2000000000000000000AD04 /* DeviceLiveInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD04 /* DeviceLiveInput.swift */; };
 		E2000000000000000000AD1A /* AppleStreamSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AD1A /* AppleStreamSession.swift */; };
 		E1000000000000000000AB0C /* AppleDeviceControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB0C /* AppleDeviceControl.swift */; };
 		E1000000000000000000FE01 /* LiveStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE01 /* LiveStage.swift */; };
 		E1000000000000000000FE03 /* MacDesktopViewerSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */; };
 		E1000000000000000000FE02 /* LiveStageChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE02 /* LiveStageChrome.swift */; };
+		E1000000000000000000FE04 /* LiveStageOrbMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE04 /* LiveStageOrbMenu.swift */; };
+		E1000000000000000000FE05 /* LiveStageGlassOrientation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000FE05 /* LiveStageGlassOrientation.swift */; };
 		E1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */; };
 		E10000000000000000000052 /* LaneDeeplinkHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000052 /* LaneDeeplinkHelpers.swift */; };
 		E10000000000000000000053 /* LaneDetailGitActionsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000053 /* LaneDetailGitActionsPane.swift */; };
@@ -366,6 +369,7 @@
 		9C239EB5FE5A4575A87B2540 /* AppControlCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */; };
 		B026A61DA89C2CF96B9C1FA6 /* AppControlInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FD39A10F75A74FED906677B /* AppControlInput.swift */; };
 		E200000000000000000000B4 /* MacDesktopViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B4 /* MacDesktopViewer.swift */; };
+		B07A5C0000000000000000E2 /* MacDesktopViewerStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E1 /* MacDesktopViewerStatus.swift */; };
 		EC789C8AF1802A695EA40BA5 /* MacDesktopInputDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */; };
 		76AF6E3519B04A5E36A96BD1 /* MacDesktopTakeoverStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */; };
 		49DD1E0A2F085CF4845C6256 /* MacDesktopInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B914B94E84F818B801D047FD /* MacDesktopInput.swift */; };
@@ -433,17 +437,22 @@
 		H10000000000000000000005 /* CtoAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = H10000000000000000000014 /* CtoAvatarView.swift */; };
 		B07A00000000000000000001 /* BotAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000002 /* BotAvatarView.swift */; };
 		B07A0000000000000000001B /* SyncService+Bots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001C /* SyncService+Bots.swift */; };
+		B07A5C0000000000000000E6 /* SyncService+BotTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E5 /* SyncService+BotTools.swift */; };
 		B07A00000000000000000019 /* BotsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001A /* BotsPreviews.swift */; };
 		B07A00000000000000000017 /* BotSettingsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000018 /* BotSettingsScreen.swift */; };
 		B07A5C000000000000000001 /* BotLookPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000002 /* BotLookPage.swift */; };
 		B07A5C000000000000000003 /* BotBrainPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000004 /* BotBrainPage.swift */; };
 		B07A5C000000000000000005 /* BotMemoryPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000006 /* BotMemoryPage.swift */; };
 		B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000008 /* BotRoutinesPage.swift */; };
+		B07A5C0000000000000000F1 /* BotTextingPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F2 /* BotTextingPage.swift */; };
+		B07A5C0000000000000000F3 /* WorkScoutTextingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */; };
+		B07A5C0000000000000000F5 /* TextingScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F6 /* TextingScene.swift */; };
 		B07A5C000000000000000009 /* BotInstructionsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000A /* BotInstructionsPage.swift */; };
 		B07A5C00000000000000000B /* BotWorkspacePages.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000C /* BotWorkspacePages.swift */; };
 		B07A5C00000000000000000D /* BotPageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000E /* BotPageModel.swift */; };
 		B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000010 /* BotProfileSheet.swift */; };
 		B07A00000000000000000015 /* BotScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000016 /* BotScreen.swift */; };
+		B07A5C0000000000000000E4 /* BotScreenModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E3 /* BotScreenModels.swift */; };
 		B07A0000000000000000A015 /* BotAppsPart.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000A016 /* BotAppsPart.swift */; };
 		B07A00000000000000000013 /* NewBotSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000014 /* NewBotSheet.swift */; };
 		B07A00000000000000000011 /* BotsListSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000012 /* BotsListSection.swift */; };
@@ -633,6 +642,7 @@
 		7C0FFEE0000000000000A0B8 /* WorkToolsTabRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE0000000000000A0B7 /* WorkToolsTabRow.swift */; };
 		7C0FFEE0000000000000A0BA /* WorkToolsFrameState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE0000000000000A0B9 /* WorkToolsFrameState.swift */; };
 		7C0FFEE0000000000000A0B6 /* WorkToolsDevServersCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C0FFEE0000000000000A0B5 /* WorkToolsDevServersCard.swift */; };
+		T3F0A2B00000000000000000 /* WorkGitHubLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = T3F0A2F00000000000000000 /* WorkGitHubLinks.swift */; };
 		T3F002B00000000000000000 /* WorkMessageLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = T3F002F00000000000000000 /* WorkMessageLinks.swift */; };
 		E10000000000000000000041 /* WorkNewChatScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000041 /* WorkNewChatScreen.swift */; };
 		CB2B00000000000000000052 /* WorkNewChatScreen+Start.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2B00000000000000000051 /* WorkNewChatScreen+Start.swift */; };
@@ -1014,11 +1024,14 @@
 		3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsBrowserPreviewFixture.swift; path = ADE/Views/Work/WorkToolsBrowserPreviewFixture.swift; sourceTree = "<group>"; };
 		3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DevicePaneControls.swift; path = ADE/Views/Work/DevicePaneControls.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AndroidDeviceViewerModel.swift; path = ADE/Views/Work/AndroidDeviceViewerModel.swift; sourceTree = "<group>"; };
+		D2000000000000000000AD04 /* DeviceLiveInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DeviceLiveInput.swift; path = ADE/Views/Work/DeviceLiveInput.swift; sourceTree = "<group>"; };
 		D2000000000000000000AD1A /* AppleStreamSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleStreamSession.swift; path = ADE/Views/Work/AppleStreamSession.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB0C /* AppleDeviceControl.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceControl.swift; path = ADE/Views/Work/AppleDeviceControl.swift; sourceTree = "<group>"; };
 		D1000000000000000000FE01 /* LiveStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStage.swift; path = ADE/Views/Work/LiveStage.swift; sourceTree = "<group>"; };
 		D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewerSupport.swift; path = ADE/Views/Work/MacDesktopViewerSupport.swift; sourceTree = "<group>"; };
 		D1000000000000000000FE02 /* LiveStageChrome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStageChrome.swift; path = ADE/Views/Work/LiveStageChrome.swift; sourceTree = "<group>"; };
+		D1000000000000000000FE04 /* LiveStageOrbMenu.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStageOrbMenu.swift; path = ADE/Views/Work/LiveStageOrbMenu.swift; sourceTree = "<group>"; };
+		D1000000000000000000FE05 /* LiveStageGlassOrientation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveStageGlassOrientation.swift; path = ADE/Views/Work/LiveStageGlassOrientation.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQueuedSteerDetailSheet.swift; path = ADE/Views/Work/WorkQueuedSteerDetailSheet.swift; sourceTree = "<group>"; };
 		D10000000000000000000052 /* LaneDeeplinkHelpers.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneDeeplinkHelpers.swift; path = ADE/Views/Lanes/LaneDeeplinkHelpers.swift; sourceTree = "<group>"; };
 		D10000000000000000000053 /* LaneDetailGitActionsPane.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LaneDetailGitActionsPane.swift; path = ADE/Views/Lanes/LaneDetailGitActionsPane.swift; sourceTree = "<group>"; };
@@ -1041,6 +1054,7 @@
 		BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlCard.swift; path = ADE/Views/Work/AppControlCard.swift; sourceTree = "<group>"; };
 		1FD39A10F75A74FED906677B /* AppControlInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlInput.swift; path = ADE/Views/Work/AppControlInput.swift; sourceTree = "<group>"; };
 		D200000000000000000000B4 /* MacDesktopViewer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewer.swift; path = ADE/Views/Work/MacDesktopViewer.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000E1 /* MacDesktopViewerStatus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewerStatus.swift; path = ADE/Views/Work/MacDesktopViewerStatus.swift; sourceTree = "<group>"; };
 		FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputDeck.swift; path = ADE/Views/Work/MacDesktopInputDeck.swift; sourceTree = "<group>"; };
 		858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopTakeoverStage.swift; path = ADE/Views/Work/MacDesktopTakeoverStage.swift; sourceTree = "<group>"; };
 		B914B94E84F818B801D047FD /* MacDesktopInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInput.swift; path = ADE/Views/Work/MacDesktopInput.swift; sourceTree = "<group>"; };
@@ -1107,6 +1121,7 @@
 		7C0FFEE0000000000000A0B7 /* WorkToolsTabRow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsTabRow.swift; path = ADE/Views/Work/WorkToolsTabRow.swift; sourceTree = "<group>"; };
 		7C0FFEE0000000000000A0B9 /* WorkToolsFrameState.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsFrameState.swift; path = ADE/Views/Work/WorkToolsFrameState.swift; sourceTree = "<group>"; };
 		7C0FFEE0000000000000A0B5 /* WorkToolsDevServersCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsDevServersCard.swift; path = ADE/Views/Work/WorkToolsDevServersCard.swift; sourceTree = "<group>"; };
+		T3F0A2F00000000000000000 /* WorkGitHubLinks.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkGitHubLinks.swift; path = ADE/Views/Work/WorkGitHubLinks.swift; sourceTree = "<group>"; };
 		T3F002F00000000000000000 /* WorkMessageLinks.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkMessageLinks.swift; path = ADE/Views/Work/WorkMessageLinks.swift; sourceTree = "<group>"; };
 		D10000000000000000000041 /* WorkNewChatScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkNewChatScreen.swift; path = ADE/Views/Work/WorkNewChatScreen.swift; sourceTree = "<group>"; };
 		CB2B00000000000000000051 /* WorkNewChatScreen+Start.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "WorkNewChatScreen+Start.swift"; path = "ADE/Views/Work/WorkNewChatScreen+Start.swift"; sourceTree = "<group>"; };
@@ -1149,17 +1164,22 @@
 		H10000000000000000000011 /* CtoSessionDestinationView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CtoSessionDestinationView.swift; path = ADE/Views/Cto/CtoSessionDestinationView.swift; sourceTree = "<group>"; };
 		B07A00000000000000000002 /* BotAvatarView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAvatarView.swift; path = ADE/Views/Bots/BotAvatarView.swift; sourceTree = "<group>"; };
 		B07A0000000000000000001C /* SyncService+Bots.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Bots.swift"; path = "ADE/Services/SyncService+Bots.swift"; sourceTree = "<group>"; };
+		B07A5C0000000000000000E5 /* SyncService+BotTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+BotTools.swift"; path = "ADE/Services/SyncService+BotTools.swift"; sourceTree = "<group>"; };
 		B07A0000000000000000001A /* BotsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsPreviews.swift; path = ADE/Views/Bots/BotsPreviews.swift; sourceTree = "<group>"; };
 		B07A00000000000000000018 /* BotSettingsScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotSettingsScreen.swift; path = ADE/Views/Bots/BotSettingsScreen.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000002 /* BotLookPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotLookPage.swift; path = ADE/Views/Bots/BotLookPage.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000004 /* BotBrainPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotBrainPage.swift; path = ADE/Views/Bots/BotBrainPage.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000006 /* BotMemoryPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotMemoryPage.swift; path = ADE/Views/Bots/BotMemoryPage.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000008 /* BotRoutinesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotRoutinesPage.swift; path = ADE/Views/Bots/BotRoutinesPage.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000F2 /* BotTextingPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotTextingPage.swift; path = ADE/Views/Bots/BotTextingPage.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkScoutTextingCard.swift; path = ADE/Views/Work/WorkScoutTextingCard.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000F6 /* TextingScene.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TextingScene.swift; path = ADE/Views/Bots/TextingScene.swift; sourceTree = "<group>"; };
 		B07A5C00000000000000000A /* BotInstructionsPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotInstructionsPage.swift; path = ADE/Views/Bots/BotInstructionsPage.swift; sourceTree = "<group>"; };
 		B07A5C00000000000000000C /* BotWorkspacePages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotWorkspacePages.swift; path = ADE/Views/Bots/BotWorkspacePages.swift; sourceTree = "<group>"; };
 		B07A5C00000000000000000E /* BotPageModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotPageModel.swift; path = ADE/Views/Bots/BotPageModel.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000010 /* BotProfileSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotProfileSheet.swift; path = ADE/Views/Bots/BotProfileSheet.swift; sourceTree = "<group>"; };
 		B07A00000000000000000016 /* BotScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreen.swift; path = ADE/Views/Bots/BotScreen.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000E3 /* BotScreenModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreenModels.swift; path = ADE/Views/Bots/BotScreenModels.swift; sourceTree = "<group>"; };
 		B07A0000000000000000A016 /* BotAppsPart.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAppsPart.swift; path = ADE/Views/Bots/BotAppsPart.swift; sourceTree = "<group>"; };
 		B07A00000000000000000014 /* NewBotSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NewBotSheet.swift; path = ADE/Views/Bots/NewBotSheet.swift; sourceTree = "<group>"; };
 		B07A00000000000000000012 /* BotsListSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsListSection.swift; path = ADE/Views/Bots/BotsListSection.swift; sourceTree = "<group>"; };
@@ -1877,11 +1897,15 @@
 				B07A5C000000000000000004 /* BotBrainPage.swift */,
 				B07A5C000000000000000006 /* BotMemoryPage.swift */,
 				B07A5C000000000000000008 /* BotRoutinesPage.swift */,
+				B07A5C0000000000000000F2 /* BotTextingPage.swift */,
+				B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */,
+				B07A5C0000000000000000F6 /* TextingScene.swift */,
 				B07A5C00000000000000000A /* BotInstructionsPage.swift */,
 				B07A5C00000000000000000C /* BotWorkspacePages.swift */,
 				B07A5C00000000000000000E /* BotPageModel.swift */,
 				B07A5C000000000000000010 /* BotProfileSheet.swift */,
 				B07A00000000000000000016 /* BotScreen.swift */,
+				B07A5C0000000000000000E3 /* BotScreenModels.swift */,
 				B07A0000000000000000A016 /* BotAppsPart.swift */,
 				B07A00000000000000000014 /* NewBotSheet.swift */,
 				B07A00000000000000000012 /* BotsListSection.swift */,
@@ -1953,6 +1977,7 @@
 				7C0FFEE0000000000000A0B7 /* WorkToolsTabRow.swift */,
 				7C0FFEE0000000000000A0B9 /* WorkToolsFrameState.swift */,
 				7C0FFEE0000000000000A0B5 /* WorkToolsDevServersCard.swift */,
+				T3F0A2F00000000000000000 /* WorkGitHubLinks.swift */,
 				T3F002F00000000000000000 /* WorkMessageLinks.swift */,
 				D10000000000000000000041 /* WorkNewChatScreen.swift */,
 				CB2B00000000000000000051 /* WorkNewChatScreen+Start.swift */,
@@ -2056,6 +2081,7 @@
 				3A19387D67F40AA300190EE1 /* WorkToolsBrowserPreviewFixture.swift */,
 				3F19E2DB18C2A3D6E13D7035 /* DevicePaneControls.swift */,
 				D2000000000000000000AD02 /* AndroidDeviceViewerModel.swift */,
+				D2000000000000000000AD04 /* DeviceLiveInput.swift */,
 				D2000000000000000000AD1A /* AppleStreamSession.swift */,
 				D1000000000000000000AB0C /* AppleDeviceControl.swift */,
 				D1000000000000000000FE01 /* LiveStage.swift */,
@@ -2065,6 +2091,8 @@
 				D1000000000000000000D407 /* WorkToolsPickerGrid.swift */,
 				D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */,
 				D1000000000000000000FE02 /* LiveStageChrome.swift */,
+				D1000000000000000000FE04 /* LiveStageOrbMenu.swift */,
+				D1000000000000000000FE05 /* LiveStageGlassOrientation.swift */,
 				D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */,
 				D1000000000000000000002E /* WorkChatComposerAndInputViews.swift */,
 				D10000000000000000000F03 /* WorkDrafts.swift */,
@@ -2084,6 +2112,7 @@
 				BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */,
 				1FD39A10F75A74FED906677B /* AppControlInput.swift */,
 				D200000000000000000000B4 /* MacDesktopViewer.swift */,
+				B07A5C0000000000000000E1 /* MacDesktopViewerStatus.swift */,
 				FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */,
 				858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */,
 				B914B94E84F818B801D047FD /* MacDesktopInput.swift */,
@@ -2233,6 +2262,7 @@
 				D2000000000000000000AD03 /* SyncService+AndroidDevice.swift */,
 				D20000000000000000000F33 /* SyncService+CtoHome.swift */,
 				B07A0000000000000000001C /* SyncService+Bots.swift */,
+				B07A5C0000000000000000E5 /* SyncService+BotTools.swift */,
 				B70000000000000000000001 /* SyncRecoveryPolicy.swift */,
 				B7000000000000000000009A /* PendingSessionSettleStates.swift */,
 				B7000000000000000000009E /* PendingAttentionClearStates.swift */,
@@ -2931,6 +2961,7 @@
 				E2000000000000000000AD03 /* SyncService+AndroidDevice.swift in Sources */,
 				E20000000000000000000F33 /* SyncService+CtoHome.swift in Sources */,
 				B07A0000000000000000001B /* SyncService+Bots.swift in Sources */,
+				B07A5C0000000000000000E6 /* SyncService+BotTools.swift in Sources */,
 				F10000000000000000000101 /* ChatToolResultCache.swift in Sources */,
 				C5B000000000000000000001 /* MobileTrustResetPolicy.swift in Sources */,
 				C5B00000000000000000001F /* PairedHostCredentialState.swift in Sources */,
@@ -3246,6 +3277,7 @@
 				7C0FFEE0000000000000A0B8 /* WorkToolsTabRow.swift in Sources */,
 				7C0FFEE0000000000000A0BA /* WorkToolsFrameState.swift in Sources */,
 				7C0FFEE0000000000000A0B6 /* WorkToolsDevServersCard.swift in Sources */,
+				T3F0A2B00000000000000000 /* WorkGitHubLinks.swift in Sources */,
 				T3F002B00000000000000000 /* WorkMessageLinks.swift in Sources */,
 				E10000000000000000000041 /* WorkNewChatScreen.swift in Sources */,
 				CB2B00000000000000000052 /* WorkNewChatScreen+Start.swift in Sources */,
@@ -3350,11 +3382,14 @@
 				BD72E25379D5281737F3308A /* WorkToolsBrowserPreviewFixture.swift in Sources */,
 				70C8970411A89B854EEF21C9 /* DevicePaneControls.swift in Sources */,
 				E2000000000000000000AD02 /* AndroidDeviceViewerModel.swift in Sources */,
+				E2000000000000000000AD04 /* DeviceLiveInput.swift in Sources */,
 				E2000000000000000000AD1A /* AppleStreamSession.swift in Sources */,
 				E1000000000000000000AB0C /* AppleDeviceControl.swift in Sources */,
 				E1000000000000000000FE01 /* LiveStage.swift in Sources */,
 				E1000000000000000000FE03 /* MacDesktopViewerSupport.swift in Sources */,
 				E1000000000000000000FE02 /* LiveStageChrome.swift in Sources */,
+				E1000000000000000000FE04 /* LiveStageOrbMenu.swift in Sources */,
+				E1000000000000000000FE05 /* LiveStageGlassOrientation.swift in Sources */,
 				E1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift in Sources */,
 				E10000000000000000000047 /* ADEInspectable.swift in Sources */,
 				E1000000000000000000002E /* WorkChatComposerAndInputViews.swift in Sources */,
@@ -3375,6 +3410,7 @@
 				9C239EB5FE5A4575A87B2540 /* AppControlCard.swift in Sources */,
 				B026A61DA89C2CF96B9C1FA6 /* AppControlInput.swift in Sources */,
 				E200000000000000000000B4 /* MacDesktopViewer.swift in Sources */,
+				B07A5C0000000000000000E2 /* MacDesktopViewerStatus.swift in Sources */,
 				EC789C8AF1802A695EA40BA5 /* MacDesktopInputDeck.swift in Sources */,
 				76AF6E3519B04A5E36A96BD1 /* MacDesktopTakeoverStage.swift in Sources */,
 				49DD1E0A2F085CF4845C6256 /* MacDesktopInput.swift in Sources */,
@@ -3425,11 +3461,15 @@
 				B07A5C000000000000000003 /* BotBrainPage.swift in Sources */,
 				B07A5C000000000000000005 /* BotMemoryPage.swift in Sources */,
 				B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */,
+				B07A5C0000000000000000F1 /* BotTextingPage.swift in Sources */,
+				B07A5C0000000000000000F3 /* WorkScoutTextingCard.swift in Sources */,
+				B07A5C0000000000000000F5 /* TextingScene.swift in Sources */,
 				B07A5C000000000000000009 /* BotInstructionsPage.swift in Sources */,
 				B07A5C00000000000000000B /* BotWorkspacePages.swift in Sources */,
 				B07A5C00000000000000000D /* BotPageModel.swift in Sources */,
 				B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */,
 				B07A00000000000000000015 /* BotScreen.swift in Sources */,
+				B07A5C0000000000000000E4 /* BotScreenModels.swift in Sources */,
 				B07A0000000000000000A015 /* BotAppsPart.swift in Sources */,
 				B07A00000000000000000013 /* NewBotSheet.swift in Sources */,
 				B07A00000000000000000011 /* BotsListSection.swift in Sources */,
@@ -3717,7 +3757,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.22;
+				MARKETING_VERSION = 1.1.23;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Owholemodule";
 				SWIFT_VERSION = 5.0;
@@ -3774,7 +3814,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.22;
+				MARKETING_VERSION = 1.1.23;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_COMPILATION_MODE = singlefile;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -3903,7 +3943,7 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				MARKETING_VERSION = 1.1.22;
+				MARKETING_VERSION = 1.1.23;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -4000,7 +4040,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.22;
+				MARKETING_VERSION = 1.1.23;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4033,7 +4073,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.22;
+				MARKETING_VERSION = 1.1.23;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4067,7 +4107,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.22;
+				MARKETING_VERSION = 1.1.23;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

@@ -4,7 +4,7 @@ import { OWNER_MAC_TEMPLATE_PATH, handleOwnerMacTemplate } from "./macDrives";
 import { stopAccountMacs } from "./macProvider";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
-import { blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
+import { blockEmailHash, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
 import { constantTimeEqual } from "../githubApp/seal";
 import { sha256Hex } from "../sinkUtils";
 import { fail, json, readJson } from "./http";
@@ -191,7 +191,7 @@ async function reopenComputer(env: CloudEnv, provider: CloudProvider, computer: 
  * the ones that unlocked its free hours and the ones saved on its Stripe
  * customer (best effort: Stripe failing never stops a block).
  */
-async function identityOf(env: CloudEnv, userId: string): Promise<{ githubUserId: number | null; cards: string[] }> {
+async function identityOf(env: CloudEnv, userId: string, blockIp = false) {
   const [github, claimed, customer] = await Promise.all([
     env.DB.prepare(`
       select coalesce((select github_user_id from github_app_grants where user_id = ?), (select github_user_id from cloud_free_github_claims where user_id = ?)) as github_user_id
@@ -206,7 +206,13 @@ async function identityOf(env: CloudEnv, userId: string): Promise<{ githubUserId
     })
     : [];
   const cards = [...new Set([...(claimed.results ?? []).map((row) => row.card_fingerprint), ...saved])];
-  return { githubUserId: github?.github_user_id ?? null, cards };
+  const emailHash = await blockEmailHash(env, userId).catch(() => {
+    reportCloudFailure("cloud.block_email_hash_failed", { surface: "worker", component: "cloud-safety" });
+    return null;
+  });
+  const ip = blockIp ? await env.DB.prepare("select ip_prefix_hash from cloud_unverified_ip_accounts where user_id = ? order by created_at desc limit 1")
+    .bind(userId).first<{ ip_prefix_hash: string }>() : null;
+  return { githubUserId: github?.github_user_id ?? null, cards, emailHash, ipPrefixHash: ip?.ip_prefix_hash ?? null };
 }
 
 /** One block list row: an account, a GitHub account, a card, or several of them. */
@@ -222,15 +228,22 @@ function blockRowStatement(env: CloudEnv, row: { userId: string | null; githubUs
  * the safety event are written before Stripe is called, so a Stripe failure
  * loses none of them; it throws, and the owner can send the block again.
  */
-export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil): Promise<BlockSummary> {
+export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil, options: { hardLock?: boolean; blockIp?: boolean } = {}): Promise<BlockSummary> {
   const alreadyBlocked = await isCloudBlocked(env, userId);
-  if (!alreadyBlocked) {
-    const { githubUserId, cards } = await identityOf(env, userId);
-    await env.DB.batch([
+  // The owner needs the current identity even if this user just changed email.
+  forgetNotBlocked(userId);
+  const { githubUserId, cards, emailHash, ipPrefixHash } = await identityOf(env, userId, options.blockIp);
+  await env.DB.batch([
+    ...(!alreadyBlocked ? [
       blockRowStatement(env, { userId, githubUserId, card: cards[0] ?? null, reason, now }),
       ...cards.slice(1).map((card) => blockRowStatement(env, { userId, githubUserId: null, card, reason, now })),
-    ]);
-  }
+    ] : []),
+    env.DB.prepare("update cloud_blocks set email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id = ?")
+      .bind(emailHash, ipPrefixHash, userId),
+    env.DB.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(now, userId),
+    ...(options.hardLock ? [env.DB.prepare("update daex_hosted_repos set hard_locked_at = ?, hard_lock_reason = ? where user_id = ?")
+      .bind(now, reason, userId)] : []),
+  ]);
   forgetNotBlocked(userId);
   // Timed and pull request wakes would only knock on stopped computers; they go.
   await env.DB.prepare("delete from cloud_wakes where user_id = ?").bind(userId).run();
@@ -298,7 +311,10 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
  * but stay stopped (the person starts them). A cancelled plan stays cancelled.
  */
 export async function unblockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<{ removed: number; reopened: number }> {
-  const removed = await env.DB.prepare("delete from cloud_blocks where user_id = ?").bind(userId).run();
+  const [removed] = await env.DB.batch([
+    env.DB.prepare("delete from cloud_blocks where user_id = ?").bind(userId),
+    env.DB.prepare("update daex_hosted_repos set hard_locked_at = null, hard_lock_reason = null where user_id = ?").bind(userId),
+  ]);
   let reopened = 0;
   if (provider) {
     // One that fails keeps its deny marks: the minute tick tries it again.
@@ -391,7 +407,7 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   }
 
   const reason = textField(body.reason, MAX_REASON) ?? "owner";
-  const account = userId ? await blockAccount(env, provider, userId, reason, now, waitUntil) : null;
+  const account = userId ? await blockAccount(env, provider, userId, reason, now, waitUntil, { blockIp: body.blockIp === true, hardLock: body.hardLock === true }) : null;
   // A GitHub account or card alone: refused on any account that brings it from now on.
   if (githubUserId != null || cardFingerprint) {
     await blockRowStatement(env, { userId: null, githubUserId, card: cardFingerprint, reason, now }).run();

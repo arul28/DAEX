@@ -11,7 +11,11 @@ import {
   oldestSettledSessionCursor,
   settledRoomFor,
 } from "../../../shared/sessionPagination";
+import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
+import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { focusWorkSession } from "../../lib/workSessionRequests";
+import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
 import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
@@ -24,7 +28,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import {
   PROVIDER_TOOL_TYPE,
   type ExternalSessionImportResult,
-  type ExternalSessionSource,
+  type ImportedSessionOwner,
   type ExternalSessionSummary,
 } from "./importSessions/contract";
 import {
@@ -102,6 +106,7 @@ import {
 } from "./cliLaunch";
 import { sortLanesForTabs } from "../lanes/laneUtils";
 import { setPendingSessionAnchor } from "./pendingSessionAnchors";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useWorkSendStarts } from "./useWorkSendStarts";
 import { reconcileLifecycleRows, useLifecycleDecoratedSlices, useLifecycleRowDecorator } from "../../state/sessionLifecycleOptimism";
 import {
@@ -1025,7 +1030,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   useEffect(() => {
     for (const { snapshot, binding, bindingKey, pendingEndedAtMs } of chatLaunchRowSources) {
       if (pendingEndedAtMs == null || snapshot.phase === "cancelled") continue;
-      if (!binding || bindingKey === activeChatLaunchBindingKey || !crossMachineBindingKeys.has(bindingKey)) continue;
+      // A launch listed in this tab whose project was copied to another computer runs there.
+      const hostKey = snapshot.cloud ? bindingKey : binding ? chatLaunchBindingKey(binding) : null;
+      if (!binding || !hostKey || hostKey === activeChatLaunchBindingKey || !crossMachineBindingKeys.has(hostKey)) continue;
       if (foreignLaunchRefreshRequestedRef.current.has(snapshot.launchId)) continue;
       foreignLaunchRefreshRequestedRef.current.add(snapshot.launchId);
       requestCrossMachineLanesForMachine(unionSlotIdForBinding(binding));
@@ -1095,6 +1102,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, []);
   /** Tracks which `(projectStateKey, sessionId)` URL deeplinks already attempted on-demand hydration. */
   const attemptedUrlHydrationKeyRef = useRef<string | null>(null);
+  // The `?sessionId=` whose chat lives on another page, which is opening.
+  const redirectedUrlSessionIdRef = useRef<string | null>(null);
   const stoppedRuntimeSessionsRef = useRef<Map<string, StoppedRuntimeSession>>(new Map());
   // Pins shown before the owning machine confirms them. A read that started
   // before the write must not flip the row back.
@@ -1134,6 +1143,13 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const hostSessionsKeyRef = useRef<string | null>(null);
   const laneRecoveryRefreshKeyRef = useRef<string | null>(null);
   const isWorkRoute = active && (location.pathname === "/work" || location.pathname.startsWith("/work/"));
+  // Read by a request that answers later (`hiddenChatRedirect`).
+  const shownRef = useRef(active);
+  const timesShownRef = useRef(0);
+  if (active && !shownRef.current) timesShownRef.current += 1;
+  shownRef.current = active;
+  const locationRef = useRef(location);
+  locationRef.current = location;
   // Held under CTO or History, the list is on screen in the sidebar even though
   // Work is not.
   const sidebarHeld = useProjectSidebarHeld();
@@ -1163,6 +1179,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     laneFilter: string | null;
     sessionListOrganization: WorkSessionListOrganization | null;
     expandSectionId: string | null;
+    workViewMode?: "list" | null;
+    workFocusGrid?: false | null;
   } | null>(null);
 
   const projectViewState = useMemo(() => {
@@ -1175,6 +1193,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       laneFilter: deeplinkViewOverride.laneFilter ?? persisted.laneFilter,
       sessionListOrganization:
         deeplinkViewOverride.sessionListOrganization ?? persisted.sessionListOrganization,
+      workViewMode: deeplinkViewOverride.workViewMode ?? persisted.workViewMode,
+      workFocusGrid:
+        deeplinkViewOverride.workFocusGrid === false ? false : persisted.workFocusGrid,
       workCollapsedSectionIds: deeplinkViewOverride.expandSectionId
         ? [
           ...(persisted.workCollapsedSectionIds ?? []).filter(
@@ -1958,7 +1979,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const stripUrlFilterParams = useCallback(() => {
     if (!isWorkRoute) return;
     const nextParams = new URLSearchParams(searchParams);
-    for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", LAUNCH_URL_OPEN_PARAM]) {
+    for (const key of ["laneId", "lane", "status", "sessionId", "event", "offset", "call", LAUNCH_URL_OPEN_PARAM]) {
       nextParams.delete(key);
     }
     // Use URLSearchParams.toString() as the stable comparison anchor: if stripping
@@ -2339,7 +2360,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           // Bump per-session generation so an older out-of-order verify read
           // can never overwrite a newer verify or delete result.
           const verifyGen = bumpSessionHydrationGen(verifyId);
-          void Promise.resolve(window.ade.sessions.get(verifyId, verifyPin, { authoritative: true }))
+          void getSessionAuthoritativeCoalesced(verifyId, verifyPin)
             .then((fresh) => {
               if (
                 projectStateKeyRef.current !== requestedStateKey
@@ -2461,10 +2482,59 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, []);
 
   /**
+   * Take a request for a chat Work never lists to where that chat lives: the
+   * CTO's page, the scout's, or a side chat's main chat. Call it before the
+   * request opens a tab, and the function it returns once the chat is known:
+   * that closes the tab, selects again what it replaced and goes there, unless
+   * the person has opened something else or left Work since.
+   */
+  const hiddenChatRedirect = useCallback((sessionId: string) => {
+    const stateKey = projectStateKeyRef.current;
+    const askedWhileShown = shownRef.current;
+    const shownBefore = timesShownRef.current;
+    const before = stateKey ? appStore.getState().workViewByProject[stateKey] : undefined;
+    return (chat: HiddenChatMarker, foreignPin: OpenProjectBinding | null): void => {
+      if (!stateKey) return;
+      const inUrl = shownRef.current
+        && new URLSearchParams(locationRef.current.search).get("sessionId")?.trim() === sessionId;
+      const asked = inUrl || appStore.getState().workViewByProject[stateKey]?.selectedItemId === sessionId;
+      appStore.getState().setWorkViewState(stateKey, (prev) => {
+        const openItemIds = prev.openItemIds.filter((id) => id !== sessionId);
+        const putBack = (current: string | null, previous: string | null | undefined): string | null => {
+          if (current !== sessionId) return current;
+          return previous === sessionId ? openItemIds[0] ?? null : previous ?? null;
+        };
+        return {
+          ...prev,
+          openItemIds,
+          activeItemId: putBack(prev.activeItemId, before?.activeItemId),
+          selectedItemId: putBack(prev.selectedItemId, before?.selectedItemId),
+        };
+      });
+      // Asked from another page and answered before Work came up: Work is where
+      // the person is going. Once it has been up, being off it means they left.
+      const stillHere = shownRef.current
+        || (!askedWhileShown && timesShownRef.current === shownBefore
+          && selectActiveProjectStateKey(rootAppStoreApi.getState()) === stateKey);
+      if (!asked || !stillHere) return;
+      if (chat.sideChatParentSessionId) {
+        focusWorkSession(chat.sideChatParentSessionId, null, foreignPin);
+        return;
+      }
+      if (inUrl) redirectedUrlSessionIdRef.current = sessionId;
+      navigate(chat.botId ? scoutRoute(chat.botId) : "/cto", { replace: inUrl });
+    };
+  }, [appStore, navigate]);
+
+  /**
    * Fetch a single session by id when a navigation target (Lanes tab chat row,
    * "Open parent thread", or deeplink) falls outside the bounded list window.
    * Marks the id as hydrating synchronously so the open-tab pruner waits for
    * the answer instead of bouncing selection to `openItemIds[0]`.
+   *
+   * This read finds the chats the list leaves out too. Those never become a
+   * row here (every later refresh would keep it): the request goes to the
+   * chat's own page instead, and the answer is null.
    */
   const ensureSessionLoaded = useCallback((
     rawSessionId: string,
@@ -2477,6 +2547,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     if (existing) return Promise.resolve(existing);
     const inFlight = inFlightHydrationRef.current.get(sessionId);
     if (inFlight) return inFlight;
+    const redirect = hiddenChatRedirect(sessionId);
+    // A chat the CTO or a scout started names what its parent is, so that
+    // parent needs no read. It also covers a machine whose build answers the
+    // read without saying so.
+    const child = [...sessionsByIdRef.current.values()].find((row) => (
+      row.parentIdentityKey && parentChatRowId(row.orchestrationParentSessionId) === sessionId
+    ));
+    if (child) {
+      return Promise.resolve().then(() => {
+        redirect({ identityKey: child.parentIdentityKey, botId: child.parentBotId }, null);
+        return null;
+      });
+    }
     const getSession = window.ade?.sessions?.get;
     if (typeof getSession !== "function") return Promise.resolve(null);
 
@@ -2563,6 +2646,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         ) {
           return null;
         }
+        // A terminal such a chat opened does get its tab: the chat's own page
+        // opens it here. It is no sidebar row (`buildWorkNesting`).
+        if (isHiddenFromWork(found.detail) && isChatToolType(found.detail.toolType)) {
+          redirect(found.detail, found.foreign ? found.ownerPin : null);
+          return null;
+        }
         if (found.foreign) {
           retainCrossMachineHydratedSession(found.detail, found.ownerPin);
         } else {
@@ -2587,7 +2676,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     inFlightHydrationRef.current.set(sessionId, request);
     return request;
-  }, [machineRouter]);
+  }, [hiddenChatRedirect, machineRouter]);
 
   const scheduleBackgroundRefresh = useCallback((delayMs = 450) => {
     if (!listShown) return;
@@ -2815,8 +2904,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, [hostSessions]);
 
   useEffect(() => {
+    const sessionParam = isWorkRoute ? (searchParams.get("sessionId") ?? "").trim() : "";
+    // One lookup per request, not per id: a chat that lives elsewhere never gets
+    // a row, so a later link to it has to be looked up again.
+    if (!sessionParam) {
+      attemptedUrlHydrationKeyRef.current = null;
+      redirectedUrlSessionIdRef.current = null;
+    }
     if (!isWorkRoute) return;
-    const sessionParam = (searchParams.get("sessionId") ?? "").trim();
+    // A render from before the new page has the old address: tidying it up here
+    // would come back to Work over the page that is opening.
+    if (sessionParam && redirectedUrlSessionIdRef.current === sessionParam) return;
     const laneParam = (searchParams.get("laneId") ?? searchParams.get("lane") ?? "").trim();
     const statusParam = (searchParams.get("status") ?? "").trim();
     if (pendingProjectSwitchRef.current != null) return;
@@ -2925,7 +3023,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // session at a different event/offset must set a fresh pending anchor.
     const eventRaw = (searchParams.get("event") ?? "").trim();
     const offsetRaw = (searchParams.get("offset") ?? "").trim();
-    const applyKey = `${sessionParam}|${eventRaw}|${offsetRaw}`;
+    const callRaw = (searchParams.get("call") ?? "").trim();
+    const applyKey = `${sessionParam}|${eventRaw}|${offsetRaw}|${callRaw}`;
     if (appliedQuerySessionIdRef.current === applyKey) return;
     if (pendingProjectSwitchRef.current != null) return;
 
@@ -2945,6 +3044,20 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       event: /^\d+$/.test(eventRaw) ? Number(eventRaw) : undefined,
       offset: /^\d+$/.test(offsetRaw) ? Number(offsetRaw) : undefined,
     });
+    const wantsCall = searchParams.get("call") === "1";
+    if (wantsCall) {
+      requestPendingVoiceCall({ kind: "session", sessionId: session.id });
+      // Transiently leave board mode and focus grid so the session's chat
+      // composer mounts and consumes the pending voice call without overwriting
+      // the user's persisted view preferences.
+      setDeeplinkViewOverride((prev) => ({
+        laneFilter: prev?.laneFilter ?? null,
+        sessionListOrganization: prev?.sessionListOrganization ?? null,
+        expandSectionId: prev?.expandSectionId ?? null,
+        workViewMode: "list",
+        workFocusGrid: false,
+      }));
+    }
     selectLaneForActiveTab(session.id);
     focusSession(session.id);
     setProjectViewState((prev) => {
@@ -3316,7 +3429,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const launchMachineIdBySessionId = new Map<string, string>();
     for (const source of chatLaunchRowSources) {
       const sessionId = source.snapshot.sessionId;
-      if (!sessionId || !source.binding || source.bindingKey === activeChatLaunchBindingKey) continue;
+      if (!sessionId || !source.binding) continue;
+      // A launch that copied the project first is listed in this tab, but its chat runs on the other computer.
+      const hostKey = source.snapshot.cloud ? source.bindingKey : chatLaunchBindingKey(source.binding);
+      if (hostKey === activeChatLaunchBindingKey) continue;
       launchMachineIdBySessionId.set(sessionId, filterMachineIdOf(source.binding));
     }
     const ctx = {
@@ -3821,7 +3937,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     (
       summary: ExternalSessionSummary,
       result: ExternalSessionImportResult,
-      source?: ExternalSessionSource,
+      source?: ImportedSessionOwner,
     ) => {
       const runtimePin = source?.binding ?? null;
       machineRouter.rememberSessionPin(
@@ -3928,24 +4044,27 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   /**
    * Focus an already-imported session (chat or CLI) that lives in the Work
    * surface, without re-importing. Mirrors the focus path of
-   * {@link adoptImportedSession}; the session already exists in the list, so we
-   * only select/open its tab. Lane selection is resolved from the session id by
+   * {@link adoptImportedSession}; the session already exists, so we only load,
+   * select and open its tab. Lane selection is resolved from the session id by
    * {@link openSessionTab}.
    */
   const openExistingImportedSession = useCallback(
     (
       ref: { kind: "chat" | "cli"; sessionId: string },
-      source?: ExternalSessionSource,
+      source?: ImportedSessionOwner,
     ) => {
       machineRouter.rememberSessionPin(
         { sessionId: ref.sessionId },
         source?.binding ?? null,
       );
+      // Before the focus: an old session outside the list page is not a row
+      // yet, and the tab cleanup closes a tab that has no row and no load.
+      void ensureSessionLoaded(ref.sessionId, source?.binding ?? null);
       focusSession(ref.sessionId);
       openSessionTab(ref.sessionId);
       if (ref.kind === "chat") setSelectedSessionId(ref.sessionId);
     },
-    [focusSession, machineRouter, openSessionTab, setSelectedSessionId],
+    [ensureSessionLoaded, focusSession, machineRouter, openSessionTab, setSelectedSessionId],
   );
 
   const loadMoreSettled = useCallback(async () => {

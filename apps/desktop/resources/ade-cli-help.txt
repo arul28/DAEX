@@ -563,6 +563,8 @@ Pull requests
     $ daex prs stacks unstack --stack 8             Remove eligible pull requests from a GitHub stack
     $ daex prs link-chat --pr <ade-pr-id> --session <id>   Link a pull request to a chat
     $ daex prs unlink-chat --pr <ade-pr-id> --session <id>  Unlink a pull request from a chat (does not revive as fallback)
+    $ daex prs watch 12,13 --on merge [--base main] [--any] [--prompt "..."]
+                                             Wake once after both PRs merge. --on close means closed without merging.
     $ daex prs watch <pr> [--chat <id>]    Wake the chat on each PR change (failed check, checks passed, comments, conflict, merge)
     $ daex prs ship <pr> [--chat <id>]     Watch + standing instructions to take the PR to merged; waits for CI and review bots
     $ daex prs unwatch <pr> [--chat <id>]  Stop watching. <pr> is a DAEX PR id, a PR number, or a PR URL
@@ -612,7 +614,8 @@ Shell sessions
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id
                                                     is workCopy.laneId in that chat's --machine answers.
-    $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
+    $ daex shell start --machine <name> --clone --wait -- npm test  Reuse or clone this GitHub or DAEX private repo
+                                                    Add --clone-dir <path> for a parent on that machine (default ~/Projects unless configured).
     $ daex shell start --machine <name> --no-code --wait -- nvidia-smi  No code needed: an empty folder there, removed after
     $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
                                                     -c takes one line with shell syntax; that machine's own shell
@@ -705,7 +708,8 @@ Work chats
                                                     Start a child on another machine; it wakes you when done.
                                                     Without --lane it starts in the project's main checkout there.
                                                     --project <name|path|id> picks the project there, --clone
-                                                    sets a missing GitHub repo up, "a,b" starts one per machine.
+                                                    sets up a missing GitHub or DAEX private repo in its default Projects folder.
+                                                    --clone-dir <path> chooses the parent there. "a,b" starts one per machine.
     $ daex chat actions --personal --text            List machine personal-chat actions
     $ daex chat action --personal models --input-json '{"provider":"codex"}'
     $ daex chat list --include-automation --text
@@ -870,7 +874,8 @@ Work chats
                                                     DESTINATION; the chat moves from here. Without --model it
                                                     keeps the chat's own model. Add --effort,
                                                     --permissions, --include-changes (bring uncommitted and unpushed
-                                                    work), --clone (set the repo up there), --when-turn-ends (queue
+                                                    work), --clone (set the repo up there), --clone-dir <path> (copy now
+                                                    under that parent before asking to move), --when-turn-ends (queue
                                                     it; a newer user message cancels it). Moving your own chat or a
                                                     descendant you started needs no approval at any permission level;
                                                     another chat always needs the person's approval. The moved chat
@@ -911,6 +916,11 @@ Work chats
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
+    $ daex chat wait-event <event> [--numbers 12,13] [--any] [--base main] [--issue ENG-1] [--state Done]
+                                   [--prompt "..."] [--title "..."] [--timeout 6h] [--session <id>]
+                                                    Wake once via relay. webhook returns a private, single-use URL.
+    $ daex chat events-list                         Supported one-time events
+    $ daex chat event-waits [--history | --cancel <id>]   Inspect or cancel this chat's waits
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
                                                     Wake a chat later; also list, cancel, status, pause, resume
                                                     (daex chat scheduled-work --help)
@@ -2380,7 +2390,9 @@ DAEX devices
 
   The list reads only: it starts and copies nothing. Each row says what the
   device is, its state (off, on, in use by a chat) and what it needs first
-  ("Android SDK missing there", "repository missing there: --clone").
+  (such as a missing Android SDK or repository).
+  For a missing GitHub or DAEX private repo, add --clone to the build command.
+  Use --clone-dir <path> to pick a parent on that computer instead of its default Projects folder.
   A machine that did not answer is a row saying so. A machine that cannot run
   a kind is not listed for it (iPhone simulators run on a Mac).
 

@@ -1,3 +1,4 @@
+import { DefaultProjectsFolderRow } from "./DefaultProjectsFolderRow";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AndroidLogo,
@@ -80,6 +81,7 @@ export function MachineSettings({
 }) {
   const { openMachine, openTab } = useSettingsMachines();
   const isThis = scope.isThisMachine;
+  const computers = useAdeCloudLaneComputers();
   // Reachable through its own brain: pinned calls (or unpinned on the tab's own machine).
   const reach = machineSectionAvailable("routed", scope);
   // The machine's own values (providers, restarts, update track, shell, load,
@@ -115,6 +117,9 @@ export function MachineSettings({
       {/* What it has: AI sign-ins, logins and passkeys, secrets, connected apps (read-only). */}
       <MachineOnThisComputer scope={scope} machine={machine} isMac={mac} />
 
+      {!(machine && isAdeCloudProjectMachine(machine, computers)) &&
+        <DefaultProjectsFolderRow key={scope.machineId} machineName={name} online={isThis || scope.online}
+          targetId={isThis ? null : connection?.target.id ?? scope.machineId} />}
       <MachineGroup title="Updates">
         <MachineRow icon={<ArrowsClockwise size={14} />} title="Version"
           control={machine ? <SingleMachineUpdateRow machine={machine} name={name} /> : <RowValue>Unknown</RowValue>} />

@@ -14,7 +14,7 @@ import {
   ADE_WORK_SIDEBAR_BROWSER_RESIZE_END_EVENT,
   ADE_WORK_SIDEBAR_BROWSER_RESIZE_START_EVENT,
 } from "../../lib/workSidebarBrowserResize";
-import { projectStateKeyForBinding, selectActiveProjectRoot, useAppStore } from "../../state/appStore";
+import { projectStateKeyForBinding, selectActiveProjectRoot, useAppStore, type WorkSidebarTab } from "../../state/appStore";
 import { registerVisitingPrHost } from "../chat/chatVisitingPrs";
 import { subscribeFilesOpenInTools } from "../files/v2/filesOpenRequests";
 import { cn } from "../ui/cn";
@@ -101,6 +101,8 @@ export function useWorkToolsPane({
   contextTarget,
   view: work,
   anyScope = false,
+  paneShown = true,
+  focusGrid = null,
 }: {
   /** The page is in front. */
   active: boolean;
@@ -117,6 +119,10 @@ export function useWorkToolsPane({
    * and still means the chat in front.
    */
   anyScope?: boolean;
+  /** False in a view of the page that draws no tools pane (the Focus grid, the board). */
+  paneShown?: boolean;
+  /** The page shows the Focus grid: its chat in front, and how to open that chat in the normal view. */
+  focusGrid?: { activeId: string | null; openChat: (sessionId: string) => void } | null;
 }) {
   const projectBinding = useAppStore((state) => state.projectBinding);
   const projectRoot = useAppStore(selectActiveProjectRoot);
@@ -198,12 +204,34 @@ export function useWorkToolsPane({
     showWorkSidebarTool,
   });
 
+  // The Focus grid shows no tools pane. A web or file link clicked in it opens
+  // its chat in the normal view, with the page or file beside it. The tool
+  // waits until the pane follows that chat: tools are stored per lane.
+  const inFocusGrid = focusGrid != null;
+  const toolAfterGridRef = useRef<{ sessionId: string; tool: WorkSidebarTab } | null>(null);
+  const showToolForClick = useLatestCallback((tool: WorkSidebarTab) => {
+    if (!focusGrid?.activeId) {
+      setWorkSidebarTool(tool);
+      return;
+    }
+    toolAfterGridRef.current = { sessionId: focusGrid.activeId, tool };
+    focusGrid.openChat(focusGrid.activeId);
+  });
+  useEffect(() => {
+    const waiting = toolAfterGridRef.current;
+    if (inFocusGrid || !waiting || !activeWorkSession) return;
+    toolAfterGridRef.current = null;
+    if (activeWorkSession.id === waiting.sessionId) setWorkSidebarTool(waiting.tool);
+  }, [activeWorkSession, inFocusGrid, setWorkSidebarTool]);
+
   useEffect(() => {
     if (!workContentActive) return;
     const openBrowserSidebar = () => {
       setWorkSidebarTool("browser");
     };
-    window.addEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, openBrowserSidebar);
+    // The person's click. An agent's open request (below) leaves the grid as it is.
+    const openClickedLink = () => showToolForClick("browser");
+    window.addEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, openClickedLink);
     // Local IPC stream for this desktop's browser. The pin is accepted for
     // API symmetry; preload still fans out the local event bus. Match the
     // session checkout so a Studio pin is not filtered against the MacBook tab.
@@ -230,7 +258,7 @@ export function useWorkToolsPane({
       openBrowserSidebar();
     }, browserRemoteBinding) ?? null;
     return () => {
-      window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, openBrowserSidebar);
+      window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, openClickedLink);
       unsubscribeBrowserEvents?.();
       unsubscribeRemoteRequests?.();
     };
@@ -242,6 +270,7 @@ export function useWorkToolsPane({
     browserCheckoutRoot,
     browserRemoteBinding,
     setWorkSidebarTool,
+    showToolForClick,
   ]);
 
   // A chat on another machine, shown here: this desktop runs its agent's
@@ -271,6 +300,8 @@ export function useWorkToolsPane({
     return subscribeWorkToolRequests((request) => {
       if (!matchesToolRequest(request)) return;
       clearPendingWorkToolRequest(request.nonce);
+      // The app shell asks for the Browser too when a link is clicked.
+      if (request.tool && request.tool === toolAfterGridRef.current?.tool) return;
       setWorkSidebarTool(request.tool);
     });
   }, [setWorkSidebarTool, surfaceScopeKey, workContentActive]);
@@ -284,9 +315,9 @@ export function useWorkToolsPane({
     return subscribeFilesOpenInTools((request) => {
       const target = request.projectScopeKey?.trim() || null;
       if (target && surfaceScopeKey && target !== surfaceScopeKey) return;
-      setWorkSidebarTool("files");
+      showToolForClick("files");
     });
-  }, [setWorkSidebarTool, surfaceScopeKey, workContentActive]);
+  }, [showToolForClick, surfaceScopeKey, workContentActive]);
 
   // Open the Git tools pane once Work is showing the matching lane and machine
   // for a pending `open_diff` request (including retained voice calls returning
@@ -329,19 +360,21 @@ export function useWorkToolsPane({
   // An issue link clicked anywhere while this page is the active one opens in
   // the tools pane's Issues tab, beside the chat. Registering only while active
   // matters: this page stays mounted behind Lanes and PRs, and a click there
-  // must open the issue sheet instead of a tab nobody can see. As with files,
-  // this only reveals the tool; the Issues panel drains the request itself.
-  // Another lane's PR clicked in the chat this pane serves opens as a tab in
-  // its PR tool, beside the chat (`chatVisitingPrs`). Only while this page is
-  // active, as with issues: a chat on another page keeps the old route.
-  const toolsPaneChatId = contextTarget?.kind === "chat" ? contextTarget.sessionId : null;
+  // must open the issue sheet instead of a tab nobody can see. The Focus grid
+  // and the board show no tools pane either. As with files, this only reveals
+  // the tool; the Issues panel drains the request itself.
+  const toolsPaneInView = workContentActive && paneShown && !inFocusGrid;
+  // Another lane's PR clicked in the chat or CLI session this pane serves opens
+  // as a tab in its PR tool, beside it (`chatVisitingPrs`). Only while this page
+  // is active, as with issues: a chat on another page keeps the old route.
+  const toolsPaneHostId = activeWorkSession && activeWorkSession.laneId === activeLaneId ? activeWorkSession.id : null;
   useEffect(() => {
-    if (!workContentActive || !toolsPaneChatId) return undefined;
-    return registerVisitingPrHost(toolsPaneChatId);
-  }, [workContentActive, toolsPaneChatId]);
+    if (!toolsPaneInView || !toolsPaneHostId) return undefined;
+    return registerVisitingPrHost(toolsPaneHostId);
+  }, [toolsPaneInView, toolsPaneHostId]);
 
   useEffect(() => {
-    if (!workContentActive) return undefined;
+    if (!toolsPaneInView) return undefined;
     const release = registerIssueInPlaceHost();
     const unsubscribe = subscribeIssueToolRequests(() => {
       setWorkSidebarTool("issues");
@@ -350,7 +383,7 @@ export function useWorkToolsPane({
       unsubscribe();
       release();
     };
-  }, [workContentActive, setWorkSidebarTool]);
+  }, [toolsPaneInView, setWorkSidebarTool]);
 
   const toggleWorkSidebar = useLatestCallback(() => {
     work.setWorkSidebarOpen(!work.workSidebarOpen);

@@ -377,7 +377,7 @@ export async function recordPlanCleanupPick(env: CloudEnv, userId: string, planI
 const utcDate = (ms: number): string => new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
 /** Where in ADE the person picks, and what ADE does with a pick: every email says it the same. */
-const WAYS_OUT = "DAEX deletes nothing on its own. In DAEX, delete computers yourself, or open Settings › DAEX Cloud › Plans to pick the ones DAEX frees. It pushes their work to GitHub first, and their lanes and chats stay.";
+const WAYS_OUT = "DAEX deletes nothing on its own. In DAEX, delete computers yourself, or open Plans in DAEX Cloud settings to pick the ones DAEX frees. DAEX backs up their work first and keeps their lanes and chats.";
 
 /**
  * The email when a downgrade or cancel is made outside ADE's question (the

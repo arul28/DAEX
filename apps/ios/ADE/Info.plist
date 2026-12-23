@@ -98,6 +98,8 @@
   </array>
   <key>NSCameraUsageDescription</key>
   <string>DAEX uses the camera to scan your computer's pairing code and to take photos you attach to a chat.</string>
+  <key>NSContactsUsageDescription</key>
+  <string>DAEX adds your scout to your contacts when you tap Add to Contacts. It never reads your contacts.</string>
   <key>NSFaceIDUsageDescription</key>
   <string>DAEX uses Face ID before it shows or copies a saved password.</string>
   <key>NSLocalNetworkUsageDescription</key>

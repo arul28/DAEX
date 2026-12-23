@@ -207,6 +207,17 @@ export function authGateScenario(seed) {
   };
 }
 
+/** A normal sign-in the agent must finish. The password has a space, an accent and symbols. */
+export function signInScenario(seed) {
+  const s = normalizeSeed(seed);
+  return {
+    page: "sign-in",
+    seed: s,
+    email: `buyer_${s}@daex.example`,
+    password: `pAss_wörd ${s}!`,
+  };
+}
+
 export function tabsScenario(seed) {
   const s = normalizeSeed(seed);
   return {
@@ -265,6 +276,7 @@ export function scenarioForPage(page, seed, extra = {}) {
     case "rich-dom": return richDomScenario(seed);
     case "canvas": return canvasScenario(seed);
     case "auth-gate": return authGateScenario(seed);
+    case "sign-in": return signInScenario(seed);
     case "tabs": return tabsScenario(seed);
     case "multi-form": return multiFormScenario(seed);
     case "fading-overlay": return fadingOverlayScenario(seed);

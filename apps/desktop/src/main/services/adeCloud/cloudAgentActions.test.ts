@@ -126,20 +126,6 @@ describe("ADE Cloud agent actions: approvals", () => {
           return next;
         },
       },
-      desktop: () => ({
-        create: async () => {
-          ran.push("create");
-          return { instanceId: "inst_new" };
-        },
-        copy: async () => {
-          ran.push("copy");
-          return { instanceId: "inst_new" };
-        },
-        move: async () => {
-          ran.push("move");
-          return { instanceId: "inst_new" };
-        },
-      }),
       laneLaunch: () => ({
         status: async (launchId: string) => (options.launchPhase
           ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
@@ -242,23 +228,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     // What the person lets unattended agents spend (balanced: 3 a day, up to 4x16).
     ["with unattended spending off, a full-auto chat's resize still goes to the person", agent, { level: "full-auto", unattendedSpend: false }, "resize", { machine: "lane box", shape: "4x8" }, null, 1],
     ["a size over the agents' limit, in a full-auto chat, goes to the person", agent, { level: "full-auto", answer: "yes" }, "resize", { machine: "lane box", shape: "4x32" }, "resize", 1],
-    // Agents start lanes and never make a computer alone: a make, a copy or a move asks the person on a card, a
-    // full-auto chat too, and with nobody to ask (an automation run, an ADE MCP app, no chat) the answer is no.
-    ["a full-auto chat asks the person on a card to make a computer, within the day's limit too", agent, { level: "full-auto", madeToday: 0 }, "create", { kind: "box", shape: "2x4" }, null, 1],
-    ["the person's yes on that card makes it", agent, { level: "full-auto", answer: "yes" }, "create", { kind: "vm", shape: "4x8" }, "create", 1],
-    ["an automation run makes no computer, within the limits too", agent, { automation: true, madeToday: 0 }, "create", { kind: "box", shape: "2x4" }, null, 0],
-    ["an app on ADE MCP makes no computer", { by: "agent", chatSessionId: null, viaAdeMcp: true }, {}, "create", { kind: "vm", shape: "4x8" }, null, 0],
-    ["a shell with no chat makes no computer", shell, {}, "create", { kind: "box", shape: "2x4" }, null, 0],
-    ["a full-auto chat asks the person on a card to copy a computer", agent, { level: "full-auto" }, "copy", { machine: "lane box" }, null, 1],
-    ["an automation run copies no computer", agent, { automation: true }, "copy", { machine: "lane box" }, null, 0],
-    ["a full-auto chat asks the person on a card to move even a computer its chat made", agent, { level: "full-auto", madeBy: "chat_1" }, "move", { machine: "lane box", to: "vm" }, null, 1],
-    ["an automation run moves no computer, even one its chat made", agent, { automation: true, madeBy: "chat_1" }, "move", { machine: "lane box", to: "vm" }, null, 0],
-    ["an attended agent asks even past the limits", agent, { level: "ask", answer: "yes", madeToday: 9 }, "create", { kind: "vm", shape: "4x32" }, "create", 1],
-    ["the person makes a computer with no card", person, {}, "create", { kind: "vm", shape: "4x8" }, "create", 0],
     // A month ADE can't read counts as over the cap for whoever nobody watches; a person still decides.
     ["with an unreadable month, an automation run resizes nothing", agent, { automation: true, spendUnreadable: true }, "resize", { machine: "lane box", shape: "4x8" }, null, 0],
-    ["with an unreadable month, an attended agent asks, and yes runs it", agent, { level: "ask", answer: "yes", spendUnreadable: true }, "create", { kind: "box", shape: "2x4" }, "create", 1],
-    ["with an unreadable month, the person makes a machine", person, { spendUnreadable: true }, "create", { kind: "box", shape: "2x4" }, "create", 0],
     // The same launch id again on a failed launch makes it a new computer: the gates of a first start, now.
     // A full-auto chat with a person there falls back to the approval card when a limit blocks it; automations decline with no card.
     ["with unattended spending off, a full-auto chat's retry asks on a card", agent, { level: "full-auto", unattendedSpend: false, launchPhase: "failed" }, "lane_launch", laneLaunchArgs, null, 1],
@@ -536,10 +507,9 @@ describe("ADE Cloud agent actions: approvals", () => {
         } as never)).rejects.toMatchObject({ code: "cloud_declined" });
         expect(cards).toHaveLength(1);
 
-        // Bare computer create and resize -> STILL ask on a card.
-        await expect(actions.create!({ kind: "box", shape: "2x4", approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+        // Resize -> STILL asks on a card.
         await expect(actions.resize!({ machine: "lane box", shape: "4x8", approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
-        expect(cards).toHaveLength(3);
+        expect(cards).toHaveLength(2);
       } finally {
         vi.useRealTimers();
       }
@@ -834,43 +804,6 @@ describe("ADE Cloud agent actions: approvals", () => {
     const cliCaller: CloudApproval = { by: "agent", chatSessionId: null, viaCli: true };
     const mcp: CloudApproval = { by: "agent", chatSessionId: null, viaAdeMcp: true };
 
-    it.each([
-      ["create", cliCaller, {}],
-      ["copy", mcp, { machine: "inst_1" }],
-      ["move", cliCaller, { machine: "inst_1", to: "vm" }],
-    ] as const)("requires the owner before %s, then hands off the sign-in without self-approval", async (kind, approval, args) => {
-      const env = setup({ withExternalApprovals: true });
-      const approvalUrl = "https://example.test/device?user_code=ABCD";
-      const start = vi.fn(() => "req");
-      env.deps.desktop = () => null;
-      env.deps.maker = {
-        start,
-        make: vi.fn(),
-        status: (requestId) => ({
-          requestId, kind, stage: "approve_elsewhere", approvalUrl, message: "Sign in", done: false,
-          error: null, instanceId: "inst_new", result: null, updatedAt: Date.now(),
-        }),
-      };
-      const result = env.actions[kind]!({ ...args, approval, selfApprove: true } as never);
-      await vi.waitFor(() => expect(env.externalApprovals!.listPending()).toHaveLength(1));
-      const { id } = env.externalApprovals!.listPending()[0]!;
-      await expect(env.actions.respond_approval!({ id, decision: "accept", approval } as never)).rejects.toThrow();
-      expect(start).not.toHaveBeenCalled();
-      await env.actions.respond_approval!({ id, decision: "accept", approval: person } as never);
-      await expect(result).resolves.toMatchObject({ requestId: "req", status: "needs_approval", approvalUrl });
-      expect(start).toHaveBeenCalledWith(expect.objectContaining({ kind, selfApprove: false }));
-    });
-
-    it("keeps a terminal make on the attached desktop after owner approval", async () => {
-      const env = setup({ withExternalApprovals: true });
-      const result = env.actions.create!({ approval: cliCaller } as never);
-      await vi.waitFor(() => expect(env.externalApprovals!.listPending()).toHaveLength(1));
-      const { id } = env.externalApprovals!.listPending()[0]!;
-      await env.actions.respond_approval!({ id, decision: "accept", approval: person } as never);
-      await expect(result).resolves.toEqual({ instanceId: "inst_new" });
-      expect(env.ran).toEqual(["create"]);
-    });
-
     it("unverified chatless agent without viaCli or viaAdeMcp stays fail-closed refused", async () => {
       const env = setup({ unattendedSpend: true, maxShape: "4x16", machinesPerDay: 10, madeToday: 0, withExternalApprovals: true });
       await expect(env.actions.lane_launch!({
@@ -1002,6 +935,142 @@ describe("ADE Cloud agent actions: approvals", () => {
       await expect(env.actions.respond_approval!({ id: card.id, decision: "accept", approval: mcp } as never)).rejects.toThrow();
       await env.actions.respond_approval!({ id: card.id, decision: "decline", approval: person } as never);
       await expect(pendingLaunch).rejects.toMatchObject({ code: "cloud_declined" });
+    });
+  });
+
+  describe("borrowed DAEX Cloud runners (runner_ensure / runner_stop)", () => {
+    function setupRunner(options: Parameters<typeof setup>[0] & {
+      runners?: Array<{
+        instanceId: string;
+        machineKey: string | null;
+        os?: "linux" | "mac";
+        state: "running" | "stopped" | "starting" | "error";
+        shapeId?: string;
+        type?: "box" | "vm";
+        cpu?: number;
+        memoryGb?: number;
+        runnerChatId: string;
+      }>;
+      savedDefaultTier?: "small" | "medium" | "large" | "xlarge";
+    } = {}) {
+      const env = setup(options);
+      const launchPayloads: Array<Record<string, unknown>> = [];
+      const machinesList: Array<Record<string, unknown>> = (options.runners ?? []).map((runner) => ({
+        instanceId: runner.instanceId,
+        name: runner.os === "mac" ? CLOUD_MAC_NAME : "DAEX Cloud",
+        machineKey: runner.machineKey,
+        os: runner.os ?? "linux",
+        type: runner.type ?? "box",
+        shapeId: runner.shapeId ?? "2x4",
+        cpu: runner.cpu ?? 2,
+        memoryGb: runner.memoryGb ?? 4,
+        hoursRate: runner.shapeId === "2x4" || !runner.shapeId ? 0 : 1,
+        state: runner.state,
+        status: runner.state,
+        runnerChatId: runner.runnerChatId,
+      }));
+      const accountState = options.macOffered
+        ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
+        : { hours: { state: "none" }, catalog: cloudCatalog({ pro: false, max: false }) };
+      const runnerDeps: CloudAgentActionDeps = {
+        ...env.deps,
+        ...(options.savedDefaultTier ? { savedDefaultTier: () => options.savedDefaultTier } : {}),
+        machines: {
+          ...env.deps.machines,
+          list: async () => ({ state: "ok", runningCount: machinesList.filter((m) => m.state === "running").length, machines: machinesList, account: accountState }) as never,
+          account: async () => accountState as unknown as CloudAccountState,
+          run: async (action: { action: string; instanceId?: string; machineKey?: string | null }) => {
+            env.ran.push(`${action.action}:${action.instanceId ?? ""}:${action.machineKey ?? ""}`);
+            return { ok: true, message: "ok" } as never;
+          },
+        },
+        lanes: {
+          ...env.deps.lanes!,
+          api: () => ({
+            startLaunch: async (payload: Record<string, unknown>) => {
+              launchPayloads.push(payload);
+              machinesList.push({
+                instanceId: "inst_runner_new",
+                name: String(payload.name ?? "DAEX Cloud"),
+                machineKey: "mk_runner_new",
+                os: payload.os ?? "linux",
+                type: payload.sizeId === "large" || payload.sizeId === "xlarge" ? "vm" : "box",
+                shapeId: payload.sizeId === "medium" ? "4x8" : "2x4",
+                cpu: payload.sizeId === "medium" ? 4 : 2,
+                memoryGb: payload.sizeId === "medium" ? 8 : 4,
+                hoursRate: payload.sizeId === "medium" ? 1 : 0,
+                state: "running",
+                status: "running",
+                runnerChatId: payload.chatSessionId,
+              });
+              return { launchId: payload.launchId, state: "done", instanceId: "inst_runner_new" };
+            },
+            launchStatus: async (launchId: string) => ({ launchId, state: "done", instanceId: "inst_runner_new" }),
+          }) as never,
+        },
+      };
+      const bundle = buildCloudAgentActionsBundle(runnerDeps);
+      return { ...env, actions: bundle.actions, launchPayloads };
+    }
+
+    it("requires approval to start a new paid runner and blocks start when declined", async () => {
+      const declined = setupRunner({ level: "ask", answer: "no" });
+      await expect(declined.actions.runner_ensure({ os: "linux", size: "medium", approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(declined.cards).toHaveLength(1);
+      expect(declined.launchPayloads).toEqual([]);
+
+      const approved = setupRunner({ level: "ask", answer: "yes" });
+      const res = await approved.actions.runner_ensure({ os: "linux", approval: agent }) as { instanceId: string; machineKey: string; created: boolean };
+      expect(approved.cards).toHaveLength(1);
+      expect(res).toEqual(expect.objectContaining({ instanceId: "inst_runner_new", machineKey: "mk_runner_new", created: true }));
+      // Default Linux size follows saved default, else Small (never silently Medium).
+      expect(approved.launchPayloads[0]).toEqual(expect.objectContaining({
+        kind: "runner",
+        sizeId: "small",
+        madeBy: expect.objectContaining({ kind: "agent", chatSessionId: "chat_1" }),
+      }));
+    });
+
+    it("blocks runner_ensure and runner_stop in plan mode, and gates permanent runner delete on approval", async () => {
+      const planEnv = setupRunner({
+        level: "plan",
+        runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
+      });
+      await expect(planEnv.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
+      await expect(planEnv.actions.runner_stop({ delete: false, approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(planEnv.ran).toEqual([]);
+
+      const delDeclined = setupRunner({
+        level: "ask",
+        answer: "no",
+        runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
+      });
+      await expect(delDeclined.actions.runner_stop({ delete: true, approval: agent })).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(delDeclined.cards).toHaveLength(1);
+      expect(delDeclined.ran).toEqual([]);
+
+      const delApproved = setupRunner({
+        level: "ask",
+        answer: "yes",
+        runners: [{ instanceId: "r_1", machineKey: "mk_r1", state: "running", runnerChatId: "chat_1" }],
+      });
+      const deleted = await delApproved.actions.runner_stop({ delete: true, approval: agent }) as { deleted: boolean; stopped: string[] };
+      expect(deleted.deleted).toBe(true);
+      expect(deleted.stopped).toEqual(["r_1"]);
+      expect(delApproved.ran).toEqual(["delete:r_1:mk_r1"]);
+    });
+
+    it("refuses starting a runner when this brain is itself running on DAEX Cloud", async () => {
+      const prev = process.env.ADE_CLOUD_INSTANCE_ID;
+      process.env.ADE_CLOUD_INSTANCE_ID = "inst_cloud_self";
+      try {
+        const env = setupRunner({ level: "ask", answer: "yes" });
+        await expect(env.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud/i);
+        expect(env.launchPayloads).toEqual([]);
+      } finally {
+        if (prev === undefined) delete process.env.ADE_CLOUD_INSTANCE_ID;
+        else process.env.ADE_CLOUD_INSTANCE_ID = prev;
+      }
     });
   });
 });

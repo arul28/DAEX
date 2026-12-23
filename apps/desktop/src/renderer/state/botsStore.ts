@@ -156,11 +156,23 @@ function countBadges(byId: ReadonlyMap<BotId, BotSummary>): Snapshot["badges"] {
   return needsYou === snapshot.badges.needsYou && unread === snapshot.badges.unread ? snapshot.badges : { needsYou, unread };
 }
 
+/**
+ * A listed scout with the newest status known. Its home pushes a status at
+ * once and writes the account row a little later, so a list read in between
+ * still has the row before: it never takes back what the home already said.
+ */
+function withNewestStatus(held: BotSummary | undefined, bot: BotSummary): BotSummary {
+  const known = held?.status;
+  if (!known || !bot.status || known.homeDeviceId !== bot.status.homeDeviceId) return bot;
+  return Date.parse(known.updatedAt) > Date.parse(bot.status.updatedAt) ? { ...bot, status: known } : bot;
+}
+
 /** The new list, keeping every unchanged scout's object and the ids array when the set and order held. */
 function adopt(bots: readonly BotSummary[]): Pick<Snapshot, "ids" | "byId"> {
   const byId = new Map<BotId, BotSummary>();
-  for (const bot of bots) {
-    const held = snapshot.byId.get(bot.id);
+  for (const listed of bots) {
+    const held = snapshot.byId.get(listed.id);
+    const bot = withNewestStatus(held, listed);
     byId.set(bot.id, held && sameBot(held, bot) ? held : bot);
   }
   const ids = bots.map((bot) => bot.id);
@@ -273,6 +285,31 @@ function readSnapshot(): Snapshot {
 
 export function botsSnapshot(): Snapshot {
   return snapshot;
+}
+
+/** The scout whose own chat this is, as the list has it now. */
+export function scoutOfChat(sessionId: string): BotId | null {
+  for (const bot of snapshot.byId.values()) if (bot.status?.sessionId === sessionId) return bot.id;
+  return null;
+}
+
+/** An account request can stall with no end of its own, and a chat waits on this one to open. */
+const FIRST_READ_WAIT_MS = 3_000;
+
+/**
+ * The scout behind each scout's own chat, by chat id. When the scouts have not
+ * been read yet it waits for that, for a short time: after it, a scout not known
+ * yet is missing here, and its chat reads as any other until the next refresh.
+ */
+export async function scoutsByChatId(): Promise<ReadonlyMap<string, BotId>> {
+  if (snapshot.load === "idle" || snapshot.load === "loading") {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([refreshBots(), new Promise<void>((resolve) => { timer = setTimeout(resolve, FIRST_READ_WAIT_MS); })]);
+    clearTimeout(timer);
+  }
+  return new Map([...snapshot.byId.values()].flatMap((bot) => (
+    bot.status?.sessionId ? [[bot.status.sessionId, bot.id] as const] : []
+  )));
 }
 
 function formatScoutsLivingOnDeviceWarning(state: Snapshot, deviceId: string | null | undefined): string | null {

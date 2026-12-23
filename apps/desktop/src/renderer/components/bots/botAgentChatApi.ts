@@ -15,6 +15,7 @@ import type {
   AgentChatSessionSummary,
   PendingInputRequest,
 } from "../../../shared/types";
+import type { ChatEventWait } from "../../../shared/chatEventWait";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -48,10 +49,10 @@ import type { CtoHomeBridge } from "../cto/ctoHomeBridge";
  *   home's scouts space gets its chat's events pushed from its home
  *   (`window.ade.bots.onChatEvent`, the home's `bots.subscribeChatEvents`);
  *   a push that drops is tried again and reads only the events it missed.
- *   Only a home whose DAEX is older than that push, and the hosted web
- *   client, have its event buffer (`chat.streamEvents`) read instead, backed
- *   off: at most every 2 s, only while it works or worked in the last 30 s,
- *   woken by its `status` event, a send from here, or the window showing again.
+ *   Only a home whose DAEX is older than that push has its event buffer
+ *   (`chat.streamEvents`) read instead, backed off: at most every 2 s, only
+ *   while it works or worked in the last 30 s, woken by its `status` event, a
+ *   send from here, or the window showing again.
  * - A DAEX Cloud home that rests is read from the account (its saved chat)
  *   and never called: reading never wakes it. A send goes through the
  *   account's queue (the desktop router answers `BotQueuedSend`) and shows as
@@ -197,8 +198,7 @@ const BOT_PUSH_CATCH_UP_PAGES = 5;
  * page (`window.ade.bots.onChatEvent`).
  *
  * - The backed-off buffer read (`drain`) runs only where there is no push to
- *   have: a home whose DAEX is older than the push (`older_home`), or the
- *   hosted web client (no `onChatEvent`).
+ *   have: a home whose DAEX is older than the push (`older_home`).
  * - A push that ends (the connection dropped) or cannot start now (the home is
  *   off, a call failed) is tried again, from 2 s doubling to 30 s.
  * - Each time it goes live it reads the scout's buffer past its last cursor
@@ -290,16 +290,10 @@ function createBotChatPush(
     }, wait);
   };
   const start = () => {
-    const onChatEvent = window.ade.bots.onChatEvent;
-    if (!onChatEvent) {
-      // The hosted web client has no push.
-      startDrain();
-      return;
-    }
     const home = target();
     if (!home) return;
     const run = ++generation;
-    stopPush = onChatEvent(botId, home, (payload) => {
+    stopPush = window.ade.bots.onChatEvent(botId, home, (payload) => {
       if (run === generation) take(payload);
     }, (state, reason) => {
       if (run !== generation) return;
@@ -947,6 +941,11 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     archive: boundChatRefusal("Archiving", where()),
     unarchive: boundChatRefusal("Unarchiving", where()),
     delete: boundChatRefusal(`Deleting a ${BRAND.BOT_NOUN}'s chat (delete the ${BRAND.BOT_NOUN} in its settings)`, where()),
+    listEventWaits: () => home.resting
+      ? Promise.resolve([])
+      : call<ChatEventWait[]>("listEventWaits", {}),
+    cancelEventWait: ({ id }: { id: string }) =>
+      call<ChatEventWait>("cancelEventWait", { id }),
     listScheduledWork: (args?: AgentChatListScheduledWorkArgs) => (home.resting
       ? Promise.resolve<AgentChatScheduledWorkItem[]>([])
       : call<AgentChatScheduledWorkItem[]>("listScheduledWork", { includeTerminal: args?.includeTerminal === true })),
@@ -1095,6 +1094,8 @@ export function createBotCtoBridge(
     previewSystemPrompt: () => call("previewSystemPrompt"),
     refreshContext: () => call("refreshContext"),
     getSummary: (args) => agentChat.getSummary(args, null as never),
+    listEventWaits: (args) => agentChat.listEventWaits(args, null as never),
+    cancelEventWait: (args) => agentChat.cancelEventWait(args, null as never),
     listScheduledWork: (args) => agentChat.listScheduledWork(args, null as never),
     setScheduledWorkItemPaused: (args) => agentChat.setScheduledWorkItemPaused(args, null as never),
     runScheduledWorkNow: (args) => agentChat.runScheduledWorkNow(args, null as never),

@@ -1,6 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { CaretDown, Check, Desktop, FolderOpen, FolderPlus, GithubLogo, HardDrives } from "@phosphor-icons/react";
-import type { CopyPlace } from "./accountProjectCopies";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { CaretDown, CaretLeft, CaretRight, FolderOpen, Plus } from "@phosphor-icons/react";
+import { BRAND } from "../../../shared/brand";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { BrandMark } from "../terminals/workToolBrandMarks";
+import { ProjectGithubAvatar } from "./GithubRepoFields";
 import "./projectFlow.css";
 
 export type AddProjectPlace = {
@@ -11,34 +14,15 @@ export type AddProjectPlace = {
   offline?: boolean;
 };
 
-type AddProjectWay = "repo" | "folder" | "new";
+const doors = [
+  { key: "new", label: "New project", Icon: Plus },
+  { key: "open", label: "Open project", Icon: FolderOpen },
+] as const;
 
-const WAYS: ReadonlyArray<{ way: AddProjectWay; label: string; Icon: typeof GithubLogo; tone?: string }> = [
-  { way: "repo", label: "GitHub repo", Icon: GithubLogo },
-  { way: "folder", label: "Open folder", Icon: FolderOpen, tone: "folder" },
-  { way: "new", label: "New project", Icon: FolderPlus },
-];
+type AddProjectDoor = typeof doors[number]["key"];
+type OpenProjectSubdoor = "choose" | "github";
 
-/** "this computer" mid-sentence, else the computer's name. */
-function placeWord(place: AddProjectPlace): string {
-  return place.isLocal ? "this computer" : place.name;
-}
-
-/**
- * Add a project, one screen: first what to add (a GitHub repo, a folder
- * that is already on a computer, or a new empty project), then the computers.
- * A repo is cloned on each ticked computer (this computer is ticked to start;
- * it can be unticked). A folder or a new project shows two things: the one
- * computer that has it ("Open folder from", "Create on"), and the other
- * computers, each ticked to get a copy ("Copy folder to"). The
- * copies come from GitHub: a folder with no GitHub repo, and a new project,
- * open Publish to GitHub first (`holdCopiesUntilPublished`).
- *
- * The repo form stays mounted while another way shows, so switching back
- * keeps what was typed. While an add or a create runs, the other ways and the
- * computers lock: it may still open the project and close the dialog, which
- * would drop anything changed meanwhile.
- */
+/** Keep both drafts mounted. Only the active panel participates in layout or tab order. */
 export function AddProjectWays({
   repoForm,
   places,
@@ -47,183 +31,169 @@ export function AddProjectWays({
   newProjectForm,
   onCancel,
 }: {
-  /** The GitHub repo way: the repository and the computers to clone it on; it says while its add runs. */
-  repoForm: (onBusyChange: (busy: boolean) => void) => React.ReactNode;
-  /** This computer first, then each connected computer. */
+  repoForm: (onBusyChange: (busy: boolean) => void) => ReactNode;
   places: readonly AddProjectPlace[];
-  /** The computer the folder is on, or the new project is made on. */
   onPlaceChange: (key: string) => void;
-  /** Opens the folder browser on the chosen computer; `copyTo` get a copy. */
-  onOpenFolder: (copyTo: CopyPlace[]) => void;
-  /** The new project's name and folder, on the chosen computer; `copyTo` get a copy once it is published. */
-  newProjectForm: (onBusyChange: (busy: boolean) => void, copyTo: CopyPlace[]) => React.ReactNode;
+  onOpenFolder: () => void;
+  newProjectForm: (onBusyChange: (busy: boolean) => void, onGithubLoginChange: (login: string | null) => void) => ReactNode;
   onCancel: () => void;
 }) {
-  const [way, setWay] = useState<AddProjectWay>("repo");
+  const id = useId();
+  const [door, setDoor] = useState<AddProjectDoor>("new");
+  const [openSubdoor, setOpenSubdoor] = useState<OpenProjectSubdoor>("choose");
   const [repoBusy, setRepoBusy] = useState(false);
   const [newBusy, setNewBusy] = useState(false);
+  const [login, setLogin] = useState<string | null>(null);
   const busy = repoBusy || newBusy;
-  // Where the folder is (or the project is made): this computer to start.
-  const [sourceKey, setSourceKey] = useState<string | null>(() => places.find((place) => place.isLocal)?.key ?? places[0]?.key ?? null);
-  const [copyKeys, setCopyKeys] = useState<ReadonlySet<string>>(() => new Set());
-  // A computer that disconnects goes offline: the source falls back to the first online one.
-  const onlinePlaces = useMemo(() => places.filter((place) => !place.offline), [places]);
-  const source = onlinePlaces.find((place) => place.key === sourceKey) ?? onlinePlaces[0] ?? null;
-  const copyTo = useMemo<CopyPlace[]>(
-    () => onlinePlaces
-      .filter((place) => place.key !== source?.key && copyKeys.has(place.key))
-      .map((place) => ({ targetId: place.isLocal ? null : place.key, name: place.name })),
-    [onlinePlaces, source?.key, copyKeys],
-  );
+  const [sourceKey, setSourceKey] = useState<string | null>(null);
+  const source = places.find((place) => !place.offline && place.key === sourceKey)
+    ?? places.find((place) => !place.offline && place.isLocal)
+    ?? places.find((place) => !place.offline);
+  const githubCard = useRef<HTMLButtonElement>(null);
+  const repoPanel = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (source) onPlaceChange(source.key);
     // Only a change of the source computer moves the palette's place.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source?.key]);
 
-  const toggleCopy = (key: string, on: boolean) => {
-    setCopyKeys((current) => {
-      const next = new Set(current);
-      if (on) next.add(key);
-      else next.delete(key);
-      return next;
+  const showRepos = (show: boolean) => {
+    setOpenSubdoor(show ? "github" : "choose");
+    requestAnimationFrame(() => {
+      if (show) repoPanel.current?.querySelector("input")?.focus();
+      else githubCard.current?.focus();
     });
   };
-  const chooseSource = (key: string) => {
-    setSourceKey(key);
-    // The new source has the project: it is not also a copy.
-    toggleCopy(key, false);
-  };
-  const computers = (kind: "folder" | "new") => (
-    <SourceAndCopies
-      sourceLabel={kind === "folder" ? "Open folder from" : "Create on"}
-      copyLabel={kind === "folder" ? "Copy folder to" : "Copy project to"}
-      copyNote={kind === "folder" ? null : "after Publish"}
-      places={places}
-      source={source}
-      onSource={chooseSource}
-      copyKeys={copyKeys}
-      onToggleCopy={toggleCopy}
-      disabled={newBusy}
-    />
-  );
 
   return (
-    <div className="ade-project-form">
-      <div className="ade-project-ways" role="tablist" aria-label="What to add">
-        {WAYS.map(({ way: option, label, Icon, tone }) => (
+    <div className="ade-project-ways" data-door={door}>
+      <div
+        className="ade-project-doors"
+        role="tablist"
+        aria-label="Add project"
+        onKeyDown={(event) => {
+          if (busy) return;
+          const tabs = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+          let index = door === "new" ? 0 : 1;
+          switch (event.key) {
+            case "ArrowLeft": index = (index + tabs.length - 1) % tabs.length; break;
+            case "ArrowRight": index = (index + 1) % tabs.length; break;
+            case "Home": index = 0; break;
+            case "End": index = tabs.length - 1; break;
+            default: return;
+          }
+          event.preventDefault();
+          setDoor(doors[index]!.key);
+          tabs[index]?.focus();
+        }}
+      >
+        <span className="ade-project-doors-thumb" aria-hidden="true" />
+        {doors.map(({ key, label, Icon }) => (
           <button
-            key={option}
+            key={key}
+            id={`${id}-tab-${key}`}
             type="button"
             role="tab"
-            aria-selected={way === option}
-            disabled={busy && option !== way}
-            onClick={() => setWay(option)}
+            aria-controls={`${id}-panel-${key}`}
+            aria-selected={door === key}
+            tabIndex={door === key ? 0 : -1}
+            disabled={busy && door !== key}
+            onClick={() => setDoor(key)}
           >
-            <span className="ade-project-well" data-tone={tone}><Icon size={16} weight={option === "repo" ? "fill" : "duotone"} aria-hidden /></span>
-            {label}
+            <Icon size={14} weight={door === key ? "bold" : "regular"} aria-hidden />
+            <span>{label}</span>
           </button>
         ))}
       </div>
-      <div hidden={way !== "repo"}>{repoForm(setRepoBusy)}</div>
-      {way === "folder" ? (
-        <>
-          {computers("folder")}
-          <div className="ade-project-actions">
-            <button type="button" className="kit-btn" onClick={onCancel}>Cancel</button>
-            <button type="button" className="kit-btn ade-project-primary" disabled={!source} onClick={() => onOpenFolder(copyTo)}>
-              {source && onlinePlaces.length > 1 ? `Choose folder on ${placeWord(source)}…` : "Choose folder…"}
-            </button>
-          </div>
-        </>
-      ) : null}
-      {way === "new" ? (
-        <>
-          {computers("new")}
-          {source ? newProjectForm(setNewBusy, copyTo) : null}
-        </>
-      ) : null}
-    </div>
-  );
-}
 
-/**
- * Where the project is and where copies go, as two quiet lines: the computer
- * that has it (a menu), then each other computer as a chip to tick for a
- * copy. One computer only: nothing to pick, nothing shows.
- */
-function SourceAndCopies({
-  sourceLabel,
-  copyLabel,
-  copyNote,
-  places,
-  source,
-  onSource,
-  copyKeys,
-  onToggleCopy,
-  disabled,
-}: {
-  sourceLabel: string;
-  copyLabel: string;
-  /** Muted words after the chips (a new project's copies wait for Publish). */
-  copyNote: string | null;
-  places: readonly AddProjectPlace[];
-  /** The online place it starts from (the parent's choice, with its fallback). */
-  source: AddProjectPlace | null;
-  onSource: (key: string) => void;
-  copyKeys: ReadonlySet<string>;
-  onToggleCopy: (key: string, on: boolean) => void;
-  disabled: boolean;
-}) {
-  if (places.length < 2 || !source) return null;
-  const iconOf = (place: AddProjectPlace) => (place.isLocal ? Desktop : HardDrives);
-  const SourceIcon = iconOf(source);
-  const others = places.filter((place) => place.key !== source.key);
-  const anyCopy = others.some((place) => !place.offline && copyKeys.has(place.key));
-  return (
-    <div className="ade-project-route">
-      <span className="ade-project-label" id="ade-project-route-from">{sourceLabel}</span>
-      <span className="ade-project-source">
-        <SourceIcon size={15} weight="duotone" className="ade-project-source-icon" aria-hidden />
-        <select
-          aria-labelledby="ade-project-route-from"
-          value={source.key}
-          disabled={disabled}
-          onChange={(event) => onSource(event.target.value)}
-        >
-          {places.map((place) => (
-            <option key={place.key} value={place.key} disabled={place.offline}>
-              {place.offline ? `${place.name} (Offline)` : place.name}
-            </option>
-          ))}
-        </select>
-        <CaretDown size={12} weight="bold" className="ade-project-source-caret" aria-hidden />
-      </span>
-      <span className="ade-project-label" id="ade-project-route-to">{copyLabel}</span>
-      <span className="ade-project-route-chips" role="group" aria-labelledby="ade-project-route-to">
-        {others.map((place) => {
-          const on = !place.offline && copyKeys.has(place.key);
-          const Icon = iconOf(place);
-          return (
-            <button
-              key={place.key}
-              type="button"
-              className="ade-project-chip"
-              aria-pressed={on}
-              disabled={disabled || place.offline}
-              title={place.offline ? `${place.name} is offline` : place.name}
-              onClick={() => onToggleCopy(place.key, !on)}
-            >
-              {on
-                ? <Check size={13} weight="bold" className="ade-project-chip-mark" aria-hidden />
-                : <Icon size={14} weight="duotone" aria-hidden />}
-              <span className="truncate">{place.name}</span>
-              {place.offline ? <span className="ade-project-route-note">Offline</span> : null}
+      <div role="tabpanel" id={`${id}-panel-new`} aria-labelledby={`${id}-tab-new`} hidden={door !== "new"}>
+        {newProjectForm(setNewBusy, setLogin)}
+      </div>
+
+      <div role="tabpanel" id={`${id}-panel-open`} aria-labelledby={`${id}-tab-open`} hidden={door !== "open"}>
+        {openSubdoor === "choose" ? (
+          <div className="ade-project-open">
+            <div className="ade-project-open-list">
+              <div className="ade-project-open-row">
+                <button type="button" ref={githubCard} className="ade-project-open-trigger" onClick={() => showRepos(true)}>
+                  <span className="ade-project-card-icon">
+                    <BrandMark brand="github" size={20} />
+                  </span>
+                  <span className="ade-project-open-copy">
+                    <strong>From GitHub</strong>
+                    <small>Pick a repository or paste a URL</small>
+                  </span>
+                </button>
+                <div className="ade-project-open-trailing">
+                  {login ? (
+                    <span className="ade-project-account">
+                      <ProjectGithubAvatar login={login} />
+                      <span className="truncate">{login}</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="kit-btn ade-project-card-control"
+                      data-size="sm"
+                      onClick={() => connectGithubForCloud("repo_picker")}
+                    >
+                      Connect GitHub
+                    </button>
+                  )}
+                  <CaretRight size={14} weight="bold" className="ade-project-open-chevron" aria-hidden />
+                </div>
+              </div>
+
+              <div className="ade-project-open-row" data-disabled={!source || undefined}>
+                <button type="button" className="ade-project-open-trigger" disabled={!source} onClick={onOpenFolder}>
+                  <span className="ade-project-card-icon" data-tone="folder">
+                    <FolderOpen size={20} weight="fill" aria-hidden />
+                  </span>
+                  <span className="ade-project-open-copy">
+                    <strong>Open local folder</strong>
+                    <small>{source ? "Choose a folder on your computer" : `Open ${BRAND.NAME} on the computer with the folder`}</small>
+                  </span>
+                </button>
+                <div className="ade-project-open-trailing">
+                  {source ? (
+                    <span className="ade-project-source ade-project-card-control">
+                      <select
+                        aria-label="Computer"
+                        value={source.key}
+                        onChange={(event) => setSourceKey(event.target.value)}
+                      >
+                        {places.map((place) => (
+                          <option key={place.key} value={place.key} disabled={place.offline}>
+                            {place.offline ? `${place.name} (Offline)` : place.name}
+                          </option>
+                        ))}
+                      </select>
+                      <CaretDown size={12} weight="bold" className="ade-project-source-caret" aria-hidden />
+                    </span>
+                  ) : <span className="ade-project-account">No computer online</span>}
+                  {source ? <CaretRight size={14} weight="bold" className="ade-project-open-chevron" aria-hidden /> : null}
+                </div>
+              </div>
+            </div>
+            <div className="ade-project-actions ade-project-footer">
+              {source ? (
+                <p>Folders without a GitHub remote stay on {source.isLocal ? "this computer" : source.name}.</p>
+              ) : null}
+              <button type="button" className="kit-btn" onClick={onCancel}>Cancel</button>
+            </div>
+          </div>
+        ) : null}
+        <div ref={repoPanel} hidden={openSubdoor !== "github"} className="ade-project-repo-browser">
+          <h3>
+            <button type="button" disabled={repoBusy} onClick={() => showRepos(false)} aria-label="Back from GitHub">
+              <CaretLeft size={15} weight="bold" aria-hidden />
+              From GitHub
             </button>
-          );
-        })}
-        {copyNote && anyCopy ? <span className="ade-project-route-note">{copyNote}</span> : null}
-      </span>
+          </h3>
+          {repoForm(setRepoBusy)}
+        </div>
+      </div>
     </div>
   );
 }

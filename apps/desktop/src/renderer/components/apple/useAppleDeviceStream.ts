@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { IosSimulatorStreamStatus, OpenProjectBinding } from "../../../shared/types";
-import type { H264StreamStatus } from "../device/h264StreamPlayer";
+import { flushSync } from "react-dom";
+import type { H264StreamPlayer, H264StreamStatus } from "../device/h264StreamPlayer";
+import type { VideoFrameMeta } from "../device/videoRecordParser";
 import { workRuntimeScopeKey } from "../../lib/chatMachineRouting";
 import { useAppStore } from "../../state/appStore";
 import { useGracefulStreamLease } from "../device/useGracefulStreamLease";
@@ -153,6 +155,18 @@ export type AppleDeviceStream = {
    */
   frames: AppleFrameFeed;
   streamStatus: IosSimulatorStreamStatus | null;
+  /**
+   * What the frame on screen says about itself: which way up it sits and which
+   * panel it shows. Null from a host that does not stamp its frames, and then
+   * the device's posture says it (`appleDuoDisplayOrientation`).
+   */
+  frameMeta: VideoFrameMeta | null;
+  /** Wire to `H264StreamView`'s `onFrameMeta`. */
+  handleFrameMeta: (meta: VideoFrameMeta | null) => void;
+  /** Wire to `H264StreamView`'s `playerRef`: live input goes up the stream's own socket. */
+  playerRef: MutableRefObject<H264StreamPlayer | null>;
+  /** This viewer's name on the host, when its socket can take live input (the web client). */
+  liveViewerId: string | null;
   /** Wire to `H264StreamView`'s `onStatus`. */
   handleReaderStatus: (status: H264StreamStatus, error: string | null) => void;
   /** Wire to `H264StreamView`'s `onDimensions`. */
@@ -209,6 +223,9 @@ export function useAppleDeviceStream({
     },
   }), []);
   const [streamStatus, setStreamStatus] = useState<IosSimulatorStreamStatus | null>(null);
+  const [frameMeta, setFrameMeta] = useState<VideoFrameMeta | null>(null);
+  const [liveViewerId, setLiveViewerId] = useState<string | null>(null);
+  const playerRef = useRef<H264StreamPlayer | null>(null);
   /**
    * When the last frame landed, and whether any ever did.
    *
@@ -266,6 +283,7 @@ export function useAppleDeviceStream({
   useEffect(() => {
     failureRef.current = null;
     setVideoOf(null);
+    setFrameMeta(null);
   }, [deviceUdid]);
 
   // Before, a viewer whose capture ended kept a dead address — a frozen
@@ -405,6 +423,7 @@ export function useAppleDeviceStream({
       dialingRef.current = false;
       urlDeviceUdidRef.current = deviceUdid;
       setReconnectNonce(dial);
+      setLiveViewerId(status.liveViewerId ?? null);
       setUrl(resolved.url);
       setToken(streamToken);
       setSize({
@@ -511,6 +530,13 @@ export function useAppleDeviceStream({
     ));
   }, []);
 
+  // The player says this in the same task as it draws the frame. Rendered at
+  // once, the turn and the picture it belongs to reach the screen together;
+  // left to React's schedule, a fold painted one frame on its side.
+  const handleFrameMeta = useCallback((meta: VideoFrameMeta | null) => {
+    flushSync(() => setFrameMeta(meta));
+  }, []);
+
   const applyStreamEvent = useCallback((next: IosSimulatorStreamStatus) => {
     setStreamStatus(next);
   }, []);
@@ -613,6 +639,11 @@ export function useAppleDeviceStream({
     videoArrived: videoOf != null && videoOf === deviceUdid,
     frames,
     streamStatus,
+    frameMeta,
+    handleFrameMeta,
+    playerRef,
+    // A viewer with no address has no socket to speak on.
+    liveViewerId: url ? liveViewerId : null,
     handleReaderStatus,
     handleDimensions,
     noteFrame,

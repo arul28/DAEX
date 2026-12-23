@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ChatCircleDots, ShieldCheck } from "@phosphor-icons/react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
+import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { PublishProjectCard } from "./PublishProjectCard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
@@ -16,6 +17,7 @@ import {
   CardLinkAction,
   cardEscapeHandler,
   type CardAction,
+  useCardAsker,
 } from "./composerCardParts";
 
 /**
@@ -30,7 +32,38 @@ import {
  * receipt carries on from there; a failed answer reopens the card with the
  * reason on it (`CardError`).
  */
-export function AgentCardComposer({
+export function AgentCardComposer(props: {
+  request: PendingInputRequest;
+  card: AgentCardV1;
+  chatProvider?: string | null;
+  runtimePin?: OpenProjectBinding | null;
+  responding: boolean;
+  error: string | null;
+  /** A Deny's reason from an answer that failed, so the retry keeps it. */
+  restoredNote?: string | null;
+  /**
+   * `answers` carries a provider option the card picked (ACP's reject always,
+   * Copilot's whole-site allow); `note` is a Deny's typed reason.
+   */
+  onAnswer: (decision: AgentChatApprovalDecision, answers?: Record<string, string[]>, note?: string | null) => void | Promise<boolean>;
+}) {
+  const nativeCard = readNativeInputCard(props.request);
+  if (nativeCard?.kind === "project-publish") {
+    return (
+      <PublishProjectCard
+        request={props.request}
+        card={nativeCard.card}
+        chatProvider={props.chatProvider}
+        responding={props.responding}
+        error={props.error}
+        onAnswer={props.onAnswer}
+      />
+    );
+  }
+  return <AgentCardComposerBody {...props} />;
+}
+
+function AgentCardComposerBody({
   request,
   card,
   chatProvider,
@@ -97,8 +130,7 @@ export function AgentCardComposer({
   }, [busyId, onAnswer]);
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const askerName = providerDisplayName(askerFamily);
+  const { family: askerFamily, name: askerName } = useCardAsker(request.source, chatProvider);
   const serverName = card.asker?.serverName ?? null;
   const via = [request.subagent?.name, serverName].filter((name): name is string => Boolean(name));
   const catalogue = mcpCatalogueEntry(serverName);

@@ -26,7 +26,7 @@ export function CodexVoiceButton({ voice, className }: { voice: CodexVoiceContro
         label: active ? "End voice call" : "Talk to this chat",
         description: active
           ? "End the live voice call."
-          : "Start a live voice call with this chat. Configure engine and voices in Settings → Voice.",
+          : "Start a live DAEX Voice call with this chat. Configure backend and voices in Settings → Voice.",
       }}
     >
       <button
@@ -138,7 +138,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
         >
           {connecting ? (
             <span className="text-muted-fg/65">
-              {voice.engine === "daex" ? "Connecting to DAEX Voice…" : "Connecting to Codex…"}
+              Connecting to DAEX Voice…
             </span>
           ) : caption ? (
             <>
@@ -154,8 +154,8 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
           <SmartTooltip
             forceEnabled
             content={{
-              label: voice.engine === "codex" ? "Using Codex fallback" : "Using DAEX Voice fallback",
-              description: "Your preferred engine wasn't available. Click to open Settings → Voice.",
+              label: voice.engine === "codex" ? "Using ChatGPT backend" : "Using Gemini backend",
+              description: "Your selected backend wasn't available. Click to open Settings → Voice.",
             }}
           >
             <button
@@ -165,7 +165,7 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
               }}
               className="shrink-0 rounded-full border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-[length:calc(var(--chat-font-size)*9.5/14)] font-medium text-amber-300/90 transition-colors hover:bg-amber-400/18"
             >
-              {voice.engine === "codex" ? "Codex fallback" : "DAEX fallback"}
+              {voice.engine === "codex" ? "ChatGPT backend" : "Gemini backend"}
             </button>
           </SmartTooltip>
         ) : null}
@@ -187,24 +187,36 @@ export function CodexVoiceBar({ voice }: { voice: CodexVoiceController }) {
         {!connecting && voice.canLookAtSurface ? (
           <SmartTooltip
             forceEnabled
-            content={{
-              label: "Share a look at this surface",
-              description: "Send one fresh read-only frame from your open browser or device surface into the call.",
-            }}
+            content={voice.watchingSurface
+              ? {
+                  label: "Stop live watch (1 fps)",
+                  description: "Streaming changed frames from your open preview into the call. Click to pause.",
+                }
+              : {
+                  label: "Watch open preview live (1 fps)",
+                  description: "Stream frames from your open browser or device preview while you talk. Click again to stop.",
+                }}
           >
             <button
               type="button"
-              onClick={voice.lookAtSurface}
-              disabled={voice.lookingAtSurface}
-              aria-label="Share a look at open surface"
+              onClick={voice.toggleWatchSurface}
+              disabled={voice.lookingAtSurface && !voice.watchingSurface}
+              aria-label={voice.watchingSurface ? "Stop watching open surface" : "Watch open surface live"}
+              aria-pressed={voice.watchingSurface}
               className={cn(
                 "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors",
-                voice.lookingAtSurface
-                  ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)] text-[var(--chat-accent)]"
-                  : "text-muted-fg/55 hover:bg-fg/[0.06] hover:text-fg/85",
+                voice.watchingSurface
+                  ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_20%,transparent)] text-[var(--chat-accent)] ring-1 ring-[color:color-mix(in_srgb,var(--chat-accent)_40%,transparent)]"
+                  : voice.lookingAtSurface
+                    ? "bg-[color:color-mix(in_srgb,var(--chat-accent)_16%,transparent)] text-[var(--chat-accent)]"
+                    : "text-muted-fg/55 hover:bg-fg/[0.06] hover:text-fg/85",
               )}
             >
-              {voice.lookingAtSurface ? <SpinnerGap size={12} className="animate-spin" /> : <Eye size={13} />}
+              {voice.lookingAtSurface && !voice.watchingSurface ? (
+                <SpinnerGap size={12} className="animate-spin" />
+              ) : (
+                <Eye size={13} weight={voice.watchingSurface ? "fill" : "regular"} />
+              )}
             </button>
           </SmartTooltip>
         ) : null}

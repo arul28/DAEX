@@ -42,10 +42,12 @@ import {
   type CloudLinearOp,
   type CloudLinearQueryResult,
   type CloudMacViewLink,
+  type CloudScoutTexts,
   type CloudSessionCopy,
   type CloudUpstreamHome,
   type CloudUpstreamIssueDetail,
   type CloudUpstreamTask,
+  CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
 } from "../../../../account-directory/src/cloud/contract";
 import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
@@ -94,7 +96,12 @@ export type AdeCloudAccountCall =
   | { call: "upstreamHome" }
   | { call: "upstreamIssue"; repo: string; number: number }
   /** Takes an Upstream issue for a launch about to begin. The same launch again is the same task. */
-  | { call: "upstreamStart"; repo: string; number: number; launchId: string };
+  | { call: "upstreamStart"; repo: string; number: number; launchId: string }
+  /** Texting a scout from the phone's Messages app (`/cloud/scout-texts`). Wakes nothing. */
+  | { call: "scoutTexts" }
+  /** Sets texting up, or moves it to another scout. `phone` may be left out for a move. `photo`: base64 JPEG for the contact. */
+  | { call: "setUpScoutTexts"; botId: string; name: string; phone?: string | null; photo?: string | null }
+  | { call: "turnOffScoutTexts" };
 
 /** What each call answers. Null: an older server without the route (keep today's behavior). */
 export type AdeCloudAccountResults = {
@@ -126,6 +133,9 @@ export type AdeCloudAccountResults = {
   upstreamHome: CloudUpstreamHome | null;
   upstreamIssue: CloudUpstreamIssueDetail;
   upstreamStart: CloudUpstreamTask;
+  scoutTexts: CloudScoutTexts | null;
+  setUpScoutTexts: CloudScoutTexts;
+  turnOffScoutTexts: CloudScoutTexts | null;
 };
 
 export type AdeCloudAccountCallName = AdeCloudAccountCall["call"];
@@ -370,6 +380,20 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       return await api.activeLaunches();
     case "cancelLaunch":
       return await api.cancelLaunch(id(call.launchId, "launch"));
+    case "scoutTexts":
+      return await api.scoutTexts();
+    case "setUpScoutTexts": {
+      if (!isBotId(call.botId)) throw new InvalidCall(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
+      return await api.setUpScoutTexts({
+        botId: call.botId,
+        name: required(call.name, 60, "name"),
+        phone: text(call.phone, 40),
+        // A photo that can't be used is left out: the contact still has the name and number.
+        photo: text(call.photo, Math.ceil(CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES / 3) * 4),
+      });
+    }
+    case "turnOffScoutTexts":
+      return await api.turnOffScoutTexts();
     default:
       throw new InvalidCall(`${BRAND.NAME} doesn't know this account request.`);
   }

@@ -16,7 +16,7 @@ import {
   type CloudLaneWithoutComputer,
   type CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
-import type { CloudSavedChatRow } from "../../../shared/cloudSavedChats";
+import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { buildDeeplink, looksLikeAdeDeeplink, parseDeeplink } from "../../../shared/deeplinks";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -260,8 +260,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!chat.laneId) continue;
       chatsOf.set(chat.laneId, [...(chatsOf.get(chat.laneId) ?? []), chat]);
     }
-    // A chat copied to a new computer (a move, a fork) is saved under both keys: count it once.
-    const chatCount = (laneId: string): number => new Set((chatsOf.get(laneId) ?? []).map((chat) => chat.chatId)).size;
+    // A chat copied to a new computer (a move, a fork) is saved under both keys: count it once. A subagent's transcript is part of its chat.
+    const chatCount = (laneId: string): number => new Set((chatsOf.get(laneId) ?? []).filter((chat) => !isNativeSubagentCopy(chat)).map((chat) => chat.chatId)).size;
     const entries = new Map<string, CloudLaneEntry>();
     const keysOf = (laneId: string, extra: Array<string | null | undefined>): string[] => {
       const keys = [...extra, ...(chatsOf.get(laneId) ?? []).map((chat) => chat.machineKey), newestBackup.get(laneId)?.machineKey];
@@ -515,7 +515,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const seen = new Set<string>();
       const chats = chatRows
         // Newest first, so a chat saved under two keys shows its newest copy.
-        .filter((chat) => chat.laneId === lane.laneId && !seen.has(chat.chatId) && Boolean(seen.add(chat.chatId)))
+        .filter((chat) => chat.laneId === lane.laneId && !isNativeSubagentCopy(chat) && !seen.has(chat.chatId) && Boolean(seen.add(chat.chatId)))
         .map((chat) => ({ chatId: chat.chatId, machineKey: chat.machineKey, title: chat.title, provider: chat.provider, model: chat.model, updatedAt: iso(chat.updatedAt) }));
       // Pricing v3's credit scale rides along, so a terminal shows the computer's rate in credits as the app does.
       return { lane: { ...lane, branch: lane.branch ?? await savedBranchOf(lane) }, chats, creditScale };
@@ -721,24 +721,32 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       return { lane: { laneId: lane.laneId, name: lane.name }, summary: null };
     },
 
-    /** Deletes one saved chat from ADE Cloud (`ade cloud chats delete`). */
+    /**
+     * Deletes one chat from ADE Cloud (`ade cloud chats delete`). While its
+     * computer exists the chat leaves every list now, and the computer deletes
+     * its own at its next wake (or right away when it is on), as a normal
+     * delete: nothing wakes. With the computer gone, the saved copy goes for good.
+     */
     async saved_chat_delete(rawArgs?: unknown) {
       const args = record(rawArgs);
       const chatId = text(args, "chatId");
       if (!chatId) throw new AdeExpectedError("Pass the chat id (ade cloud chats).", "user");
       const chat = await findChat(chatId, text(args, "machineKey"));
-      if (chat.computer?.state === "exists") throw new AdeExpectedError("This chat's computer still runs it. Delete the chat there, or delete the lane (ade cloud lanes delete).", "user");
+      const onComputer = chat.computer?.state === "exists";
       const approval = readApproval(args);
-      const what = `the saved chat "${chat.title ?? chat.chatId}"`;
+      const what = `${onComputer ? "the chat" : "the saved chat"} "${chat.title ?? chat.chatId}"`;
       await deps.approve(approval, {
         action: "delete",
         title: `Delete ${what}`,
-        body: `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
+        body: onComputer
+          ? "Its subagents are deleted too. The chat can come back from Recently deleted on its computer for 30 days."
+          : `${BRAND.NAME} deletes ${BRAND.CLOUD_NAME}'s copy of this chat for good. Work the chat pushed stays on GitHub.`,
         confirm: "Delete chat",
         personPlace: PERSON_PLACE,
       });
       return await shownInChat(approval, { running: `Deleting ${what}…`, done: `Deleted ${what}`, failed: `Couldn't delete ${what}` }, async () => {
-        await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
+        if (onComputer) await requireApi().editSavedSessions(chat.machineKey, [chat.chatId], { deleted: true });
+        else await (await deps.client()).deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
         return { deleted: true, chatId: chat.chatId };
       });
     },

@@ -141,15 +141,22 @@ extension SyncService {
   /// direct to the brain's listener, or dialed through the tunnel relay — so
   /// the phone never constructs one from a guess about its own route. Video
   /// never rides this JSON envelope; only the address of the pipe does.
-  func requestAppleStreamTicket(laneId: String) async throws -> AppleStreamTicket {
+  func requestAppleStreamTicket(
+    laneId: String,
+    preferredCodec: String? = nil,
+    maxLongEdge: Int? = nil
+  ) async throws -> AppleStreamTicket {
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard supportsAppleDeviceStream(laneId: trimmed) else {
       throw appleUnsupportedError(appleDeviceHostUnsupportedMessage)
     }
+    var args: [String: Any] = ["laneId": trimmed]
+    if let preferredCodec, !preferredCodec.isEmpty { args["preferredCodec"] = preferredCodec }
+    if let maxLongEdge, maxLongEdge > 0 { args["maxLongEdge"] = maxLongEdge }
     return try decode(
       try await sendCommand(
         action: "apple.streamTicket",
-        args: ["laneId": trimmed],
+        args: args,
         disconnectOnTimeout: false,
         timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds
       ),
@@ -192,23 +199,70 @@ extension SyncService {
     )
   }
 
-  /// Folds the lane's iPhone Duo simulator to a pose or a hinge angle, without
-  /// waiting for it to settle (`follow`): the phone mirrors its own hinge into
-  /// it while controlling. The stream's posture notes say where it landed.
-  func foldAppleDevice(laneId: String, chatSessionId: String?, pose: String?, angle: Double?) async throws {
+  /// Lets the viewer `viewerId` (from its stream ticket) drive the lane's
+  /// simulator or emulator on its video socket, or takes that back. The host
+  /// forgets it after 30 s, so a viewer that drives asks again and again.
+  ///
+  /// The lease travels here, not on the video socket: this channel knows who
+  /// the phone is and may refuse it. False on a host that predates it, on a
+  /// refusal and on a dead link; the viewer then sends commands instead.
+  func grantDeviceControl(
+    _ platform: DevicePlatform,
+    laneId: String,
+    viewerId: String,
+    deviceUdid: String?,
+    chatSessionId: String?,
+    revoke: Bool
+  ) async -> Bool {
+    let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let action = platform == .apple ? "apple.controlGrant" : "android.controlGrant"
+    guard laneCommandDescriptor(action, laneId: trimmed)?.policy.allowsPhone == true else { return false }
+    var args: [String: Any] = ["laneId": trimmed, "viewerId": viewerId, "revoke": revoke]
+    if let deviceUdid, !deviceUdid.isEmpty { args["deviceUdid"] = deviceUdid }
+    // The host's ownership guard reads it, as it does for `apple.input`.
+    if let chatSessionId { args["chatSessionId"] = chatSessionId }
+    do {
+      let reply = try await sendCommand(
+        action: action,
+        args: args,
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: Self.deviceGrantTimeoutNanoseconds,
+        attemptedLiveFailurePolicy: .preserveForManualRetry,
+        queueWhenOffline: false
+      )
+      let answer = reply as? [String: Any]
+      return (answer?["granted"] as? Bool) ?? (answer?["ok"] as? Bool) ?? true
+    } catch {
+      return false
+    }
+  }
+
+  /// Folds the lane's iPhone Duo simulator to a pose or a hinge angle, optionally
+  /// applying physical orientation atomically in the same helper turn. Returns
+  /// true when the host confirmed atomic orientation application.
+  @discardableResult
+  func foldAppleDevice(
+    laneId: String,
+    chatSessionId: String?,
+    pose: String?,
+    angle: Double?,
+    orientation: String? = nil
+  ) async throws -> Bool {
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     try requireAppleControl(laneId: trimmed)
     var foldArgs: [String: Any] = ["follow": true]
     if let pose { foldArgs["pose"] = pose } else if let angle { foldArgs["angle"] = (angle * 10).rounded() / 10 }
+    if let orientation, !orientation.isEmpty { foldArgs["orientation"] = orientation }
     var args: [String: Any] = ["laneId": trimmed, "method": "setPosture", "args": foldArgs]
     if let chatSessionId { args["chatSessionId"] = chatSessionId }
-    _ = try await sendCommand(
+    let reply = try await sendCommand(
       action: "apple.invoke",
       args: args,
       disconnectOnTimeout: false,
       timeoutNanoseconds: Self.appleInputTimeoutNanoseconds,
       attemptedLiveFailurePolicy: .preserveForManualRetry
     )
+    return (reply as? [String: Any])?["orientationApplied"] as? Bool == true
   }
 
   /// Turns the lane's simulator. On a Duo the name is how the PHONE is held.
@@ -245,6 +299,9 @@ extension SyncService {
       queueWhenOffline: false
     )
   }
+
+  /// Two tries fit in the lease's 30 s before it runs out.
+  private static let deviceGrantTimeoutNanoseconds: UInt64 = 5_000_000_000
 
   /// A cold simulator boot on a busy Mac can take over a minute.
   private static let appleStartTimeoutNanoseconds: UInt64 = 120_000_000_000

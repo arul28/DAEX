@@ -61,14 +61,17 @@ async function destinationIsNewer(sourcePath: string, targetPath: string): Promi
   return Boolean(source && target && target.mtimeMs > source.mtimeMs);
 }
 
-async function copyFileReplacing(sourcePath: string, targetPath: string): Promise<void> {
+/** False when a turn wrote to `comparisonPath` during the copy: that history stays. */
+async function copyFileReplacing(sourcePath: string, targetPath: string, comparisonPath: string): Promise<boolean> {
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
   // Copy to a sibling first, then rename: a resume that starts during the
   // copy must never read half a transcript.
   const staging = `${targetPath}.ade-move-${process.pid}-${Date.now()}`;
   try {
     await fs.promises.copyFile(sourcePath, staging);
+    if (await destinationIsNewer(sourcePath, comparisonPath)) return false;
     await fs.promises.rename(staging, targetPath);
+    return true;
   } finally {
     await fs.promises.rm(staging, { force: true });
   }
@@ -277,7 +280,9 @@ async function moveClaudeThread(args: ProviderThreadMoveArgs): Promise<ProviderT
     return { ok: true, targetPath: comparisonPath, targetExisted: true, skipped: "destination_newer" };
   }
   const targetExisted = fs.existsSync(targetPath);
-  await copyFileReplacing(sourcePath, targetPath);
+  if (!await copyFileReplacing(sourcePath, targetPath, comparisonPath)) {
+    return { ok: true, targetPath: comparisonPath, targetExisted: true, skipped: "destination_newer" };
+  }
   const sidecarSource = path.join(path.dirname(sourcePath), args.threadId);
   try {
     await fs.promises.cp(sidecarSource, path.join(path.dirname(targetPath), args.threadId), {
@@ -312,7 +317,9 @@ async function moveCodexThread(args: ProviderThreadMoveArgs): Promise<ProviderTh
   // Any copy already there counts as "existed": a caller that only wanted a
   // scratch copy must not delete the refreshed one afterwards.
   const targetExisted = existingTarget != null || fs.existsSync(targetPath);
-  await copyFileReplacing(sourcePath, targetPath);
+  if (!await copyFileReplacing(sourcePath, targetPath, comparisonPath)) {
+    return { ok: true, targetPath: comparisonPath, targetExisted: true, skipped: "destination_newer" };
+  }
   if (existingTarget && !pathsEqual(existingTarget, targetPath)) {
     // Only after the replacement landed: a failed copy leaves the previous
     // transcript exactly where it was.

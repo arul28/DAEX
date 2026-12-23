@@ -57,6 +57,7 @@ const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").t
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
@@ -332,6 +333,8 @@ import { useHomeAppEffects } from "../home/useHomeAppEffects";
 import { StartupProgress } from "./StartupProgress";
 import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
+import { scoutsByChatId } from "../../state/botsStore";
+import { scoutRoute } from "../bots/useMainScout";
 import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -778,6 +781,8 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
       setWorkViewState(projectRoot, { workSidebarOpen: true });
       requestWorkTool("browser");
       if (!isWorkRoute || isCtoRoute) navigate("/work");
+      // The web client's pane only shows what the desktop's browser does.
+      if (detail && !isWebClientMode()) detail.workPaneOpening = true;
     };
     const handleBrowserEvent = (event: unknown) => {
       if (
@@ -1949,6 +1954,14 @@ function AppNavigationBridge() {
         superseded()
         || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
+      // A scout's saved chat is no Work row: its own page shows it.
+      const scoutId = (await scoutsByChatId()).get(sessionId);
+      if (isAbandoned()) return true;
+      if (scoutId) {
+        dismissToast(`saved-chat-open-failed:${sessionId}`);
+        navigate(scoutRoute(scoutId));
+        return true;
+      }
       if (openOptions.savedRow) {
         hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
       } else {
@@ -2147,11 +2160,15 @@ function AppNavigationBridge() {
           if (handled) return true;
         }
       }
+      if (target.startVoiceCall && target.sessionId) {
+        requestPendingVoiceCall({ kind: "session", sessionId: target.sessionId });
+      }
       const params = new URLSearchParams();
       if (target.sessionId) params.set("sessionId", target.sessionId);
       if (target.laneId) params.set("laneId", target.laneId);
       if (target.event != null) params.set("event", String(target.event));
       if (target.offset != null) params.set("offset", String(target.offset));
+      if (target.startVoiceCall) params.set("call", "1");
       navigate(`/work${params.toString() ? `?${params.toString()}` : ""}`);
       return true;
     }

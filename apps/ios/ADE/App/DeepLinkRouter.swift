@@ -300,11 +300,7 @@ final class DeepLinkRouter {
       // on the Scouts tab (the Hub's Scouts list with no project open); an
       // unknown or deleted id opens the list, with no error.
       routedCount += 1
-      let botId = pathComponents.first
-      let hasOpenProject = SyncService.shared?.activeProjectId != nil
-        || SyncService.shared?.isAccountProjectScope == true
-      let target: BotsStore.OpenTarget = hasOpenProject ? .projectTab : .hub
-      BotsStore.shared.requestOpen(botId: botId, target: target)
+      BotsStore.shared.requestOpen(botId: pathComponents.first)
     case "lane-share-request":
       // `daex://lane-share-request/<id>`: a tap on a request's push (Approve
       // and Deny are its actions). Settings › Sharing lists the open requests.
@@ -1079,15 +1075,16 @@ final class DeepLinkRouter {
   /// the chat's account project, as Activity's kept-lane open does.
   /// Minimal read-only project summary for opening a resting cloud scope when
   /// the account project list hasn't mapped this repository yet.
+  /// Only a GitHub address names the project: the address of a project DAEX
+  /// hosts is a private code, not a name and not a repository on GitHub.
   private static func restingCloudProjectSummary(id: String, origin: String?, fallbackName: String) -> MobileProjectSummary {
-    let parts = origin?.split(separator: "/").map(String.init) ?? []
-    let name = parts.last ?? fallbackName
+    let repo = gitHubRepo(fromOrigin: origin)
     return MobileProjectSummary(
       id: id,
-      displayName: name,
+      displayName: repo?.name ?? fallbackName,
       rootPath: nil,
-      repoOwner: parts.count >= 3 ? parts[parts.count - 2] : nil,
-      repoName: parts.count >= 3 ? parts[parts.count - 1] : nil,
+      repoOwner: repo?.owner,
+      repoName: repo?.name,
       defaultBaseRef: nil,
       laneCount: 0,
       isAvailable: true,
@@ -1349,6 +1346,8 @@ final class DeepLinkRouter {
         kind: "pr",
         identifier: prId,
         prNumber: prNumberValue(from: userInfo["prNumber"]),
+        repoOwner: stringValue(from: userInfo["repoOwner"]),
+        repoName: stringValue(from: userInfo["repoName"]),
         detailTab: prDetailTab(from: stringValue(from: userInfo["detailTab"])),
         accountMachineKey: stringValue(from: userInfo["accountMachineKey"]),
         attentionItemId: attentionItemId,

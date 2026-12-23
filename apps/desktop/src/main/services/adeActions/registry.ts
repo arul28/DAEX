@@ -27,6 +27,8 @@ import { APP_STORE_CONNECT_ACTIVITY_FILE } from "../../../shared/appStoreConnect
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../shared/laneGitHubIssue";
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
+import { createLaneFinishService } from "../lanes/laneFinishService";
+import { requestPublishToGithub } from "../projects/publishToGithubRequest";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { buildApplePhoneLinkCard, sanitizeInstallVersion } from "../apple/applePhoneLinkCard";
@@ -331,6 +333,7 @@ import { ADE_ACTION_ALLOWLIST, isAutomationAllowedAdeAction } from "./actionPoli
 import type { AutomationAdeActionRegistry } from "../automations/automationService";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { createAccountProjectMetadata } from "../projects/accountProjectMetadata";
 import { createDesktopProjectNames, projectNamesOnThisComputer } from "../projects/desktopProjectNames";
 import { readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BOT_SETTING_SCOPE, ctoBotIdFor, ctoBotScopeFor, parseBotRows } from "../../../shared/botRegistry";
@@ -384,7 +387,7 @@ import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
-import { noteCloudComputerMade, observeCloudComputerLists, observeCloudComputerMakes } from "../providerLogins/providerLoginCloudComputers";
+import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
 import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
@@ -406,12 +409,12 @@ import { createCloudLaneAccount } from "../adeCloud/cloudLaneAccount";
 import { cloudDiskGrowHost } from "../adeCloud/cloudDiskGrowHost";
 import type { KeptLaneRestoreProject } from "../../../../../ade-cli/src/services/cloudChats/keptLaneRestore";
 import { pickKeptLaneRestoreArgs, type CloudKeptLaneRestorePreview, type CloudKeptLaneRestoreRecord } from "../../../shared/cloudKeptLaneRestore";
-import { createCloudBrainMaker, type CloudBrainMaker, type CloudBrainMakerBase } from "../adeCloud/cloudBrainMaker";
 import {
   cloudLaneLaunchRecordsDir,
   cloudLaneLaunchTransportSet,
   createCloudLaneLaunchBrainHost,
   hasCloudLaneLaunchRecords,
+  type CloudBrainMakerBase,
   type CloudLaneLaunchBrainHost,
 } from "../adeCloud/cloudLaneLaunchBrainHost";
 import { accountAppConnection, cloudGitPreflight } from "../adeCloud/cloudGitCredential";
@@ -3075,7 +3078,15 @@ function projectNameSetting(
   const written = (saved: boolean) => saved
     ? { ok: true as const, value: null }
     : { ok: false as const, unavailable: true as const, message: "Your account couldn't take the name." };
+  const metadata = createAccountProjectMetadata({
+    adeDir: resolveMachineAdeLayout().adeDir,
+    userId: accountUserId,
+    baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [root] }),
+    token: async () => await runtime.accountAuthService?.getAccessToken() ?? null,
+    warn: (event) => runtime.logger.warn(event),
+  });
   const names = createDesktopProjectNames({
+    metadata,
     accountSettings: {
       get: async (scope, key) => ({ ok: true, value: store.get(scope, key) }),
       set: async (scope, key, value) => written(store.set(scope, key, value)),
@@ -3315,6 +3326,23 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       } catch (error) {
         return { ...result, setupWarning: getErrorMessage(error) };
       }
+    },
+    finish: async (args?: { laneId?: string; commitMessage?: string; autoCommit?: boolean }) => {
+      const laneId = requireNonEmptyString(args?.laneId, "laneId");
+      const finishService = buildLaneFinishServiceForRuntime(runtime);
+      return await finishService.finishLane({
+        laneId,
+        ...(typeof args?.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+        ...(args?.autoCommit === true ? { autoCommit: true } : {}),
+      });
+    },
+    undoFinish: async (args?: { laneId?: string; mergeCommitSha?: string }) => {
+      const laneId = requireNonEmptyString(args?.laneId, "laneId");
+      const finishService = buildLaneFinishServiceForRuntime(runtime);
+      return await finishService.undoLaneFinish({
+        laneId,
+        ...(typeof args?.mergeCommitSha === "string" ? { mergeCommitSha: args.mergeCommitSha } : {}),
+      });
     },
     initEnv: async (args?: { laneId?: string }): Promise<LaneEnvInitProgress> => {
       const laneEnvironmentService = requireService(runtime.laneEnvironmentService, "Lane environment service not available.");
@@ -5174,20 +5202,6 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
 }
 
 /**
- * One maker per runtime: the domain services are rebuilt per call, and a
- * background make (the phone's) is read back by a later `make_status`.
- */
-const cloudBrainMakers = new WeakMap<AccountDomainRuntime, CloudBrainMaker | null>();
-
-function cloudBrainMakerFor(runtime: AccountDomainRuntime, machines: ReturnType<typeof createCloudMachines>): CloudBrainMaker | null {
-  if (cloudBrainMakers.has(runtime)) return cloudBrainMakers.get(runtime) ?? null;
-  const base = cloudBrainMakerBase(runtime, machines);
-  const maker = base ? createCloudBrainMaker({ base, logger: runtime.logger }) : null;
-  cloudBrainMakers.set(runtime, maker);
-  return maker;
-}
-
-/**
  * The brain's ADE Cloud lane launches. One per process, not per runtime: the
  * records live in the machine's ADE folder, and two owners would resume each
  * launch twice. Built on first use, or at the brain's start when a quit left
@@ -6198,7 +6212,6 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     },
     logger: runtime.logger,
   }));
-  const maker = observeCloudComputerMakes(cloudBrainMakerFor(runtime, machines));
   // The account side of a lane's life, shared with the desktop (`cloudLaneAccount.ts`).
   // A brain holds no connections to the computers, and the desktop reads the list again on its own.
   const laneAccount = createCloudLaneAccount({
@@ -6214,10 +6227,9 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     logger: runtime.logger,
   });
   const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
+    accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
     limits: agentLimits,
-    desktop: () => runtime.getCloudDesktop?.() ?? null,
-    maker,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),
@@ -6595,6 +6607,58 @@ async function requestIntegrationConnectWithAnalytics(
     capture("failed");
     throw error;
   }
+}
+
+export function buildLaneFinishServiceForRuntime(runtime: Pick<AdeRuntime, "projectRoot" | "logger" | "laneService"> &
+  Partial<Pick<AdeRuntime, "automationService" | "agentChatService">>) {
+  return createLaneFinishService({
+    projectRoot: runtime.projectRoot,
+    logger: runtime.logger,
+    getLane: async (laneId) => {
+      const lanes = await runtime.laneService.list({ includeArchived: true, includeStatus: false });
+      const found = lanes.find((entry) => entry.id === laneId);
+      if (!found) return null;
+      return {
+        id: found.id,
+        name: found.name,
+        laneType: found.laneType,
+        worktreePath: found.worktreePath,
+        branchRef: found.branchRef ?? null,
+      };
+    },
+    getDefaultBranch: () => runtime.laneService.getDefaultBranch() || "main",
+    isLaneTurnInProgress: (laneId) => runtime.agentChatService?.hasRunningTurnForLane?.(laneId) ?? false,
+    notifyLaneMerged: async ({ laneId, laneName, branch, mergeCommitSha }) => {
+      await runtime.automationService?.notifyLaneMerged?.({
+        laneId,
+        laneName,
+        branch,
+        mergeCommitSha,
+      });
+    },
+  });
+}
+
+function buildProjectPublishDomainService(runtime: AdeRuntime): OpaqueService {
+  const agentChatService = runtime.agentChatService;
+  const githubService = runtime.githubService;
+  if (!agentChatService || !githubService) return {};
+  return {
+    request: (args?: unknown) => requestPublishToGithub({
+      projectRoot: runtime.projectRoot,
+      logger: runtime.logger,
+      requestChatInput: (input) => agentChatService.requestChatInput(input),
+      readOriginUrl: () => readGitOriginUrl(runtime.projectRoot),
+      readGithubConnectionStatus: async () => {
+        const status = await githubService.getStatus();
+        return {
+          connected: Boolean(status.connected),
+          userLogin: status.writeUserLogin ?? status.userLogin ?? null,
+        };
+      },
+      publishCurrentProject: (input) => githubService.publishCurrentProject(input),
+    }, args),
+  };
 }
 
 function buildIntegrationConnectDomainService(runtime: AdeRuntime): OpaqueService {
@@ -7128,6 +7192,7 @@ export function getAdeActionDomainServices(
     mac_apps: () => buildMacAppsDomainService(runtime),
     composio_apps: () => buildComposioAppsDomainService(runtime),
     integration_connect: () => buildIntegrationConnectDomainService(runtime),
+    project_publish: () => buildProjectPublishDomainService(runtime),
     app_store_connect: () => projectAppStoreConnectServiceFor(runtime),
     // One bundle for all three: the phone and simulator domains ask the cloud domain.
     cloud: () => cloudBundle().service,

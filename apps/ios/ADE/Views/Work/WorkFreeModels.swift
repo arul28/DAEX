@@ -614,16 +614,27 @@ func workModelCatalog(
   mode: String,
   refreshProvider: String? = nil
 ) async -> AgentChatModelCatalog? {
+  try? await workReadModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider)
+}
+
+/// `workModelCatalog(on:)` with the reason of a failed read. Nil when the
+/// machine is not connected or is too old to answer.
+@MainActor
+func workReadModelCatalog(
+  on host: ProviderAccountsHost,
+  mode: String,
+  refreshProvider: String? = nil
+) async throws -> AgentChatModelCatalog? {
   if let sync = host as? SyncService {
-    return try? await sync.getChatModelCatalog(mode: mode, refreshProvider: refreshProvider)
+    return try await sync.getChatModelCatalog(mode: mode, refreshProvider: refreshProvider)
   }
   let action = "personalChats.modelCatalog"
   guard host.providerAccountsConnected, host.supportsProviderAccountsAction(action) else { return nil }
   var args: [String: Any] = ["mode": mode]
   if let refreshProvider { args["refreshProvider"] = refreshProvider }
-  guard let raw = try? await host.runProviderAccountsCommand(action, args: args),
-        let data = try? JSONSerialization.data(withJSONObject: raw) else { return nil }
-  return try? JSONDecoder().decode(AgentChatModelCatalog.self, from: data)
+  let raw = try await host.runProviderAccountsCommand(action, args: args)
+  let data = try JSONSerialization.data(withJSONObject: raw)
+  return try JSONDecoder().decode(AgentChatModelCatalog.self, from: data)
 }
 
 /// The free models the machine behind `host` lists now. A cached catalog
@@ -1435,7 +1446,7 @@ struct WorkFreeModelsLockSheet: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
             if lock.reason == CloudFreeModelsLock.noGithub {
-              WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Connect GitHub", primary: true) { connectGitHub() }
+              WorkSponsoredCTA(title: github.connecting ? "Connecting…" : "Verify with GitHub", primary: !lock.canUnlockWithCard) { connectGitHub() }
                 .disabled(github.connecting)
                 .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
             }

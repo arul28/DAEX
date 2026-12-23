@@ -137,6 +137,21 @@ import {
   type ModelChipSegment,
 } from "./composerModelChip";
 import { ModelChipSegmentMenu } from "./ModelChipSegmentMenu";
+import {
+  applyCloudMentionSegment,
+  cloudChipOptions,
+  cloudChipSegments,
+  composerCloudInfo,
+  createCloudChipNode,
+  initialCloudMention,
+  renderCloudChip,
+  setCloudChipActiveSegment,
+  type CloudChipSegment,
+} from "./composerCloudChip";
+import { CloudChipSegmentMenu } from "./CloudChipSegmentMenu";
+import { formatCloudMentionToken, parseCloudMentionToken, parseCloudMentions } from "../../../shared/cloudMentions";
+import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { ComposerModelHintChip } from "./ComposerModelHintChip";
 import { useComposerModelHint, type ComposerModelHintArgs } from "./useComposerModelHint";
 import { useQuickSlotComposerTarget } from "../../quickSlots/useQuickSlotComposerTarget";
@@ -256,6 +271,7 @@ import {
   type ChatAttachmentAnnotationHandlers,
 } from "./chatAttachmentAnnotationTypes";
 import { ComposerMachineChipPopover } from "./MachineChipCard";
+import { useChatLaunchCopyComputer } from "../../state/chatLaunchStore";
 import { ADE_CLOUD_NAME, CloudMark } from "../remoteTargets/cloudBrand";
 import { AdeCloudMachineChip, useComposerAdeCloudLane, type ComposerAdeCloudLane } from "./AdeCloudComposerParts";
 import { LaneMoveControl } from "../laneMove/LaneMoveControl";
@@ -292,11 +308,13 @@ import {
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { PublishProjectCard } from "./PublishProjectCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { MachineRemovalComposer } from "./MachineRemovalCard";
+import { ScoutTextingComposer } from "./ScoutTextingCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "./PasswordLoginCard";
 import {
@@ -336,6 +354,7 @@ import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../s
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import type { VoiceSurfaceKind } from "../../../shared/types";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
+import { hasPendingVoiceCall, subscribePendingVoiceCall, takePendingVoiceCall } from "./pendingVoiceCallRequests";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
@@ -3462,7 +3481,8 @@ function AgentChatComposerImpl({
       || hasChatOutputContext(draft)
       || hasBrowserTabMention(draft)
       || parseChatMentions(draft).length > 0
-      || parseModelMentions(draft).length > 0,
+      || parseModelMentions(draft).length > 0
+      || parseCloudMentions(draft).length > 0,
   );
   const [selectedSmartLinkNode, setSelectedSmartLinkNode] = useState<HTMLElement | null>(null);
   /**
@@ -3705,7 +3725,7 @@ function AgentChatComposerImpl({
     const hasBracket = draft.includes("[");
     if (!hasAngle && !hasAt && !hasBracket) return false;
     if (hasAngle && (hasChatOutputContext(draft) || hasBrowserTabMention(draft))) return true;
-    if (hasAt && (parseChatMentions(draft).length > 0 || parseModelMentions(draft).length > 0)) return true;
+    if (hasAt && (parseChatMentions(draft).length > 0 || parseModelMentions(draft).length > 0 || parseCloudMentions(draft).length > 0)) return true;
     if (hasBracket) {
       // An upload's placeholder is an uploading token (or, once its upload
       // is gone, nothing); either way the rich editor turns it from text.
@@ -3805,10 +3825,14 @@ function AgentChatComposerImpl({
     };
   }, [modelCatalogScopeKey, modelMentionMenuOpen]);
   // A model chip being edited: which chip, which part, which option is lit.
+  // `engaged` becomes true once the user clicks, Tabs, or uses Arrow keys in
+  // the popover; before that (auto-opened right after picking the chip), typing
+  // a letter closes the popover and types normally instead of hijacking input.
   const [modelChipEdit, setModelChipEdit] = useState<{
     chip: HTMLElement;
     segment: ModelChipSegment;
     index: number;
+    engaged: boolean;
   } | null>(null);
   // Mirror of `modelChipEdit` for the catalog-refresh effect, so re-rendering a
   // chip the user is actively editing does not clobber its active segment.
@@ -3831,6 +3855,36 @@ function AgentChatComposerImpl({
   // Set when a model is picked in the plain textarea: the chip only exists
   // after the switch to the rich editor, which then opens its first part.
   const pendingModelChipTokenRef = useRef<string | null>(null);
+  const cloudEnabledForMention = useAdeCloudEnabled();
+  const [cloudChipEdit, setCloudChipEdit] = useState<{
+    chip: HTMLElement;
+    segment: CloudChipSegment;
+    index: number;
+    engaged: boolean;
+  } | null>(null);
+  const cloudChipEditRef = useRef<HTMLElement | null>(null);
+  cloudChipEditRef.current = cloudChipEdit?.chip ?? null;
+  const cloudChipDirtyWhileOpenRef = useRef(false);
+  const hasCloudChipInDraft = draft.includes("@cloud:");
+  const cloudAccountForMention = useCloudAccount(
+    Boolean(cloudEnabledForMention && (cloudChipEdit || commandMenuTrigger?.type === "at" || hasCloudChipInDraft)),
+  );
+  const cloudChipInfo = useMemo(() => composerCloudInfo(cloudAccountForMention), [cloudAccountForMention]);
+  const cloudChipInfoRef = useRef(cloudChipInfo);
+  cloudChipInfoRef.current = cloudChipInfo;
+  useEffect(() => {
+    const editor = richEditorRef.current;
+    if (!editor) return;
+    editor.querySelectorAll<HTMLElement>("[data-composer-chip='cloud']").forEach((chip) => {
+      if (cloudChipEditRef.current === chip) {
+        cloudChipDirtyWhileOpenRef.current = true;
+        return;
+      }
+      const mention = parseCloudMentionToken(chip.dataset.composerChipText ?? "");
+      if (mention) renderCloudChip(chip, mention, cloudChipInfo, null);
+    });
+  }, [cloudChipInfo]);
+  const pendingCloudChipTokenRef = useRef<string | null>(null);
   const objectPreviewUrlsRef = useRef<Set<string>>(new Set());
   const cancelledPendingImageAttachmentsRef = useRef<Set<string>>(new Set());
   const pendingImageAttachmentSequenceRef = useRef(0);
@@ -4100,6 +4154,39 @@ function AgentChatComposerImpl({
     },
     onError: setVoiceError,
   });
+
+  const voiceBotId = chatPaneScope?.kind === "bot" && chatPaneScope.modelCatalogScopeKey.startsWith("bot:")
+    ? chatPaneScope.modelCatalogScopeKey.slice(4)
+    : null;
+  const codexVoiceStartRef = useRef(codexVoice.start);
+  codexVoiceStartRef.current = codexVoice.start;
+  useEffect(() => {
+    if (!voiceHostEligible) return;
+    const alreadyInCall = codexVoice.phase !== "idle";
+    if (!alreadyInCall && !codexVoice.canStart) return;
+    const handlePending = () => {
+      let consumed = false;
+      if (sessionId && hasPendingVoiceCall({ kind: "session", sessionId }) && takePendingVoiceCall({ kind: "session", sessionId })) {
+        consumed = true;
+      }
+      if (voiceBotId && hasPendingVoiceCall({ kind: "bot", botId: voiceBotId }) && takePendingVoiceCall({ kind: "bot", botId: voiceBotId })) {
+        consumed = true;
+      }
+      if (!consumed) return;
+      // Treat duplicate call links arriving while already connecting/live as fulfilled
+      // so they do not linger and auto-redial immediately after hang-up.
+      if (!alreadyInCall) {
+        codexVoiceStartRef.current();
+      }
+    };
+    handlePending();
+    const unsubs: Array<() => void> = [];
+    if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, handlePending));
+    if (voiceBotId) unsubs.push(subscribePendingVoiceCall({ kind: "bot", botId: voiceBotId }, handlePending));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [codexVoice.canStart, codexVoice.phase, sessionId, voiceBotId, voiceHostEligible]);
 
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {
@@ -6398,6 +6485,11 @@ function AgentChatComposerImpl({
           end: mention.end,
           build: () => createModelChipNode(mention, describeChipModelRef.current(mention.modelId)),
         })),
+        ...parseCloudMentions(text).map((mention) => ({
+          start: mention.start,
+          end: mention.end,
+          build: () => createCloudChipNode(mention, cloudChipInfoRef.current),
+        })),
       ].sort((a, b) => a.start - b.start);
       if (!mentions.length) continue;
       if (caretOffset == null && document.activeElement === editor) caretOffset = getRichCursorTextOffset();
@@ -6595,7 +6687,7 @@ function AgentChatComposerImpl({
   }, [browserTabInsertRequest, draft, draftStore, onDraftChange, placeCaretAfterChip, syncRichDraft, useRichComposer]);
 
   /** Light up one part of a model chip and open its list. */
-  const openModelChipSegment = useCallback((chip: HTMLElement, segment: ModelChipSegment) => {
+  const openModelChipSegment = useCallback((chip: HTMLElement, segment: ModelChipSegment, engaged = true) => {
     const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
     if (!mention) return;
     const info = describeChipModelRef.current(mention.modelId);
@@ -6604,7 +6696,7 @@ function AgentChatComposerImpl({
     const index = Math.max(0, options.findIndex((option) => option.value === current));
     renderModelChip(chip, mention, info, segment);
     placeCaretAfterChip(chip);
-    setModelChipEdit({ chip, segment, index });
+    setModelChipEdit({ chip, segment, index, engaged });
   }, [placeCaretAfterChip]);
 
   /** Write one option into the chip's token and redraw it. */
@@ -6656,7 +6748,7 @@ function AgentChatComposerImpl({
   /** Keys while a chip part is open. Returns true when the key was used. */
   const handleModelChipEditKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
     if (!modelChipEdit) return false;
-    const { chip, segment, index } = modelChipEdit;
+    const { chip, segment, index, engaged } = modelChipEdit;
     if (!richEditorRef.current?.contains(chip)) {
       setModelChipEdit(null);
       return false;
@@ -6666,7 +6758,7 @@ function AgentChatComposerImpl({
     const move = (nextIndex: number) => {
       const wrapped = (nextIndex + options.length) % options.length;
       applyModelChipOption(chip, segment, wrapped, segment);
-      setModelChipEdit({ chip, segment, index: wrapped });
+      setModelChipEdit({ chip, segment, index: wrapped, engaged: true });
     };
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -6684,8 +6776,9 @@ function AgentChatComposerImpl({
       placeCaretAfterChip(chip);
       return true;
     }
-    // A letter jumps to the next option that starts with it ("f" → Full access).
-    if (event.key.length === 1 && /[a-z]/i.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    // Letter-jump only after the user explicitly engaged the menu (Tab/Arrow/click);
+    // right after picking a chip, typing a word closes the menu and inserts the letter.
+    if (engaged && event.key.length === 1 && /[a-z]/i.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const letter = event.key.toLowerCase();
       for (let step = 1; step <= options.length; step += 1) {
         const candidate = (index + step) % options.length;
@@ -6698,6 +6791,123 @@ function AgentChatComposerImpl({
     }
     // Anything else ends the edit and is typed as usual after the chip.
     closeModelChipEdit();
+    return false;
+  };
+
+  /** Light up one part (OS or Size) of a `@DAEX Cloud` chip and open its list. */
+  const openCloudChipSegment = useCallback((chip: HTMLElement, segment: CloudChipSegment, engaged = true) => {
+    const mention = parseCloudMentionToken(chip.dataset.composerChipText ?? "");
+    if (!mention) return;
+    const info = cloudChipInfoRef.current;
+    const options = cloudChipOptions(segment, info, mention);
+    const current = segment === "os" ? mention.os : (mention.size ?? "auto");
+    const index = Math.max(0, options.findIndex((option) => option.value === current));
+    cloudChipDirtyWhileOpenRef.current = false;
+    renderCloudChip(chip, mention, info, segment);
+    placeCaretAfterChip(chip);
+    setCloudChipEdit({ chip, segment, index, engaged });
+  }, [placeCaretAfterChip]);
+
+  const applyCloudChipOption = useCallback((
+    chip: HTMLElement,
+    segment: CloudChipSegment,
+    index: number,
+    active: CloudChipSegment | null,
+  ) => {
+    const mention = parseCloudMentionToken(chip.dataset.composerChipText ?? "");
+    if (!mention) return;
+    const info = cloudChipInfoRef.current;
+    const option = cloudChipOptions(segment, info, mention)[index];
+    if (!option || option.disabled) return;
+    const next = applyCloudMentionSegment(mention, segment, option.value);
+    renderCloudChip(chip, next, info, active);
+    syncRichDraft();
+  }, [syncRichDraft]);
+
+  const closeCloudChipEdit = useCallback(() => {
+    setCloudChipEdit((current) => {
+      // Update highlight classes in-place instead of replacing DOM children,
+      // so clicking a sibling segment on the same chip during AnchoredMenu's
+      // capture mousedown keeps `event.target` attached for the bubble handler.
+      if (current) {
+        setCloudChipActiveSegment(current.chip, null);
+        if (cloudChipDirtyWhileOpenRef.current) {
+          cloudChipDirtyWhileOpenRef.current = false;
+          const staleChip = current.chip;
+          queueMicrotask(() => {
+            if (!richEditorRef.current?.contains(staleChip) || cloudChipEditRef.current === staleChip) return;
+            const mention = parseCloudMentionToken(staleChip.dataset.composerChipText ?? "");
+            if (mention) renderCloudChip(staleChip, mention, cloudChipInfoRef.current, null);
+          });
+        }
+      }
+      return null;
+    });
+  }, []);
+
+  const stepCloudChipEdit = useCallback((direction: 1 | -1) => {
+    if (!cloudChipEdit) return;
+    const { chip, segment } = cloudChipEdit;
+    const mention = parseCloudMentionToken(chip.dataset.composerChipText ?? "");
+    const segments = mention ? cloudChipSegments(mention, cloudChipInfoRef.current) : [];
+    const next = segments[segments.indexOf(segment) + direction];
+    if (next) {
+      openCloudChipSegment(chip, next, true);
+      return;
+    }
+    closeCloudChipEdit();
+    placeCaretAfterChip(chip);
+  }, [closeCloudChipEdit, cloudChipEdit, openCloudChipSegment, placeCaretAfterChip]);
+
+  const handleCloudChipEditKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
+    if (!cloudChipEdit) return false;
+    const { chip, segment, index, engaged } = cloudChipEdit;
+    if (!richEditorRef.current?.contains(chip)) {
+      setCloudChipEdit(null);
+      return false;
+    }
+    const mention = parseCloudMentionToken(chip.dataset.composerChipText ?? "");
+    const options = cloudChipOptions(segment, cloudChipInfoRef.current, mention);
+    const move = (stepDir: 1 | -1) => {
+      if (!options.length) return;
+      for (let step = 1; step <= options.length; step += 1) {
+        const candidate = (index + step * stepDir + options.length) % options.length;
+        if (options[candidate]?.disabled) continue;
+        applyCloudChipOption(chip, segment, candidate, segment);
+        setCloudChipEdit({ chip, segment, index: candidate, engaged: true });
+        return;
+      }
+    };
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      move(event.key === "ArrowDown" ? 1 : -1);
+      return true;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      stepCloudChipEdit(event.shiftKey ? -1 : 1);
+      return true;
+    }
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault();
+      closeCloudChipEdit();
+      placeCaretAfterChip(chip);
+      return true;
+    }
+    if (engaged && event.key.length === 1 && /[a-z]/i.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const letter = event.key.toLowerCase();
+      for (let step = 1; step <= options.length; step += 1) {
+        const candidate = (index + step) % options.length;
+        const opt = options[candidate];
+        if (opt && !opt.disabled && opt.label.toLowerCase().startsWith(letter)) {
+          event.preventDefault();
+          applyCloudChipOption(chip, segment, candidate, segment);
+          setCloudChipEdit({ chip, segment, index: candidate, engaged: true });
+          return true;
+        }
+      }
+    }
+    closeCloudChipEdit();
     return false;
   };
 
@@ -7060,13 +7270,24 @@ function AgentChatComposerImpl({
         .filter((chip) => chip.dataset.composerChipText === pendingModelToken);
       const chip = chips[chips.length - 1];
       const first = chip ? modelChipSegments(describeChipModelRef.current(chip.dataset.modelId ?? ""))[0] : null;
-      if (chip && first) openModelChipSegment(chip, first);
+      if (chip && first) openModelChipSegment(chip, first, false);
+    }
+
+    const pendingCloudToken = pendingCloudChipTokenRef.current;
+    if (pendingCloudToken) {
+      pendingCloudChipTokenRef.current = null;
+      const chips = Array.from(editor.querySelectorAll<HTMLElement>("[data-composer-chip='cloud']"))
+        .filter((chip) => chip.dataset.composerChipText === pendingCloudToken);
+      const chip = chips[chips.length - 1];
+      const mention = chip ? parseCloudMentionToken(chip.dataset.composerChipText ?? "") : null;
+      const first = mention ? cloudChipSegments(mention, cloudChipInfoRef.current)[0] : null;
+      if (chip && first) openCloudChipSegment(chip, first, false);
     }
 
     const next = serializeRichEditor();
     if (next === lastSerializedDraftRef.current) return;
     emitRichDraft(next);
-  }, [appControlContextItems, askQuestionActive, attachments, builtInBrowserContextItems, chipIds, createAppControlContextChipNode, createBuiltInBrowserContextChipNode, createIosContextChipNode, draft, emitRichDraft, getRichCursorTextOffset, hydrateMentionChipsInEditor, imagePreviewUrls, insertAttachmentChipAt, insertNodeAtTextOffset, iosElementContextItems, mentionLabels, openModelChipSegment, pendingImageAttachments, reconcileAttachmentChipsInEditor, restoreRichCaretAtTextOffset, serializeRichEditor, syncAttachmentChipNodes, tokenizeSmartLinksInEditor, useRichComposer]);
+  }, [appControlContextItems, askQuestionActive, attachments, builtInBrowserContextItems, chipIds, createAppControlContextChipNode, createBuiltInBrowserContextChipNode, createIosContextChipNode, draft, emitRichDraft, getRichCursorTextOffset, hydrateMentionChipsInEditor, imagePreviewUrls, insertAttachmentChipAt, insertNodeAtTextOffset, iosElementContextItems, mentionLabels, openCloudChipSegment, openModelChipSegment, pendingImageAttachments, reconcileAttachmentChipsInEditor, restoreRichCaretAtTextOffset, serializeRichEditor, syncAttachmentChipNodes, tokenizeSmartLinksInEditor, useRichComposer]);
 
   // Linked hover glow, composer side: the chip(s) of the hovered tray item
   // light up. An armed chip (first Backspace of a safe delete) keeps its ring.
@@ -7305,12 +7526,14 @@ function AgentChatComposerImpl({
      with no remote binding is running on this Mac. */
   // A chat on an ADE Cloud lane says "ADE Cloud", not its computer's name, also once its lane has no computer.
   const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId) && cursorRuntime !== "cloud");
+  const copyComputerName = useChatLaunchCopyComputer(sessionId);
   const composerMachineName = sessionId
     ? cursorRuntime === "cloud"
       ? cloudTargetLabel
       : adeCloudLane
         ? ADE_CLOUD_NAME
-        : composerMachineLabel
+        : copyComputerName
+        ?? composerMachineLabel
         ?? chatPaneScope?.machineName
         ?? (composerMachineBinding?.kind === "remote"
           ? composerMachineBinding.runtimeName
@@ -7875,6 +8098,7 @@ function AgentChatComposerImpl({
     // draft clear. Cmd/Ctrl shortcuts (drafts, stop the turn) still work.
     if (isImeComposing(event) && !event.metaKey && !event.ctrlKey) return;
     if (handleModelChipEditKey(event)) return;
+    if (handleCloudChipEditKey(event)) return;
     const commandModified = event.metaKey || event.ctrlKey;
     if (isPromptSearchShortcut(event, isMacPlatform()) && !composerInputLocked && !askQuestionActive) {
       event.preventDefault();
@@ -7905,6 +8129,18 @@ function AgentChatComposerImpl({
     }
 
     if (event.currentTarget instanceof HTMLDivElement) {
+      const focusedCloudSegment = document.activeElement instanceof HTMLElement
+        ? document.activeElement.closest<HTMLElement>("[data-cloud-segment]")
+        : null;
+      const focusedCloudChip = focusedCloudSegment?.closest<HTMLElement>("[data-composer-chip='cloud']") ?? null;
+      if (focusedCloudSegment && focusedCloudChip && event.currentTarget.contains(focusedCloudChip)) {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          openCloudChipSegment(focusedCloudChip, focusedCloudSegment.dataset.cloudSegment as CloudChipSegment);
+          return;
+        }
+      }
       const focusedChip = document.activeElement instanceof HTMLElement
         ? document.activeElement.closest<HTMLElement>("[data-smart-link-url], [data-composer-chip='chat-context']")
         : null;
@@ -8181,6 +8417,10 @@ function AgentChatComposerImpl({
   const answerEditorKeyDown = (answer: { placeholder: string; onSubmitAnswer: () => void }) => (
     (event: React.KeyboardEvent<HTMLElement>) => {
       if (isImeComposing(event)) return;
+      if (handleModelChipEditKey(event) || handleCloudChipEditKey(event)) {
+        event.stopPropagation();
+        return;
+      }
       if (event.key === "Escape") {
         // Closes the open menu and nothing else. With no menu open the event is
         // left to bubble to the card, which declines.
@@ -8208,7 +8448,7 @@ function AgentChatComposerImpl({
         // things in the two places the SAME editor is used. `handleKeyDown`
         // already implements this; delegate rather than restate it.
         const focusedChip = document.activeElement instanceof HTMLElement
-          ? document.activeElement.closest<HTMLElement>("[data-smart-link-url], [data-composer-chip='chat-context']")
+          ? document.activeElement.closest<HTMLElement>("[data-smart-link-url], [data-composer-chip='chat-context'], [data-composer-chip='cloud'] [data-cloud-segment]")
           : null;
         if (focusedChip && event.currentTarget.contains(focusedChip)) {
           handleKeyDown(event);
@@ -8688,7 +8928,7 @@ function AgentChatComposerImpl({
         const chip = createModelChipNode(mention, describeChipModelRef.current(mention.modelId));
         if (replaceRichTriggerWith({ node: chip, triggerLabel: item.model.title })) {
           const first = modelChipSegments(describeChipModelRef.current(mention.modelId))[0];
-          if (first) openModelChipSegment(chip, first);
+          if (first) openModelChipSegment(chip, first, false);
         } else {
           insertTextIntoRichEditor(`${token} `);
         }
@@ -8697,6 +8937,25 @@ function AgentChatComposerImpl({
         // opens the chip's first part (see `pendingModelChipTokenRef`).
         pendingModelChipTokenRef.current = token;
         const trigger = composerTriggerForSelection(commandMenuTrigger, item.model.title, "mention");
+        const next = replaceComposerTriggerSpan(draft, trigger, `${token} `);
+        onDraftChange(next.text);
+        restoreTextareaCaret(next.caret);
+      }
+    } else if (item.type === "cloud" && commandMenuTrigger) {
+      const mention = initialCloudMention();
+      const token = formatCloudMentionToken(mention);
+      const info = cloudChipInfoRef.current;
+      if (useRichComposer) {
+        const chip = createCloudChipNode(mention, info);
+        if (replaceRichTriggerWith({ node: chip, triggerLabel: BRAND.CLOUD_NAME })) {
+          const first = cloudChipSegments(mention, info)[0];
+          if (first) openCloudChipSegment(chip, first, false);
+        } else {
+          insertTextIntoRichEditor(`${token} `);
+        }
+      } else {
+        pendingCloudChipTokenRef.current = token;
+        const trigger = composerTriggerForSelection(commandMenuTrigger, BRAND.CLOUD_NAME, "mention");
         const next = replaceComposerTriggerSpan(draft, trigger, `${token} `);
         onDraftChange(next.text);
         restoreTextareaCaret(next.caret);
@@ -8747,7 +9006,7 @@ function AgentChatComposerImpl({
       }
     }
     closeCommandMenu();
-  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
+  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
 
   const handleRichEditorInput = useCallback((event?: React.FormEvent<HTMLDivElement>) => {
     if (suppressRichInputSyncRef.current) return;
@@ -10206,12 +10465,13 @@ function AgentChatComposerImpl({
       modelOptions={modelMentionOptions}
       modelsLoading={modelMentionsLoading}
       recentModelIds={modelRecents}
+      cloudOption={cloudEnabledForMention ? { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" } : null}
       anchor={commandMenuAnchor}
       onSelect={handleCommandMenuSelectLatest}
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {
@@ -10867,10 +11127,32 @@ function AgentChatComposerImpl({
                   onPick={(index) => {
                     const { chip, segment } = modelChipEdit;
                     applyModelChipOption(chip, segment, index, segment);
-                    setModelChipEdit({ chip, segment, index });
+                    setModelChipEdit({ chip, segment, index, engaged: true });
                     stepModelChipEdit(1);
                   }}
                   onClose={closeModelChipEdit}
+                />
+              ) : null;
+            })() : null}
+            {cloudChipEdit ? (() => {
+              const segmentNode = cloudChipEdit.chip.querySelector<HTMLElement>(
+                `[data-cloud-segment='${cloudChipEdit.segment}']`,
+              );
+              const mention = parseCloudMentionToken(cloudChipEdit.chip.dataset.composerChipText ?? "");
+              const options = cloudChipOptions(cloudChipEdit.segment, cloudChipInfo, mention);
+              return segmentNode ? (
+                <CloudChipSegmentMenu
+                  anchor={segmentNode}
+                  segment={cloudChipEdit.segment}
+                  options={options}
+                  activeIndex={cloudChipEdit.index}
+                  onPick={(index) => {
+                    const { chip, segment } = cloudChipEdit;
+                    applyCloudChipOption(chip, segment, index, segment);
+                    setCloudChipEdit({ chip, segment, index, engaged: true });
+                    stepCloudChipEdit(1);
+                  }}
+                  onClose={closeCloudChipEdit}
                 />
               ) : null;
             })() : null}
@@ -10946,6 +11228,7 @@ function AgentChatComposerImpl({
                     captureRichSelection();
                     disarmAttachmentChip();
                     closeModelChipEdit();
+                    closeCloudChipEdit();
                   }}
                   onMouseOver={(event) => {
                     const chip = (event.target as HTMLElement | null)?.closest?.<HTMLElement>(COMPOSER_ATTACHMENT_CHIP_SELECTOR);
@@ -10993,6 +11276,14 @@ function AgentChatComposerImpl({
                       event.preventDefault();
                       event.stopPropagation();
                       openModelChipSegment(modelChip, modelSegment.dataset.modelSegment as ModelChipSegment);
+                      return;
+                    }
+                    const cloudSegment = target?.closest?.("[data-cloud-segment]") as HTMLElement | null;
+                    const cloudChip = cloudSegment?.closest?.("[data-composer-chip='cloud']") as HTMLElement | null;
+                    if (cloudSegment && cloudChip) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openCloudChipSegment(cloudChip, cloudSegment.dataset.cloudSegment as CloudChipSegment);
                       return;
                     }
                     const smartLinkChip = target?.closest?.("[data-smart-link-url]") as HTMLElement | null;
@@ -11295,6 +11586,21 @@ function AgentChatComposerImpl({
           );
         }
 
+        if (askQuestionRequest && nativeCard?.kind === "scout-texting") {
+          // The texting setup card. This window sets it up with the account;
+          // the scout's computer closes the card once the first text is in.
+          return (
+            <ScoutTextingComposer
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              onDecline={() => { void onApproval("decline"); }}
+            />
+          );
+        }
+
         if (askQuestionRequest && nativeCard?.kind === "connection-approval") {
           return (
             <ConnectionApprovalComposer
@@ -11351,6 +11657,22 @@ function AgentChatComposerImpl({
               chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
+            />
+          );
+        }
+
+        if (askQuestionRequest && nativeCard?.kind === "project-publish") {
+          return (
+            <PublishProjectCard
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              chatProvider={sessionProvider}
+              onAnswer={(decision, answers, note) =>
+                onApproval(decision, note ?? null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)
+              }
             />
           );
         }

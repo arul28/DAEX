@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { H264StreamView } from "../device/H264StreamView";
-import { h264SourceForUrl, isWebCodecsAvailable } from "../device/h264StreamPlayer";
+import { h264SourceForUrl, isWebCodecsAvailable, type H264StreamPlayer } from "../device/h264StreamPlayer";
+import type { VideoFrameMeta } from "../device/videoRecordParser";
 import { cn } from "../ui/cn";
 import { useAppStore } from "../../state/appStore";
 import type { AppleFrameFeed } from "./useAppleDeviceStream";
@@ -81,6 +82,10 @@ export type AppleDeviceStageProps = {
   onReaderStatus?: (status: "connecting" | "playing" | "error" | "stopped", error: string | null) => void;
   onDimensions?: (size: { width: number; height: number }) => void;
   onFrame?: () => void;
+  /** Which way up the drawn frame sits, and the relay's own notes: see `useAppleDeviceStream`. */
+  onFrameMeta?: (meta: VideoFrameMeta | null) => void;
+  onNote?: (note: Record<string, unknown>) => void;
+  playerRef?: MutableRefObject<H264StreamPlayer | null>;
   /** Each drawn frame; the 3D view re-uploads its texture on each. */
   frames: AppleFrameFeed | null;
   /**
@@ -158,6 +163,9 @@ export function AppleDeviceStage({
   onReaderStatus,
   onDimensions,
   onFrame,
+  onFrameMeta,
+  onNote,
+  playerRef,
   frames,
   onThreeUnavailable,
   onThreeReady,
@@ -227,6 +235,9 @@ export function AppleDeviceStage({
             onStatus={onReaderStatus}
             onDimensions={handleDimensions}
             onFrame={onFrame}
+            onFrameMeta={onFrameMeta}
+            onNote={onNote}
+            playerRef={playerRef}
             onCanvas={setCanvas}
             className={flat ? "ring-1 ring-inset ring-fg/[0.06]" : undefined}
           />

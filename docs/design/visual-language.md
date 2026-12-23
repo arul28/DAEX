@@ -25,14 +25,16 @@ means something: a status, a brand, a limit. Every number is real.
    `--kit-track`). Colour appears only for status (ok, warn, crit), for brands
    (a provider's colour and logo, GitHub's PR states) and for the accent on the
    one thing that is selected. A grey meter that turns amber says more than a
-   rainbow of meters.
+   rainbow of meters. The horizon is the one decorative colour. Use it once
+   per window.
 4. **Show it, don't abbreviate it.** Use logos, avatars, state icons and full
    names. No two-letter machine chips, no `wk`/`5h` shorthand, no initials in a
    circle where a real name or picture fits. When a list is long, collapse it
    into one quiet chip ("3 machines") with a menu, not a row of tokens.
 5. **Fit the window.** A dashboard does not scroll. It adapts: container queries
    drop the least important card or row as the window shrinks. Settings pages
-   do scroll, as one calm column.
+   do scroll, as one calm column. A dialog keeps its height and top edge when
+   its content changes.
 6. **Real data only.** Every number on screen comes from a real source. A
    metric whose source is unreliable is removed, not faked or estimated. Mock
    data lives in `browserMock.ts`, never in a component.
@@ -104,8 +106,9 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
 - **Modes.** `plain` (the theme's flat background: no picture, no mesh),
   `gradient` (the theme's animated mesh), `image` (one picture) or `shuffle` (a
   picture from the library, changed on launch, wake, hourly or daily). The
-  desktop default is `shuffle` with no texture and a 30% veil; the hosted web
-  client defaults to `plain`, chosen at read time and never persisted.
+  desktop default is `image` with `ade:twilight-sky`. Shuffle is a choice in
+  Settings. The hosted web client stores `plain` as its default and draws the
+  CSS twilight on Home (see Twilight).
   Bumping `SCENE_DEFAULTS_REVISION` in `scenePreferences.ts` puts every user
   back on the default once, whatever they had picked; use it only for a
   deliberate product reset.
@@ -166,6 +169,70 @@ Choosing pictures to bundle: 3840×2400 for ordinary screens and 5120×1440 for
 for 16:10 pictures. A calm area where the cards will sit, no text or watermarks, and the right orientation in the
 pixels themselves (check with `sips -g pixelWidth -g pixelHeight`; EXIF rotation
 is not honoured everywhere).
+
+## Twilight: DAEX's atmosphere
+
+The signature picture, `twilight-sky`, frames a clear centre with midnight
+indigo and clouds on both sides, above a rose and gold horizon.
+
+- **Stage.** Keep content in the clear centre column. Anchor the picture at
+  `50% 100%` so a crop keeps the horizon visible. Keep cards off that line.
+- **Glass.** Blur the dialog panel once over a picture. The overlay only
+  tints. With no picture, the panel has no blur.
+- **Horizon.** The sky belongs to the page, not to the panel. Mix `--sky-dusk`,
+  `--sky-rose` and `--sky-gold` with `--color-accent` so the sky follows the
+  theme. Light themes get dawn, with just rose and gold on brighter glass.
+- **Project dialogs.** The glass takes its colour from the picture behind it.
+  Paint no glare or horizon on the panel. Its edge is one hairline and one
+  inset `1px` light line at the top.
+- **Where.** Use Twilight on first run, Home, sign-in and project dialogs.
+  Keep Settings rows, Work panes, lists and toasts clear. Drawn stars, moons,
+  clouds, cities and moving borders belong exclusively to DAEX Cloud.
+
+On the hosted web client, Home owns the sky layer. Leave the scene preference
+alone. The headline and an editable composer lead the first paint.
+
+| Place | Atmosphere | Image cost |
+| --- | --- | --- |
+| First paint with no projects | Static `.ade-twilight` CSS sky | None |
+| Same page after idle | Fade in `scenes/1920/twilight-sky.webp` over 600ms | One picture only at 1024px or wider with data saving off |
+| Home with projects | Static CSS sky | None |
+| Project dialogs | Plain panel, no painted light | None |
+| Other pages | Plain | None |
+
+## Tactile craft
+
+Key entry surfaces (Add a project, Publish to GitHub, first-run Home) are plain
+forms, made well: exact alignment, few lines, real marks. Every token derives
+from the active theme, with zero raw hex values.
+
+1. **Three depths only.** Recessed (`--craft-recessed` tracks and dark fields),
+   resting (cards), and raised (`--craft-raised` thumbs). In light themes a
+   field is paper (`--color-card`), because a grey field reads as disabled.
+   Never stack a raised object inside another raised object.
+2. **No fake gloss.** No glare band, painted glow or doubled top edge. A panel,
+   a raised thumb and the filled button each have one light line at the top.
+3. **Real marks, no miniatures.** Use the official GitHub mark (`BrandMark`, or
+   `ProviderGitHub` on iPhone) in the text colour, and a plain folder icon. No
+   diagrams or preview boxes above a form.
+4. **The accent marks the choice.** It is for focus, an on switch and the one
+   filled button per screen. That button shades down from the accent with
+   `oklch(from ...)`, never with a fixed colour.
+5. **Soft theme tint.** A row icon sits in a well mixed from its own tone at
+   11%. The `Publish to GitHub` card has a faint accent wash when it is on and
+   none when it is off. The repository strip says the state in colour and in
+   words: the accent or `--kit-ok` for Private, `--kit-warn` for Public.
+6. **Size to the content.** A segmented control is as wide as its labels. A
+   dialog is as tall as its content, with its top edge pinned.
+7. **Motion answers an action, then stops.** Animate only `transform` and
+   `opacity`. Run no loops at idle (active publishing is the one permitted
+   progress pulse). Reduced motion shows the final state immediately.
+
+Shared constants: radii `20px` modal, `12px` card/group, `10px` input, button
+and segmented track, `7px` segmented thumb (`inner = outer - padding`, with the
+track's edge drawn as an inset ring so it takes no space); `36px` for footer
+buttons and paired controls; transitions with no visible overshoot (`160ms`
+fades, `220ms` moves); and at most one `backdrop-filter` per screen.
 
 ## Layout
 

@@ -502,6 +502,7 @@ struct WorkSidebarSectionHeader: View {
     .opacity(isQuietRow ? 0.72 : 1)
     .adeContextMenu {
       if let lane, let laneMenu, group.laneId != nil, !group.isOrphaned {
+        WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
         WorkLaneContextMenuContent(lane: lane, actions: laneMenu)
       }
     }
@@ -658,6 +659,9 @@ struct WorkSessionLaneMenuActions {
   /// Per lane: its ADE Cloud computer still exists (a saved-only lane's was
   /// deleted, so it has nothing to manage).
   var hasCloudComputer: (LaneSummary) -> Bool = { _ in false }
+  /// Per lane: it has its own DAEX Cloud computer, so the account can delete
+  /// it, awake or asleep.
+  var canDelete: (LaneSummary) -> Bool = { _ in false }
   var onStartChat: (LaneSummary) -> Void = { _ in }
   var onToggleWorkPin: (LaneSummary) -> Void = { _ in }
   var isWorkPinned: (LaneSummary) -> Bool = { _ in false }
@@ -668,6 +672,27 @@ struct WorkSessionLaneMenuActions {
   var onCopyPath: (LaneSummary) -> Void = { _ in }
   var onSetColor: (LaneSummary, String?) -> Void = { _, _ in }
   var onManage: (LaneSummary) -> Void = { _ in }
+  var onWakeComputer: (LaneSummary) -> Void = { _ in }
+  var onDelete: (LaneSummary) -> Void = { _ in }
+}
+
+/// "Wake computer", first in the menu of a lane or a chat whose DAEX Cloud
+/// computer sleeps; nothing for any other.
+struct WorkWakeComputerMenuItem: View {
+  let lane: LaneSummary
+  let actions: WorkSessionLaneMenuActions
+
+  var body: some View {
+    if actions.restsOnCloud(lane), actions.hasCloudComputer(lane) {
+      Section {
+        Button {
+          actions.onWakeComputer(lane)
+        } label: {
+          Label("Wake computer", systemImage: "sun.max")
+        }
+      }
+    }
+  }
 }
 
 /// Shared lane long-press contents for a session row's `Lane ▸` submenu and the
@@ -758,6 +783,15 @@ struct WorkLaneContextMenuContent: View {
         Label("Manage lane", systemImage: "slider.horizontal.3")
       }
     }
+    if actions.canDelete(lane) {
+      Section {
+        Button(role: .destructive) {
+          actions.onDelete(lane)
+        } label: {
+          Label("Delete lane", systemImage: "trash")
+        }
+      }
+    }
   }
 }
 
@@ -804,6 +838,8 @@ struct WorkSessionListRow: View {
   var onOpenPullRequest: (TerminalSessionSummary, LanePrTag) -> Void = { _, _ in }
   // ADE-125 session lifecycle. Defaults are no-ops (and the affordances are
   // hidden) so preview harnesses and older hosts don't have to wire them.
+  /// Its DAEX Cloud computer sleeps or was deleted; nil for any other row.
+  var cloudRest: CloudSessionRest? = nil
   /// The host advertises settle / unsettle / settle-override.
   var lifecycleAvailable: Bool = false
   /// The host advertises snooze / wake.
@@ -961,7 +997,7 @@ struct WorkSessionListRow: View {
   /// UI merely derived has no column for the pin to hold down, so desktop
   /// restricts the item the same way (`SessionContextMenu.tsx:209`, `:250`).
   fileprivate var canKeepActive: Bool {
-    lifecycleAvailable
+    lifecycleAvailable && cloudRest == nil
       && session.settledAt != nil
       && session.resolvedSettleOverride != .active
       && canonicalPhase == .settled
@@ -1057,7 +1093,7 @@ struct WorkSessionListRow: View {
         }
         .tint(ADEColor.danger)
       } else {
-        if isStoppableRuntimeStatus(session, status: rowStatus) {
+        if canStopRuntime(status: rowStatus) {
           Button("Stop runtime", role: .destructive) {
             onStopRuntime(session)
           }
@@ -1147,13 +1183,18 @@ struct WorkSessionListRow: View {
 
   /// Stop-then-delete for a live CLI/shell row: desktop's "Stop & delete".
   fileprivate func canStopAndDeleteSession(status: String) -> Bool {
-    deleteSessionAvailable && isStoppableRuntimeStatus(session, status: status)
+    deleteSessionAvailable && canStopRuntime(status: status)
   }
 
   /// Plain delete for a CLI/shell row that is already stopped. `work.delete
   /// Session` handles both, but the labels differ because the consequences do.
   fileprivate func canDeleteStoppedSession(status: String) -> Bool {
-    deleteSessionAvailable && !isChat && !isStoppableRuntimeStatus(session, status: status)
+    deleteSessionAvailable && !isChat && !canStopRuntime(status: status)
+  }
+
+  /// Nothing runs on a computer that rests.
+  fileprivate func canStopRuntime(status: String) -> Bool {
+    cloudRest == nil && isStoppableRuntimeStatus(session, status: status)
   }
 
   fileprivate var settleLabel: String {
@@ -1316,7 +1357,7 @@ struct WorkSessionListRow: View {
   /// this block with nothing rendered is a row the user cannot un-hide.
   @ViewBuilder
   fileprivate func lifecycleMenuSection(status: String) -> some View {
-    let canStopRuntime = isStoppableRuntimeStatus(session, status: status)
+    let canStopRuntime = canStopRuntime(status: status)
     Section {
       if canSettle {
         Button {
@@ -1576,6 +1617,9 @@ struct WorkSessionActionsMenuContent: View {
           Label("On \(machineName)", systemImage: "desktopcomputer")
             .accessibilityLabel("Runs on \(machineName)")
         }
+      }
+      if let lane = row.lane, let laneMenu = row.laneMenu {
+        WorkWakeComputerMenuItem(lane: lane, actions: laneMenu)
       }
       row.nameMenuSection
       row.fileMenuSection(includesSelect: includesSelect)

@@ -1,3 +1,4 @@
+import { MACHINE_PROJECT_ALIAS_PRIMARIES } from "../../lib/cliRequest";
 import { CLOUD_LANE_MACHINE } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import {
   isCloudLaneSubcommand,
@@ -38,6 +39,8 @@ const SUBCOMMAND_OPTION_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--machine",
   "--machine-key",
   "--machine-project",
+  "--clone-dir",
+  "--clone-path",
   "--project",
   "--lane",
   "--session",
@@ -80,6 +83,13 @@ function commandAndSubcommand(words: readonly string[]): { cmd: string; sub: str
     break;
   }
   return { cmd, sub };
+}
+
+export function isProjectsCloneCall(input: Record<string, unknown>): boolean {
+  const words = extractDaexWords(input);
+  if (!words) return false;
+  const { cmd, sub } = commandAndSubcommand(words);
+  return (cmd === "projects" || cmd === "project") && sub === "clone";
 }
 
 /** True only for new cloud lane launches (`chat create|launch`, `lanes create`), not brain-local `launch-status`/`launch-cancel`. */
@@ -215,9 +225,6 @@ const VALUE_FLAGS_SKIP: ReadonlySet<string> = new Set([
 /** Flags that depend on CLI-side `--machine` targeting (decline hoisting when any is present). */
 const DEPENDENT_MACHINE_FLAGS: ReadonlySet<string> = new Set([
   "--all-machines",
-  "--machine-project",
-  "--project",
-  "--clone",
   "--no-wake",
 ]);
 
@@ -232,7 +239,10 @@ export function hoistCliMachineFlag(input: Record<string, unknown>): { machine: 
   if (!words || words.length === 0) return null;
   const { cmd, sub } = commandAndSubcommand(words);
   const textTakesValue = (cmd === "chat" || cmd === "chats") && (sub === "send" || sub === "create" || sub === "ask" || sub === "note");
-  let foundMachine: string | null = null;
+  let foundMachine = nonEmptyString(input.machine);
+  const routing: Record<string, unknown> = {};
+  const projectAlias = MACHINE_PROJECT_ALIAS_PRIMARIES.has(cmd);
+  if (["chat", "chats", "work"].includes(cmd) && (sub === "handoff" || sub === "move")) return null;
   const stripped: string[] = [];
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index]!;
@@ -248,6 +258,20 @@ export function hoistCliMachineFlag(input: Record<string, unknown>): { machine: 
     const flagName = word.startsWith("--") && word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
     if (DEPENDENT_MACHINE_FLAGS.has(flagName)) {
       return null;
+    }
+    if (word === "--clone") {
+      routing.clone = true;
+      continue;
+    }
+    if (flagName === "--machine-project" || (projectAlias && flagName === "--project")
+      || flagName === "--clone-dir" || flagName === "--clone-path") {
+      const key = flagName.endsWith("project") ? "project" : "cloneDir";
+      const value = word === flagName ? words[++index] : word.slice(flagName.length + 1);
+      if (!value?.trim() || value.startsWith("--") || key in routing || key in input) {
+        throw new Error("Pass one value for " + flagName + ".");
+      }
+      routing[key] = value;
+      continue;
     }
     let machineValue: string | null = null;
     if (word === "--machine") {
@@ -268,9 +292,9 @@ export function hoistCliMachineFlag(input: Record<string, unknown>): { machine: 
     }
     stripped.push(word);
   }
-  if (!foundMachine) return null;
+  if (!foundMachine || (input.machine && !Object.keys(routing).length)) return null;
   const { command: _command, ...withoutCommand } = input;
-  return { machine: foundMachine, rest: { ...withoutCommand, args: stripped } };
+  return { machine: foundMachine, rest: { ...withoutCommand, ...routing, args: stripped } };
 }
 
 /** The `daex` tool's command for this computer's log; a typed tool's is logged where it runs. */

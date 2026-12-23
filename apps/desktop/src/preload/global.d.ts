@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
 import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
@@ -11,7 +12,7 @@ import type { RendererMemorySnapshot } from "../shared/types/rendererMemory";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
@@ -22,7 +23,7 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -30,7 +31,7 @@ import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
 import type { CloudLaneLaunchAttachmentSource } from "../shared/cloudLaneLaunch";
-import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
+import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
   LaneShareGuestBridge,
@@ -674,6 +675,7 @@ import type {
   AdeCliInstallResult,
   AdeCliStatus,
   OpenCodeRuntimeSnapshot,
+  SyncAppleControlGrantArgs,
   SyncCloudRelayStatus,
   SyncDesktopConnectionDraft,
   SyncDeviceRecord,
@@ -956,6 +958,8 @@ import type {
   ListMyGitHubReposResult,
   PublishProjectInput,
   PublishProjectResult,
+  WebCreateGithubRepoInput,
+  WebCreateGithubRepoResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
   PtyCreateArgs,
@@ -1086,6 +1090,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -1684,6 +1689,9 @@ declare global {
         restore: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
         delete: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
       };
+      /** Hosted creation accepts an optional requestId for retries on this account. */
+      projects: import("../shared/projectCopyPlan").ProjectOperations;
+      accountProjects: { list(): Promise<import("../shared/accountProject").AccountProjectListResult> };
       project: {
         openRepo: (args?: { rootPath?: string; trustGitOwnership?: boolean }) => Promise<ProjectInfo | null>;
         chooseDirectory: (args?: {
@@ -1719,6 +1727,7 @@ declare global {
         /** A brain this window hears read a changed account project list: read `accountList` again. */
         onAccountListChanged?: (cb: () => void) => () => void;
         /** Adds a GitHub repository (URL or origin) to the account's project list, with no copy anywhere (S13). Desktop only. */
+        accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
         accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
@@ -1750,6 +1759,7 @@ declare global {
           key: string,
           pinned: boolean,
         ) => Promise<RecentProjectSummary[]>;
+        /** A daexRemoteUrl requires a verified initial push before this resolves. */
         createLocal: (
           input: CreateProjectInput,
         ) => Promise<CreateProjectResult>;
@@ -2057,9 +2067,9 @@ declare global {
          * One scout's chat events pushed from its home (`target`), each a
          * `BotChatPushPayload`. `onState` is `live`, `ended` (the connection
          * dropped), or `unsupported` with why (`older_home`: keep the buffer
-         * read). Absent on the hosted web client.
+         * read).
          */
-        onChatEvent?: (
+        onChatEvent: (
           botId: BotId,
           target: BotMachineTarget,
           cb: (payload: BotChatPushPayload) => void,
@@ -2807,6 +2817,8 @@ declare global {
         onUpdate: (cb: (snapshot: UsageSnapshot) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       lanes: {
+        finish(args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneFinishResult>;
+        undoFinish(args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneUndoFinishResult>;
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,
@@ -3433,6 +3445,9 @@ declare global {
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatRegenerateSessionMetadataResult>;
+        createEventWait: (args: CreateEventWaitArgs, pin: OpenProjectBinding) => Promise<CreatedEventWait>;
+        listEventWaits: (args: ListEventWaitsArgs | undefined, pin: OpenProjectBinding) => Promise<ChatEventWait[]>;
+        cancelEventWait: (args: CancelEventWaitArgs, pin: OpenProjectBinding) => Promise<ChatEventWait>;
         createScheduledWork: (
           args: AgentChatCreateScheduledWorkArgs,
           pin: OpenProjectBinding,
@@ -4164,6 +4179,16 @@ declare global {
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
         ) => Promise<{ ok: true }>;
+        /** One phase of a finger that is down now. The host lifts one it stops hearing about. */
+        touch: (
+          args: IosSimulatorTouchArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true }>;
+        /** The web client only: lets this viewer's stream socket carry live input for `expiresInMs`. */
+        controlGrant?: (
+          args: SyncAppleControlGrantArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true; expiresInMs: number }>;
         swipe: (
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
@@ -5538,6 +5563,8 @@ declare global {
           options?: GithubDirectRequestOptions,
         ) => Promise<GithubDirectResult<GithubDirectData[O]>>;
         getState: () => Promise<GithubDirectClientState>;
+        /** The web client only: the browser makes the repository with the account's GitHub App. */
+        createProjectRepository?: (input: WebCreateGithubRepoInput) => Promise<WebCreateGithubRepoResult>;
       };
       github: {
         getStatus: (opts?: { forceRefresh?: boolean }, pin?: OpenProjectBinding | null) => Promise<GitHubStatus>;
@@ -5776,6 +5803,8 @@ declare global {
           delete: (args: CloudSavedChatDeleteArgs) => Promise<void>;
           deleteLane: (args: CloudSavedLaneDeleteArgs) => Promise<void>;
           settle?: (args: CloudSavedChatsSettleArgs) => Promise<CloudSavedChatsSettleResult>;
+          /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake. */
+          edit?: (args: CloudSavedSessionsEditArgs) => Promise<CloudSessionEditResponse>;
           /**
            * One proof picture a saved chat cited (a still for a video), from
            * the account with no wake. By the chat's own saved copy, never the
@@ -5784,10 +5813,6 @@ declare global {
           readProof: (args: CloudSavedChatProofArgs) => Promise<CloudSavedChatProofResult | null>;
         };
         getStatus: () => Promise<CloudStatus | null>;
-        /** A copy or move reports through `onCreateProgress`, ending in `done` or `failed`. */
-        onCreateProgress: (cb: (progress: CloudCreateProgress) => void) => () => void;
-        /** Stops a create and deletes the box it made, unless it already signed in. */
-        cancelCreate: (requestId: string) => Promise<{ cancelled: boolean }>;
         /**
          * The account's boxes with state, size, price and spend. Account-level
          * (cloud access is the account's), so no pin: it answers the same on
@@ -5927,15 +5952,6 @@ declare global {
         openBillingPortal?: () => Promise<{ opened: boolean }>;
         /** Save a card with no charge so a too-new GitHub account gets the free hours now (`unlocked`: a card on file did it). Account level: no pin. */
         openFreeUnlock?: () => Promise<{ opened: boolean; unlocked: boolean }>;
-        /**
-         * Copy (fork) or move (box ↔ VM) one box. Both answer at once and
-         * report through `onCreateProgress` with this request id. Account
-         * level (they act on the account's cloud machines), so no pin.
-         */
-        copyMachine?: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }) => Promise<{ started: boolean }>;
-        moveMachine?: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }) => Promise<{ started: boolean }>;
-        /** Signs a box that was removed from the account ("Not in ADE") back in, as the same machine. Reports like a copy. */
-        reconnectMachine?: (args: { requestId: string; instanceId: string }) => Promise<{ started: boolean }>;
         personIsHere?: () => Promise<boolean>;
         pushAllWork?: (instanceId: string) => Promise<CloudMachineActionResult>;
         /** The account's lane backups (`laneBackups.ts`); the web reads them too. */
@@ -6394,11 +6410,13 @@ declare global {
         /**
          * A browser tab's newest frame on the pinned machine; renews a short
          * watch there. `viewport`: lay the page out at the viewer's size while
-         * it watches (an older machine ignores it).
+         * it watches (an older machine ignores it). `laneId`: whose tab it is
+         * (a scout's id for a scout's), which a scout's home needs over sync.
          */
         readBrowserTabFrame: (
           args: {
             tabId: string;
+            laneId?: string | null;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
@@ -6407,7 +6425,7 @@ declare global {
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
-          args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+          args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
           pin?: OpenProjectBinding | null,
         ) => Promise<{ ok: boolean }>;
         /** Dev servers on the lane's machine, for the Browser on any machine. */

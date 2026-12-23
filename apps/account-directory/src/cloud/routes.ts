@@ -1,3 +1,4 @@
+import { tightenedBar, unverifiedLimit } from "./unverifiedBackstop";
 import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
@@ -5,7 +6,7 @@ import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGra
 import { accountWithUnsettledPhones, liveUsedWithPhones } from "./credits";
 import { handleCloudWakeRequest, isCloudWakeRequest, type MacTimedWake } from "../cloudWake";
 import { readBoundedJson } from "../sinkUtils";
-import { captureCloudAction, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
+import { captureCloudAction, captureCloudSafety, cloudActionTracker, type CloudActionOrigin, type CloudRefusal, type CloudRefusedAction, type CloudWaitUntil } from "./analytics";
 import { CloudBillingError, accountReturnUrl, createCheckoutUrl, createFreeUnlockUrl, createPortalUrl, pickPlanCleanup, setExtraHours, webReturnUrl, type BillingReturnUrlFor } from "./billing";
 import { parseSustainedCpuReport, recordSustainedCpu } from "./abuseSignals";
 import { buildAccountState } from "./accountState";
@@ -13,7 +14,7 @@ import { handleCloudBootstrap } from "./bootstrap";
 import { deleteSavedChatsForLaneEverywhere, routeSavedChats } from "./chats";
 import { handleUploadPrProof } from "./prProof";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
-import { freePlanGithubOf, settleFreePlanGithub } from "./freePlanGithub";
+import { freePlanGithubOf, isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
 import { payPromoQuietly } from "./promoCodes";
 import { routeReferrals } from "./referrals";
 import { routeFirstAgentRun } from "./gravityAdvertiser";
@@ -37,12 +38,14 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
 import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
 import { routeCloudLimits } from "./limits";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
+import { routeSessionEdits } from "./sessionEdits";
 import { routeSessionCopies } from "./sessionCopies";
 import { routeGitSummaries } from "./gitSummaries";
 import { routeMentionSnapshots } from "./mentionSnapshots";
@@ -65,6 +68,7 @@ import {
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
+import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
@@ -77,6 +81,8 @@ import {
   CLOUD_COMPUTER_LIMIT_CODE,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_METADATA,
+  CLOUD_RUNNER_HAS_COMPUTER_CODE,
+  CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
@@ -169,6 +175,7 @@ import {
   isPendingId,
   listComputers,
   liveUsedMilli,
+  isProduction,
   loadAccount,
   newPendingId,
   ownedComputer,
@@ -454,7 +461,7 @@ async function awakeRoom(env: CloudEnv, computer: ComputerRow, now: number, wait
   }
 }
 
-const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. Its work was saved to its branch on GitHub, and its lane stays: your next message to the lane makes a new computer.";
+const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. DAEX saved its work and kept the lane. Your next message to the lane starts a new computer.";
 /** The delete of a lane's move from its saved copy (`claimSavedDelete`): no idle cleanup holds the computer. */
 const COMPUTER_MOVING_MESSAGE = "DAEX Cloud is moving this lane to another machine from its saved copy, and deletes this computer. Open the lane on its new machine.";
 
@@ -521,8 +528,14 @@ function stringMap(value: unknown, maxEntries: number): Record<string, string> |
   return out;
 }
 
-/** Metadata only the server writes: its environment tag, and which bot a computer is home to (a `bot` launch's). */
-const SERVER_METADATA_KEYS: readonly string[] = [CLOUD_ENV_METADATA, CLOUD_BOT_METADATA.botId, CLOUD_BOT_METADATA.projectOrigin];
+/** Metadata only the server writes: its environment tag, bot home, and borrowed chat runner ownership. */
+const SERVER_METADATA_KEYS: readonly string[] = [
+  CLOUD_ENV_METADATA,
+  CLOUD_BOT_METADATA.botId,
+  CLOUD_BOT_METADATA.projectOrigin,
+  CLOUD_RUNNER_METADATA.chatId,
+  CLOUD_RUNNER_METADATA.projectOrigin,
+];
 
 /**
  * A client's metadata. The server's own entries (`SERVER_METADATA_KEYS`) are
@@ -858,6 +871,7 @@ async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Prom
  * the account's own count while the move runs.
  */
 async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
+  soft?: boolean;
   size: CloudSize;
   diskGb: number;
   moveFromInstanceId: string | null;
@@ -872,6 +886,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
    * already has a live computer; a CTO home an older desktop makes is not, and records no bot then.
    */
   bot?: CloudBotFacts | null;
+  /** The local chat borrowing this runner computer (`runnerComputers.ts`), if any. */
+  runner?: CloudRunnerFacts | null;
   /**
    * Pricing v3: the create's gate priced it at the ad price for a person's first message: it runs at
    * those rates from its first minute, and keeps the message until it counts (`countStoredFirstProof`).
@@ -901,6 +917,13 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const botId = args.bot?.botId ?? null;
   const liveBot = botId ? { sql: LIVE_BOT_COMPUTER_SQL, binds: liveBotComputerBinds(account.user_id, botId, args.moveFromInstanceId, args.now) } : null;
   const botGuard = liveBot && !args.bot?.legacyCto ? { sql: `and not ${liveBot.sql}`, binds: liveBot.binds } : { sql: "", binds: [] };
+  // One live runner computer per (chat, OS), in this same write (a move leaves its source out).
+  const runnerChatId = args.runner?.chatId ?? null;
+  const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
+  const liveRunner = runnerChatId
+    ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
+    : null;
+  const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -911,6 +934,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
       ${botGuard.sql}
+      ${runnerGuard.sql}
       ${proofGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
@@ -918,21 +942,29 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.lane.laneId, args.lane.laneName, args.lane.projectOrigin, args.lane.branch,
     args.adPrice?.rates.fullMilli ?? null, args.adPrice ? JSON.stringify([args.adPrice.proof.chatId, args.adPrice.proof.messageId]) : null,
     account.user_id, cutoff, AWAKE_COMPUTER_CAP,
-    account.user_id, ...count.binds, computerLimitOf(account),
+    account.user_id, ...count.binds, args.soft ? 1 : computerLimitOf(account),
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
     ...botGuard.binds,
+    ...runnerGuard.binds,
     ...proofGuard.binds,
   );
-  // Its bot link, in the same batch (`cloud_bot_computers`: `cloud_computers` is at D1's column cap): only when the
-  // insert above made the row, and only while no other live computer holds the bot. A bot's own create was refused
-  // above in that case; a legacy CTO home's goes ahead and records no bot.
-  const link = liveBot && botId ? env.DB.prepare(`
-    insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
-    select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
-  `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds) : null;
-  const [result] = link ? await env.DB.batch([insert, link]) : [await insert.run()];
+  // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
+  const batchStatements: D1PreparedStatement[] = [insert];
+  if (liveBot && botId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
+      select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
+    `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
+  }
+  if (liveRunner && runnerChatId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
+      select ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
+    `).bind(pendingId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+  }
+  const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
   // A twin request with this id got its row in first (D1 runs one write at a
   // time, so only one insert can pass the check): answer as a repeat. A
@@ -948,6 +980,10 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
+  }
+  if (runnerGuard.sql && liveRunner) {
+    const held = await env.DB.prepare(`select ${liveRunner.sql} as held`).bind(...liveRunner.binds).first<{ held: number }>();
+    if (held?.held) return { ok: false, response: fail(CLOUD_RUNNER_HAS_COMPUTER_CODE, RUNNER_HAS_COMPUTER_MESSAGE, 409), refusal: null };
   }
   if (adPriceRefused && taken && room) {
     // Why the ad price went: the message was taken, or the account's room for a window-opening message was
@@ -981,6 +1017,7 @@ async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("delete from cloud_computers where instance_id = ?").bind(pendingId),
     env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(pendingId),
+    env.DB.prepare("delete from cloud_chat_runners where instance_id = ?").bind(pendingId),
   ]);
 }
 
@@ -1226,7 +1263,7 @@ async function handleCreate(request: Request, env: CloudEnv, userId: string, pro
   // Pricing v3: the app makes a new lane's computer for a person's first message (`adProof`, as on `/start`).
   const raw = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const ids = raw ? proofIds(raw.chatId, raw.messageId) : null;
-  return createAnswerOf(await createComputer(env, userId, provider, { body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
+  return createAnswerOf(await createComputer(env, userId, provider, { clientRequest: request, body, ...(ids ? { adProof: { request, ...ids } } : {}) }, ctx));
 }
 
 /**
@@ -1259,8 +1296,8 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const name = computerName(body.name) ?? "DAEX computer";
   const sentMetadata = clientMetadataOf(body.metadata);
-  // The bot a computer is home to comes from the `bot` launch only, never a client's metadata.
-  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot) } : null;
+  // Bot and runner ownership come from the server launcher only, never client metadata.
+  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner) } : null;
   const requestedEnv = stringMap(body.env, MAX_ENV_ENTRIES);
   const publicPorts = onlyWakePorts(body.publicPorts);
   if (!clientMetadata || !requestedEnv || !publicPorts) return refused(badRequest(UNREADABLE_REQUEST_MESSAGE));
@@ -1302,6 +1339,19 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
   const isMove = body.moveFromInstanceId !== undefined;
+  const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return refused(network.refusal);
+  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
+    if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
+        && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return refused(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
+    }
+    if (soft && (size.tier !== "small" || computers.length >= 1)) {
+      captureCloudSafety(env, waitUntil, account.user_id, "unverified_ip_rate_limited", "cloud_create_soft", now, { operation: "cloud_create" });
+      return refused(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
+    }
+  }
   const action = isMove ? "move" : "create";
   const { metadata, requestId } = withRequestId(env, clientMetadata);
   const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: originOf(clientMetadata), key: requestId, refusedAction: action, now });
@@ -1355,6 +1405,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
+  let runner: CloudRunnerFacts | null = extras.runner ?? null;
   if (isMove) {
     const source = typeof body.moveFromInstanceId === "string" ? await ownedComputer(env, userId, body.moveFromInstanceId) : null;
     if (!source) return refused(notFound());
@@ -1371,12 +1422,13 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
     if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+    if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1413,7 +1465,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
         }
         logCloud("cloud.repo_snapshot_create_fallback", { userId, snapshotId: repoSnapshot.id, code: snapError.code });
         if (snapError.code === "not_found") {
-          await markSnapshotMissing(env, repoSnapshot.id, now).catch((err) => {
+          await markSnapshotMissing(env, userId, repoSnapshot.id, now).catch((err) => {
             logCloud("cloud.repo_snapshot_mark_missing_failed", {
               snapshotId: repoSnapshot.id,
               error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
@@ -1489,6 +1541,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
 
 /** A copy's size, disk and room on the account, worked out once its rules said yes (`planFork`). */
 type ForkPlan = {
+  soft: boolean;
   account: AccountRow;
   size: CloudSize;
   diskGb: number;
@@ -1508,6 +1561,7 @@ async function planFork(
   body: Record<string, unknown>,
   metadataIn: Record<string, string>,
   { now, waitUntil }: CloudRequestContext,
+  clientRequest?: Request,
 ): Promise<{ ok: true; plan: ForkPlan } | { ok: false; response: Response }> {
   const no = (response: Response) => ({ ok: false as const, response });
   const { account, computers, outOfHoursFor } = await getAccountContext(env, computer.user_id, now);
@@ -1523,6 +1577,19 @@ async function planFork(
     ? cloudSizeFor(computer.type, resources.cpu, resources.memory)
     : cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   if (!size) return no(badRequest("That size isn't one DAEX Cloud offers."));
+  const network = clientRequest ? await unverifiedLimit(env, clientRequest, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return no(network.refusal);
+  // A queued copy runs without its original HTTP request. Recheck the
+  // account's recorded network limits before reserving the computer.
+  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  if (await isUnverifiedFreeAccount(env, account)) {
+    if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return no(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
+    }
+    if (soft && (size.tier !== "small" || computers.length >= 1)) {
+      return no(fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use more than one Small computer.", 429));
+    }
+  }
   // Only the copy's own size: a Small copy never uses hours.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return no(refuse(empty));
@@ -1539,14 +1606,14 @@ async function planFork(
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
   const tooBig = tierRefusal(size, requestedDisk, requestedDisk === computer.disk_gb);
   if (tooBig) return no(refuse(tooBig));
-  return { ok: true, plan: { account, size, diskGb: requestedDisk, track, refuse } };
+  return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
 
 /** Why a copy of `computer` with this fork body would be refused now, or null when it may go ahead (the server copy's start). */
-export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Record<string, unknown>, ctx: CloudRequestContext): Promise<Response | null> {
+export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Record<string, unknown>, ctx: CloudRequestContext, clientRequest?: Request): Promise<Response | null> {
   const metadataIn = clientMetadataOf(body.metadata);
   if (!metadataIn) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  const planned = await planFork(env, computer, body, metadataIn, ctx);
+  const planned = await planFork(env, computer, body, metadataIn, ctx, clientRequest);
   return planned.ok ? null : planned.response;
 }
 
@@ -1555,7 +1622,7 @@ export async function forkRefusal(env: CloudEnv, computer: ComputerRow, body: Re
  * server copy): the same replay, rules, reservation, billing and metadata as
  * a create. `extras.onMade`'s statements land in the fork's adoption batch.
  */
-export async function forkComputer(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
+export async function forkComputer(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade" | "clientRequest">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
   const refused = (response: Response): CreateComputerOutcome => ({ kind: "refused", response });
   const { body } = extras;
   const { now } = ctx;
@@ -1567,7 +1634,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
     const replay = await replayAndFinish(env, provider, computer.user_id, metadataIn.ade_request_id, now);
     if (replay) return replay;
   }
-  const planned = await planFork(env, computer, body, metadataIn, ctx);
+  const planned = await planFork(env, computer, body, metadataIn, ctx, extras.clientRequest);
   if (!planned.ok) return refused(planned.response);
   const { account, size, diskGb, track, refuse } = planned.plan;
 
@@ -1575,6 +1642,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
   const name = computerName(body.name);
   const reservation = await reserveComputer(env, account, {
     size,
+    soft: planned.plan.soft,
     diskGb,
     moveFromInstanceId: null,
     name: name ?? computer.name,
@@ -1610,7 +1678,7 @@ export async function forkComputer(env: CloudEnv, computer: ComputerRow, provide
 }
 
 /** `forkComputer` for a step nobody's request runs (the minute cron's server copy): the free plan's GitHub rules are settled first, as `createComputerSettled` does. */
-export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
+export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, extras: Pick<CreateComputerExtras, "body" | "onMade" | "clientRequest">, ctx: CloudRequestContext): Promise<CreateComputerOutcome> {
   await settleFreePlanGithub(env, await loadAccount(env, computer.user_id, ctx.now), ctx);
   return forkComputer(env, computer, provider, extras, ctx);
 }
@@ -1618,7 +1686,7 @@ export async function forkComputerSettled(env: CloudEnv, computer: ComputerRow, 
 async function handleFork(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  return createAnswerOf(await forkComputer(env, computer, provider, { body }, ctx));
+  return createAnswerOf(await forkComputer(env, computer, provider, { body, clientRequest: request }, ctx));
 }
 
 /**
@@ -1690,6 +1758,8 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
 
   const size = cloudSizeFor(computer.type, body.cpu ?? computer.cpu, body.memory ?? computer.memory_gb);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
+  const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
+  if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return refuse(empty);
@@ -2459,18 +2529,33 @@ async function handleList(env: CloudEnv, userId: string, provider: CloudProvider
   return json(await buildInstancesPayload(env, userId, provider));
 }
 
+async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
+  if (size.tier === "small") return null;
+  const network = request ? await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil) : null;
+  if (network?.refusal) return network.refusal;
+  if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+    return fail("github_required", "Connect GitHub or add a card to use a larger computer.", 403);
+  }
+  if (network?.soft ?? await tightenedBar(env, account.user_id, now)) {
+    return fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use a larger computer.", 429);
+  }
+  return null;
+}
+
 /**
  * A server move's rules, asked before it starts (`handleMoveStart`): the same
  * ones its create checks again when it makes the new computer
  * (`createComputer` with `moveFromInstanceId`), so a move that can't run is
  * refused at once and never makes anything. Null when it may start.
  */
-async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext): Promise<Response | null> {
+async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, { now, waitUntil }: CloudRequestContext, request?: Request): Promise<Response | null> {
   const userId = source.user_id;
   const { account, computers, outOfHoursFor } = await getAccountContext(env, userId, now);
   const { refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: "person", key: source.instance_id, refusedAction: "move", now });
   const newWork = await newWorkRefusal(env, userId, "move", now, waitUntil);
   if (newWork) return newWork;
+  const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
+  if (limited) return limited;
   // The size it moves to: a move to a Small never uses hours.
   const empty = outOfHoursFor(size.multiplierMilli);
   if (empty) return refuse(empty);
@@ -2489,7 +2574,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   return null;
 }
 
-function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext): MoveRouteDeps {
+function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext, request?: Request): MoveRouteDeps {
   return {
     provider,
     now: ctx.now,
@@ -2497,13 +2582,13 @@ function moveDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
     // The step runs after this request: its own clock, and the free plan's GitHub rules settled as a launch's are.
     createComputer: (userId, launchProvider, extras) => createComputerSettled(env, userId, launchProvider, extras, { now: Date.now(), waitUntil: ctx.waitUntil }),
     forkComputer: (source, jobProvider, extras) => forkComputerSettled(env, source, jobProvider, extras, { now: Date.now(), waitUntil: ctx.waitUntil }),
-    refusal: (source, size) => moveRefusal(env, source, size, ctx),
+    refusal: (source, size) => moveRefusal(env, source, size, ctx, request),
   };
 }
 
 /** A server copy's deps: a move's, with the copy's own rules (a fork's). */
-function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext): CopyRouteDeps {
-  return { ...moveDepsFor(env, provider, ctx), refusal: (source, forkBody) => forkRefusal(env, source, forkBody, ctx) };
+function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRequestContext, request: Request): CopyRouteDeps {
+  return { ...moveDepsFor(env, provider, ctx), refusal: (source, forkBody) => forkRefusal(env, source, forkBody, ctx, request) };
 }
 
 const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext) => Promise<Response>> = {
@@ -2631,9 +2716,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   "POST resize": handleResize,
   "POST fork": handleFork,
   // A copy run here a step at a time, signed in with no app open (`copies.ts`).
-  "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx)),
+  "POST copy": (request, env, computer, provider, ctx) => handleCopyStart(request, env, computer, copyDepsFor(env, provider, ctx, request)),
   // To the other kind (Standard ↔ Full), run here a step at a time (`moves.ts`).
-  "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx)),
+  "POST move": (request, env, computer, provider, ctx) => handleMoveStart(request, env, computer, moveDepsFor(env, provider, ctx, request)),
   "POST free": (request, env, computer, provider, ctx) => handleFreeStart(request, env, computer, {
     ...moveDepsFor(env, provider, ctx),
     // A resting computer wakes to push its work: the same rules as a command's wake (hours, the awake cap).
@@ -2690,6 +2775,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const metadata: Record<string, string> = {
       ...sent,
       ...botMetadataOf(computer.bot_id ? { botId: computer.bot_id, projectOrigin: computer.bot_project_origin ?? null } : null),
+      ...runnerMetadataOf(computer.runner_chat_id ? { chatId: computer.runner_chat_id, projectOrigin: computer.runner_project_origin ?? null } : null),
       [CLOUD_ENV_METADATA]: cloudEnvironmentOf(env),
     };
     await provider.setInstanceMetadata(computer.instance_id, metadata);
@@ -2964,7 +3050,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
   return {
     provider,
     now: ctx.now,
-    createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, extras, ctx),
+    createComputer: (launchUserId, launchProvider, extras) => createComputer(env, launchUserId, launchProvider, { ...extras, clientRequest: request }, ctx),
     // When a create hit an upstream timeout and left a `pending:` reservation,
     // a launch status poll adopts the computer immediately instead of waiting
     // for the next minute cron tick.
@@ -3191,6 +3277,8 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isPhoneViewerRequest(path, request.method)) return handlePhoneViewer();
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
+  // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
+  if (isScoutTextsWebhookRequest(path, request.method)) return handleScoutTextsWebhook(request, env, Date.now(), waitUntil);
   // The new computer's join has no account token yet: its one-time code is the proof.
   if (isLaunchJoinRequest(path, request.method)) {
     return providerCall(() => handleLaunchJoin(request, env, path, { provider: providerFor(env), now: Date.now() }));
@@ -3209,7 +3297,10 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isDeletedAccountsListRequest(path)) return handleDeletedAccountsList(request, env);
   // The webhook relay's event wake: its shared secret is the proof, no account token.
   if (isInternalEventWakeRequest(path)) {
-    return providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now()));
+    const answered = providerCall(() => handleInternalEventWake(request, env, (computer, now) => eventWakeComputer(env, computer, now), Date.now(), waitUntil));
+    // The relay hangs up after 10 s and a computer can take longer to start: held, so a wake it began still finishes.
+    waitUntil?.(answered.catch(() => undefined));
+    return answered;
   }
   const caller = await authenticate(request, env);
   if (!caller.ok) {
@@ -3318,7 +3409,7 @@ function holdsAccountSecrets(path: string): boolean {
 async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, path: string, userId: string, waitUntil?: CloudWaitUntil): Promise<Response> {
   const caller = { userId };
   // Every account may use ADE Cloud, except one the owner blocked (`safety.ts`).
-  const blocked = await isCloudBlockedForRequest(env, caller.userId);
+  const blocked = await isCloudBlockedForRequest(env, caller.userId, request);
   if (path === CLOUD_PATHS.access) {
     // Older apps still ask before they show ADE Cloud. A blocked account still reads what it has.
     if (request.method !== "GET") return fail("not_found", NOT_FOUND_MESSAGE, 404);
@@ -3477,6 +3568,14 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Saved chats need no provider: they stay readable when the computer can't be.
   if (path === CLOUD_PATHS.chats || path.startsWith(`${CLOUD_PATHS.chats}/`)) {
+    const edited = await routeSessionEdits(request, path, env, caller.userId, now, waitUntil, async (computer) => {
+      // Only a computer that is on: an edit never wakes one.
+      if (!provider || computer.status !== "running" || computer.idle_claimed_at != null) return;
+      // The provider's word: a command wakes a computer that fell asleep since the row was written.
+      if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
+      await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+    });
+    if (edited) return edited;
     return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil);
   }
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
@@ -3509,6 +3608,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     }
     return routeBotShelf(request, url, env, userId);
   }
+  // Texting a scout from Messages: rows, Photon and the two relays, no computer.
+  if (isScoutTextsRequest(path)) return routeScoutTexts(request, path, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.linearQuery) return routeLinearQuery(request, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.jiraSearch) return routeJiraSearch(request, env, caller.userId, now);
   if (path === CLOUD_EDGE_PATHS.jiraIssue) return routeJiraIssue(request, env, caller.userId, now);
@@ -3523,9 +3624,19 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   }
   // Automations on ADE Cloud: rows only, except a run's start (Run now), which makes a computer.
   if (path === CLOUD_PATHS.automations || path.startsWith(`${CLOUD_PATHS.automations}/`)) {
+    const registering = request.method === "PUT" && /^\/[^/]+$/.test(path.slice(CLOUD_PATHS.automations.length));
+    if (registering || (request.method === "POST" && (path === CLOUD_PATHS.automations || path.endsWith("/run")))) {
+      const account = preloadedAccount ?? await loadAccount(env, caller.userId, now);
+      const network = await unverifiedLimit(env, request, account, "cloud_create", now, waitUntil);
+      if (network.refusal) return network.refusal;
+      if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+        return fail("github_required", "Connect GitHub or add a card to run cloud automations.", 403);
+      }
+    }
     return providerCall(() => routeAutomations(request, url, path, env, caller.userId, {
       provider,
       now,
+      // The request was counted above, including runs queued for later.
       createComputer: (userId, launchProvider, extras) => createComputer(env, userId, launchProvider, extras, ctx),
     }));
   }

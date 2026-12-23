@@ -113,6 +113,12 @@ export type RoutineEventFilter = {
   stateTransition?: string;
   /** Linear: any one of these fields changed. */
   changedFields?: string[];
+  /** A transient wait must never wake a resting computer after expiry. */
+  waitUntil?: string;
+  linearIssue?: string;
+  linearState?: string;
+  /** GitHub: PR or issue numbers; any one matches. */
+  numbers?: number[];
   /** Custom webhooks: the hook, and its "only run when" conditions (`AutomationWebhookFilter`). */
   webhook?: { hookId: string; filters?: AutomationWebhookFilter[] };
 };
@@ -127,6 +133,13 @@ export type RoutineEventFacts = {
   type: string;
   eventName?: string | null;
   repo?: string | null;
+  /** A sparse Linear update can map to different types for saved rules and one-shot waits. */
+  linearAudience?: "rule" | "wait";
+  linearIssueId?: string;
+  linearIdentifier?: string;
+  linearState?: string;
+  /** GitHub: PR or issue number. */
+  number?: number | null;
   branch?: string | null;
   targetBranch?: string | null;
   author?: string | null;
@@ -143,6 +156,8 @@ export type RoutineEventFacts = {
   assignee?: string | null;
   stateTransition?: string | null;
   changedFields?: string[] | null;
+  /** Routing identity when oversized headers or query fields displaced the webhook. */
+  clippedHookId?: string;
   webhook?: {
     hookId: string;
     body?: unknown;
@@ -157,6 +172,8 @@ export type RoutineEventFacts = {
 export const ROUTINE_EVENT_FACTS_MAX_CHARS = 16_000;
 /** Filters one topic of one computer may hold. */
 export const ROUTINE_EVENT_FILTERS_PER_TOPIC = 20;
+/** PR/issue numbers one filter may hold (`RoutineEventFilter.numbers`). */
+export const ROUTINE_EVENT_NUMBERS_MAX = 100;
 
 const LIST_MAX = 20;
 const TEXT_MAX = 500;
@@ -204,11 +221,30 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   const type = routineEventType(filter.type);
   if (!type || type !== routineEventType(facts.type)) return false;
 
-  if (type === "github.pr_merged") {
+  if (facts.linearAudience && facts.linearAudience !== (filter.waitUntil ? "wait" : "rule")) return false;
+  if (filter.waitUntil) {
+    // A chat wait has exact conditions. Missing or ambiguous facts must not
+    // start a paid computer for a delivery its local inbox would ignore.
+    if (!(Date.parse(filter.waitUntil) > Date.now())) return false;
+    if (filter.targetBranch && facts.targetBranch !== filter.targetBranch) return false;
+    if (filter.numbers && facts.number == null) return false;
+    if (filter.webhook && (facts.webhook?.hookId ?? facts.clippedHookId) !== filter.webhook.hookId) return false;
+  }
+  if (filter.linearIssue) {
+    const issue = filter.linearIssue.toLowerCase();
+    const value = /^[a-z][a-z0-9_]*-\d+$/.test(issue) ? facts.linearIdentifier : facts.linearIssueId;
+    // A chat only wakes for a positive match. A missing field cannot
+    // satisfy the same condition in the host's registry.
+    if ((value || filter.waitUntil) && value?.toLowerCase() !== issue) return false;
+  }
+  if (filter.linearState && (facts.linearState || filter.waitUntil)
+    && filter.linearState.toLowerCase() !== facts.linearState?.toLowerCase()) return false;
+
+  if (!filter.waitUntil && type === "github.pr_merged") {
     const expected = (filter.targetBranch ?? filter.branch ?? "").trim();
     if (!globPasses(expected, facts.targetBranch)) return false;
-  } else if (!globPasses(filter.branch, facts.branch)) {
-    return false;
+  } else {
+    if (!globPasses(filter.branch, facts.branch)) return false;
   }
 
   if (filter.event?.trim() && facts.eventName !== undefined && filter.event.trim() !== (facts.eventName ?? "").trim()) return false;
@@ -239,6 +275,9 @@ export function routineEventMatches(filter: RoutineEventFilter, facts: RoutineEv
   if (!regexPasses(filter.titleRegex, facts.title, false)) return false;
   if (!regexPasses(filter.bodyRegex, facts.body, facts.bodyClipped === true)) return false;
   if (!globPasses(filter.repo, facts.repo)) return false;
+  if (filter.numbers?.length && facts.number !== undefined) {
+    if (typeof facts.number !== "number" || !filter.numbers.includes(facts.number)) return false;
+  }
 
   if (filter.draftState && filter.draftState !== "any" && facts.draftState && filter.draftState !== facts.draftState) return false;
 
@@ -296,6 +335,19 @@ function textList(value: unknown): string[] | undefined {
   return list.length ? list : undefined;
 }
 
+/** Sorted unique positive safe integers, at most `ROUTINE_EVENT_NUMBERS_MAX`; null when malformed or over cap. */
+function positiveIntList(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length > ROUTINE_EVENT_NUMBERS_MAX * 2) return null;
+  if (value.length === 0) return [];
+  const seen = new Set<number>();
+  for (const entry of value) {
+    if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry <= 0) return null;
+    seen.add(entry);
+    if (seen.size > ROUTINE_EVENT_NUMBERS_MAX) return null;
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
 /**
  * A filter from untrusted JSON (a computer's subscription, a stored
  * `filter_json`): known fields only, short strings, short lists. Null when
@@ -307,7 +359,7 @@ export function normalizeRoutineEventFilter(raw: unknown): RoutineEventFilter | 
   const type = routineEventType(typeof source.type === "string" ? source.type : null);
   if (!type) return null;
   const filter: RoutineEventFilter = { type };
-  for (const key of ["branch", "targetBranch", "event", "titleRegex", "bodyRegex", "repo", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssue", "linearState", "waitUntil", "branch", "targetBranch", "event", "titleRegex", "bodyRegex", "repo", "project", "team", "assignee", "stateTransition"] as const) {
     const value = text(source[key]);
     if (value) filter[key] = value;
   }
@@ -319,6 +371,11 @@ export function normalizeRoutineEventFilter(raw: unknown): RoutineEventFilter | 
     if (value) filter[key] = value;
   }
   if (source.draftState === "draft" || source.draftState === "ready" || source.draftState === "any") filter.draftState = source.draftState;
+  if (source.numbers !== undefined) {
+    const numbers = positiveIntList(source.numbers);
+    if (numbers === null) return null;
+    if (numbers.length) filter.numbers = numbers;
+  }
   if (source.webhook && typeof source.webhook === "object" && !Array.isArray(source.webhook)) {
     const hook = source.webhook as Record<string, unknown>;
     const hookId = text(hook.hookId)?.toLowerCase();
@@ -357,7 +414,10 @@ export function normalizeRoutineEventFilters(raw: unknown): RoutineEventFilter[]
  */
 export function routineEventFilterFromTrigger(trigger: AutomationTrigger): RoutineEventFilter | null {
   if (trigger.activeHours || trigger.sessionId?.trim() || trigger.providers?.length || trigger.namePattern?.trim() || trigger.paths?.length) return null;
-  return normalizeRoutineEventFilter(trigger);
+  const filter = normalizeRoutineEventFilter(trigger);
+  // Desktop `triggerMatches` reads `targetBranch` only on `github.pr_merged`, so drop it on other automation triggers.
+  if (filter && filter.type !== "github.pr_merged") delete filter.targetBranch;
+  return filter;
 }
 
 /* ── Facts ── */
@@ -374,7 +434,7 @@ export function clipRoutineEventFacts(facts: RoutineEventFacts, maxChars = ROUTI
   const short = (value: string | null | undefined) => (typeof value === "string" ? value.slice(0, TEXT_MAX) : value);
   const list = (value: string[] | null | undefined) => (Array.isArray(value) ? value.slice(0, 50).map((entry) => String(entry).slice(0, TEXT_MAX)) : value);
   const out: RoutineEventFacts = { ...facts };
-  for (const key of ["eventName", "repo", "branch", "targetBranch", "author", "title", "draftState", "project", "team", "assignee", "stateTransition"] as const) {
+  for (const key of ["linearIssueId", "linearIdentifier", "linearState", "eventName", "repo", "branch", "targetBranch", "author", "title", "draftState", "project", "team", "assignee", "stateTransition"] as const) {
     if (key in out) (out as Record<string, unknown>)[key] = short(out[key] as string | null | undefined);
   }
   for (const key of ["labels", "keywords", "changedFields"] as const) {
@@ -401,6 +461,9 @@ export function clipRoutineEventFacts(facts: RoutineEventFacts, maxChars = ROUTI
   // it fits. A fact left out passes every condition, so this only wakes more.
   for (const key of ["webhook", "body", "summary", "keywords", "labels", "changedFields", "title"] as const) {
     if (size() <= maxChars) break;
+    // Keep the routing key separate. A missing webhook still allows a
+    // saved rule to evaluate clipped conditions on its host.
+    if (key === "webhook" && out.webhook) out.clippedHookId = out.webhook.hookId.slice(0, TEXT_MAX);
     delete out[key];
     if (key === "body") delete out.bodyClipped;
   }

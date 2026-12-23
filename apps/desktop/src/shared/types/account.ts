@@ -169,6 +169,8 @@ export type AdeAccountMachine = {
   updateStateAt?: number | null;
   /** Provider/preset counts from the machine's most recent heartbeat. */
   inventory?: MachineInventorySummary | null;
+  /** Present on DAEX Cloud computers (`withCloudTruth` on the account directory), even when cloud access is blocked. */
+  cloud?: { state: string; stateAt: number } | null;
 };
 
 /**

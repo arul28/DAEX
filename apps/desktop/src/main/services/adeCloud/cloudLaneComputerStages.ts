@@ -35,6 +35,12 @@ import type {
 } from "../../../../../account-directory/src/cloud/contract";
 import { getErrorMessage } from "../shared/utils";
 import { CloudCreateCancelled, waitForCloudAccountRow } from "./cloudMachineCreator";
+import {
+  createDesktopApprovalController,
+  desktopApprovalJoinDetail,
+  jwtSubject,
+  type DesktopApprovalController,
+} from "./cloudLaunchDesktopApproval";
 import type { CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
   CREATE_IN_PROGRESS_POLL_MS,
@@ -60,8 +66,9 @@ import { BRAND } from "../../../shared/brand";
  * README.md): this app sends the launch, and the server makes
  * the computer with a one-time join key in its env. The new computer signs
  * itself in to the account, clones the repository, starts the launch on its
- * own brain (same launch id and lane id) and posts its stages. No device
- * approval from here, ever.
+ * own brain (same launch id and lane id) and posts its stages. If the computer
+ * ever falls back to `needs_approval`, desktop silently approves the code via
+ * `/device/approve` and its hidden ticket window (`cloudLaunchDesktopApproval.ts`).
  *
  * This side shows the server's stages on the `computer`, `join` and `clone`
  * rows (then the brain's rows the computer reports), and once the computer
@@ -109,12 +116,16 @@ export function createCloudLaneComputerStages(
   const providerClient = async (): Promise<CloudProvider> => await deps.creator.client();
 
   /** ADE's server launcher for this account, or a plain sentence why there is none. */
-  const launcher = () => {
+  const launcher = (onToken?: (token: string | null) => void) => {
     const baseUrl = deps.creator.directoryBaseUrl();
     if (!baseUrl) throw new LaunchStepError(`${BRAND.NAME}'s account service isn't set up on this computer, so it can't add a computer to your account.`);
     return createCloudApiClient({
       baseUrl,
-      accessToken: (options) => deps.creator.getAccountToken(options),
+      accessToken: async (options) => {
+        const token = await deps.creator.getAccountToken(options);
+        onToken?.(token);
+        return token;
+      },
       ...(deps.creator.fetch ? { fetch: deps.creator.fetch } : {}),
     });
   };
@@ -246,8 +257,12 @@ export function createCloudLaneComputerStages(
   };
 
   /** Starts (or, the same id again, reads) the launch on the server, asking again while a create is in flight. */
-  const startOnServer = async (record: CloudLaneLaunchRecord, signal: AbortSignal): Promise<CloudLaunchRecord> => {
-    const api = launcher();
+  const startOnServer = async (
+    record: CloudLaneLaunchRecord,
+    signal: AbortSignal,
+    onToken?: (token: string | null) => void,
+  ): Promise<CloudLaunchRecord> => {
+    const api = launcher(onToken);
     if (!(await deps.creator.getAccountToken())) throw new LaunchStepError(`Sign in to ${BRAND.NAME} on this computer first. The new computer joins your account.`);
     const files = await uploadFiles(record, api);
     assertActive(record, signal);
@@ -283,11 +298,25 @@ export function createCloudLaneComputerStages(
   };
 
   /** The server's record on this app's card (`showCloudLaunchRecord`), written down when a row settled. */
-  const showServerRecord = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord): void => {
+  const showServerRecord = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord, desktopApproval: DesktopApprovalController): void => {
     const shown = showCloudLaunchRecord(
       record.snapshot,
       server,
-      { computerName: record.computerName, computer: computerWords(record) },
+      {
+        computerName: record.computerName,
+        computer: computerWords(record),
+        approval: ({ userCode, url }) => {
+          const phase = desktopApproval.phaseFor(userCode);
+          // This app approves the code itself, or did: no raw /device link and no Approve button for it.
+          if (phase && phase !== "browser_fallback") return { detail: desktopApprovalJoinDetail(phase, record.computerName), url: null };
+          return {
+            detail: deps.creator.approveInWindow
+              ? "Confirm this computer joining your account."
+              : `Approve "${record.computerName}" joining your account: open ${url} on your phone or in a browser signed in to ${BRAND.NAME}.`,
+            url,
+          };
+        },
+      },
       handle.nowIso,
     );
     if (shown.changed) publish(record, { persist: shown.settled });
@@ -374,7 +403,11 @@ export function createCloudLaneComputerStages(
     if (!stageOf(record, "computer")?.startedAt) setStage(record, "computer", "running", { detail: null });
     publish(record);
     await resolveTier(record);
-    let server = await startOnServer(record, signal);
+    let startToken: string | null = null;
+    let ownerAccountId: string | null = deps.creator.getAccountUserId?.() ?? null;
+    let server = await startOnServer(record, signal, (token) => { startToken = token; });
+    // Bind approval to the account that authenticated `startOnServer` (JWT `sub` wins over live status if an account switch raced).
+    ownerAccountId = jwtSubject(startToken) ?? ownerAccountId ?? deps.creator.getAccountUserId?.() ?? null;
     adoptServerOrigin(record, server);
     await adoptServerSize(record, server);
     /** When the clone was done: the time to find the launch there counts from it, not from the join (a clone can take minutes). */
@@ -382,6 +415,18 @@ export function createCloudLaneComputerStages(
     let lastProgress = Date.now();
     const current = () => server;
     let bind: BindPass | null = null;
+    const desktopApproval = createDesktopApprovalController({
+      launchId,
+      computerName: record.computerName,
+      creator: deps.creator,
+      logger,
+      sleep,
+      signal,
+      onUpdate: () => {
+        lastProgress = Date.now();
+        showServerRecord(record, current(), desktopApproval);
+      },
+    });
     /** A finished pass: its snapshot, else null for another pass. A failure past the clone ends the launch, as it always did. */
     const takeBindPass = (): ChatLaunchSnapshot | null => {
       const pass = bind;
@@ -403,12 +448,14 @@ export function createCloudLaneComputerStages(
             // A pass for the old computer stops before its facts are cleared.
             if (bind) await stopBindPass(bind);
             bind = null;
+            desktopApproval.reset();
             // A Retry began again on a new computer (the server deleted the failed one): nothing of the old one is kept.
             try {
               deps.forgetMachineConnections?.({ machineKey: record.snapshot.cloud.machineKey, instanceId: earlier });
             } catch (error) {
               logger.warn("cloud_lane_launch.connection_left", { launchId, error: getErrorMessage(error) });
             }
+            delete record.snapshot.cloud.approvalUrl;
             record.snapshot.cloud.machineKey = null;
             record.snapshot.cloud.binding = null;
             record.targetId = null;
@@ -421,7 +468,8 @@ export function createCloudLaneComputerStages(
         }
         // Read before the record is shown: a launch the server ended clears its sign-in.
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
-        showServerRecord(record, server);
+        desktopApproval.sync(server, ownerAccountId);
+        showServerRecord(record, server, desktopApproval);
         if (server.state === "failed" && record.snapshot.cloud.instanceId && server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending")) {
           // The computer's own launch failed after its agent began: that launch
           // is the one to hold, so Retry reaches the computer's retry instead
@@ -461,18 +509,28 @@ export function createCloudLaneComputerStages(
         const ready = signingIn ? null : takeBindPass();
         if (ready) return ready;
         const before = server.updatedAt;
-        server = await launcher().launchStatus(launchId).catch((error: unknown) => {
+        let statusToken: string | null = null;
+        let statusReadSucceeded = false;
+        server = await launcher((token) => { statusToken = token; }).launchStatus(launchId).then((next) => {
+          statusReadSucceeded = true;
+          return next;
+        }).catch((error: unknown) => {
           // A read that didn't land is read again; the server's own refusal ends the launch here.
           if (error instanceof CloudApiError && error.status === 404) throw new LaunchStepError(`${BRAND.CLOUD_NAME} no longer has this launch. Cancel it and send again.`);
           logger.info("cloud_lane_launch.server_read_failed", { launchId, error: getErrorMessage(error) });
           return server;
         });
+        if (statusReadSucceeded) {
+          // `GET /cloud/launches/:id` succeeds only for the launch's owning account: bind approval to that subject.
+          ownerAccountId = jwtSubject(statusToken) ?? deps.creator.getAccountUserId?.() ?? ownerAccountId;
+        }
         if (server.updatedAt !== before) lastProgress = Date.now();
         adoptServerOrigin(record, server);
         await adoptServerSize(record, server);
       }
     } finally {
-      // Nothing of a pass outlives the launch's run here (a cancel, a failure, the hand-off).
+      // Nothing of a pass or approval window outlives the launch's run here (a cancel, a failure, the hand-off).
+      desktopApproval.stop();
       if (bind) await stopBindPass(bind);
     }
   };

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { WifiSlash } from "@phosphor-icons/react";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useAppStore } from "../../state/appStore";
 import { useLinkRoundTripMs, useRemoteConnectionMark, useRemoteTargetPhase } from "../../state/projectMachines";
 import { APP_BANNER_PRIORITY, useAppBanner } from "../ui/notice";
@@ -15,7 +16,8 @@ let lastFailedFront: FailedFrontSummary | null = null;
  * keep the same object, as a snapshot must.
  */
 function readFailedFront(): FailedFrontSummary | null {
-  const front = window.ade?.remoteRuntime?.failedFront?.() ?? null;
+  const read = window.ade?.remoteRuntime?.failedFront;
+  const front = isAdeAvailable(read) ? (read() ?? null) : null;
   if (!front) {
     lastFailedFront = null;
   } else if (!lastFailedFront || lastFailedFront.bindingKey !== front.bindingKey || lastFailedFront.message !== front.message) {
@@ -25,7 +27,8 @@ function readFailedFront(): FailedFrontSummary | null {
 }
 
 function subscribeFailedFront(onChange: () => void): () => void {
-  return window.ade?.remoteRuntime?.onFailedFrontChanged?.(() => onChange()) ?? (() => {});
+  const subscribe = window.ade?.remoteRuntime?.onFailedFrontChanged;
+  return isAdeAvailable(subscribe) ? subscribe(() => onChange()) : (() => {});
 }
 
 /**

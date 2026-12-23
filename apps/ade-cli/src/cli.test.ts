@@ -17,7 +17,6 @@ import {
   monitorBrainSocketOwnership,
   unlinkOwnedRuntimeSocket,
   parseCliArgs,
-  resolveRoots,
   runCli,
   startHeadlessRpcSocketServer,
   startHeadlessRpcTcpServer,
@@ -39,8 +38,6 @@ import { EncryptedFileCredentialStore } from "./services/credentials/credentialS
 import { readBrainHeartbeat } from "./services/runtime/brainHeartbeat";
 import { resolveTrustedWindowsTool } from "./lib/trustedWindowsTools";
 import { localIpcListenOptions } from "./services/runtime/localIpcListenOptions";
-
-type ResolveRootsOptions = Parameters<typeof resolveRoots>[0];
 
 process.env.ADE_ENABLE_AUTOMATIONS = "1";
 process.env.ADE_ENABLE_MACOS_VM = "1";
@@ -145,7 +142,7 @@ function withEnv<T>(updates: Record<string, string | undefined>, run: () => T): 
 }
 
 function baseResolveOpts(): Omit<
-  ResolveRootsOptions,
+  Parameters<typeof formatOutput>[1],
   "projectRoot" | "workspaceRoot"
 > {
   return {

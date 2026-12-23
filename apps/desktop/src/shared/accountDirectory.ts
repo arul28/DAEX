@@ -243,6 +243,12 @@ export function parseAccountMachine(value: unknown): AdeAccountMachine | null {
     ...parseMachineInventory(value),
     ...parseMachinePower(value),
     ...parseMachineUpdate(value),
+    ...(isRecord(value.cloud)
+      && typeof value.cloud.state === "string"
+      && typeof value.cloud.stateAt === "number"
+      && Number.isFinite(value.cloud.stateAt)
+      ? { cloud: { state: value.cloud.state.slice(0, 32), stateAt: value.cloud.stateAt } }
+      : {}),
   };
 }
 
@@ -679,9 +685,9 @@ export function trustedAccountRelayBaseUrls(
   }))];
 }
 
-export async function readBoundedAccountDirectoryJson(response: Response): Promise<unknown> {
+export async function readBoundedAccountDirectoryJson(response: Response, maxBytes = MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES): Promise<unknown> {
   const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     throw new Error("Machine directory response exceeded the size limit.");
   }
   if (!response.body) throw new Error("Machine directory response was empty.");
@@ -695,7 +701,7 @@ export async function readBoundedAccountDirectoryJson(response: Response): Promi
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES) {
+      if (bytes > maxBytes) {
         await reader.cancel();
         throw new Error("Machine directory response exceeded the size limit.");
       }

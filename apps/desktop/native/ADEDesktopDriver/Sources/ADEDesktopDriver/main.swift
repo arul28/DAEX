@@ -690,14 +690,19 @@ final class DriverRuntime: NSObject {
         // DAEX Cloud Mac: the lane uses the Mac's own screen, the one its live
         // viewer streams. The service sends it with each `display.create`.
         let usePrimaryDisplay = request.bool("usePrimaryDisplay") ?? false
-        let created = displays.create(
-            laneId: laneId,
-            name: name,
-            width: width,
-            height: height,
-            scale: scale,
-            usePrimaryDisplay: usePrimaryDisplay
-        )
+        let created: VirtualDisplayHandle
+        do {
+            created = try displays.create(
+                laneId: laneId,
+                name: name,
+                width: width,
+                height: height,
+                scale: scale,
+                usePrimaryDisplay: usePrimaryDisplay
+            )
+        } catch VirtualDisplayHostError.refused(let message) {
+            throw DriverError(code: DriverErrorCode.displayUnavailable, message: message)
+        }
         windows.setPlacement(
             laneId: laneId,
             placement: created.placement,
@@ -727,6 +732,7 @@ final class DriverRuntime: NSObject {
     private func cleanupLaneState(laneId: String, reason: String) {
         _ = leases.clear(laneId: laneId)
         realInput.cleanupLane(laneId: laneId)
+        accessibility.forget(laneId: laneId)
         capture.forgetLane(laneId: laneId, displayId: displays.handle(forLane: laneId)?.displayId)
         recordingCaptions.removeValue(forKey: laneId)
         lastActivity.removeValue(forKey: laneId)
@@ -868,11 +874,19 @@ final class DriverRuntime: NSObject {
     private func launch(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
         let target = try request.requireString("target")
+        // On a Mac whose main screen is the lane's, the app may take the front.
+        let user = windows.isPrimaryDisplayLane(laneId) ? nil : backgroundInput.frontmostPid()
         let result = try windows.launch(
             laneId: laneId,
             target: target,
             arguments: request.stringArray("args") ?? [],
-            newInstance: request.bool("newInstance") ?? false
+            newInstance: request.bool("newInstance") ?? false,
+            started: { [backgroundInput, windows] pid in
+                guard let user else { return }
+                backgroundInput.keepFront(user, from: pid) {
+                    windows.launchedApps.isLaunched(pid: pid, byLane: laneId)
+                }
+            }
         )
         touch(laneId)
         var reply: [String: JSONValue] = [
@@ -1016,6 +1030,7 @@ final class DriverRuntime: NSObject {
             }
             .map(\.element)
         var observation = accessibility.observe(
+            laneId: laneId,
             windows: walkOrder,
             limit: limit,
             windowControl: windows,
@@ -1029,6 +1044,7 @@ final class DriverRuntime: NSObject {
             // display this reply still describes.
             Thread.sleep(forTimeInterval: Self.emptyTreeRetryDelay)
             observation = accessibility.observe(
+                laneId: laneId,
                 windows: walkOrder,
                 limit: limit,
                 windowControl: windows,

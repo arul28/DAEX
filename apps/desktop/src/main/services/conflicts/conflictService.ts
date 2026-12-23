@@ -1473,10 +1473,10 @@ export function createConflictService({
   const buildPrefilterPairs = async (
     comparisonLanes: LaneSummary[]
   ): Promise<Array<{ laneA: LaneSummary; laneB: LaneSummary; overlapCount: number }>> => {
-    const touchedById = new Map<string, Set<string>>();
-    for (const lane of comparisonLanes) {
-      touchedById.set(lane.id, await readTouchedFilesSinceBase(lane));
-    }
+    const touchedEntries = await Promise.all(
+      comparisonLanes.map(async (lane) => [lane.id, await readTouchedFilesSinceBase(lane)] as const),
+    );
+    const touchedById = new Map<string, Set<string>>(touchedEntries);
 
     const overlapsByLane = new Map<string, Array<{ peerId: string; overlapCount: number }>>();
     const overlapByPair = new Map<string, number>();

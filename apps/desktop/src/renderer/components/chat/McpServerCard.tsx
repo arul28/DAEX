@@ -10,7 +10,7 @@ import {
   type McpServerRequestCard,
 } from "../../../shared/mcpServerRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { providerDisplayName } from "../../../shared/pendingInputLabels";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { MCP_ACCENT, mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
@@ -21,7 +21,7 @@ import { ProviderLogo } from "../shared/ProviderLogos";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 import "./mcpServerCard.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -124,8 +124,7 @@ export function McpServerRequestComposer({
 
   const onKeyDown = cardEscapeHandler({ signingIn, cancelSignIn, responding, onDecline });
 
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const { family: askerFamily, name: asker } = useCardAsker(request.source, chatProvider);
   // A second PostHog (`posthog-2`) says so, so it does not read as a duplicate.
   const title = entry ? (server.name === entry.id ? entry.name : `${entry.name} (${server.name})`) : server.name;
   const savedTitle = `Saved to your account, on all your machines.${card.secrets.length ? " Values are never shown to the agent." : ""}`;

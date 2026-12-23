@@ -27,6 +27,7 @@ import { githubRepoIdentityFromOrigin } from "../../../../desktop/src/shared/acc
 import {
   parseAccountProjectSelector,
   recordMatchesAccountProject,
+  remoteProjectOrigin,
   type ResolvedAccountProject,
 } from "../projects/accountProjectSelector";
 import type { ContainmentPlatform } from "../../../../desktop/src/shared/pathCase";
@@ -69,7 +70,8 @@ const AGENT_PAIRED_STORE_FILE = "agent-paired-machines.json";
 const MAX_CHECKOUT_PICKS = 500;
 
 /** A first clone of a large repository over a slow link. */
-const MACHINE_CLONE_TIMEOUT_MS = 180_000;
+const MACHINE_CLONE_TIMEOUT_MS = 6 * 60_000;
+const CLONE_HINT = "Run again with --clone to reuse a checkout or copy into the machine's default Projects folder (normally ~/Projects). Add --clone-dir <path> to choose a parent folder.";
 /** One slow machine must not hold the roster hostage. */
 const LIST_PER_MACHINE_BUDGET_MS = 15_000;
 
@@ -80,6 +82,7 @@ const LIST_PER_MACHINE_BUDGET_MS = 15_000;
 const FORWARDABLE_METHODS: ReadonlySet<string> = new Set([
   "ade/actions/call",
   "projects.list",
+  "projects.clone", // Translated to the restricted machines.cloneForAgent RPC below.
   "chats.locate",
   "personalChats.call",
   // DAEX Scouts: a scout's ask and reads, on the scout's home (`botHostRouter.ts`).
@@ -128,9 +131,10 @@ export type MachineCallRequest = {
   timeoutMs?: number;
   /**
    * When the repository is not on the target, set it up there first
-   * (`--clone`). Only for the `repo` scope; the target applies its own rules.
+   * (`--clone`). The target applies its own rules.
    */
   clone?: boolean;
+  cloneDir?: string;
   /**
    * Whether a sleeping ADE Cloud machine is started for the call. Unset: only
    * for work asked of it (`machineCallStartsComputer`); a read fails as asleep.
@@ -190,7 +194,7 @@ const MACHINE_DROP_REPLAY_DELAYS_MS = [1_000, 4_000, 10_000, 20_000, 25_000] as 
 
 /** Whether a call only reads, so running it again after a dropped connection is safe: an action the runtime pools would replay. */
 function replaySafeCall(input: MachineCallRequest): boolean {
-  if (input.method.trim() !== "ade/actions/call" || !isRecord(input.params)) return false;
+  if (input.clone || input.method.trim() !== "ade/actions/call" || !isRecord(input.params)) return false;
   const toolArgs = isRecord(input.params.arguments) ? input.params.arguments : null;
   if (input.params.name !== "run_ade_action" || !toolArgs) return false;
   return typeof toolArgs.domain === "string" && typeof toolArgs.action === "string"
@@ -207,6 +211,7 @@ function replaySafeCall(input: MachineCallRequest): boolean {
 export function machineCallStartsComputer(method: string, params: Record<string, unknown> | undefined): boolean {
   const call = isRecord(params) ? params : {};
   const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
+  if (method === "projects.clone") return true;
   if (method === "personalChats.call") return cloudRemoteUseKind("personalChats", text(call.action), call.args) === "work";
   if (method !== "ade/actions/call") return false;
   const name = text(call.name) ?? "";
@@ -288,6 +293,16 @@ export type AgentMachineBridgeOptions = {
    * can't be read. A call that doesn't start it says so instead of "offline".
    */
   asleepForUse?: (machine: AdeAccountMachine) => Promise<boolean | null>;
+  /**
+   * Brain-side guard for remote work calls (shells, screens, App Control,
+   * simulators, emulators, file sync): rejects borrowing another DAEX Cloud
+   * lane's computer (failing closed when the cloud list cannot be verified) and
+   * returns `{ allowAutoClone: true }` when targeting this chat's own runner.
+   */
+  checkRemoteWorkTarget?: (
+    machine: AdeAccountMachine,
+    callerChatSessionId: string | null,
+  ) => Promise<{ allowAutoClone?: boolean; forbidWake?: boolean } | void>;
   /**
    * The account project an id names, as this machine last read the account's
    * list: its ids after merges and its repository addresses. With it, an id
@@ -411,7 +426,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       const match = pickLiveCheckout(records.filter((record) => holdsRepository(record, origin)));
       if (match) return match;
       throw new Error(
-        `${machineName(machine)} doesn't have this repository (${origin}). Run the command again with --clone to clone it there, or pass --project <name|path|id>.`,
+        `${machineName(machine)} doesn't have this repository (${origin}). ${CLONE_HINT} Or pass --project <name|path|id>.`,
       );
     }
     if (scope.kind !== "project") throw new Error("This request needs a project on the other machine.");
@@ -432,7 +447,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
         ?? (listedProject ? pickLiveCheckout(records.filter((record) => recordMatchesAccountProject(record, listedProject))) : null);
       if (copy) return copy;
       if (account.kind === "id") {
-        throw new Error(`${machineName(machine)} has no copy of ${selector}. \`daex projects list --account\` shows where its copies are.`);
+        throw new Error(`${machineName(machine)} has no copy of ${selector}. ${CLONE_HINT} \`daex projects list --account\` shows where its copies are.`);
       }
     }
     const platform = targetPathPlatform(machine.platform ?? null);
@@ -447,7 +462,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       );
     }
     throw new Error(
-      `${machineName(machine)} has no project "${selector}".${known ? ` Projects there: ${known}.` : ""}`,
+      `${machineName(machine)} has no project "${selector}". ${CLONE_HINT}${known ? ` Projects there: ${known}.` : ""}`,
     );
   };
 
@@ -653,6 +668,21 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     }
   };
 
+  const isRemoteWorkTargetCall = (method: string, params: Record<string, unknown>): boolean => {
+    if (method !== "ade/actions/call") return false;
+    const name = typeof params.name === "string" ? params.name : "";
+    if (name === "work_copy_file" || name === "find_remote_work_copy" || name === "release_remote_work_copy") return true;
+    if (name !== "run_ade_action" || !isRecord(params.arguments)) return false;
+    const args = params.arguments;
+    if (isRecord(args.args) && isRecord(args.args.remoteWork)) return true;
+    const domain = typeof args.domain === "string" ? args.domain : "";
+    return domain === "ios_simulator"
+      || domain === "android_emulator"
+      || domain === "mac_desktop"
+      || domain === "app_control"
+      || (domain === "pty" && args.action === "create");
+  };
+
   const callOnce = async (input: MachineCallRequest, picked?: (machineKey: string) => void): Promise<MachineCallResult> => {
     const method = input.method.trim();
     const params = isRecord(input.params) ? { ...input.params } : {};
@@ -660,9 +690,17 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     const selected = await pool.selectMachine(input.machine);
     picked?.(selected.machineKey);
     if (pool.isThisMachine(selected)) throw new MachineIsLocalError(machineName(selected));
+    let allowAutoClone = false;
+    let forbidWake = false;
+    if (options.checkRemoteWorkTarget && isRemoteWorkTargetCall(method, params)) {
+      const checked = await options.checkRemoteWorkTarget(selected, input.caller?.chatSessionId?.trim() || null);
+      allowAutoClone = checked?.allowAutoClone === true;
+      forbidWake = checked?.forbidWake === true;
+    }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
+    // Borrowed DAEX Cloud runners (`forbidWake`) are never woken here behind `cloud.runner_ensure`'s approval gate.
     const acquired = await acquireWaking(selected, {
-      mayWake: input.wake ?? machineCallStartsComputer(method, params),
+      mayWake: forbidWake ? false : (input.wake ?? (input.clone === true || machineCallStartsComputer(method, params))),
       wake: (target) => wakeIfSleepingCloudMachine(target, input.onWakeProgress),
       refuseIfAsleep: async (target) => {
         if (await asleepForUse(target)) {
@@ -672,6 +710,34 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     });
     if (!acquired) throw new MachineOfflineError(machineName(selected), lastSeen(selected));
     const { machine, entry } = acquired;
+    const setUpThere = async (url: string, cloneDir?: string, name?: string) => {
+      const origin = peerGitRemoteIdentity(url);
+      if (!origin) throw new Error("Choose a GitHub or DAEX private repository.");
+      if ((cloneDir || name) && entry.capabilities?.agentCloneDestination !== true) {
+        throw new Error("Update DAEX on the target computer before choosing a clone folder.");
+      }
+      const reply = await pool.request(machine, entry, "machines.cloneForAgent", "machines.cloneForAgent", {
+        originUrl: "https://" + origin,
+        ...(cloneDir ? { cloneDir } : {}),
+        ...(name ? { name } : {}),
+      }, MACHINE_CLONE_TIMEOUT_MS);
+      if (resultByteLength(reply) > SYNC_REMOTE_COMMAND_RESULT_MAX_BYTES) {
+        throw new Error("The project record from " + machineName(machine) + " is too large.");
+      }
+      return reply;
+    };
+    if (method === "projects.clone") {
+      // Never forward a credential, registry intent, or account mutation.
+      if (typeof params.url !== "string") throw new Error("Pass a repository to clone.");
+      if (params.displayName) throw new Error("Set the display name on the target after cloning.");
+      const result = await setUpThere(params.url, typeof params.parentDir === "string" ? params.parentDir : undefined,
+        typeof params.name === "string" ? params.name : undefined);
+      return {
+        machine: { machineKey: machine.machineKey, name: machineName(machine), platform: machine.platform ?? null },
+        project: null,
+        result,
+      };
+    }
     let project: RemoteProjectRecord | null = null;
     let records: RemoteProjectRecord[] = [];
     // A checkout under another address of the repository is picked only on a
@@ -690,41 +756,44 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
         );
       }
     };
+    let scope = input.scope;
     if (PROJECT_SCOPED_METHODS.has(method)) {
       if (input.scope.kind === "personal" || input.scope.kind === "machine") {
         throw new Error(`${method} runs in a project; pass --project, or use --personal commands.`);
       }
       records = await listProjectsHere();
-      const setUpThere = () => pool.request(
-        machine,
-        entry,
-        "machines.cloneForAgent",
-        "machines.cloneForAgent",
-        { originUrl: input.scope.kind === "repo" ? input.scope.originUrl : undefined },
-        MACHINE_CLONE_TIMEOUT_MS,
-      );
+      const lookup = () => resolveProject(machine, records.filter((record) => record.exists !== false), scope, aliases);
       try {
-        project = resolveProject(machine, records, input.scope, aliases);
-        // An explicit --clone of a checkout an earlier agent clone left hidden
-        // from the machine's project list: the same call lists it.
-        if (input.clone && input.scope.kind === "repo" && project.catalogVisibility === "system") {
-          await setUpThere().catch((error) => {
-            options.logger?.warn("agent_cross_machine.clone_promote_failed", {
-              machineKey: machine.machineKey,
-              error: errorMessage(error),
-            });
-          });
-        }
-      } catch (error) {
-        // A project opened there in the last minute is not in the cache yet.
+        project = lookup();
+      } catch {
+        // A project opened there in the last minute may not be cached yet.
         records = await listProjectsHere(true);
         try {
-          project = resolveProject(machine, records, input.scope, aliases);
-        } catch {
-          if (!input.clone || input.scope.kind !== "repo") throw error;
-          await setUpThere();
+          project = lookup();
+        } catch (error) {
+          if (scope.kind === "project") {
+            const selector = scope.selector.trim();
+            // A duplicate target name must still be disambiguated by the caller.
+            if (records.some((row) => row.exists !== false && row.displayName?.toLowerCase() === selector.toLowerCase())) throw error;
+            const originUrl = remoteProjectOrigin(selector, options.accountProjects?.() ?? []);
+            if (!originUrl) throw error;
+            scope = { kind: "repo", originUrl };
+            const origin = peerGitRemoteIdentity(originUrl);
+            if (origin) project = pickLiveCheckout(records.filter((row) => row.exists !== false && holdsRepositoryVia(row, origin, aliases)));
+          }
+          if (!project && ((!input.clone && !allowAutoClone) || scope.kind !== "repo")) throw error;
+        }
+      }
+      if ((input.clone || allowAutoClone) && scope.kind === "repo" && (!project || project.catalogVisibility === "system")) {
+        try {
+          await setUpThere(scope.originUrl, input.cloneDir);
+        } catch (error) {
+          if (!project) throw error;
+          options.logger?.warn("agent_cross_machine.clone_promote_failed", { machineKey: machine.machineKey, error: errorMessage(error) });
+        }
+        if (!project) {
           records = await listProjectsHere(true);
-          project = resolveProject(machine, records, input.scope, aliases);
+          project = lookup();
         }
       }
     }
@@ -737,14 +806,14 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       permissionLevel: input.caller.permissionLevel ?? null,
       ...(input.caller.turnId ? { turnId: input.caller.turnId } : {}),
     } satisfies RemoteCallerClaim;
-    if (project && input.scope.kind === "repo") {
-      project = await preferCheckoutWithCopy(machine, entry, records, project, peerGitRemoteIdentity(input.scope.originUrl), callerClaim, aliases);
+    if (project && scope.kind === "repo") {
+      project = await preferCheckoutWithCopy(machine, entry, records, project, peerGitRemoteIdentity(scope.originUrl), callerClaim, aliases);
     }
     if (project) params.projectId = project.projectId;
     else delete params.projectId;
     // Picked under another address of the caller's repository: the machine
     // there runs it only if its own proof says that checkout is that repository.
-    const callerOrigin = input.scope.kind === "repo" || input.scope.kind === "anyProject" ? input.scope.originUrl : null;
+    const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
     const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
     if (project && callerIdentity && peerGitRemoteIdentity(project.gitOriginUrl) !== callerIdentity
       && sameRepository(peerGitRemoteIdentity(project.gitOriginUrl), callerIdentity, options.accountProjects?.() ?? null)) {

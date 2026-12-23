@@ -1,3 +1,4 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../../../shared/chatEventWait";
 import { browserAttachmentUploader, supportsChunkedUploads } from "./attachmentUpload";
 import type { DeletedChatListResult, DeletedChatRemoveResult, DeletedChatReopenResult } from "../../../shared/types/deletedChats";
 import type { AgentCliTypeArgs, AgentCliTypeResult, ExternalSessionDetail, ResolveLaneBranchVarsResult } from "../../../shared/types";
@@ -706,6 +707,18 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         "chat.regenerateSessionMetadata",
         args,
       );
+    },
+    createEventWait: async (args: CreateEventWaitArgs, pin?: RuntimePinArg) => {
+      guardPin("createEventWait", pin);
+      return await callRequiredMutation<CreatedEventWait>("chat.createEventWait", args);
+    },
+    listEventWaits: async (args: ListEventWaitsArgs | undefined, pin?: RuntimePinArg) => {
+      guardPin("listEventWaits", pin);
+      return await callRequired<ChatEventWait[]>("chat.listEventWaits", args, "Chat", true);
+    },
+    cancelEventWait: async (args: CancelEventWaitArgs, pin?: RuntimePinArg) => {
+      guardPin("cancelEventWait", pin);
+      return await callRequiredMutation<ChatEventWait>("chat.cancelEventWait", args);
     },
     createScheduledWork: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("createScheduledWork", pin);

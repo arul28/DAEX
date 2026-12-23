@@ -1,6 +1,6 @@
 ---
 name: daex-cli-control-plane
-description: "DAEX state (`daex`): hand work to another agent, wait/check, ask or make scouts (permanent helpers), read another agent's transcript, Work-row status/question, organize Workstream Groups, wake-ups, later chat messages, rename chat, create lanes, secrets, MCP servers, runtime/socket status."
+description: "DAEX state (`daex`): hand work to another agent, wait/check, ask or make scouts (permanent helpers), set up or fix texting a scout from iMessage, read another agent's transcript, Work-row status/question, organize Workstream Groups, wake-ups, later chat messages, rename chat, create lanes, secrets, MCP servers, runtime/socket status."
 ---
 
 # DAEX CLI control plane
@@ -365,6 +365,8 @@ Never poll and never block on a long wait. Match the thing you wait on:
 | Waiting on | Do this, then end your turn or keep working |
 | --- | --- |
 | A subagent chat | Nothing. Its report wakes you. |
+| A specific merge (both by default) | `daex prs watch 3608,3610 --on merge --base main` or MCP `waitForEvent` |
+| GitHub, Linear or a private webhook once | `daex chat wait-event <event>`, see `daex chat events-list` and **daex-webhooks**. End the turn. Inspect or cancel with `daex chat event-waits [--cancel <id>]`. |
 | A PR the user asked you to watch or land | `daex prs watch <pr>` (or `daex prs ship <pr>` to land it) |
 | A dev server, build or log | `daex terminal watch <terminal-id> [--match "ready"]` |
 | A chat that does not report back (`--no-report`) | `daex chat wait <id> --async [--for idle]` |
@@ -467,6 +469,30 @@ They are two separate signals on the row the user is looking at:
   hour, and the same words twice within ten minutes go out once; past the limit
   the command exits non-zero and says when to try again. It is not a question:
   if you need an answer, `ask`.
+- **`daex scouts text "<words>" [--file <path>]`** is for a scout whose person
+  texts it from their phone, from the scout's own chat only. The last message of
+  a turn that answers a text is texted by itself, so use this only for something
+  sooner than that, or to send a picture. Never text a password or a key.
+
+**Texting a scout from iMessage** (scouts only; not SMS, not Android, no calls yet):
+
+- **When the person asks for it** ("set up texting"), run
+  `daex scouts texting setup` in the background from your own chat. It shows
+  them a card, waits up to 30 minutes, and answers once it is on. On the card
+  they type their iPhone's number and send you the first text; you text back a
+  hello and your contact card to save. Say one short line ("Fill in the card
+  below"), don't explain the steps, and never ask for or repeat their number.
+- **When something is off, or they ask how it works**, run `daex scouts texting`
+  first. It says whether texting is `on`, the number they text, the last text
+  each way, whether this computer is picking texts up, what went wrong, and in
+  `next` what to do. Tell them that one thing in plain words.
+- How it works: the number is theirs to text, and only the phone they entered
+  gets an answer. One scout at a time; switching keeps the number. Your last
+  message of a turn is texted back. You answer only while your computer is on
+  (a DAEX Cloud computer wakes by itself). A password, a key or a purchase never
+  goes by text: they get a link to open DAEX. 200 texts a day each way. After 10
+  and 14 quiet days they get an email, and on day 15 the number goes back.
+- To turn it off they text STOP, or use your settings, under Texting.
 
 #### The Work board
 
@@ -605,7 +631,7 @@ Chats, lanes and shells on the user's other machines take `--machine <name>`
 daex machines list --projects --text              # who is online, what projects each has
 daex chat list --all-machines --text              # every machine in one table
 daex chat create --machine "Mac mini" --lane <lane there> \
-  --provider claude --model anthropic/claude-opus-5 --prompt "…"   # your subagent there (no --lane: the primary lane there)
+  --provider claude --model anthropic/claude-opus-5 --prompt "…"   # your subagent there (no --lane: the primary lane there; on a DAEX Cloud computer, its one cloud lane)
 daex chat read <id> --machine "Mac mini" --text
 daex shell start --machine "Windows PC" --wait -- npm test   # one command there, in your code there
 daex files push --machine "Windows PC" ./fixture.bin test/   # one file into your code there (pull copies back)
@@ -622,8 +648,10 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
   with `daex files push|pull --machine`, never as base64 inside shell commands.
 
 - The project there defaults to this repository's checkout; pick another with
-  `--project <name|path|id>`, add `--clone` to set a missing GitHub repo up,
-  or use `--personal` for projectless chats. Your own lane is never sent: get a
+  `--project <name|path|id>`. For a missing GitHub or DAEX private project,
+  confirm with `--clone`. DAEX reuses a checkout or copies into that machine's
+  default Projects folder (normally `~/Projects`). Add `--clone-dir <path>`
+  to choose a parent there. Use `--personal` for projectless chats. Your own lane is never sent: get a
   lane id with `daex lanes list --machine …`.
 - A subagent there reports back to you when it finishes, like a local one,
   with "· on <machine>" and the `daex chat read … --machine` command.

@@ -595,6 +595,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
     "access", "status", "list", "hours", "limits", "sleep", "wake", "health", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
     "pending_approvals", "respond_approval",
+    "runner_status", "runner_ensure", "runner_stop",
   ],
   account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
@@ -774,7 +775,7 @@ export const BOTS_CALL_READ_METHODS = [
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
   "chat.streamEvents",
   // Reads of the scout's own chat for its page (W2's router serves them; nothing changes).
-  "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
+  "chat.listScheduledWork", "chat.listEventWaits", "chat.getFallbackChain", "chat.listChildren", "chat.getImageDataUrl", "chat.getContextUsage",
   // The Activity tab's PRs and proof: what the scout's chat and the chats it started produced.
   "chat.listOutputs",
   // The pictures and videos its replies show.
@@ -1003,6 +1004,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setComputerBranchNames",
     "switchBranch",
     "unarchive",
+    "finish",
+    "undoFinish",
     "unlinkLinearIssues",
     "updateAppearance",
   ],
@@ -1246,6 +1249,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "controlSubagent",
     "restartSession",
     "waitFor",
+    "createEventWait", "listEventWaits", "cancelEventWait",
     "armWait",
     "listWaits",
     "cancelWait",
@@ -1579,13 +1583,15 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // types the key, and the host saves it. `status` reports connected or not,
   // never a credential. Neither is secret-bearing.
   integration_connect: ["request", "status"],
+  // `request` raises the in-chat Publish to GitHub card for DAEX-hosted or local-only projects.
+  project_publish: ["request"],
   // the provider: the machine verbs. What spends money or deletes asks the
   // person first (the RPC server stamps who asks). Never the key.
   cloud: [
     // `status` is the whole account in one read (plan, hours, disk, lanes,
     // sizes, agent limits, canStartLane); no key, no wake, no spend.
-    "access", "status", "list", "hours", "create", "sleep", "wake", "resize", "update",
-    "copy", "move", "delete", "make_status", "limits", "set_limits",
+    "access", "status", "list", "hours", "sleep", "wake", "resize", "update",
+    "delete", "limits", "set_limits",
     // One computer's health (state, awake since, restarts, memory, disk): a read that wakes nothing.
     "health",
     // Which asleep computer saved a chat, and its project there: no wake, no messages.
@@ -1602,6 +1608,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // An agent asks the person for a tier change: a card in its chat; it changes nothing.
     // The person's client answers it on the chat's machine (user-only, above), and the agent is told.
     "tier_request", "tier_request_answer", "pending_approvals", "respond_approval",
+    // Borrowed DAEX Cloud runners for offloading heavy tools from a local chat.
+    "runner_status", "runner_ensure", "runner_stop",
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat; it installs nothing.
     "recommend",
     // Clear a cloud computer's caches: the person from the dashboard; an agent asks the person with a card.

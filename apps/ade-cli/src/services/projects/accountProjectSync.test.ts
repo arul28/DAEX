@@ -1,9 +1,11 @@
+import * as folderPolicy from "../../../../desktop/src/main/services/shared/pathCompare";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAccountProjectSync, readAccountProjectState, type AccountProjectHeartbeat } from "./accountProjectSync";
-import type { ProjectRecord, ProjectRegistry } from "./projectRegistry";
+import { ProjectRegistry, type ProjectRecord } from "./projectRegistry";
 import { publicAccountProjectFields, publicProjectRecord } from "./publicProjectRecord";
 
 /** A JWT whose payload names `sub`. The sync reads the subject without checking the signature. */
@@ -24,6 +26,62 @@ afterEach(() => {
 });
 
 describe("account project sync", () => {
+  it("links a DAEX project, then moves only its published alias at the change signal and retains local branches, edits and a read-only backup", async () => {
+    const rootPath = fs.mkdtempSync(path.join(adeDir, "copy-"));
+    // The real registry excludes temp projects even when explicitly opened.
+    vi.spyOn(folderPolicy, "isInsideTempFolder").mockReturnValue(false);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: rootPath, encoding: "utf8" }).trim();
+    const old = "git-dev.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+    const gitOriginUrl = "https://" + old + ".git";
+    git("init", "-q", "-b", "main");
+    git("-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "initial");
+    git("branch", "topic");
+    git("remote", "add", "origin", gitOriginUrl);
+    const before = git("show-ref", "--heads");
+    fs.writeFileSync(path.join(rootPath, "local"), "private");
+    // The real registry, so its saved origin is the one a move must clear.
+    const registry = new ProjectRegistry({ adeDir, projectsPath: path.join(adeDir, "projects.json") } as ConstructorParameters<typeof ProjectRegistry>[0]);
+    const { projectId } = registry.add(rootPath, { catalogVisibility: "recent", registrationSource: "desktop" });
+    const id = "ap_" + "a".repeat(32);
+    const hosted = {
+      id, host: "daex", repoId: null, repoKey: "repo:" + old, owner: "p", name: "app", storageKind: "daex",
+      defaultBranch: "main", addedAt: 0, removedAt: null, mergedInto: null, aliases: [] as string[], copies: [],
+    };
+    const published = { ...hosted, host: "github.com", repoId: 42, repoKey: "repo:github.com/acme/app", owner: "acme", storageKind: "github", aliases: ["repo:" + old] };
+    let project: object = hosted;
+    let cursor = 1;
+    let linked: ProjectRecord | undefined;
+    const onOriginMigrated = vi.fn();
+    const originWhenListChanged: Array<string | null | undefined> = [];
+    const sync = createAccountProjectSync({
+      adeDir, registry, onOriginMigrated,
+      onListChanged: () => { if (cursor === 2) originWhenListChanged.push(registry.list()[0]?.gitOriginUrl); },
+      getAccountUserId: () => "account-a", isDevTestMachine: () => false, watchChanges: true,
+      lookupRepo: async () => ({ kind: "not_found" }), readFolderStates: async (list) => list.map(() => "present" as const),
+      fetchImpl: async (url, init) => {
+        if (init?.method === "PUT") return Response.json({ cursor, copies: [{ checkoutId: projectId, status: "linked", projectId: id }] });
+        if (String(url).includes("/changes")) {
+          // Another computer publishes the project once this one has linked it.
+          linked ??= registry.list().find((row) => row.accountProjectId);
+          if (linked) { project = published; cursor = 2; }
+          return Response.json({ cursor });
+        }
+        return Response.json({ projects: [project], cursor, reset: true, copies: [] });
+      },
+    });
+    sync.afterHeartbeat({ baseUrl: "https://directory.test", accessToken: tokenFor("account-a"), machineKey: "m", accountOwnerId: null, accountProjectsCursor: 1 });
+    // No second heartbeat: the change signal alone moves the origin.
+    await vi.waitFor(() => expect(onOriginMigrated).toHaveBeenCalledOnce(), { timeout: 10_000 });
+    await vi.waitFor(() => expect(originWhenListChanged).toContain("https://github.com/acme/app.git"));
+    expect(linked).toMatchObject({ accountProjectId: id, gitOriginUrl });
+    sync.stop();
+    expect(git("remote", "get-url", "origin")).toBe("https://github.com/acme/app.git");
+    expect(git("remote", "get-url", "daex-backup")).toBe(gitOriginUrl);
+    expect(git("remote", "get-url", "--push", "daex-backup")).toBe("disabled://read-only");
+    expect(git("show-ref", "--heads")).toBe(before);
+    expect(fs.readFileSync(path.join(rootPath, "local"), "utf8")).toBe("private");
+  });
+
   it("publishes nothing for an account that signed out or switched while the folder checks ran", async () => {
     let signedInAs: string | null = "account-a";
     const record = {

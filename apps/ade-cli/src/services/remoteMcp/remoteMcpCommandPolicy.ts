@@ -124,7 +124,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["prs stacks", new Set(["list"])],
   ["chat", new Set([
     "list", "inbox", "pending", "read", "show", "status", "launches", "launch-status", "waits", "subagents", "models",
-    "linear-issues", "actions", "wait", "events",
+    "linear-issues", "actions", "wait", "events", "events-list", "event-waits",
   ])],
   // `ade chat deleted list` reads Recently deleted; `reopen` creates a chat.
   ["chat deleted", new Set(["list", "ls"])],
@@ -253,6 +253,9 @@ export function checkRemoteAdeCommand(
   // CLI's agent bridge: so `--machine`, and `--to` on `chat handoff|move`
   // (another machine, as the destination), are refused. The one exception is
   // a new ADE Cloud lane (`--machine cloud`), which reaches no existing machine.
+  if ((command === "projects" || command === "project") && (words[0] === "publish" || words[0] === "publish-github")) {
+    return { ok: false, reason: "Publishing to GitHub requires confirmation in a local DAEX chat." };
+  }
   const movesChat = (command === "chat" || command === "chats") && (words[0] === "handoff" || words[0] === "move");
   const namesMachine = args.some((word) => MACHINE_TARGET_FLAG.test(word) || (movesChat && MOVE_DESTINATION_FLAG.test(word)));
   if (namesMachine && !isCloudLaneMachineUse(command, args)) {
@@ -539,8 +542,9 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
     "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
   ])],
-  // The connect card and the MCP server cards change what the account holds.
+  // The connect card, publish card, and MCP server cards change what the account holds.
   ["integration_connect", new Set(["request"])],
+  ["project_publish", new Set(["request"])],
   ["mcp_registry", new Set(["request", "remove"])],
   // Installing the ADE agent in Linear runs an OAuth consent and stores its token.
   ["linear_agent", new Set(["startInstall", "uninstall"])],
@@ -682,7 +686,7 @@ function asksForHelp(args: readonly string[]): boolean {
   return args.slice(0, -1).every((word) => COMMAND_WORD.test(word));
 }
 
-/** `chat wait` flags that arm, hold or cancel a wait instead of only watching. */
+/** `chat wait` and `chat event-waits` flags that arm, hold or cancel a wait instead of only reading. */
 const CHAT_WAIT_WRITE_FLAGS = /^--(?:async|background|cancel|cancel-wait)(?:=|$)/;
 
 const ENV_FILE = /^\.env(?:\.(?!example$|sample$|template$)[\w.-]+)?$/i;
@@ -748,7 +752,7 @@ function checkReadOnly(args: string[], words: readonly string[]): RemoteCommandV
     return refuse();
   }
   if (command === "search" && args.some((word) => SEARCH_WRITE_FLAGS.has(word))) return refuse();
-  const isChatWait = command === "chat" && args[1] === "wait";
+  const isChatWait = command === "chat" && (args[1] === "wait" || args[1] === "event-waits");
   if (isChatWait && args.some((word) => CHAT_WAIT_WRITE_FLAGS.test(word))) return refuse();
   const allowed = READ_ONLY_COMMANDS.get(command);
   if (allowed === true) return { ok: true, args };

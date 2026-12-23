@@ -772,9 +772,8 @@ describe("multi-project RPC server", () => {
   });
 
   it("routes a scout's own commands to the bots scope that is up, and no one else's", async () => {
-    // A scout's chat carries the bots scope's folder as its project root. That
-    // folder must never become a project, and its id must not open the scope
-    // to any caller that is not a chat living there.
+    // A scout's chat carries the bots scope's folder as its project root: it must never become
+    // a project, and its id must not open the scope to a caller that is not a chat living there.
     vi.stubEnv("ADE_DEFAULT_ROLE", "agent");
     vi.stubEnv("ADE_CHAT_SESSION_ID", "");
     const { root, registry } = createRegistry();
@@ -828,30 +827,35 @@ describe("multi-project RPC server", () => {
     expect(botsRuntime.laneService.list).not.toHaveBeenCalled();
 
     // A chat that does not live there, a chatless agent shell and another machine's agents are refused.
+    const denied = (handler: typeof scout, request: Parameters<typeof scout>[0]) =>
+      expect(handler(request)).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
     const outsider = await connect({ callerId: "project-chat", role: "agent", chatSessionId: "project-chat" });
-    await expect(outsider(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(outsider, action("mac_desktop", "getStatus"));
     const shell = await connect({ callerId: "ade-cli:1", role: "agent" });
-    await expect(shell(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(shell, action("mac_desktop", "getStatus"));
     const remote = await connect({ callerId: "scout-chat", role: "agent", chatSessionId: "scout-chat" }, AGENT_REMOTE_CLIENT_NAME);
     await expect(remote(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
     expect(getStatus).toHaveBeenCalledTimes(1);
 
-    // The person's own client may watch a scout's screen and stop it, and nothing else there.
+    // The person's own app uses a scout's screen and take-overs as a project chat's, and nothing else there.
     vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
-    const person = await connect({ callerId: "desktop", role: "cto" }, "ade-desktop");
+    const person = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.local);
     await expect(person(action("mac_desktop", "getStatus"))).resolves.toBeTruthy();
     expect(getStatus).toHaveBeenCalledTimes(2);
-    await expect(person(action("chat", "listSessions"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(person, action("chat", "listSessions"));
     await expect(person(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
-    // Not a screen of a scout living here, not the scout's own acts, and never a remote brain.
-    await expect(person(action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" })))
-      .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-    await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-    // The person's DAEX on another of their computers, over its paired link, watches the same way.
-    const laptop = await connect({ callerId: "desktop", role: "cto" }, "ade-desktop", "laptop-device");
+    await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).resolves.toBeTruthy();
+    // Not a screen of a scout living elsewhere, nor a take-over of a chat that is not a scout's here.
+    await denied(person, action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" }));
+    await denied(person, action("mac_desktop", "start"));
+    await denied(person, action("work_tools", "takeOver", { chatSessionId: "project-chat", kind: "screen" }));
+    // The person's DAEX on another of their computers, over its paired link, does the same.
+    const laptop = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.remote, "laptop-device");
     await expect(laptop(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
-    expect(startStream).toHaveBeenCalledTimes(2);
-    expect(start).not.toHaveBeenCalled();
+    // A shell with no chat may be an agent's: the trusted role alone does not make it the person. Never a remote brain.
+    const chatless = await connect({ callerId: "ade-cli:2", role: "cto" });
+    await denied(chatless, action("mac_desktop", "start", { laneId: hostedScout }));
+    expect([startStream.mock.calls.length, start.mock.calls.length]).toEqual([2, 1]);
     const brain = await connect({ callerId: "desktop", role: "cto" }, CTO_REMOTE_CLIENT_NAME);
     await expect(brain(action("mac_desktop", "startStream", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
 
@@ -863,14 +867,13 @@ describe("multi-project RPC server", () => {
     botsRuntime.eventBuffer.push({ timestamp: "t", category: "runtime", payload: { type: "chat_event", sessionId: "scout-chat" } } as never);
     botsRuntime.eventBuffer.push({ timestamp: "t", category: "runtime", payload: { type: "mac_desktop_event", event: { laneId: hostedScout } } } as never);
     expect(notifications.map((entry) => ((entry.params as { event: { payload: { type: string } } }).event.payload.type))).toEqual(["mac_desktop_event"]);
-    await expect(scout({ jsonrpc: "2.0", id: 5, method: "runtimeEvents.subscribe", params: { projectId: BOTS_SCOPE_PROJECT_ID } }))
-      .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    await denied(scout, { jsonrpc: "2.0", id: 5, method: "runtimeEvents.subscribe", params: { projectId: BOTS_SCOPE_PROJECT_ID } });
 
     // With no scout here the scope is not booted for the call.
     booted = null;
     await expect(scout(action("mac_desktop", "getStatus"))).rejects.toThrow(/lives on this computer/);
     expect(scopeRegistry.get).not.toHaveBeenCalled();
-    for (const handler of [scout, outsider, shell, remote, person, brain, laptop]) handler.dispose();
+    for (const handler of [scout, outsider, shell, remote, person, chatless, brain, laptop]) handler.dispose();
   });
 
   it("does not register a subscription for a connection that closed mid-setup", async () => {
@@ -1661,6 +1664,32 @@ describe("calls from another machine's agents", () => {
     });
     return { handler, init, runtime, readTranscript, project };
   }
+
+  it("checks clone parents on the paired target and registers a matching checkout without replacing it", async () => {
+    const { root, registry, projectRoot } = createRegistry();
+    const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, peerDeviceId: "device-a" });
+    try {
+      await handler({ jsonrpc: "2.0", id: 0, method: "ade/initialize", params: AGENT_REMOTE_INIT });
+      const clone = (cloneDir: unknown) => handler({
+        jsonrpc: "2.0", id: 1, method: "machines.cloneForAgent", params: { originUrl: "https://github.com/example/project", cloneDir },
+      });
+      await expect(clone("relative")).rejects.toThrow(/full folder path/);
+      await expect(clone(42)).rejects.toThrow(/cloneDir/);
+      await expect(clone(root)).rejects.toThrow(/already exists/);
+      const git = (...args: string[]) => gitModule.runGitOrThrow(args, { cwd: projectRoot, timeoutMs: 10_000 });
+      await git("init", "-b", "main");
+      await git("remote", "add", "origin", "git@github.com:example/project.git");
+      await expect(clone(root)).rejects.toThrow(/already exists/);
+      fs.writeFileSync(path.join(projectRoot, "README.md"), "project");
+      await git("add", "README.md");
+      await git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "initial");
+      await expect(clone(root)).resolves.toMatchObject({ rootPath: projectRoot });
+      expect(registry.list()).toHaveLength(1);
+    } finally {
+      handler.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("attributes each call to its own chat on the paired machine, and ignores the claim from anyone else", async () => {
     const remote = makeTarget({ peerDeviceId: "device-a" });

@@ -1434,11 +1434,15 @@ export function slimGitHubPayloadForStorage(
   return { ...slimmed, check_run: checkRun };
 }
 
+function githubRetentionDays(env: RelayEnv): number {
+  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
+  return Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
+}
+
 async function pruneOldEvents(env: RelayEnv): Promise<void> {
   // Retention is measured in days; sweeping on every webhook only adds reads.
   if (!claimPeriodicRun(env.DB, "prune-github-events", 10 * 60 * 1000)) return;
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
+  const retentionDays = githubRetentionDays(env);
   const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
   await env.DB
     .prepare("delete from github_events where received_at < ?")
@@ -1815,7 +1819,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     events: rows.map(rowToEvent),
     nextCursor: nextCursorForRows(rows, after),
     cursorExpired,
-    ...(ascending ? { hasMore } : {}),
+    ...(ascending ? { hasMore, retentionDays: githubRetentionDays(env) } : {}),
   });
 }
 

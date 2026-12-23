@@ -8,6 +8,7 @@ const ELSEWHERE = "bot_cccccccccccccccccccccccccc";
 function makeHost() {
   const subscribe = vi.fn(async (args: { subscriptionId: string; connectionId: string }) => ({ subscriptionId: args.subscriptionId, connectionId: args.connectionId }));
   const stop = vi.fn(async () => ({ stopped: true }));
+  const runTool = vi.fn(async () => ({ ok: true }));
   const host: BotsSyncHost = {
     list: () => ({ bots: [], deleted: [], skipped: [] }),
     available: () => true,
@@ -15,9 +16,10 @@ function makeHost() {
     writeRegistry: vi.fn(async () => undefined),
     chatTarget: (botId) => (botId === HERE || botId === RESTING ? { projectId: "daex-bots-scope" } : null),
     screen: (botId) => (botId === HERE ? { subscribe: subscribe as never, stop } : null),
+    tools: async (botId) => (botId === HERE ? { chatSessionId: "scout-chat", run: runTool } : null),
     unsubscribeScreen: vi.fn(() => ({ ok: true })),
   };
-  return { host, subscribe, stop };
+  return { host, subscribe, stop, runTool };
 }
 
 const sink = (connectionId: string) => ({ connectionId, sendRecord: () => true, sendEnded: () => {}, pendingBytes: () => 0 });
@@ -47,6 +49,27 @@ describe("a scout's screen over sync", () => {
       .rejects.toThrow(/has no screen open/);
     await expect(runBotsRemoteCommand(host, "bots.screenStop", { botId: ELSEWHERE }, { controller: true })).rejects.toThrow(/doesn't live on this computer/);
     await expect(runBotsRemoteCommand(host, "bots.screenStop", { botId: HERE }, { controller: true })).resolves.toEqual({ stopped: true });
+  });
+});
+
+describe("a scout's tools over sync", () => {
+  it("runs only its tool commands, only for the person's own devices, and only on the scout the call names", async () => {
+    const { host, runTool } = makeHost();
+    const own = { controller: true, connectionId: "socket-1" };
+    const call = (action: string, args: Record<string, unknown> = {}, botId = HERE) => ({ botId, action, args });
+
+    // Whatever screen or chat the arguments name, it is the scout's own.
+    await runBotsRemoteCommand(host, "bots.toolCall", call("macDesktop.input", { laneId: "lane-of-a-project", chatSessionId: "someone-else", x: 1, y: 2 }), own);
+    expect(runTool).toHaveBeenCalledWith("macDesktop.input", { laneId: HERE, chatSessionId: "scout-chat", x: 1, y: 2 }, { connectionId: "socket-1", controller: true });
+
+    for (const context of [{ readOnly: true, controller: true }, {}]) {
+      await expect(runBotsRemoteCommand(host, "bots.toolCall", call("macDesktop.input"), context)).rejects.toThrow(/your own devices/);
+    }
+    for (const action of ["chat.send", "bots.call", "files.writeText", "terminal.write", "toString", ""]) {
+      await expect(runBotsRemoteCommand(host, "bots.toolCall", call(action), own)).rejects.toThrow(/isn't one of/);
+    }
+    await expect(runBotsRemoteCommand(host, "bots.toolCall", call("macDesktop.input", {}, ELSEWHERE), own)).rejects.toThrow(/doesn't live on this computer/);
+    expect(runTool).toHaveBeenCalledTimes(1);
   });
 });
 

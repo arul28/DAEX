@@ -741,6 +741,8 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   );
   const missing = new Set();
   for (const { text } of readRendererSources(srcDir)) {
+    // Every match contains this literal, so files without it cannot match.
+    if (!text.includes("placeholder:text-")) continue;
     for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
       if (!listed.has(match[0])) missing.add(match[0]);
     }
@@ -760,6 +762,10 @@ const WORKER_ERROR_HELPER_CALL_RE = /\battachWorkerErrorHandlers\s*\(/;
 const WORKER_ERROR_LISTENER_RE = /\.onerror\s*=|\.addEventListener\(\s*["']error["']/;
 const WORKER_MESSAGE_ERROR_LISTENER_RE = /\.onmessageerror\s*=|\.addEventListener\(\s*["']messageerror["']/;
 const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
+
+// The characters `withoutComments` stops a plain-code run at; `lastIndex` is
+// set immediately before each `exec`, so the nested walk never reads it stale.
+const CODE_DELIMITER = /["'`/{}]/g;
 
 /**
  * Source with its comments removed, so a commented-out setting never counts
@@ -796,8 +802,8 @@ function withoutComments(text) {
       } else {
         if (c === "{") depth += 1;
         else if (c === "}") depth -= 1;
-        let j = i + 1;
-        while (j < text.length && !"\"'`/{}".includes(text[j])) j += 1;
+        CODE_DELIMITER.lastIndex = i + 1;
+        const j = CODE_DELIMITER.exec(text)?.index ?? text.length;
         out.push(text.slice(i, j));
         i = j;
       }
@@ -1147,6 +1153,52 @@ export function checkMachineWipeListsMirror(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const SECRET_REDACTION_TOKEN_FILES = [
+  "apps/desktop/src/shared/secretTokenShapes.ts",
+  "apps/account-directory/src/sentryScrub.ts",
+  "apps/push-relay/src/sentryScrub.ts",
+  "apps/tunnel-relay/src/sentryScrub.ts",
+  "apps/webhook-relay/src/sentryScrub.ts",
+];
+
+/**
+ * DAEX account session tokens (`art_v1_`/`art_v2_`) and hosted-git tokens
+ * (`daex_git_v...`) must be redacted both in the desktop/CLI shared redactor
+ * and in every Cloudflare Worker's Sentry scrubber.
+ */
+export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of SECRET_REDACTION_TOKEN_FILES) {
+    const abs = path.join(root, rel);
+    if (!fs.existsSync(abs)) {
+      errors.push(`${rel}: expected secret redaction file is missing.`);
+      continue;
+    }
+    const src = fs.readFileSync(abs, "utf8");
+    if (!/art_v\[12\]|art_v1_/.test(src)) {
+      errors.push(`${rel}: must redact Cloudflare Artifacts tokens (art_v[12]_).`);
+    }
+    if (!/daex_git_v/.test(src)) {
+      errors.push(`${rel}: must redact DAEX hosted-git tokens (daex_git_v).`);
+    }
+  }
+  return errors;
+}
+
+/** Project surfaces must inherit the theme, including the light and named palettes. */
+export function checkProjectFlowNoRawHex(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const file of ["projectFlow.css", "PublishToGitHubDialog.css"]) {
+    const rel = `apps/desktop/src/renderer/components/projects/${file}`;
+    const lines = fs.readFileSync(path.join(root, rel), "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const hex = line.match(/#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b/i);
+      if (hex) errors.push(`${rel}:${index + 1}: replace ${hex[0]} with a theme or sky token.`);
+    });
+  }
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -1160,6 +1212,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
+    ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
     ...checkSyncFileBlobFields(root),
@@ -1168,6 +1221,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
     ...checkMachineWipeListsMirror(root),
+    ...checkDaexSecretTokenRedaction(root),
   ];
 }
 

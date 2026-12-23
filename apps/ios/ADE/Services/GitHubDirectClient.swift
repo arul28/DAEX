@@ -477,6 +477,14 @@ final class GitHubDirectClient {
   private var diagnoses: [String: (at: Date, error: GitHubDirectError?)] = [:]
   private var batchDiagnoses: [String: (at: Date, diagnosis: GitHubDirectRepositoriesDiagnosis)] = [:]
   private var rateLimit: (limit: Int, remaining: Int, resetAt: Date?)?
+  private struct PendingEmptyRepoInit {
+    let repoId: Int
+    let marker: String
+  }
+
+  /// Repositories whose first commit was sent and has no answer yet
+  /// (`useExistingEmptyRepository`), each with its original repo id and init marker.
+  private var firstCommitsSent: [String: PendingEmptyRepoInit] = [:]
   private var blockedUntil: Date?
   private let session: URLSession
 #if DEBUG
@@ -499,6 +507,275 @@ final class GitHubDirectClient {
     session = URLSession(configuration: configuration)
   }
 
+  /// Creation is an explicit one-shot action. Never replay a timed-out POST.
+  struct CreatedProjectRepository: Equatable {
+    let identity: AccountProjectIdentity
+    let isPrivate: Bool
+  }
+
+  func checkRepoCreateAccess(owner: String) async throws -> (allowed: Bool, manageUrl: String) {
+    let answer: Result<GitHubAppInstallationGrant, GitHubDirectError> = await read(repo: nil, background: false) { token, scope in
+      let pages = try await self.list(path: "/user/installations", query: ["per_page": "100"],
+                                      maxPages: 10, token: token, scope: scope, repo: nil)
+      return .success(GitHubAppInstallationGrant.forOwner(["installations": pages.items], owner: owner))
+    }
+    let grant: GitHubAppInstallationGrant
+    switch answer {
+    case .success(let installation): grant = installation
+    case .failure(let error) where error.kind == .forbidden: grant = .notInstalled
+    case .failure(let error): throw error
+    }
+    let allowed = grant.installed && !grant.suspended
+      && (grant.permissions["repository_creation"] == "write" || grant.permissions["administration"] == "write")
+    let manage = grant.manageUrl ?? (grant.installed
+      ? "https://github.com/settings/installations" : "https://github.com/apps/\(Brand.githubAppSlug)/installations/new")
+    return (allowed, manage)
+  }
+
+  /// `ChangeError.code` when the create request went out and GitHub's answer
+  /// was lost or unreadable: the repository may exist. Never sent again by itself.
+  static let unconfirmedCreateCode = "github_repo_create_unconfirmed"
+
+  /// A repository as GitHub describes it, only when it is `owner/name` and
+  /// its id and visibility are readable.
+  nonisolated static func createdRepository(from body: [String: Any]?, owner: String, name: String) -> CreatedProjectRepository? {
+    guard let body, let id = body["id"] as? Int, id > 0,
+          let actual = body["name"] as? String, actual.caseInsensitiveCompare(name) == .orderedSame,
+          let account = (body["owner"] as? [String: Any])?["login"] as? String,
+          account.caseInsensitiveCompare(owner) == .orderedSame,
+          let isPrivate = body["private"] as? Bool else { return nil }
+    return CreatedProjectRepository(
+      identity: AccountProjectIdentity(owner: account, name: actual, repoId: id, defaultBranch: body["default_branch"] as? String),
+      isPrivate: isPrivate
+    )
+  }
+
+  /// Reads a repository whose create had no clear answer. Nil: GitHub does
+  /// not show it under that owner and name.
+  func findProjectRepository(owner: String, name: String) async throws -> CreatedProjectRepository? {
+    let failed = AccountProjectsClient.ChangeError(status: nil, message: "\(Brand.name) could not check GitHub right now. Try again.")
+    guard let repo = GitHubDirectRepoRef(owner: owner, name: name) else { throw failed }
+    let answer: Result<CreatedProjectRepository?, GitHubDirectError> = await read(repo: nil, background: false) { token, scope in
+      do {
+        let body = try await self.single(path: "/repos/\(repo.owner)/\(repo.name)", token: token, scope: scope, repo: nil) as? [String: Any]
+        guard body?["id"] != nil else { return .failure(GitHubDirectError(kind: .githubUnavailable)) }
+        return .success(Self.createdRepository(from: body, owner: owner, name: name))
+      } catch let error as GitHubDirectError where error.kind == .notFound {
+        return .success(nil)
+      }
+    }
+    guard case .success(let found) = answer else { throw failed }
+    return found
+  }
+
+  func createProjectRepository(owner: String, name: String, description: String? = nil, isPrivate: Bool) async throws -> CreatedProjectRepository {
+    let connection = GitHubAccountConnection.shared
+    let denied = AccountProjectsClient.ChangeError(status: nil, message: "Check the GitHub owner, repository name and permission to create repositories.")
+    guard let scope = connection.accountUserId, let login = connection.state.login,
+          GitHubOwnerName.isValid(owner), ProjectRepositoryName.isValid(name) else { throw denied }
+    let epoch = signInEpoch
+    let (allowed, manage) = try await checkRepoCreateAccess(owner: owner)
+    func approval(_ reason: String? = nil) -> AccountProjectsClient.ChangeError {
+      let prefix = reason.map { $0 + " " } ?? ""
+      return AccountProjectsClient.ChangeError(status: 403, message: prefix + "Approve repository creation on GitHub at " + manage,
+        code: "github_app_repo_create_needs_approval", manageUrl: manage, githubNewUrl: "https://github.com/new?name=" + name)
+    }
+    guard allowed else { throw approval() }
+    guard case .success(let token) = await connection.token(), connection.accountUserId == scope,
+          epoch == signInEpoch else { throw denied }
+    let route = owner.lowercased() == login.lowercased() ? "/user/repos" : "/orgs/\(owner)/repos"
+    guard let url = URL(string: "https://api.github.com" + route) else { throw denied }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var fields: [String: Any] = ["name": name, "private": isPrivate, "auto_init": true]
+    if let description = description?.trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
+      fields["description"] = description
+    }
+    request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+    let unconfirmed = AccountProjectsClient.ChangeError(
+      status: nil,
+      message: "GitHub did not confirm the new repository. It may exist. Check for it before you create it again.",
+      unconfirmed: true,
+      code: Self.unconfirmedCreateCode
+    )
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await session.data(for: request)
+    } catch {
+      // With no connection the request never left the phone.
+      let neverSent: [URLError.Code] = [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                                        .dataNotAllowed, .internationalRoamingOff, .secureConnectionFailed]
+      if let code = (error as? URLError)?.code, neverSent.contains(code) {
+        throw AccountProjectsClient.ChangeError(status: nil, message: "\(Brand.name) can't reach GitHub right now. Try again.")
+      }
+      throw unconfirmed
+    }
+    guard connection.accountUserId == scope, epoch == signInEpoch else { throw denied }
+    guard let http = response as? HTTPURLResponse, http.statusCode < 500 else { throw unconfirmed }
+    let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    guard http.statusCode == 201 else {
+      let detail = (payload?["errors"] as? [[String: Any]])?.first?["message"] as? String
+      let message = detail ?? (payload?["message"] as? String)
+      if http.statusCode == 403, http.value(forHTTPHeaderField: "X-RateLimit-Remaining") != "0",
+         http.value(forHTTPHeaderField: "Retry-After") == nil { throw approval(message) }
+      throw AccountProjectsClient.ChangeError(status: http.statusCode,
+        message: message ?? "GitHub could not create the repository (HTTP \(http.statusCode)).")
+    }
+    guard let created = Self.createdRepository(from: payload, owner: owner, name: name) else { throw unconfirmed }
+    return created
+  }
+
+  /// What GitHub says about an empty repository the person made.
+  private enum EmptyRepositoryAnswer {
+    case ready(CreatedProjectRepository)
+    /// The first commit is there: an earlier try made it, its answer was lost.
+    case initialized(CreatedProjectRepository)
+    case needsAccess(manageUrl: String)
+    case mismatch
+    case notEmpty
+  }
+
+  private static let firstCommitMessage = "Initial commit"
+
+  /// Uses the empty repository the person made on GitHub for a new project:
+  /// checks the App's access, the person's write access, the owner, who can
+  /// see it and that it has no branch or tag, then makes its first commit.
+  /// That commit is sent once; after a lost answer the next try reads first.
+  func useExistingEmptyRepository(owner: String, name: String, isPrivate: Bool) async throws -> CreatedProjectRepository {
+    typealias ChangeError = AccountProjectsClient.ChangeError
+    let connection = GitHubAccountConnection.shared
+    let changed = ChangeError(status: nil, message: "Your GitHub sign-in changed. Check the owner, then try again.")
+    let unread = ChangeError(status: nil, message: "\(Brand.name) could not check this repository on GitHub. Try again.")
+    guard let scope = connection.accountUserId, GitHubOwnerName.isValid(owner), ProjectRepositoryName.isValid(name),
+          let repo = GitHubDirectRepoRef(owner: owner, name: name) else { throw changed }
+    let epoch = signInEpoch
+    let sentKey = "\(scope)\n\(repo.key)"
+    let pendingInit = firstCommitsSent[sentKey]
+    let path = "/repos/\(repo.owner)/\(repo.name)"
+
+    let answer: Result<EmptyRepositoryAnswer, GitHubDirectError> = await read(repo: nil, background: false) { token, scope in
+      func one(_ path: String, _ query: [String: String] = [:]) async throws -> Any? {
+        try await self.single(path: path, query: query, token: token, scope: scope, repo: nil)
+      }
+      func array(_ path: String, _ query: [String: String]) async throws -> [Any] {
+        // An answer that is no list proves nothing about the repository.
+        guard let values = try await one(path, query) as? [Any] else { throw GitHubDirectError(kind: .githubUnavailable) }
+        return values
+      }
+      let installations = try await self.list(
+        path: "/user/installations", query: ["per_page": "100"], maxPages: 10, token: token, scope: scope, repo: nil
+      )
+      let grant = GitHubAppInstallationGrant.forOwner(["installations": installations.items], owner: owner)
+      let needsAccess = EmptyRepositoryAnswer.needsAccess(manageUrl: grant.manageUrl ?? (grant.installed
+        ? "https://github.com/settings/installations" : "https://github.com/apps/\(Brand.githubAppSlug)/installations/new"))
+      guard grant.installed, !grant.suspended, let installationId = grant.installationId,
+            grant.permissions["contents"] == "write" else { return .success(needsAccess) }
+      let body: [String: Any]?
+      do {
+        body = try await one(path) as? [String: Any]
+      } catch let error as GitHubDirectError where error.kind == .notFound {
+        return .success(needsAccess)
+      }
+      guard let body else { return .failure(GitHubDirectError(kind: .githubUnavailable)) }
+      guard let found = Self.createdRepository(from: body, owner: owner, name: name), found.isPrivate == isPrivate,
+            (body["permissions"] as? [String: Any])?["push"] as? Bool == true,
+            body["archived"] as? Bool != true, body["disabled"] as? Bool != true else { return .success(.mismatch) }
+      let installed = try await self.list(
+        path: "/user/installations/\(installationId)/repositories", query: ["per_page": "100"],
+        maxPages: 100, token: token, scope: scope, repo: nil
+      )
+      guard installed.items.contains(where: { ($0 as? [String: Any])?["id"] as? Int == found.identity.repoId }) else {
+        return .success(needsAccess)
+      }
+      let branches = try await array(path + "/branches", ["per_page": "2"])
+      let tags = try await array(path + "/tags", ["per_page": "1"])
+      if branches.isEmpty, tags.isEmpty { return .success(.ready(found)) }
+      guard let pendingInit, let foundRepoId = found.identity.repoId, pendingInit.repoId == foundRepoId,
+            branches.count == 1, tags.isEmpty else { return .success(.notEmpty) }
+      let commits = try await array(path + "/commits", ["per_page": "2"])
+      guard commits.count == 1,
+            let commitObj = commits.first as? [String: Any],
+            let sha = commitObj["sha"] as? String,
+            let detail = try await one(path + "/commits/\(sha)") as? [String: Any],
+            let parents = detail["parents"] as? [Any], parents.isEmpty,
+            let message = (detail["commit"] as? [String: Any])?["message"] as? String,
+            message.contains("DAEX-Init: \(pendingInit.marker)"),
+            let files = detail["files"] as? [[String: Any]],
+            files.count == 1,
+            files.first?["filename"] as? String == "README.md",
+            let treeSha = ((detail["commit"] as? [String: Any])?["tree"] as? [String: Any])?["sha"] as? String,
+            let tree = try await one(path + "/git/trees/\(treeSha)") as? [String: Any],
+            let treeItems = tree["tree"] as? [[String: Any]],
+            treeItems.count == 1,
+            treeItems.first?["path"] as? String == "README.md",
+            treeItems.first?["type"] as? String == "blob" else {
+        return .success(.notEmpty)
+      }
+      return .success(.initialized(found))
+    }
+    guard connection.accountUserId == scope, epoch == signInEpoch else { throw changed }
+    guard case .success(let checked) = answer else { throw unread }
+    let repository: CreatedProjectRepository
+    switch checked {
+    case .ready(let found): repository = found
+    case .initialized(let found):
+      firstCommitsSent.removeValue(forKey: sentKey)
+      return found
+    case .needsAccess(let manageUrl):
+      throw ChangeError(
+        status: 403,
+        message: "\(Brand.name) can't use \(owner)/\(name) yet. Create it on GitHub, or let \(Brand.name) access it there, then try again.",
+        code: "github_app_repo_create_needs_approval",
+        manageUrl: manageUrl,
+        githubNewUrl: "https://github.com/new?name=" + name
+      )
+    case .mismatch:
+      firstCommitsSent.removeValue(forKey: sentKey)
+      throw ChangeError(
+        status: nil,
+        message: "Check that \(owner)/\(name) is \(isPrivate ? "private" : "public"), not archived, and that you can write to it."
+      )
+    case .notEmpty:
+      firstCommitsSent.removeValue(forKey: sentKey)
+      throw ChangeError(
+        status: nil, message: "Choose an empty GitHub repository without branches or tags.", code: "destination_not_empty"
+      )
+    }
+
+    guard case .success(let token) = await connection.token(), connection.accountUserId == scope,
+          epoch == signInEpoch, let url = Self.url(path: path + "/contents/README.md", query: [:]) else { throw changed }
+    let initMarker = UUID().uuidString
+    var request = URLRequest(url: url)
+    request.httpMethod = "PUT"
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONSerialization.data(withJSONObject: [
+      "message": "\(Self.firstCommitMessage)\n\nDAEX-Init: \(initMarker)",
+      "content": Data("# \(repository.identity.name)\n".utf8).base64EncodedString(),
+    ])
+    guard let repoId = repository.identity.repoId else { throw unread }
+    firstCommitsSent[sentKey] = PendingEmptyRepoInit(repoId: repoId, marker: initMarker)
+    let response: URLResponse
+    do {
+      (_, response) = try await session.data(for: request)
+    } catch {
+      throw ChangeError(status: nil, message: "GitHub did not confirm the first commit. Use the existing repository again to check it.")
+    }
+    guard connection.accountUserId == scope, epoch == signInEpoch else { throw changed }
+    let status = (response as? HTTPURLResponse)?.statusCode
+    guard status == 201 else {
+      // A refusal made no commit; a server error may have.
+      if let status, status < 500 { firstCommitsSent.removeValue(forKey: sentKey) }
+      throw ChangeError(status: nil, message: "GitHub could not set up this repository. Try again.")
+    }
+    firstCommitsSent.removeValue(forKey: sentKey)
+    return repository
+  }
+
   /// Drops every stored page and diagnosis (sign-out, account switch, a new sign-in).
   func clear() {
     signInEpoch &+= 1
@@ -509,6 +786,7 @@ final class GitHubDirectClient {
     pageOrder = []
     diagnoses = [:]
     batchDiagnoses = [:]
+    firstCommitsSent = [:]
     blockedUntil = nil
     // The rate limit belongs to the GitHub user of the sign-in that ends here.
     rateLimit = nil

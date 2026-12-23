@@ -30,6 +30,7 @@ import {
   ctoBotScopeFor,
   type BotCopyRef,
 } from "../../../../desktop/src/shared/botRegistry";
+import { laneScreenDataFolders } from "../../../../desktop/src/main/services/macDesktop/laneScreenData";
 import { isBotId, type BotId, type BotSummary } from "../../../../desktop/src/shared/types/bots";
 import type { RuntimeActivityCounts } from "../../../../desktop/src/shared/types";
 import {
@@ -42,13 +43,15 @@ import {
 } from "../../../../desktop/src/main/services/cto/botServices";
 import type { AccountSettingsStore } from "../account/accountSettingsStore";
 import type { AccountVaultStore } from "../account/accountVaultStore";
+import type { PasswordService } from "../passwords/passwordService";
 import { readRuntimeBusyFacts, summarizeRuntimeActivity } from "../runtime/runtimeWorkSummary";
 import type { CloudBusyFacts } from "../power/cloudKeepAwake";
 import { resolveBotsStateRoot, resolveBotsWorkspacesRoot, resolveMachineAdeLayout } from "../projects/machineLayout";
 import type { BotsScopeHandle, ScoutsLink } from "./botHostRouter";
 import type { BotRegistryStore } from "./botRegistryStore";
 import type { BotSeatOwners } from "./botsScopeRouting";
-import type { BotScreenSyncHost } from "../sync/botRemoteCommands";
+import type { BotScreenSyncHost, BotToolsSyncHost } from "../sync/botRemoteCommands";
+import type { ChatToolCommands } from "../sync/syncRemoteCommandService";
 import {
   createMacDesktopSyncStreamFor,
   type MacDesktopSyncStream,
@@ -113,7 +116,7 @@ export type BotsScopeOptions = {
   registry: BotRegistryStore;
   link: () => ScoutsLink | null;
   /** The machine's account stores (null with sync off or signed out of every store). */
-  accountStores: () => { settings: AccountSettingsStore; vault: AccountVaultStore } | null;
+  accountStores: () => { settings: AccountSettingsStore; vault: AccountVaultStore; passwords?: PasswordService } | null;
   /** True when the scout's home is this machine and no project runtime here hosts it (`router.resolve`). */
   hostsHere: (botId: BotId) => boolean;
   localDeviceId: () => string | null;
@@ -263,7 +266,7 @@ export class BotsScope implements BotsScopeHandle {
   /**
    * A deleted scout's data here goes for good, as the delete promised: its
    * chat through the chat service's own delete (row, transcript, cache), then
-   * its memory folder and its working folder. Idempotent; a step that fails
+   * its memory folder, its working folder and its browser's folder. Idempotent; a step that fails
    * is tried again on the next registry change. The chats need the scope's
    * runtime: with it down, a deleted scout this computer held (its folders
    * are still here: deleted while this brain was off) boots it once, and the
@@ -275,9 +278,13 @@ export class BotsScope implements BotsScopeHandle {
     const layout = resolveMachineAdeLayout();
     const stateRoot = resolveBotsStateRoot(layout);
     const workspacesRoot = resolveBotsWorkspacesRoot(layout);
-    // Both paths are built from an id `isBotId` checked: nothing outside the
-    // two roots can be named.
-    const foldersOf = (botId: BotId): string[] => [botMemoryRoot(stateRoot, botId), path.join(workspacesRoot, botId)];
+    // Every path is built from an id `isBotId` checked: nothing outside these
+    // roots can be named. The last ones hold its own browser's sign-ins.
+    const foldersOf = (botId: BotId): string[] => [
+      botMemoryRoot(stateRoot, botId),
+      path.join(workspacesRoot, botId),
+      ...laneScreenDataFolders(botId, layout.adeDir),
+    ];
     const chat = this.bootedRuntimeNow?.agentChatService ?? null;
     if (!chat && !this.purgeBootTried) {
       const held = ids.filter((botId) => !this.foldersPurged.has(botId) && foldersOf(botId).some((folder) => fs.existsSync(folder)));
@@ -559,14 +566,47 @@ export class BotsScope implements BotsScopeHandle {
     };
   }
 
+  /** The lane's tool commands over this scope's services, made on first use, one per runtime. */
+  private toolCommands: { runtime: AdeRuntime; commands: ChatToolCommands } | null = null;
+
+  /**
+   * A scout's screen, browser tabs and take-overs for the person's phone or
+   * browser (`bots.toolCall`), or null when this scope does not host the scout
+   * or is down. Never boots the scope.
+   */
+  async toolsHost(botId: BotId): Promise<BotToolsSyncHost | null> {
+    const runtime = this.bootedRuntimeNow;
+    if (!runtime || !this.hostsScoutNow(botId)) return null;
+    const chatSessionId = [...this.sessionBots].find(([, owner]) => owner === botId)?.[0] ?? null;
+    if (!chatSessionId) return null;
+    // Loaded here: the sync host's module is large, and a computer whose
+    // scouts nobody drives from a phone never needs it in this scope.
+    const { createChatToolCommands } = await import("../sync/syncRemoteCommandService");
+    if (this.disposed || this.bootedRuntimeNow !== runtime) return null;
+    if (this.toolCommands?.runtime !== runtime) {
+      this.toolCommands = {
+        runtime,
+        commands: createChatToolCommands({
+          macDesktopService: runtime.macDesktopService ?? null,
+          workToolsStateService: runtime.workToolsStateService ?? null,
+          builtInBrowserService: runtime.builtInBrowserService ?? null,
+          logger: runtime.logger,
+        }),
+      };
+    }
+    const { commands } = this.toolCommands;
+    return { chatSessionId, run: (action, payload, context) => commands.run(action, payload, context) };
+  }
+
   /** Ends one viewer's scout screen stream; only the connection that subscribed may. */
   unsubscribeScreen(subscriptionId: string, connectionId: string | null): { ok: boolean } {
     return this.screenFanout?.stream.unsubscribe(subscriptionId, connectionId) ?? { ok: false };
   }
 
-  /** A sync socket closed: the scout screen streams it held end. */
+  /** A sync socket closed: the scout screen streams it held end, and a screen it was driving is the scout's again. */
   releaseScreenConnection(connectionId: string): void {
     this.screenFanout?.stream.releaseConnection(connectionId);
+    this.toolCommands?.commands.releaseConnection(connectionId);
   }
 
   /** The runtime if booted; never boots it. */
@@ -658,6 +698,12 @@ export class BotsScope implements BotsScopeHandle {
       publishPushEvents: false,
       syncRuntime: { enabled: false },
       computerSettings: () => this.options.accountStores()?.settings ?? null,
+      // A scout signs in with the person's saved logins, as a project's chat does.
+      computerPasswords: () => {
+        const passwords = this.options.accountStores()?.passwords ?? null;
+        passwords?.startPeriodicSync();
+        return passwords;
+      },
       scouts: {
         link: this.options.link,
         botsScope: {
@@ -685,6 +731,7 @@ export class BotsScope implements BotsScopeHandle {
     await Promise.all(sets.map((set) => disposeBotServices(set)));
     this.screenFanout?.stream.dispose();
     this.screenFanout = null;
+    this.toolCommands = null;
     this.bootedRuntimeNow = null;
     const runtime = await pending?.catch(() => null);
     await runtime?.dispose();

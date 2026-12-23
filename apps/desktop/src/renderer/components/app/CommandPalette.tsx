@@ -149,7 +149,7 @@ import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
-import { askToPublishToGitHub, copyOpenedFolderTo, holdCopiesUntilPublished, localOriginOf, type CopyPlace } from "../projects/accountProjectCopies";
+import { type CopyPlace } from "../projects/accountProjectCopies";
 import { AddProjectForm, openProjectCopy } from "../projects/AddProjectForm";
 import type { CopyOpenTarget } from "../projects/projectCopies";
 import { CreateProjectForm } from "../projects/CreateProjectForm";
@@ -503,7 +503,7 @@ function CommandPaletteBody({
   // a disabled "Offline" chip, so it never silently drops off the list.
   const addProjectPlaces = useMemo(
     () => [
-      { key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true },
+      ...(isWebClientMode() ? [] : [{ key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true }]),
       ...remoteLocations.map((location) => ({
         key: location.kind === "remote" ? location.targetId : LOCAL_PLACE_KEY,
         name: location.name,
@@ -812,8 +812,8 @@ function CommandPaletteBody({
       // Clones onto this machine, and the web client has no clone surface for it.
       ...(isWebClientMode() ? [] : [{
         id: "project-clone",
-        title: "Add from GitHub",
-        hint: "Pick a repository, then the computers for a copy",
+        title: "Open project from GitHub",
+        hint: "Pick a repository or paste a GitHub URL",
         group: "Projects",
         closeOnRun: false,
         run: startProjectClone,
@@ -1990,26 +1990,20 @@ function CommandPaletteBody({
       try {
         // One tab per repo: the machine is a dimension of the tab, not a second
         // tab, so opening a project on another machine just rebinds this one.
-        // Kept until the open succeeds: a failed open can be tried again with the same copies.
-        const copyTo = folderCopiesRef.current;
-        let origin: string | null = null;
         if (activeRemoteTargetId) {
           const remoteProject = await window.ade.remoteRuntime.addProject(
             activeRemoteTargetId,
             nextTarget,
           );
-          origin = remoteProject.gitOriginUrl;
           await switchRemoteProject(
             activeRemoteTargetId,
             remoteProject.projectId,
           );
         } else {
           await switchProjectToPath(nextTarget);
-          if (copyTo.length > 0) origin = await localOriginOf(nextTarget);
         }
         folderCopiesRef.current = [];
         onOpenChange(false);
-        if (copyTo.length > 0) copyOpenedFolderTo(copyTo, origin, browseMachineName, nextTarget);
       } catch (error) {
         setBrowseError(extractError(error));
       } finally {
@@ -2201,7 +2195,8 @@ function CommandPaletteBody({
     mode === "project-clone" ||
     mode === "project-remote" ||
     mode === "project-success";
-  const isWideAddFlow = mode === "project-add" || mode === "project-clone" || mode === "project-remote";
+  const isLauncher = mode === "project-add" || mode === "project-create";
+  const isWideAddFlow = mode === "project-clone" || mode === "project-remote";
   // Percentages, not vh/vw: the hosted client scales the UI with `body { zoom }`
   // (`webclient/adapter/misc.ts`), and viewport units ignore that zoom while
   // everything they size gets painted `zoom`x larger. At 110% a `86vh` cap is
@@ -2222,11 +2217,13 @@ function CommandPaletteBody({
       : isAddFlow
         ? "w-[640px]"
         : "w-[680px]";
-  const positionClass = isBrowsing
-    ? "fixed inset-0 m-auto"
-    : isAddFlow
-      ? "fixed inset-0 m-auto h-fit"
-      : "fixed left-1/2 top-[12%] -translate-x-1/2";
+  const positionClass = isLauncher
+    ? "fixed inset-x-0 mx-auto ade-project-launcher"
+    : isBrowsing
+      ? "fixed inset-0 m-auto"
+      : isAddFlow
+        ? "fixed inset-0 m-auto h-fit"
+        : "fixed left-1/2 top-[12%] -translate-x-1/2";
   const inputPlaceholder = isBrowsing
     ? activeRemoteTargetId
       ? `Browse ${browseMachineName} by path…`
@@ -2237,9 +2234,14 @@ function CommandPaletteBody({
 
   const openCreatedOrClonedProject = useCallback(
     async (
-      result: { rootPath: string; displayName: string; projectId?: string },
+      result: { rootPath: string; displayName: string; projectId?: string; alreadyOpened?: boolean },
       location: ProjectLocation,
     ) => {
+      if (result.alreadyOpened) {
+        navigate("/work");
+        onOpenChange(false);
+        return;
+      }
       writeStoredProjectRoute(
         location.kind === "remote" && result.projectId
           ? `remote:${location.targetId}:${result.projectId}`
@@ -2247,10 +2249,21 @@ function CommandPaletteBody({
         "/work",
       );
       try {
-        if (location.kind === "remote" && result.projectId) {
-          await switchRemoteProject(location.targetId, result.projectId);
+        const currentBinding = useAppStore.getState().projectBinding;
+        const alreadyOpen = location.kind === "remote" && result.projectId
+          ? currentBinding?.kind === "remote"
+            && currentBinding.targetId === location.targetId
+            && currentBinding.projectId === result.projectId
+          : currentBinding?.kind === "local" && currentBinding.rootPath === result.rootPath;
+        if (!alreadyOpen) {
+          if (location.kind === "remote" && result.projectId) {
+            await switchRemoteProject(location.targetId, result.projectId);
+          } else {
+            await switchProjectToPath(result.rootPath);
+          }
         } else {
-          await switchProjectToPath(result.rootPath);
+          // It opened behind Home while it published.
+          useAppStore.getState().cancelNewTab();
         }
         navigate("/work");
         onOpenChange(false);
@@ -2282,7 +2295,7 @@ function CommandPaletteBody({
   const handleProjectActionSuccess = useCallback(
     async (
       verb: "Created" | "Cloned",
-      result: { rootPath: string; displayName: string; projectId?: string },
+      result: { rootPath: string; displayName: string; projectId?: string; alreadyOpened?: boolean },
     ) => {
       if (verb === "Created") {
         await openCreatedOrClonedProject(result, activeProjectLocation);
@@ -2346,21 +2359,13 @@ function CommandPaletteBody({
     />
   );
 
-  /**
-   * A new project on the picked computer. Keyed by that computer: a change of
-   * computer (or a fallback to this one) starts the form over, so a folder
-   * read from one computer is never created on another. `standalone` (its own
-   * screen) names the computer; on Add project the list above it does.
-   */
-  const createProjectForm = (
-    onCancel: () => void,
-    standalone: boolean,
-    extra: { onBusyChange?: (busy: boolean) => void; copyTo?: CopyPlace[] } = {},
-  ) => (
+  // The standalone form can be opened on a remote computer. Keep its
+  // folder and create operation pinned to the same target.
+  const createProjectForm = (onCancel: () => void) => (
     <CreateProjectForm
-      onBusyChange={extra.onBusyChange}
       key={activeRemoteTargetId ?? LOCAL_PLACE_KEY}
-      machineName={standalone && activeRemoteTargetId ? browseMachineName : undefined}
+      targetId={activeRemoteTargetId ?? null}
+      machineName={activeRemoteTargetId ? browseMachineName : undefined}
       unavailableReason={
         placeDisconnected
           ? `${browseMachineName} is not connected. Create waits until it connects again.`
@@ -2385,19 +2390,6 @@ function CommandPaletteBody({
       onCancel={onCancel}
       onCreated={async (result) => {
         await handleProjectActionSuccess("Created", result);
-        // Open now: Publish opens for it, and the other ticked computers clone it from GitHub.
-        if (extra.copyTo?.length) {
-          holdCopiesUntilPublished({ name: result.displayName, places: extra.copyTo });
-          return;
-        }
-        // A new project lives only here until it is on GitHub: offer Publish
-        // right away (DAEX Cloud and other computers get code from GitHub).
-        showToast({
-          tone: "success",
-          title: `Created ${result.displayName}`,
-          message: `Publish it to GitHub to use it on ${BRAND.CLOUD_NAME} and your other computers.`,
-          actions: [{ label: "Publish to GitHub", onClick: () => askToPublishToGitHub() }],
-        });
       }}
     />
   );
@@ -2421,11 +2413,13 @@ function CommandPaletteBody({
           <Dialog.Portal forceMount>
             <Dialog.Overlay asChild>
               <motion.div
-                // The app's one dialog scrim (its tint and light blur; the fade
-                // is this motion's). `blur-2xl` over the whole window read as a
-                // different app taking over — and it is a full-window backdrop
-                // filter per frame of the fade.
-                style={{ ...DIALOG_SCRIM_STYLE, zIndex: Z_LAYERS.commandPalette }}
+                style={isAddFlow ? {
+                  ...DIALOG_SCRIM_STYLE,
+                  backdropFilter: "none",
+                  WebkitBackdropFilter: "none",
+                  background: "color-mix(in srgb, var(--color-bg) 50%, transparent)",
+                  zIndex: Z_LAYERS.commandPalette,
+                } : { ...DIALOG_SCRIM_STYLE, zIndex: Z_LAYERS.commandPalette }}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
@@ -2466,7 +2460,7 @@ function CommandPaletteBody({
                     : "0 36px 100px -28px rgba(0,0,0,0.88), 0 0 0 1px rgba(167,139,250,0.22), 0 18px 48px -24px rgba(167,139,250,0.28)",
                   transition: "box-shadow 160ms ease",
                 }}
-                variants={reducedMotion ? undefined : fadeScale}
+                variants={reducedMotion || isLauncher ? undefined : fadeScale}
                 initial="initial"
                 animate="animate"
                 exit="exit"
@@ -2522,7 +2516,7 @@ function CommandPaletteBody({
 
                 {isAddFlow ? (
                   <div
-                    className="ade-project-heading relative grid gap-2 px-4 py-3"
+                    className="ade-project-heading relative flex gap-2"
                   >
                     {showAddFlowBack ? (
                       <button
@@ -2537,9 +2531,7 @@ function CommandPaletteBody({
                         <ArrowLeft size={14} weight="regular" />
                         Back
                       </button>
-                    ) : (
-                      <span className="inline-flex h-8 w-8" aria-hidden />
-                    )}
+                    ) : null}
                     <div key={mode} className="ade-project-title">
                       <h2 className="max-w-full truncate text-fg" title={addFlowTitle}>{addFlowTitle}</h2>
                     </div>
@@ -2619,32 +2611,35 @@ function CommandPaletteBody({
                 {isAddFlow ? (
                   <div className="ade-project-view min-h-0 flex-1 overflow-auto p-4 sm:p-6">
                     {mode === "project-add" ? (
-                      // One screen: what to add (a GitHub repo, a folder, a
-                      // new project), then the computers for it. ADE Web
-                      // adds GitHub repos only.
-                      isWebClientMode() ? addProjectRepoForm() : (
-                        <AddProjectWays
-                          repoForm={addProjectRepoForm}
-                          places={addProjectPlaces}
-                          onPlaceChange={(key) => {
-                            const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
-                            setSelectedProjectLocation(remote ?? null);
-                          }}
-                          onOpenFolder={(copyTo) => {
-                            startProjectBrowse();
-                            folderCopiesRef.current = copyTo;
-                          }}
-                          newProjectForm={(onBusyChange, copyTo) => createProjectForm(() => onOpenChange(false), false, { onBusyChange, copyTo })}
-                          onCancel={() => onOpenChange(false)}
-                        />
-                      )
+                      // 2-Door Add Project UX on both Desktop and Web:
+                      // New project (default) and Open project (From GitHub | Open local folder).
+                      <AddProjectWays
+                        repoForm={addProjectRepoForm}
+                        places={addProjectPlaces}
+                        onPlaceChange={(key) => {
+                          const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
+                          setSelectedProjectLocation(remote ?? null);
+                        }}
+                        onOpenFolder={() => {
+                          startProjectBrowse();
+                          folderCopiesRef.current = [];
+                        }}
+                        // A folder source belongs to Open project. Changing it must
+                        // neither reset the other draft nor redirect a web create.
+                        newProjectForm={(onBusyChange, onGithubLoginChange) => (
+                          <CreateProjectForm
+                            onBusyChange={onBusyChange}
+                            onGithubLoginChange={onGithubLoginChange}
+                            onCancel={() => onOpenChange(false)}
+                            onCreated={(result) => openCreatedOrClonedProject(result, LOCAL_PROJECT_LOCATION)}
+                          />
+                        )}
+                        onCancel={() => onOpenChange(false)}
+                      />
                     ) : mode === "project-create" ? (
                       // Opened straight to New project (the Home picker, a
                       // menu): Cancel closes. From the chooser, it goes back.
-                      createProjectForm(
-                        () => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")),
-                        true,
-                      )
+                      createProjectForm(() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")))
                     ) : mode === "project-clone" ? (
                       <AddProjectForm
                         initialMachineIds={

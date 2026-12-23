@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
 import { cloudflareTransientKindOfText } from "../cloudflareTransient";
-import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
+import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
   CLOUD_PLANS,
@@ -32,7 +32,7 @@ import { machineCopiesGoneStatements } from "../accountProjects/store";
  * tick writes only when something changed.
  */
 
-export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
+export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerTokenEnv & CloudEmailEnv & {
   DB: D1Database;
   AGENT37_API_KEY?: string;
   /**
@@ -44,6 +44,18 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   CLOUD_ENVIRONMENT?: string;
   /** Secret. The provider's status webhook signing secret (`whsec_…`, `computerStatus.ts`). Unset: the webhook answers 503. */
   AGENT37_WEBHOOK_SECRET?: string;
+  /** Texting a scout from Messages (`scoutTexts.ts`): `all`, `off` (unset), or comma-separated user ids. */
+  SCOUT_TEXTS?: string;
+  /** How many people may text at once; unset: 25, Photon's free plan. */
+  SCOUT_TEXTS_SEATS?: string;
+  /** Secret. Photon's project key (`pho_sk_…`, `photon.ts`). Unset: texting is hidden. */
+  PHOTON_API_KEY?: string;
+  /** Photon's project (`pho_prj_…`). */
+  PHOTON_PROJECT_ID?: string;
+  /** Secret. Signs Photon's events (`whsec_…`). Unset: its webhook answers 503. */
+  PHOTON_WEBHOOK_SECRET?: string;
+  /** The webhook relay, which carries a person's texts to their scout's home computer. */
+  WEBHOOK_RELAY?: { fetch: typeof fetch };
   /** `1`: ADE Cloud makes no new computers or launches (the owner's kill switch); existing computers keep working. */
   CLOUD_CREATES_PAUSED?: string;
   /** `1`: disables automatic per-repo snapshot building and snapshot-born creates (`repoSnapshots.ts`). */
@@ -248,6 +260,12 @@ export type ComputerRow = {
   bot_id?: string | null;
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
+   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   */
+  runner_chat_id?: string | null;
+  runner_project_origin?: string | null;
   /** `freed`, `inactive`, `idle_cleanup` or `plan_limit` while a delete that keeps the lane runs: closing the row writes the lane's row. */
   lane_keep_reason?: string | null;
   /** Use facts (migration 0022, `diskUsage.ts`): the last disk measure, as JSON, and when it was taken. */
@@ -387,6 +405,7 @@ export type AccountRow = {
   free_github_hold: string | null;
   /** 1: used ADE Cloud before the GitHub rules shipped, so they don't apply. */
   free_github_exempt: number;
+  unverified_admitted_at?: number | null;
   /** When a card saved with no charge unlocked the free hours for a GitHub account younger than 30 days. */
   free_card_unlocked_at: number | null;
   /** Unused since migration 0032 (the grace design's due time and warned list); always null. */
@@ -501,14 +520,19 @@ const REQUESTS_PER_HOUR = {
   sponsored_consent: 20,
   /** In-app survey reward claims (`POST /cloud/surveys/reward`): a person answers at most once per campaign. */
   survey_reward: 6,
+  /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
+  scout_texts_setup: 10,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */
 const REQUESTS_PER_DAY = {
   /** Bot asks queued for a cloud bot (`origin: "bot"`, `chatMessages.ts`), every bot of the account together. */
   bot_queue_asks: CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY,
-  /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery; past it, listeners wake unfiltered. */
+  /** Event filter checks (`eventWakes.ts`): one per listening computer per delivery of a type its filters name; past it, listeners with filters stay asleep. */
   event_filter_checks: CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY,
+  /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
+  scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
+  scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;
@@ -732,7 +756,7 @@ export async function readForTick<T>(env: CloudDb, event: string, now: number, r
 const FAILURE_CODE_TAGS: ReadonlyArray<readonly [string, string]> = [
   ["code", "failure_code"], ["kind", "failure_kind"], ["step", "failure_step"], ["reason", "failure_reason"],
   ["look", "failure_kind"], ["job", "failure_kind"], ["alert", "failure_kind"], ["signal", "failure_kind"], ["abuse", "failure_kind"], ["emailKind", "failure_kind"],
-  ["provider", "provider"],
+  ["provider", "provider"], ["component", "component"], ["surface", "surface"],
 ];
 const FAILURE_CODE_VALUE = /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/;
 
@@ -751,10 +775,21 @@ function failureCodeTags(meta: Record<string, unknown>): Record<string, string> 
  * `cloud_abuse_events` row for the account. `detail` holds counts and closed
  * codes, never a secret. Never throws: a failed write is reported and the caller goes on.
  */
-export async function reportCloudAbuse(env: CloudDb, kind: string, userId: string | null, detail: Record<string, unknown> = {}, now = Date.now()): Promise<void> {
+export async function reportCloudAbuse(
+  env: CloudDb,
+  kind: string,
+  userId: string | null,
+  detail: Record<string, unknown> = {},
+  now = Date.now(),
+  extraTags?: Record<string, string>,
+): Promise<void> {
   logCloud(`cloud.abuse.${kind}`, { userId, ...detail });
   // Only the kind: the account id stays in the log line and the row.
-  Sentry.captureMessage(`cloud.abuse.${kind}`, { level: "error", fingerprint: ["cloud.abuse", kind], tags: { area: "cloud-abuse" } });
+  Sentry.captureMessage(`cloud.abuse.${kind}`, {
+    level: "error",
+    fingerprint: ["cloud.abuse", kind],
+    tags: { area: "cloud-abuse", ...extraTags },
+  });
   try {
     await env.DB.prepare("insert into cloud_abuse_events (user_id, kind, detail_json, created_at) values (?, ?, ?, ?)")
       .bind(userId, kind, JSON.stringify(detail), now).run();
@@ -813,7 +848,7 @@ export async function countInSettings(env: CloudDb, key: string, now: number, st
 }
 
 /** Takes `key` for `everyMs`: true for one caller, across isolates, false until that long after it. */
-async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
+export async function claimEvery(env: CloudDb, key: string, everyMs: number, now: number): Promise<boolean> {
   const claim = await env.DB.prepare(`
     insert into cloud_settings (key, value, updated_at) values (?1, ?2, ?3)
     on conflict (key) do update set value = excluded.value, updated_at = excluded.updated_at where cloud_settings.updated_at <= ?4
@@ -828,29 +863,55 @@ async function claimEvery(env: CloudDb, key: string, everyMs: number, now: numbe
  * `bot_id` / `bot_project_origin`, in one read. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
-export async function withBotLinks<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLinks<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+>(
   env: CloudDb,
   rows: T[],
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
-  const links = (await env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
-    .bind(JSON.stringify([...new Set(rows.map((row) => row.instance_id))])).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>()).results ?? [];
-  const byId = new Map(links.map((link) => [link.instance_id, link]));
+  const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
+  const [botRes, runnerRes] = await Promise.all([
+    env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
+    env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
+      .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
+          return { results: [] as Array<{ instance_id: string; chat_id: string; project_origin: string | null }> };
+        }
+        reportCloudFailure("cloud.runner_links_read_failed", { message });
+        throw error;
+      }),
+  ]);
+  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
+  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
   for (const row of rows) {
-    const link = byId.get(row.instance_id);
+    const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
     row.bot_project_origin = link?.bot_project_origin ?? null;
+    const runner = runnerById.get(row.instance_id);
+    row.runner_chat_id = runner?.chat_id ?? null;
+    row.runner_project_origin = runner?.project_origin ?? null;
   }
   return rows;
 }
 
 /** `withBotLinks` for one row, or none. */
-export async function withBotLink<T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin">>>(
+export async function withBotLink<
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+>(
   env: CloudDb,
   row: T | null,
 ): Promise<T | null> {
   if (row) await withBotLinks(env, [row]);
   return row;
+}
+
+/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
+export function namesFeature(list: string | null | undefined, feature: string): boolean {
+  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
 }
 
 export async function ownedComputer(env: CloudEnv, userId: string, instanceId: string): Promise<ComputerRow | null> {
@@ -1030,6 +1091,8 @@ export function settleStatements(env: CloudDb, computer: ComputerRow, upTo: numb
         free_cost_micros = free_cost_micros + excluded.free_cost_micros
     `).bind(computer.instance_id, day, computer.user_id, ms, milli, computer.multiplier_milli, costMicros, adMs, adDiscount, computer.user_id, costMicros, ...(guard?.binds ?? [])));
   }
+  statements.push(...spendStatements(env, computer.user_id, "compute", computeCostMicrosFor(upTo - start, shape),
+    upTo, computer.instance_id + ":" + start, guard));
   if (chargedMilli > 0) {
     statements.push(env.DB.prepare(`update cloud_accounts set used_milli = used_milli + ?, updated_at = ? where user_id = ?${guard ? ` and ${guard.sql}` : ""}`)
       .bind(chargedMilli, upTo, computer.user_id, ...(guard?.binds ?? [])));
@@ -1272,6 +1335,7 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
     where instance_id = ?
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
+  statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
   // Its unfinished launch ends too, or the web and phone list it as running for good.
   // Not a Retry in flight ('retrying'): that launch is getting a new computer.
   statements.push(env.DB.prepare(`
@@ -1480,6 +1544,13 @@ export function adoptionStatements(
         and not exists (select 1 from cloud_computers where instance_id = ?)
         and not exists (select 1 from cloud_bot_computers where instance_id = ?)
     `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
+    // Its borrowed chat-runner link follows it in the exact same way.
+    env.DB.prepare(`
+      update cloud_chat_runners set instance_id = ?
+      where instance_id = ? and exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_computers where instance_id = ?)
+        and not exists (select 1 from cloud_chat_runners where instance_id = ?)
+    `).bind(instance.id, pendingId, instance.id, pendingId, instance.id),
     // An adoption that learns the machine key after the account's machine
     // row exists names that row here (the registration names a row made
     // later, and the tick only names on a key it hasn't seen).
@@ -1501,7 +1572,7 @@ export function adoptionStatements(
       insert into cloud_power_log (instance_id, user_id, action, reason, created_at)
       select ?, user_id, 'start', ?, ? from cloud_computers where instance_id = ? and status_changed_at = ?
     `).bind(instance.id, reason, now, instance.id, now),
-    lostStartLinkStatement(env, instance.id, now),
+    lostStartLinkStatement(env, instance.id, now, instance.os === "mac"),
   ];
 }
 
@@ -1519,15 +1590,23 @@ export function adoptionStatements(
  * (`failUnjoinedLaunches`). A create that answered links its own launch after
  * this (`onMade`); server copies and moves (`machine`) bind their own.
  */
-function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number): D1PreparedStatement {
+function lostStartLinkStatement(env: CloudEnv, instanceId: string, now: number, isMac = false): D1PreparedStatement {
+  const linuxExpiresAt = now + CLOUD_LAUNCH_JOIN_TTL_MS;
+  const macExpiresAt = linuxExpiresAt + CLOUD_MAC_QUEUE_JOIN_GRACE_MS;
   return env.DB.prepare(`
     update cloud_launches set instance_id = ?,
-      join_expires_at = case when state = 'making' then ? else join_expires_at end,
+      join_expires_at = case
+        when state = 'making' then case
+          when ? = 1 or exists (select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and c.os = 'mac') then ?
+          else ?
+        end
+        else join_expires_at
+      end,
       state = case when state = 'making' then 'joining' else state end,
       updated_at = ?
-    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane')
+    where instance_id is null and state in ('making', 'cancelled') and kind in ('chat', 'lane', 'runner')
       and (launch_id, user_id) in (select request_id, user_id from cloud_computers where instance_id = ? and deleted_at is null)
-  `).bind(instanceId, now + CLOUD_LAUNCH_JOIN_TTL_MS, now, instanceId);
+  `).bind(instanceId, isMac ? 1 : 0, instanceId, macExpiresAt, linuxExpiresAt, now, instanceId);
 }
 
 export function groupByUser<T extends { user_id: string }>(rows: T[]): Map<string, T[]> {
@@ -2693,5 +2772,36 @@ export async function applyCloudCompChange(
   }
   const latest = await loadAccount(env, userId, now);
   return { before: latest, after: latest, applied: false, retryExhausted: true };
+}
+
+
+export function unverifiedSql() {
+  return `deleted_at is null and not ${PAID_RULES_SQL} and free_card_unlocked_at is null
+    and stripe_subscription_id is null and free_github_exempt = 0
+    and not exists (select 1 from cloud_free_github_claims g where g.user_id = cloud_accounts.user_id)`;
+}
+
+// Keep the rollups and the high-water mark in the same batch as the provider charge.
+// A stale tick, duplicate stop or already-settled hold contributes zero.
+export function spendStatements(env: CloudDb, userId: string, kind: "artifacts" | "compute" | "free_models" | "revyl" | "nomac", micros: number, now: number,
+  source?: string, guard?: { sql: string; binds: unknown[] }): D1PreparedStatement[] {
+  if (!Number.isSafeInteger(micros) || micros <= 0) return [];
+  const hour = Math.floor(now / 3_600_000);
+  const delta = source ? "(? - coalesce((select micros from cloud_unverified_meters where user_id = ? and kind = ? and source = ?), 0))" : "?";
+  const values = source ? [micros, userId, kind, source] : [micros];
+  const only = `exists (select 1 from cloud_accounts where user_id = ? and ${unverifiedSql()}
+    and not exists (select 1 from account_erasures e where e.user_id = cloud_accounts.user_id)) and (${guard?.sql ?? "1"})`;
+  const binds = [userId, ...(guard?.binds ?? [])];
+  const update = "on conflict do update set micros = micros + excluded.micros";
+  const statements = [
+    env.DB.prepare(`insert into cloud_unverified_spend_buckets select ?,?,max(0,${delta}),? where ${only} ${update}, updated_at = excluded.updated_at`)
+      .bind(hour, kind, ...values, now, ...binds),
+    env.DB.prepare(`insert into cloud_unverified_account_spend select ?,?,max(0,${delta}) where ${only} ${update}`)
+      .bind(hour, userId, ...values, ...binds),
+  ];
+  if (source) statements.push(env.DB.prepare(`insert into cloud_unverified_meters select ?,?,?,?,? where ${only}
+    on conflict do update set micros = max(micros,excluded.micros), updated_at = excluded.updated_at`)
+    .bind(userId, kind, source, micros, now, ...binds));
+  return statements;
 }
 

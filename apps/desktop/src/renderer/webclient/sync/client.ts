@@ -244,6 +244,7 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
     "chat.generateAutoLaneIdentity",
     "chat.prepareCrossMachineHandoff",
     "chat.startSideChat",
+    "work.importExternalSession",
     "prs.land",
   ].map((action) => [action, 120_000] as const),
 ]);

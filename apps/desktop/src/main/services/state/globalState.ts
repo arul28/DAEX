@@ -23,6 +23,7 @@ import { projectRefStateKey } from "../../../shared/projectIdentity";
 import type { SavedWindowRepositoryTabs } from "../../../shared/windowRepositoryTabs";
 import { sanitizePortableGitRemote } from "../../../shared/crossMachineHandoff";
 import type { MainWindowState } from "./mainWindowState";
+import type { OpenBrowserHandoff } from "../builtInBrowser/builtInBrowserHandoffSession";
 import { writeFileAtomic } from "./durableFile";
 
 export type RecentProjectRemote = RecentProjectRemoteRef;
@@ -270,6 +271,8 @@ export type GlobalState = {
   };
   /** Machine-wide browser settings: tab limit, download folder, auto-grants. */
   builtInBrowserSettings?: BuiltInBrowserSettingsPersisted;
+  /** Tabs handed to the person whose chats have not heard of the end (`builtInBrowserHandoffSession.ts`). */
+  builtInBrowserOpenHandoffs?: OpenBrowserHandoff[];
   /** Where the last ADE window sat; read through `parseMainWindowState`. */
   mainWindow?: MainWindowState;
   /**

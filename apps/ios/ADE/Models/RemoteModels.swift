@@ -5024,8 +5024,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
   /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
   var userMessageProvenance: WorkChatProvenance?
-  /// An app sent it through DAEX MCP (`metadata.remoteMcp`): its sender note is stripped too.
-  var userMessageSentThroughMcp = false
+  /// An app sent it through DAEX MCP (`metadata.remoteMcp`), or the person by text
+  /// (`metadata.phoneText`): its sender note is stripped too.
+  var userMessageCarriesSenderNote = false
   /// True for the hand-off ADE sends a rebuilt provider thread
   /// (`metadata.kind == "continuity_recovery"`). Never a bubble: the user did
   /// not write it. Same rule as desktop `foldContinuityRecovery`.
@@ -5148,7 +5149,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
     var metadataProvenance: WorkChatProvenance?
-    var metadataSentThroughMcp = false
+    var metadataCarriesSenderNote = false
     var clientSendId: String?
     var messageId: String?
     var steerId: String?
@@ -5284,7 +5285,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
            let botId = nonEmptyTrimmed(reply.botId) {
           metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
         }
-        metadataSentThroughMcp = metadata.contains(MetadataKey("remoteMcp"))
+        metadataCarriesSenderNote = metadata.contains(MetadataKey("remoteMcp")) || metadata.contains(MetadataKey("phoneText"))
         // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
         let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
         if botReplyMissingOrNull {
@@ -5374,7 +5375,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
     userMessageProvenance = rawEvent?.type == "user_message" ? rawEvent?.metadataProvenance : nil
-    userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
+    userMessageCarriesSenderNote = rawEvent?.type == "user_message" && rawEvent?.metadataCarriesSenderNote == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
     userMessageIsCardAnswer = rawEvent?.type == "user_message" && rawEvent?.metadataMarksCardAnswer == true
@@ -9791,6 +9792,10 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
   var home: ExternalSessionHome?
   /// Size of the provider's session store entry on disk, when the host has it.
   var sizeBytes: Double?
+  /// In the list of one ended shell: how the host knows the session ran in it
+  /// ("output": the shell printed its text; "time": it started while the shell
+  /// was open). Nil in every other list, and from an older host.
+  var ranInTerminal: String?
 
   private enum CodingKeys: String, CodingKey {
     case provider
@@ -9810,6 +9815,7 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
     case capabilities
     case home
     case sizeBytes
+    case ranInTerminal
   }
 
   init(
@@ -9881,6 +9887,7 @@ struct ExternalSessionSummary: Codable, Identifiable, Equatable {
     // field, never the row.
     home = try? container.decodeIfPresent(ExternalSessionHome.self, forKey: .home)
     sizeBytes = try? container.decodeIfPresent(Double.self, forKey: .sizeBytes)
+    ranInTerminal = try? container.decodeIfPresent(String.self, forKey: .ranInTerminal)
     importedBefore = (try? container.decodeIfPresent(Bool.self, forKey: .importedBefore)) ?? false
   }
 }
@@ -11119,12 +11126,19 @@ struct WorkToolsBrowserTab: Codable, Identifiable, Equatable {
   var ownerChatSessionId: String?
   var recording: Bool
   var active: Bool
-  /// Why the agent handed this tab to a person on the desktop. Read-only here:
-  /// the sign-in has to happen in the real browser, so the phone can only say
-  /// that the lane is waiting on it.
+  /// Why the agent handed this tab to a person (a sign-in), while they have it.
   var handoffReason: String?
+  /// That hand-off's name, which `handBack` sends back. Nil from an older host.
+  var handoff: WorkToolsBrowserTabHandoff?
   /// An HTTP sign-in (Basic auth) the page waits on. Nil from an older host.
   var pendingHttpAuth: WorkToolsHttpAuthChallenge?
+}
+
+/// One hand-off of a tab: the chat that asked, and when. The desktop refuses a
+/// `handBack` that names an older one.
+struct WorkToolsBrowserTabHandoff: Codable, Equatable {
+  var chatSessionId: String
+  var startedAt: String
 }
 
 /// An HTTP sign-in (Basic or Digest auth, or a proxy) a desktop browser tab
@@ -11321,6 +11335,8 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
   case httpAuth(challengeId: String, username: String, password: String)
   /// Cancels the tab's pending HTTP sign-in: the page shows what the site sends without one.
   case cancelHttpAuth(challengeId: String)
+  /// The person is done with a tab the agent handed over for a sign-in.
+  case handBack(WorkToolsBrowserTabHandoff)
 
   var payload: [String: Any] {
     switch self {
@@ -11340,6 +11356,8 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
       return ["type": "httpAuth", "challengeId": challengeId, "username": username, "password": password]
     case .cancelHttpAuth(let challengeId):
       return ["type": "httpAuth", "challengeId": challengeId, "cancel": true]
+    case .handBack(let handoff):
+      return ["type": "handBack", "chatSessionId": handoff.chatSessionId, "startedAt": handoff.startedAt]
     }
   }
 }

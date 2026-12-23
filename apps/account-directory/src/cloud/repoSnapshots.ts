@@ -1,3 +1,5 @@
+import { GIT_ORIGIN } from "../artifacts/contract";
+import { hostedRepoGuard } from "./repositoryAddresses";
 import { sha256Hex } from "../sinkUtils";
 import type { CloudWaitUntil } from "./analytics";
 import {
@@ -11,7 +13,7 @@ import {
   type CloudRepoSnapshotStatus,
   type CloudUpdateChannel,
 } from "./contract";
-import { badRequest, fail, githubOriginOf, json, readJson, shortString, UNREADABLE_REQUEST_MESSAGE } from "./http";
+import { launchOriginOf, badRequest, fail, json, readJson, shortString, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import {
   JOB_RECORD_TTL_MS,
   requestJobCancel,
@@ -36,7 +38,7 @@ import {
   reportCloudFailure,
   type CloudEnv,
 } from "./store";
-import { channelTemplate, parseAdeTemplateBuild, readUpdateTargets, snapshotBaseBelowFloor, snapshotBaseFloor } from "./updates";
+import { channelTemplate, isSnapshotBaseCurrent, parseAdeTemplateBuild, readUpdateTargets } from "./updates";
 
 export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
 
@@ -48,7 +50,10 @@ export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
  *   supply a snapshot or template name on create/launch.
  * - `resolveLaunchSnapshot` ALWAYS scopes by authenticated `user_id` AND
  *   `(repo_key, setup_fingerprint, instance_type[, region])` and verifies
- *   `disk_gb <= maxDiskGb` and `base_template_version` compatibility.
+ *   `disk_gb <= maxDiskGb`.
+ * - A snapshot is used only while it holds the channel's current DAEX
+ *   (`isSnapshotBaseCurrent`). Otherwise the launch starts cold on the current
+ *   image, and the snapshot is remade from that computer once it is set up.
  * - Snapshot names (`ade-rs-<hex>`) are opaque server-generated IDs that are
  *   never returned to clients.
  * - Delete paths (`DELETE /cloud/snapshots/:id`, `deleteAccountRepoSnapshots`)
@@ -63,12 +68,6 @@ export const SNAPSHOT_MAX_CONCURRENT_BUILDS = 2;
 /** Unused snapshots older than this are deleted automatically by the cleanup sweep. */
 export const SNAPSHOT_STALE_DAYS = 14;
 export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
-/**
- * Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back,
- * per channel. This is a freshness ceiling, not the compatibility gate: Beta ships many builds
- * a day, so it gets more room. A breaking VM image change raises `snapshot_min_template_build`.
- */
-const SNAPSHOT_MAX_TEMPLATE_DRIFT: Readonly<Record<CloudUpdateChannel, number>> = { stable: 30, beta: 50 };
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 
@@ -114,26 +113,6 @@ export type ResolvedLaunchSnapshot = {
   region: string;
   revision: number;
 };
-
-/**
- * Whether a snapshot built from `snapshotBase` is still compatible with the
- * active channel's `activeTemplate`: never below the VM-compatibility floor
- * (`max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)`), and within the
- * channel's drift ceiling (`SNAPSHOT_MAX_TEMPLATE_DRIFT`).
- */
-export function isSnapshotBaseCompatible(
-  snapshotBase: string | null | undefined,
-  activeTemplate: string | null | undefined,
-  channel: CloudUpdateChannel,
-  minBuild: number | null,
-): boolean {
-  const snapBuild = parseAdeTemplateBuild(snapshotBase);
-  const activeBuild = parseAdeTemplateBuild(activeTemplate);
-  if (snapBuild == null || activeBuild == null) return false;
-  if (snapBuild < snapshotBaseFloor(minBuild)) return false;
-  if (snapBuild > activeBuild) return true;
-  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT[channel];
-}
 
 /**
  * Whether per-repo snapshots are enabled in this Worker's config/settings.
@@ -210,8 +189,6 @@ export async function resolveLaunchSnapshot(
     instanceType: "default" | "vm";
     channel: CloudUpdateChannel;
     activeTemplateVersion: string | null;
-    /** `snapshot_min_template_build` (`readUpdateTargets`); clamped to `LAUNCH_BOOT_MIN_BUILD`. */
-    minTemplateBuild: number | null;
     maxDiskGb: number;
     region?: string | null;
     enabled?: boolean;
@@ -220,8 +197,9 @@ export async function resolveLaunchSnapshot(
   if (!args.activeTemplateVersion) return null;
   if (args.enabled === false) return null;
   if (args.enabled === undefined && !await repoSnapshotsEnabled(env)) return null;
-  const repoKey = githubOriginOf(args.repoOrigin);
+  const repoKey = launchOriginOf(args.repoOrigin);
   if (!repoKey) return null;
+  const guard = hostedRepoGuard(env, args.userId, repoKey);
   const setupFingerprint = args.setupKey.trim().slice(0, 120);
   const regionFilter = args.region?.trim() || null;
 
@@ -229,15 +207,15 @@ export async function resolveLaunchSnapshot(
     select * from cloud_repo_snapshots
     where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ?
       and (? is null or region = ?)
-      and status in ('ready', 'saving')
+      and status in ('ready', 'saving') and ${guard.sql}
     order by case when status = 'ready' then 0 else 1 end, last_used_at desc
     limit 5
-  `).bind(args.userId, repoKey, setupFingerprint, args.instanceType, regionFilter, regionFilter).all<RepoSnapshotRow>()).results ?? [];
+  `).bind(args.userId, repoKey, setupFingerprint, args.instanceType, regionFilter, regionFilter, ...guard.binds).all<RepoSnapshotRow>()).results ?? [];
 
   for (const row of rows) {
     if (row.channel !== args.channel) continue;
     if (row.disk_gb > args.maxDiskGb) continue;
-    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion, args.channel, args.minTemplateBuild)) continue;
+    if (!isSnapshotBaseCurrent(row.base_template_version, args.activeTemplateVersion)) continue;
     return {
       id: row.id,
       snapshotName: row.snapshot_name,
@@ -260,11 +238,11 @@ export function touchSnapshotUsedStatement(env: CloudEnv, userId: string, snapsh
 }
 
 /** Marks a snapshot missing on provider fallback (e.g. deleted externally) so next cold launch rebuilds it. */
-export async function markSnapshotMissing(env: CloudEnv, snapshotId: string, now: number): Promise<void> {
+export async function markSnapshotMissing(env: CloudEnv, userId: string, snapshotId: string, now: number): Promise<void> {
   await env.DB.prepare(`
     update cloud_repo_snapshots set status = 'failed', error = 'Snapshot template missing on provider.', updated_at = ?
-    where id = ? and status in ('ready', 'saving')
-  `).bind(now, snapshotId).run();
+    where id = ? and user_id = ? and status in ('ready', 'saving')
+  `).bind(now, snapshotId, userId).run();
 }
 
 /**
@@ -362,7 +340,7 @@ export type EnqueueSnapshotDeps = {
  *
  * Idempotent: returns `{ queued: false }` if a build is already in flight, the
  * account hit its concurrent build cap, snapshots are disabled, or a recent ready
- * snapshot exists without `forceRefresh`.
+ * snapshot on the same image exists without `forceRefresh`.
  */
 export async function enqueueRepoSnapshotBuild(
   env: CloudEnv,
@@ -382,7 +360,7 @@ export async function enqueueRepoSnapshotBuild(
   deps?: EnqueueSnapshotDeps,
 ): Promise<CloudRepoSnapshotRefreshResult> {
   if (!await repoSnapshotsEnabled(env)) return { queued: false, reason: "disabled" };
-  const repoKey = githubOriginOf(args.repoOrigin);
+  const repoKey = launchOriginOf(args.repoOrigin);
   if (!repoKey) return { queued: false, reason: "invalid_repo" };
   if (!parseAdeTemplateBuild(args.baseTemplateVersion)) return { queued: false, reason: "unsupported_base_template" };
 
@@ -422,7 +400,12 @@ export async function enqueueRepoSnapshotBuild(
     if (existing.build_job_id || existing.status === "building" || existing.status === "saving") {
       return { queued: false, snapshotId: existing.id, reason: "already_in_flight" };
     }
-    if (existing.status === "ready" && !args.forceRefresh && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS) {
+    if (
+      existing.status === "ready"
+      && !args.forceRefresh
+      && existing.base_template_version === baseTemplateVersion
+      && now - existing.updated_at < SNAPSHOT_REFRESH_MIN_INTERVAL_MS
+    ) {
       return { queued: false, snapshotId: existing.id, reason: "recently_built" };
     }
   }
@@ -432,35 +415,31 @@ export async function enqueueRepoSnapshotBuild(
   let snapshotId: string;
   let snapshotName: string;
   const hadPriorReady = existing?.status === "ready";
+  const guard = hostedRepoGuard(env, userId, repoKey);
 
   if (existing) {
     snapshotId = existing.id;
     snapshotName = existing.snapshot_name;
-    if (hadPriorReady) {
-      // Keep status='ready' and existing base_template_version/channel/disk_gb intact while refreshing
-      // so concurrent launches stay warm and a failed refresh leaves rev N's metadata uncorrupted!
-      await env.DB.prepare(`
-        update cloud_repo_snapshots
-        set build_job_id = ?, error = null, updated_at = ?
-        where id = ? and user_id = ?
-      `).bind(jobId, now, snapshotId, userId).run();
-    } else {
-      await env.DB.prepare(`
-        update cloud_repo_snapshots
-        set status = 'building', build_job_id = ?, base_template_version = ?, channel = ?, disk_gb = ?, error = null, updated_at = ?
-        where id = ? and user_id = ?
-      `).bind(jobId, baseTemplateVersion, channel, diskGb, now, snapshotId, userId).run();
-    }
+    // A refresh preserves the last ready revision. A concurrent publish or eviction wins the claim.
+    // The launch that remakes a copy is a use of the repo, also when it could not start from the old copy.
+    const claim = await env.DB.prepare(`
+      update cloud_repo_snapshots
+      set build_job_id = ?, error = null, last_used_at = ?, updated_at = ?
+          ${hadPriorReady ? "" : ", status = 'building', base_template_version = ?, channel = ?, disk_gb = ?"}
+      where id = ? and user_id = ? and status = ? and build_job_id is null and ${guard.sql}
+    `).bind(jobId, now, now, ...(hadPriorReady ? [] : [baseTemplateVersion, channel, diskGb]),
+      snapshotId, userId, existing.status, ...guard.binds).run();
+    if (!claim.meta.changes) return { queued: false, reason: "claim_lost" };
   } else {
     snapshotId = crypto.randomUUID();
     snapshotName = await generateOpaqueSnapshotName(env, userId, repoKey, setupFingerprint, instanceType, effectiveRegion, channel);
     try {
-      await env.DB.prepare(`
+      const inserted = await env.DB.prepare(`
         insert into cloud_repo_snapshots (
           id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
           snapshot_name, revision, base_template_version, disk_gb, status, build_job_id,
           last_used_at, created_at, updated_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ?)
+        ) select ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ? where ${guard.sql}
       `).bind(
         snapshotId,
         userId,
@@ -476,7 +455,9 @@ export async function enqueueRepoSnapshotBuild(
         now,
         now,
         now,
+        ...guard.binds,
       ).run();
+      if (!inserted.meta.changes) return { queued: false, reason: "invalid_repo" };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (!/unique|constraint/i.test(msg)) {
@@ -558,13 +539,21 @@ export async function enqueueRepoSnapshotForComputer(
   const computer = await ownedComputer(env, args.userId, args.instanceId);
   if (!computer) return { queued: false, reason: "computer_not_found" };
   if (isMacRow(computer)) return { queued: false, reason: "mac_unsupported" };
+  // A pre-publish checkout cannot populate a warm image for the new remote (or vice versa).
+  const source = launchOriginOf(computer.lane_project_origin);
+  const target = launchOriginOf(args.repoOrigin);
+  if (source !== target && (GIT_ORIGIN.test(source ?? "") || GIT_ORIGIN.test(target ?? ""))) {
+    return { queued: false, reason: "invalid_repo" };
+  }
   const targets = await readUpdateTargets(env);
   const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
-  const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
+  const baseTemplateVersion = computer.template_version;
   if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
-  // A computer on a base below the floor would publish a snapshot no launch can use (and replace a good one).
-  if (snapshotBaseBelowFloor(baseTemplateVersion, targets.snapshotMinBuild ?? null)) {
-    return { queued: false, reason: "unsupported_base_template" };
+  // Its row already names the image it is moving to, so a copy taken now could hold the old DAEX under the new name.
+  if (computer.update_state === "updating") return { queued: false, reason: "computer_updating" };
+  // A computer behind its channel would publish a snapshot no launch uses (and replace a good one).
+  if (!isSnapshotBaseCurrent(baseTemplateVersion, channelTemplate(targets, channel))) {
+    return { queued: false, reason: "outdated_base_template" };
   }
   return await enqueueRepoSnapshotBuild(
     env,
@@ -688,11 +677,11 @@ export async function sweepRepoSnapshots(
           update cloud_repo_snapshots
           set status = 'ready', revision = coalesce(?, revision), snapshot_id = coalesce(?, snapshot_id),
               size_bytes = coalesce(?, size_bytes), build_job_id = null, updated_at = ?
-          where id = ? and user_id = ?
+          where id = ? and user_id = ? and status = 'saving'
         `).bind(tpl.revision, tpl.snapshotId, tpl.sizeBytes, now, row.id, row.user_id).run();
         reconciled += 1;
       } else if (!tpl || tpl.status === "failed" || tpl.status === "error" || now - row.updated_at > SNAPSHOT_SAVING_MAX_MS) {
-        await env.DB.prepare("update cloud_repo_snapshots set status = 'failed', build_job_id = null, error = 'Snapshot failed to finalize.', updated_at = ? where id = ? and user_id = ?")
+        await env.DB.prepare("update cloud_repo_snapshots set status = 'failed', build_job_id = null, error = 'Snapshot failed to finalize.', updated_at = ? where id = ? and user_id = ? and status = 'saving'")
           .bind(now, row.id, row.user_id).run();
         reconciled += 1;
       }
@@ -785,8 +774,8 @@ export async function routeRepoSnapshots(
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
     const instanceId = shortString(body.instanceId, 80);
-    const repoOrigin = githubOriginOf(body.repoOrigin);
-    if (!instanceId || !repoOrigin) return badRequest("instanceId and a valid GitHub repoOrigin are required.");
+    const repoOrigin = launchOriginOf(body.repoOrigin);
+    if (!instanceId || !repoOrigin) return badRequest("instanceId and a valid DAEX or GitHub repoOrigin are required.");
     const setupKey = shortString(body.setupKey, 120) ?? "";
     const commitsBehind = typeof body.commitsBehind === "number" && Number.isFinite(body.commitsBehind) ? body.commitsBehind : 0;
     const lockfileChanged = body.lockfileChanged === true;

@@ -1,5 +1,6 @@
 import {
   cleanSessionTitle,
+  createBatchYielder,
   cwdIsInScope,
   MAX_EXTERNAL_SESSION_LIMIT,
   normalizeExternalSessionLimit,
@@ -13,6 +14,9 @@ import {
   listOpenCodeStoreSessions,
   openAdeOpenCodeStore,
   openUserOpenCodeStore,
+  readOpenCodeSessionPreview,
+  readOpenCodeV1UserMessageCount,
+  type OpenCodeStoreHandle,
   type OpenCodeStoreSessionRow,
 } from "./openCodeStore";
 
@@ -56,21 +60,39 @@ export async function discoverOpenCodeSessions(
   // No store (OpenCode never ran here) or an unknown schema is an empty list,
   // not an error.
   if (!userStore && !adeStore) return [];
+  if (args.scanStats) args.scanStats.filesRead += (userStore ? 1 : 0) + (adeStore ? 1 : 0);
+
+  const yielder = createBatchYielder(args.scanStats);
   try {
     // ADE's own background rows and out-of-scope rows are dropped after the
     // query, so a scoped or plain list reads a wider window than it returns.
     const requestedLimit = lookupId
       ? 1
       : Math.min(MAX_EXTERNAL_SESSION_LIMIT, args.scopeRoots?.length ? Math.max(limit, 1000) : Math.max(limit * 4, 200));
+    // DAEX's own chats (`metadata.adeSurface === "chat"`) live in the managed
+    // store alongside OpenCode terminals. Exclude them before the SQL LIMIT so
+    // they never fill the cap or appear as importable, except on an exact
+    // `sessionId` lookup with `includeAdeOwned: true`.
+    const excludeAdeChat = !(lookupId && args.includeAdeOwned);
+
+    type TaggedRow = {
+      row: OpenCodeStoreSessionRow;
+      adeOwned: boolean;
+      store: OpenCodeStoreHandle;
+    };
     const readStore = (
-      store: typeof userStore,
+      store: OpenCodeStoreHandle | null,
       adeOwned: boolean,
-    ): Array<{ row: OpenCodeStoreSessionRow; adeOwned: boolean }> => {
+    ): TaggedRow[] => {
       if (!store) return [];
       try {
-        return listOpenCodeStoreSessions(store, { limit: requestedLimit, sessionId: lookupId })
-          .map((row) => ({ row, adeOwned }));
+        return listOpenCodeStoreSessions(store, {
+          limit: requestedLimit,
+          sessionId: lookupId,
+          excludeAdeChat,
+        }).map((row) => ({ row, adeOwned, store }));
       } catch (error) {
+        if (args.scanStats) args.scanStats.unreadable += 1;
         // One malformed or mid-migration store must not take the healthy
         // store's rows with it (the service would show a false empty list).
         args.logger?.warn?.("external_sessions.opencode_store_query_failed", {
@@ -80,11 +102,16 @@ export async function discoverOpenCodeSessions(
         return [];
       }
     };
-    const rows = [...readStore(userStore, false), ...readStore(adeStore, true)];
+
+    const userRows = readStore(userStore, false);
+    const yAfterUser = yielder.maybeYield();
+    if (yAfterUser) await yAfterUser;
+    const adeRows = readStore(adeStore, true);
+    const rows = [...userRows, ...adeRows];
     // The same id can exist in both stores after an older build copied a
     // session across. The newer row is the one the person last used; on a tie
     // ADE's own store wins.
-    const byId = new Map<string, { row: OpenCodeStoreSessionRow; adeOwned: boolean }>();
+    const byId = new Map<string, TaggedRow>();
     for (const entry of rows) {
       const existing = byId.get(entry.row.id);
       if (
@@ -95,22 +122,37 @@ export async function discoverOpenCodeSessions(
         byId.set(entry.row.id, entry);
       }
     }
-    const records: ExternalSessionDiscoveryRecord[] = [];
+
+    const filtered: TaggedRow[] = [];
     for (const entry of byId.values()) {
       const { row } = entry;
       const rowCwd = normalizeProviderCwd(row.directory);
       if (!cwdIsInScope(rowCwd, args.scopeRoots)) continue;
       if (isAdeBackgroundTaskTitle(row.title)) continue;
+      filtered.push(entry);
+    }
+    filtered.sort((left, right) => (right.row.updatedAt ?? 0) - (left.row.updatedAt ?? 0));
+
+    const records: ExternalSessionDiscoveryRecord[] = [];
+    for (const entry of filtered.slice(0, limit)) {
+      const y = yielder.maybeYield();
+      if (y) await y;
+      const { row, store } = entry;
+      const rowCwd = normalizeProviderCwd(row.directory);
+      const preview = readOpenCodeSessionPreview(store, row.id, row.sourceSchema);
+      const messageCount = row.userMessageCount ?? (
+        row.sourceSchema === "v1" ? readOpenCodeV1UserMessageCount(store, row.id) : null
+      );
       records.push({
         ...recordWithFile({
           provider: "opencode",
           id: row.id,
           cwd: rowCwd,
           title: cleanSessionTitle(row.title),
-          preview: null,
+          preview,
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
-          messageCount: row.userMessageCount,
+          messageCount,
           filePath: null,
           sourceMtimeMs: row.updatedAt,
         }),
@@ -121,6 +163,7 @@ export async function discoverOpenCodeSessions(
   } catch (error) {
     throw new Error(`OpenCode session discovery failed: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
+    yielder.finish();
     userStore?.close();
     adeStore?.close();
   }

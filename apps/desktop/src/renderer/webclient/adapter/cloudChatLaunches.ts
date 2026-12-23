@@ -65,6 +65,7 @@ import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { base64ToBytes } from "../../lib/base64";
 import { createBackoffPoller } from "../../lib/backoffPoller";
+import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
 import { captureCloudComputerCreate, classifyCloudCreateFailure } from "../../onboarding/onboardingAnalytics";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
@@ -137,6 +138,8 @@ type HeldLaunch = {
   bindPass: Promise<void> | null;
   /** When the clone was done: the time to find the launch on its computer counts from here. */
   clonedAt: number | null;
+  /** When the server first said the chat runs, until this tab shows it (`cloud_chat_auto_opened`). */
+  chatReadyAt: number | null;
   /** The local sequence at the hand-off. */
   sequenceBase: number;
   brainSequence: number;
@@ -282,6 +285,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       targetId: null,
       bindPass: null,
       clonedAt: null,
+      chatReadyAt: null,
       sequenceBase: 0,
       brainSequence: -1,
       brainQueued: [],
@@ -301,6 +305,13 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
   };
 
   /* ---- How a launch ends ---- */
+
+  /** Counts how long the person waited from a chat that runs to the chat on screen. Only a chat sent from this tab. */
+  const noteChatOpened = (record: HeldLaunch, outcome: "opened" | "timed_out"): void => {
+    if (record.chatReadyAt == null) return;
+    captureCloudChatAutoOpened({ outcome, waitMs: Date.now() - record.chatReadyAt });
+    record.chatReadyAt = null;
+  };
 
   const fail = (record: HeldLaunch, error: unknown): void => {
     const { snapshot } = record;
@@ -577,10 +588,12 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       record.clonedAt = null;
       return moved;
     }
+    if (record.launch?.kind === "chat" && server.sessionId && server.state !== "joined") record.chatReadyAt ??= Date.now();
     void bind(record);
     if (!isCloudLaunchCloned(server)) return true;
     record.clonedAt ??= Date.now();
     if (Date.now() - record.clonedAt > SERVER_LAUNCH_BIND_WAIT_MS && server.state !== "joined") {
+      noteChatOpened(record, "timed_out");
       if (!record.launch || server.sessionId) complete(record);
       else fail(record, new LaunchFailure(`The new computer started the lane, but ${BRAND.NAME} can't find it there. Retry to look again.`));
     }
@@ -684,6 +697,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     record.sequenceBase = record.snapshot.sequence;
     record.brainSequence = -1;
     record.brainReadAt = Date.now();
+    noteChatOpened(record, "opened");
     takeBrain(record, brain);
     follow(record);
   };
@@ -1038,10 +1052,15 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       const refusal = cloudLaneLaunchStartRefusal({ args, originUrl });
       if (refusal) throw new AdeExpectedError(refusal.message, "user");
       const { cloud: target, priorStages: _priorStages, ...rest } = args;
-      const launch = rest.chat ? { ...rest, chat: { ...rest.chat, create: withoutMachineIds(rest.chat.create) } } : rest;
+      const launch = {
+        ...rest,
+        ...(rest.checkoutMode === "primary" ? { laneId: rest.launchId } : {}),
+        ...(rest.chat ? { chat: { ...rest.chat, create: withoutMachineIds(rest.chat.create) } } : {}),
+      };
       const snapshot = createChatLaunchSnapshot({
         launch,
-        laneId: args.laneId?.trim() || args.launchId,
+        // The main checkout of a new project has the launch's own id on the server.
+        laneId: args.checkoutMode === "primary" ? args.launchId : args.laneId?.trim() || args.launchId,
         laneName: args.laneName?.trim() || "New lane",
         includeCloud: true,
         includeFetch: true,

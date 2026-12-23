@@ -24,6 +24,7 @@ import {
   multiFormScenario,
   normalizeSeed,
   richDomScenario,
+  signInScenario,
   slowScenario,
   tabsScenario,
 } from "./scenarios.mjs";
@@ -321,6 +322,22 @@ export function verifyTaskLedger({
         passwordTyped: pwTyped.length,
         authSubmitted: submitted.length,
       };
+      break;
+    }
+
+    case "sign-in": {
+      const sc = signInScenario(normalizedSeed);
+      const submitted = scoped.filter((e) => e.kind === "sign_in_submitted");
+      const right = (e) => e.data?.email === sc.email && e.data?.password === sc.password;
+      wrongClicks = submitted.filter((e) => !right(e)).length;
+      if (!submitted.length) reasons.push("The sign-in form was never submitted.");
+      for (const { data } of submitted.filter((e) => !right(e))) {
+        reasons.push(data?.email !== sc.email
+          ? `The site got the wrong email ("${data?.email ?? ""}").`
+          : `The site got the wrong password (${String(data?.password ?? "").length} of ${sc.password.length} characters).`);
+      }
+      passed = reasons.length === 0;
+      evidence = { submitted: submitted.length };
       break;
     }
 

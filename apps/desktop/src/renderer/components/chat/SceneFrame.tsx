@@ -18,13 +18,13 @@ import {
 } from "../../../shared/chatScene";
 import { parseDeeplink } from "../../../shared/deeplinks";
 import type { SceneDataPayload } from "../../../shared/sceneDataProjection";
-import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
 import { chatRunsOnThisComputer, useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { openChatDeeplinkTarget } from "./chatDeeplinks";
 import { HighlightedCode } from "./CodeHighlighter";
 import {
@@ -429,7 +429,7 @@ export function SceneFrame({
    * frame (`frameJustPressed` holds the rule: a timer firing after one click
    * is refused, and so is a press anywhere else in ADE), and at most one per
    * {@link FRAME_OPEN_MIN_INTERVAL_MS}. Every open is visible: ADE navigates,
-   * or the page opens in ADE's browser.
+   * or the page opens where the person's web links open.
    */
   useEffect(() => watchOutsidePresses(), []);
   const lastOpenRef = useRef(0);
@@ -442,6 +442,7 @@ export function SceneFrame({
   // Whole URLs only: a substring match would let a scene open any prefix of a
   // URL it was written with, and pick which one, to spell out its data.
   const writtenUrls = useMemo(() => webUrlsIn(source), [source]);
+  const openChatLink = useChatLinkOpener();
   const openFromScene = useCallback((url: string) => {
     if (!passFrameGate(frameRef.current, lastOpenRef, FRAME_OPEN_MIN_INTERVAL_MS)) return;
     const deeplink = parseDeeplink(url);
@@ -458,11 +459,11 @@ export function SceneFrame({
         setSceneError(`This scene shows live ${BRAND.NAME} data, so it can only open the web links written in it.`);
         return;
       }
-      openUrlInAdeBrowser(url, { runtimePin: pin });
+      openChatLink(url);
       return;
     }
     setSceneError(`A scene can open ${BRAND.NAME} links (ade://) and web pages only.`);
-  }, [failed, parsed, writtenUrls, pin, laneId]);
+  }, [failed, parsed, writtenUrls, pin, laneId, openChatLink]);
 
   /**
    * A scene's reply goes into the prompt box as a draft, under the rule links

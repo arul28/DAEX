@@ -22,7 +22,7 @@ import { readBoundedBytes } from "../sinkUtils";
 
 /**
  * Lane backups at rest (contract: "Lane backups at rest"). Before a cloud
- * computer rests, it saves each lane's work that is not on GitHub yet here:
+ * computer rests, it saves each lane's unpushed work here:
  * a git bundle (commits no `origin` branch has, plus a snapshot commit of the
  * uncommitted work) and a patch of the same work. Nothing is pushed and the
  * snapshot is on no branch.
@@ -413,9 +413,9 @@ async function deleteBackup(env: CloudEnv, row: Pick<BackupRow, "user_id" | "mac
 }
 
 /**
- * From the computer: the lane's work is all on GitHub now. Its own backup
+ * From the computer: the lane's work has all been pushed. Its own backup
  * goes, and so does every backup of the lane it restored (that work is on
- * GitHub with it).
+ * the remote with it).
  */
 async function handleDelete(request: Request, env: CloudEnv, userId: string, machineKey: string, laneId: string): Promise<Response> {
   const body = await readJson(request);

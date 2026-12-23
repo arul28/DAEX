@@ -59,7 +59,8 @@ func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
   let words = CloudBalanceWords(account)
   switch state {
   case "no_github":
-    return "Connect GitHub to get your free cloud computers."
+    guard account.needsGitHubForFreeCredits else { return nil }
+    return "Free cloud computers are available after GitHub verification."
   case "too_new":
     if let at = github.oldEnoughAt {
       return "Your GitHub account is new, so \(words.free) start on \(cloudFreeGithubDay(at))."
@@ -994,7 +995,8 @@ extension CloudPhoneAccount {
   /// Not for a refused free plan: connecting GitHub doesn't lift a refusal,
   /// so its explanation shows instead.
   var needsGitHubForFreeCredits: Bool {
-    freeRulesApply && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
+    freeGithubGate != "open" && freeRulesApply && hours.leftMilli <= 0
+      && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
   }
 
   /// The period total stays constant as invite credits are spent.

@@ -1066,6 +1066,7 @@ export function WebClientRoot({
         const machineFreeTarget = restoredTarget?.kind === "lane-share"
           || restoredTarget?.kind === "lane-share-link"
           || restoredTarget?.kind === "bot"
+          || (restoredTarget?.kind === "call" && restoredTarget.targetKind === "bot")
           || restoredTarget?.kind === "settings"
           || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit || upstreamPage != null;
         initialPath = restored || machineFreeTarget

@@ -108,6 +108,10 @@ func workComputerUseSurfaceLabel(_ action: WorkComputerUseAction) -> (label: Str
   case .appControl: return ("App Control", "macwindow", false)
   case .adeBrowser: return ("\(Brand.name) browser", "globe", false)
   case .userBrowser:
+    // The Chromium on a lane's or a scout's own screen is the agent's, not the person's.
+    if let host = action.hostLabel, host == workUserBrowserPrivateScreen {
+      return ("\(action.browserName ?? "the browser") on \(host)", "display", false)
+    }
     let browser = "your \(action.browserName ?? "browser")"
     return (action.hostLabel.map { "\(browser) on \($0)" } ?? browser, "person", true)
   case .appleDevice:

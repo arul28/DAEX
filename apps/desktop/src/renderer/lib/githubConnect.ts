@@ -6,6 +6,7 @@ import { dropHomeComposerDraftForRedirect, keepHomeComposerDraftForRedirect } fr
 import { markGithubConnectStarted, peekGithubConnectFlow } from "../onboarding/onboardingAnalytics";
 import { cloudAccountNow, refreshCloudAccount } from "../state/cloudAccountStore";
 import { clearGithubCloudConnectIntent, markGithubCloudConnectIntent } from "./githubCloudReturn";
+import { clearGithubReturnForm } from "./githubReturnForm";
 import { navigateToAppTarget } from "./openExternal";
 import {
   cancelGithubAccountAppSignIn,
@@ -91,6 +92,7 @@ let waitingToastUnsubscribe: (() => void) | null = null;
 function showStartFailed(): void {
   clearGithubCloudConnectIntent();
   dropHomeComposerDraftForRedirect();
+  clearGithubReturnForm();
   const phase = githubAccountAppPhase();
   showToast({
     tone: "error",
@@ -144,8 +146,12 @@ export function connectGithubForCloud(
       if (!isWebClientMode() && entry !== "settings" && entry !== "free_models") showWaitingToast(onDone);
       return;
     }
-    if (outcome === "failed") showStartFailed();
-    else dropHomeComposerDraftForRedirect();
+    if (outcome === "failed") {
+      showStartFailed();
+      return;
+    }
+    dropHomeComposerDraftForRedirect();
+    clearGithubReturnForm();
   });
 }
 
@@ -184,6 +190,7 @@ export function resumeAfterBackFromGithub(): void {
   if (!githubConnectInProgress()) return;
   cancelGithubAccountAppSignIn();
   dropHomeComposerDraftForRedirect();
+  clearGithubReturnForm();
   void refreshGithubAccountApp();
   void offerSignInAfterUnfinishedInstall();
 }

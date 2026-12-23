@@ -13,6 +13,7 @@
  * readers they build on are `adeActions/domainArgs.ts`.
  */
 
+import { readPurchaseGuard, type PurchaseGuard } from "../../../shared/purchaseGuard";
 import type { CuaFrameRect, CuaWatchPredicate } from "../../../shared/types/cuaFrameRing";
 import {
   MAC_DESKTOP_INPUT_MODES,
@@ -224,6 +225,11 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
     const value = optionalString(args, "chatSessionId");
     return value ? { chatSessionId: value } : {};
   };
+  /** The brain's own stamp on a scout's press; the RPC server drops a caller's copy. */
+  const purchaseGuard = (args: unknown): { purchaseGuard?: PurchaseGuard } => {
+    const guard = readPurchaseGuard(args);
+    return guard ? { purchaseGuard: guard } : {};
+  };
   /**
    * Who is asking, when it is not a chat.
    *
@@ -380,6 +386,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
       button: enumOf(args, "button", ["left", "right"] as const, "click"),
       count: optionalNumber(args, "count"),
       silent: optionalBoolean(args, "silent"),
+      ...purchaseGuard(args),
       ...chatSessionId(args),
       ...controllerId(args),
     })),
@@ -395,6 +402,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
         mode: inputMode(args, "type"),
         target: Object.keys(target).length ? target : null,
         silent: optionalBoolean(args, "silent"),
+        ...purchaseGuard(args),
         ...chatSessionId(args),
         ...controllerId(args),
       });
@@ -415,6 +423,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
         modifiers: parsed,
         mode: inputMode(args, "press"),
         silent: optionalBoolean(args, "silent"),
+        ...purchaseGuard(args),
         ...chatSessionId(args),
         ...controllerId(args),
       });

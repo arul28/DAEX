@@ -5,8 +5,24 @@ import {
   isCursorEnvironmentMessage,
   openCursorStoreConversation,
 } from "../discoverCursor";
-import { EnvelopeSink, isRecord, str, textOf, type JsonRecord, type JsonlConverter } from "./common";
+import { attachmentLabel, EnvelopeSink, isRecord, str, textOf, type JsonRecord, type JsonlConverter } from "./common";
 import { cutPage, type EventsCursor, type PageCut } from "./paging";
+
+/** Cursor writes this where the transcript left out the model's hidden reasoning. */
+const REDACTED_MARK = "[REDACTED]";
+
+/** Not a pattern: one that starts with "any spaces" takes seconds on a long run of them. */
+function withoutRedactedTail(text: string): string {
+  const trimmed = text.trimEnd();
+  return trimmed.endsWith(REDACTED_MARK) ? trimmed.slice(0, -REDACTED_MARK.length).trimEnd() : text;
+}
+
+/** Context Cursor puts in front of a prompt; the person did not type it. */
+const INJECTED_PROMPT_BLOCK = /<(manually_attached_skills|plugin_info|dynamic_tools|mcp_meta_tools|available_subagent_types|open_subagent_context|subagent_delegation_context)\b[^>]*>[\s\S]*?<\/\1>/gu;
+
+function cursorPrompt(text: string): string {
+  return text.replace(INJECTED_PROMPT_BLOCK, " ");
+}
 
 /**
  * Cursor agent transcripts
@@ -29,12 +45,12 @@ export const cursorRecordsToEvents: JsonlConverter = (records, ctx) => {
     const blocks = Array.isArray(message.content) ? message.content : [message.content];
     if (role === "user") {
       const raw = textOf(blocks).replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, " ");
-      sink.user(raw, timestamp, key);
+      sink.user(cursorPrompt(raw), timestamp, key);
       return;
     }
     blocks.forEach((block, blockIndex) => {
       if (typeof block === "string") {
-        sink.text(block, timestamp, `${key}:text:${blockIndex}`);
+        sink.text(withoutRedactedTail(block), timestamp, `${key}:text:${blockIndex}`);
         return;
       }
       if (!isRecord(block)) return;
@@ -44,7 +60,7 @@ export const cursorRecordsToEvents: JsonlConverter = (records, ctx) => {
         sink.toolCall(tool, block.input ?? {}, timestamp, itemId);
         sink.toolResult(tool, "", timestamp, itemId, false);
       } else if (str(block.type) === "text") {
-        sink.text(str(block.text) ?? "", timestamp, `${key}:text:${blockIndex}`);
+        sink.text(withoutRedactedTail(str(block.text) ?? ""), timestamp, `${key}:text:${blockIndex}`);
       }
     });
   });
@@ -53,19 +69,22 @@ export const cursorRecordsToEvents: JsonlConverter = (records, ctx) => {
 
 /**
  * One `store.db` message (AI SDK JSON) as events. User text, assistant text,
- * readable reasoning, tool calls and tool results convert; system prompts,
- * redacted reasoning and images carry nothing to show.
+ * readable reasoning, tool calls and tool results convert, and an image is
+ * named; system prompts and redacted reasoning carry nothing to show.
  */
 function cursorStoreMessageToEvents(message: JsonRecord, sink: EnvelopeSink, key: string, timestamp: string): void {
   const role = str(message.role);
   const parts = Array.isArray(message.content) ? message.content : [message.content];
   if (role === "user") {
     const text = parts
-      .filter((part) => typeof part === "string" || (isRecord(part) && str(part.type) === "text"))
-      .map(textOf)
+      .map((part) => {
+        if (isRecord(part) && str(part.type) === "image") return attachmentLabel(null, "image/");
+        return typeof part === "string" || (isRecord(part) && str(part.type) === "text") ? textOf(part) : "";
+      })
+      .filter(Boolean)
       .join("\n");
     if (isCursorEnvironmentMessage(text)) return;
-    sink.user(text, timestamp, key);
+    sink.user(cursorPrompt(text), timestamp, key);
     return;
   }
   // Cursor joins the two halves of an OpenAI call id with a newline.

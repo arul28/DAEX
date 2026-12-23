@@ -439,7 +439,10 @@ A written reply, a reaction, or nothing:
 Both reach Claude in-process and other providers through the internal `daex-cto`
 MCP server, landing in `endCtoTurnQuietly()` / `reactToCtoMessage()`. After either,
 the turn's later text is dropped (👀 excepted: it promises an answer). Quiet ends at
-`done`, the next turn, or when the turn reads a new message. When a mid-task person
+`done`, the next turn, or when the turn reads a new message. It also ends when a
+command or helper that still ran at `noReply()` finishes in the same turn: an ACP
+agent keeps one turn open until its background work ends, so the text after that is
+the answer (`noteCtoRunningWork()`; the tool result tells the scout so). When a mid-task person
 message landed right as the previous turn ended and is handled in the immediately
 following turn, `noteCtoSteerStarted()` / `ctoPendingMidTaskReactTarget()` lets
 `react` target it; any other turn that read no person message may only swap a
@@ -684,6 +687,15 @@ scheduled job in the CTO's own chat (its own wake-ups and watches, as
 secrets.
 
 ### Hidden from rosters, but never silent
+
+A CTO's or scout's chat shows on its own page and nowhere else: no Work, Hub or
+widget row, and no lane lists or counts it. `session_spawn_lineage.is_hidden`
+is the host's index of these chats and side chats; a lane's list reads it
+through `withoutHiddenChats`. The terminals such a chat opens go with it: its
+page lists them, and one opened from there is a Work tab without a row. Checks
+for running processes (closing, moving or switching a lane) still name those
+terminals. The phone saves the ids it has seen (`knownIdentitySessionIds`), so
+it hides the chat before its computer answers.
 
 The CTO is absent from every roster, so `getCtoAttention()` (read-only, never
 creates a session) drives the sidebar dot, dock badge and the phone's

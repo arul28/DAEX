@@ -265,6 +265,35 @@ private struct DuoHingeObserver: ViewModifier {
   }
 }
 
+extension View {
+  /// The hinge angle at the sensor's own rate and precision, nil when the
+  /// phone does not say. For a sink that draws nothing: a view that kept this
+  /// in its state would render on every fraction of a degree, which is what
+  /// `\.duoLayout`'s 5 degree steps are there to prevent.
+  func duoRawHinge(isEnabled: Bool, _ sink: @escaping (Double?) -> Void) -> some View {
+    modifier(DuoRawHingeObserver(isEnabled: isEnabled, sink: sink))
+  }
+}
+
+private struct DuoRawHingeObserver: ViewModifier {
+  let isEnabled: Bool
+  let sink: (Double?) -> Void
+
+  func body(content: Content) -> some View {
+    #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
+    if #available(iOS 27.1, *) {
+      content.onHingeChange(isEnabled: isEnabled) { _, context in
+        sink(context.hinge?.angle.degrees)
+      }
+    } else {
+      content
+    }
+    #else
+    content
+    #endif
+  }
+}
+
 /// The fold as seen by one pane, in that pane's own coordinates. Use it for a
 /// pane that has to keep a control off the fold or draw along it.
 struct DuoLocalFoldReader<Content: View>: View {

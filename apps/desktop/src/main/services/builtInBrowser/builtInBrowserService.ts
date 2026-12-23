@@ -14,8 +14,15 @@ import type { BrowserWindow, WebContents } from "electron";
 import type { BuiltInBrowserLoginSubmission } from "../../../shared/types/builtInBrowserLoginCapture";
 import { createBuiltInBrowserLoginOffers, loginOfferTarget } from "./builtInBrowserLoginOffers";
 import { applyOsSpellCheckerLanguages } from "../window/spellCheckerLanguages";
-import { passwordFillTarget } from "../../../shared/passwordFillTarget";
-import { generateSitePassword } from "../../../../../ade-cli/src/services/passwords/passwordCrypto";
+import { fillNewLogin, fillSavedLogin as fillSavedLoginInPage, type PasswordFillPage } from "../passwords/passwordPageFill";
+import {
+  keyMayBuy,
+  probeStoppedAtFrame,
+  purchaseProbeExpression,
+  purchaseStepOfProbe,
+  withPurchaseGuard,
+  type PurchaseStep,
+} from "../../../shared/purchaseGuard";
 import type { MessagesIntegrationService } from "../messagesIntegration/messagesIntegrationService";
 import type { ReadRecentMessagesOptions } from "../messages";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -310,6 +317,7 @@ import {
   createBuiltInBrowserStateStore,
   type BuiltInBrowserRestoredCollection,
 } from "./builtInBrowserStateStore";
+import { createStandInWindow } from "./builtInBrowserStandInWindow";
 import {
   BUILT_IN_BROWSER_DEFAULT_ZOOM_FACTOR,
   BUILT_IN_BROWSER_MIN_EMULATION_VIEW_SCALE,
@@ -538,92 +546,6 @@ function scrollProbeSource(
 })()`;
 }
 
-/**
- * Finds the page's login fields and marks them, in an isolated world of the
- * top frame only (a cross-origin iframe is never searched, never filled): the
- * first visible password field, and the visible text/email field before it.
- * A username-only step (the password comes on the next page) marks just that.
- * Every field it marks also carries `data-ade-vault-filled`, which agent
- * observations always mask, and the password stays drawn as dots.
- */
-const LOGIN_FIELD_FINDER = `(() => {
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none" && !el.disabled && !el.readOnly;
-  };
-  for (const el of document.querySelectorAll("[data-ade-fill-target]")) el.removeAttribute("data-ade-fill-target");
-  const inputs = Array.from(document.querySelectorAll("input")).filter(visible);
-  const password = inputs.find((el) => el.type === "password" && el.autocomplete !== "new-password")
-    || inputs.find((el) => el.type === "password");
-  const userish = (el) => ["text", "email", "tel", ""].includes(el.type)
-    && /user|email|login|account|name|phone|identifier/i.test([el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute("aria-label")].join(" "));
-  let username = null;
-  if (password) {
-    const before = inputs.slice(0, inputs.indexOf(password)).reverse();
-    username = before.find((el) => el.autocomplete === "username" || el.type === "email") || before.find(userish) || null;
-  } else {
-    username = inputs.find((el) => el.autocomplete === "username") || inputs.find((el) => el.type === "email") || inputs.find(userish) || null;
-  }
-  // The authenticator step: a one-time-code field, or a row of one-digit boxes
-  // (typing the code into the first moves along them). Only with no password
-  // on the page, so a login form's other fields are never mistaken for it.
-  let code = null;
-  if (!password) {
-    const codeish = (el) => ["text", "tel", "number", ""].includes(el.type)
-      && (el.autocomplete === "one-time-code"
-        || /otp|one.?time|2fa|mfa|totp|verif|auth.*code|security.?code|^code$/i.test([el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ")));
-    code = inputs.find((el) => el.autocomplete === "one-time-code") || inputs.find(codeish) || null;
-    if (!code) {
-      const boxes = inputs.filter((el) => el.maxLength === 1 && ["text", "tel", "number", ""].includes(el.type));
-      if (boxes.length >= 6 && boxes.length <= 8) code = boxes[0];
-    }
-    if (code) username = null;
-  }
-  for (const [el, role] of [[username, "username"], [password, "password"], [code, "code"]]) {
-    if (!el) continue;
-    el.setAttribute("data-ade-fill-target", role);
-    el.setAttribute("data-ade-vault-filled", "");
-  }
-  // Drawn as dots even after the page's own "show password" switch turns it
-  // into a text field, so a screenshot an agent takes never shows it.
-  if (password) password.style.setProperty("-webkit-text-security", "disc", "important");
-  return { username: Boolean(username), password: Boolean(password), code: Boolean(code) };
-})()`;
-/**
- * The sign-up form's fields, in the same isolated world: every visible
- * new-password field (the password and its "confirm" box), and the
- * username/email field before the first one, whose value the agent typed.
- * The password fields are marked, masked from observations and drawn as dots.
- */
-const SIGNUP_FIELD_FINDER = `(() => {
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none" && !el.disabled && !el.readOnly;
-  };
-  for (const el of document.querySelectorAll("[data-ade-fill-target]")) el.removeAttribute("data-ade-fill-target");
-  const inputs = Array.from(document.querySelectorAll("input")).filter(visible);
-  const all = inputs.filter((el) => el.type === "password");
-  const fresh = all.filter((el) => el.autocomplete === "new-password");
-  const passwords = (fresh.length ? fresh : all).slice(0, 2);
-  let maxLength = 0;
-  passwords.forEach((el, index) => {
-    el.setAttribute("data-ade-fill-target", "new-password-" + index);
-    el.setAttribute("data-ade-vault-filled", "");
-    el.style.setProperty("-webkit-text-security", "disc", "important");
-    if (el.maxLength > 0) maxLength = maxLength ? Math.min(maxLength, el.maxLength) : el.maxLength;
-  });
-  let username = null;
-  if (passwords.length) {
-    const before = inputs.slice(0, inputs.indexOf(passwords[0])).reverse();
-    const userish = (el) => ["text", "email", "tel", ""].includes(el.type)
-      && /user|email|login|account|name|phone|identifier/i.test([el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute("aria-label")].join(" "));
-    const field = before.find((el) => el.autocomplete === "username" || el.autocomplete === "email" || el.type === "email") || before.find(userish) || null;
-    username = field && field.value.trim() ? field.value.trim().slice(0, 256) : null;
-  }
-  return { passwords: passwords.length, maxLength, username };
-})()`;
 const DEFAULT_DOWNLOAD_WAIT_MS = 60_000;
 const MAX_DOWNLOAD_WAIT_MS = 120_000;
 /**
@@ -2490,6 +2412,14 @@ export function createBuiltInBrowserService(args: {
       const tabId = typeof input.tabId === "string" ? input.tabId.trim() : "";
       if (!tabId) return null;
       const service = allWindowServices().find((entry) => entry.hasLiveTab(tabId));
+      // A collection leaves its window when another one there becomes the
+      // active one (`detachInactiveWindowServices`). A page with no window has
+      // no surface, and every frame of it is empty: the watched page goes back,
+      // parked, without becoming the one on screen.
+      if (service && !service.hasWindow()) {
+        const host = [...windowServices.values()].find((entry) => entry.service === service)?.win;
+        if (isLiveWindow(host)) service.attachToWindow(host);
+      }
       return service
         ? service.captureTabFrameForRemote({
           tabId,
@@ -3113,7 +3043,7 @@ function createBuiltInBrowserWindowService(args: {
   /** On screen in the pane, or parked (attached and composited off every screen). */
   const tabHasLiveSurface = (tabId: string): boolean => {
     if (parkedTabIds.has(tabId)) return true;
-    if (!visible || tabId !== activeTabId) return false;
+    if (!visible || tabId !== activeTabId || !hostWindowIsOnScreen()) return false;
     const tab = tabs.find((entry) => entry.id === tabId);
     return Boolean(tab?.view && win && !win.isDestroyed() && win.contentView.children.includes(tab.view));
   };
@@ -3199,7 +3129,7 @@ function createBuiltInBrowserWindowService(args: {
   let lastStatusEmitAtMs = Number.NEGATIVE_INFINITY;
   let statusEmitTimer: ReturnType<typeof setTimeout> | null = null;
   // attachToWindow can emit status while profile migration is still running.
-  // Protect saved tabs from that first empty status until restore settles.
+  // Protect saved tabs from that first empty status until they are back.
   let restoringTabs = Boolean(args.restoredState?.tabs.length);
   let disposed = false;
   const tabsByWebContentsId = new Map<number, BrowserTabState>();
@@ -3344,7 +3274,13 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
+  /** Draws the pages in use while the DAEX window is minimized or hidden. */
+  const standIn = createStandInWindow((error) => {
+    logger()?.warn("built_in_browser.stand_in_window_failed", { err: error instanceof Error ? error.message : String(error) });
+  });
+
   const removeTabViewFromWindow = (tab: BrowserTabState): void => {
+    standIn.remove(tab.view);
     clearWarmCaptureSurfaceTimer(tab.id);
     captureHoldWarmed.delete(tab.id);
     captureHoldCompositorFlushed.delete(tab.id);
@@ -5952,7 +5888,7 @@ function createBuiltInBrowserWindowService(args: {
       else captureHoldStartedHidden.delete(tabId);
     }
     captureHoldCounts.set(tabId, (captureHoldCounts.get(tabId) ?? 0) + 1);
-    if (!hadSurfaceNeed && !disposed) attachViewsToCurrentWindow();
+    if ((!hadSurfaceNeed || standIn.stale()) && !disposed) attachViewsToCurrentWindow();
     // A park that warms gives the page ~120 ms of frames before the capture; a
     // park of a view that kept its surface does not (`captureTabScreenshot`).
     if (captureHoldStartedHidden.has(tabId) && warmingTimers.has(tabId)) captureHoldWarmed.add(tabId);
@@ -6251,6 +6187,33 @@ function createBuiltInBrowserWindowService(args: {
   const reconcileRecordingViewports = recordingViewport.reconcile;
   const settleRecordingViewport = recordingViewport.settle;
 
+  /**
+   * The DAEX window draws nothing now: a page in use is drawn by the stand-in window until it is back. The pane's own
+   * page stays there after its first use, so an agent's next step does not move it again.
+   */
+  const drawInStandIn = (tab: BrowserTabState, inPane: boolean): boolean => {
+    if (!standIn.supported || !win || win.isDestroyed() || !tab.view || hostWindowIsOnScreen()) return false;
+    if (!needsParkedSurface(tab.id) && !(inPane && standIn.holds(tab.view))) return false;
+    const movedIn = !standIn.holds(tab.view);
+    const size = parkedPreviewSize(tab);
+    if (!standIn.place(tab.view, win, size)) return false;
+    bumpSurfaceEpoch(tab);
+    if (lifecycleFrozenTabs.has(tab)) void ensureTabThawed(tab);
+    if (movedIn) {
+      clearWarmingTimer(tab.id);
+      captureHoldCompositorFlushed.delete(tab.id);
+    }
+    surfacedTabIds.add(tab.id);
+    noteSurfacedSize(tab.id, size);
+    applyTabViewCornerRadius(tab, 0);
+    syncRecordingViewport(tab, size);
+    tab.view.setVisible(true);
+    setTabBackgroundThrottling(tab, false);
+    applyTabLifecycle(tab, inPane);
+    parkedTabIds.add(tab.id);
+    return true;
+  };
+
   const attachViewsToCurrentWindow = (): void => {
     if (!win || win.isDestroyed()) return;
     const electronRect = toElectronRect(bounds);
@@ -6262,6 +6225,12 @@ function createBuiltInBrowserWindowService(args: {
       }
       const isActive = tab.id === activeTabId;
       const shouldAttach = visible && isActive;
+      if (drawInStandIn(tab, shouldAttach)) continue;
+      if (standIn.holds(tab.view)) {
+        standIn.remove(tab.view);
+        // Its surface was that window's: the next park warms a new one.
+        surfacedTabIds.delete(tab.id);
+      }
       if (shouldAttach || tabCapabilities.hasPreviewWatchers(tab.id)) void wakeTab(tab);
       if (!shouldAttach) {
         // Leaving the screen: the size it was passing through is not a size
@@ -6729,6 +6698,8 @@ function createBuiltInBrowserWindowService(args: {
    */
   /** The window coming back into view; the attended page repaints on each. */
   const WINDOW_REVEAL_EVENTS = ["show", "restore", "focus"] as const;
+  /** The window stops drawing: a watched page moves to the stand-in window. */
+  const WINDOW_CONCEAL_EVENTS = ["minimize", "hide"] as const;
   let winRevealListener: (() => void) | null = null;
 
   const WINDOW_GEOMETRY_EVENTS = [
@@ -6740,11 +6711,11 @@ function createBuiltInBrowserWindowService(args: {
     "unmaximize",
   ] as const;
 
-  /** Is any tab currently sitting off-screen for a preview watcher? */
+  /** Is any tab drawn off screen for a preview watcher, or about to be (the window went off screen)? */
   const hasParkedTab = (): boolean => tabs.some((tab) => (
     tab.view != null
     && !tab.webContents.isDestroyed()
-    && !(visible && tab.id === activeTabId)
+    && !(visible && tab.id === activeTabId && hostWindowIsOnScreen())
     && needsParkedSurface(tab.id)
   ));
 
@@ -6806,7 +6777,7 @@ function createBuiltInBrowserWindowService(args: {
     clearGeometryDebounce();
     if (win && !win.isDestroyed() && winGeometryListener) {
       const emitter = asGeometryEmitter(win);
-      for (const event of WINDOW_GEOMETRY_EVENTS) {
+      for (const event of [...WINDOW_GEOMETRY_EVENTS, ...WINDOW_CONCEAL_EVENTS]) {
         try {
           emitter.removeListener?.(event, winGeometryListener);
         } catch {
@@ -6847,7 +6818,7 @@ function createBuiltInBrowserWindowService(args: {
     unregisterWindowWatchers();
     winGeometryListener = () => scheduleParkedViewRecheck();
     const windowEmitter = asGeometryEmitter(nextWin);
-    for (const event of WINDOW_GEOMETRY_EVENTS) {
+    for (const event of [...WINDOW_GEOMETRY_EVENTS, ...WINDOW_CONCEAL_EVENTS]) {
       try {
         windowEmitter.on?.(event, winGeometryListener);
       } catch {
@@ -6855,6 +6826,8 @@ function createBuiltInBrowserWindowService(args: {
       }
     }
     winRevealListener = () => {
+      // Pages the stand-in window drew come back first, so the person never sees an empty pane.
+      if (tabs.some((tab) => standIn.holds(tab.view))) attachViewsToCurrentWindow();
       repaintAttendedTab();
       // A sign-in that waited while the window was hidden or minimized opens now.
       promptHttpAuthOnScreen();
@@ -6905,6 +6878,7 @@ function createBuiltInBrowserWindowService(args: {
     win = nextWin;
     winClosedListener = () => {
       unregisterWindowWatchers();
+      standIn.dispose();
       win = null;
       winClosedListener = null;
       emitStatus();
@@ -6967,7 +6941,7 @@ function createBuiltInBrowserWindowService(args: {
         win
         && !win.isDestroyed()
         && currentTab
-        && (!currentTab.view || win.contentView.children.includes(currentTab.view))
+        && (!currentTab.view || win.contentView.children.includes(currentTab.view) || standIn.holds(currentTab.view))
       ),
       partition: BROWSER_PARTITION,
       storageProfileKey: "global",
@@ -7994,7 +7968,7 @@ function createBuiltInBrowserWindowService(args: {
       // (another surface's hide, a window rebind), attach it again rather
       // than answer "nothing changed" over a blank pane.
       const front = visible ? activeTab() : null;
-      if (front?.view && win && !win.isDestroyed() && !win.contentView.children.includes(front.view)) {
+      if (front?.view && win && !win.isDestroyed() && !win.contentView.children.includes(front.view) && !standIn.holds(front.view)) {
         logger()?.info("built_in_browser.view_reattached", { tabId: front.id });
         attachViewsToCurrentWindow();
       }
@@ -8319,6 +8293,7 @@ function createBuiltInBrowserWindowService(args: {
       teardownTabCapabilities(removed);
       MANAGED_BROWSER_WEB_CONTENTS.delete(removed.webContents);
       endSessionsForTab(removed.id);
+      standIn.remove(removed.view);
       if (removed.view && win && !win.isDestroyed()) {
         try {
           win.contentView.removeChildView(removed.view);
@@ -8623,8 +8598,8 @@ function createBuiltInBrowserWindowService(args: {
   const hiddenTabBlankCaptureWarning = (tab: BrowserTabState): string =>
     `The screenshot is blank: tab ${tab.id} is hidden (opened with --no-panel, or not shown in the browser pane), `
     + `and it painted nothing in the ${Math.round(HIDDEN_TAB_PAINT_BUDGET_MS / 1000)} s ${BRAND.NAME} drew it for this capture. `
-    + `A hidden tab can only draw while the ${BRAND.NAME} window is on screen (not minimised, not on another desktop), and a slow app may still be starting. `
-    + `Keep the ${BRAND.NAME} window on screen, or show the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
+    + `A slow app may still be starting. `
+    + `${standIn.supported ? "Show" : `Keep the ${BRAND.NAME} window on screen, or show`} the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
 
   /**
    * Emulating tabs go through CDP first: `capturePage` reads the view's
@@ -8836,11 +8811,41 @@ function createBuiltInBrowserWindowService(args: {
     });
   }
 
+  /** What a click at a point, or a key, would buy on the tab's page (`shared/purchaseGuard.ts`). */
+  const purchaseAt = async (
+    tab: BrowserTabState,
+    point: { x: number; y: number } | null,
+    key: string | null,
+    element: BuiltInBrowserElementSnapshot | null,
+  ): Promise<PurchaseStep | null> => {
+    const wc = tab.webContents;
+    // A check that fails still reads the element's own name; the press is not held back.
+    const failed = (error: unknown): null => {
+      logger()?.warn("built_in_browser.purchase_check_failed", { tabId: tab.id, error: error instanceof Error ? error.message : String(error) });
+      return null;
+    };
+    const probe = await evaluateInTab(cdpEvaluateDeps, wc, purchaseProbeExpression(point, key), "Purchase check failed.").catch(failed);
+    const readInFrame = async (sessionId: string | undefined, at: { x: number; y: number } | null): Promise<unknown> => {
+      if (!sessionId) return null;
+      const read = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate", {
+        expression: purchaseProbeExpression(at, key),
+        returnByValue: true,
+        silent: true,
+      }, sessionId);
+      return read.result?.value ?? null;
+    };
+    const inFrame = !probeStoppedAtFrame(probe) ? null : await withTemporaryDebugger(wc, () => (point
+      ? pointFrameInput.withPointSession(wc, point, async (target) => await readInFrame(target?.sessionId, target?.point ?? null), true)
+      : focusedFrameInput.withInputSession(wc, (sessionId) => readInFrame(sessionId, null), true))).catch(failed);
+    return purchaseStepOfProbe(probe, demoElementLabel(element), inFrame);
+  };
+
   async function click(input: BuiltInBrowserClickArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before clicking.");
-    return runTracedAgentAction(tab, "click", input, async () => {
+    return withPurchaseGuard(input, (checkPurchase) => runTracedAgentAction(tab, "click", input, async () => {
       const wc = tab.webContents;
       const { x, y, element, hasIframes } = await resolveClickTarget(tab, input);
+      await checkPurchase(() => purchaseAt(tab, { x, y }, null, element));
       await queueDialogResponses(tab, input.dialogResponse);
       await noteDemoAction(tab, input, "click", { point: { x, y }, element, label: demoElementLabel(element) });
       const button = normalizeMouseButton(input.button);
@@ -8858,7 +8863,7 @@ function createBuiltInBrowserWindowService(args: {
       });
       emitStatus();
       return actionResult(tab, input);
-    });
+    }));
   }
 
   /**
@@ -8935,7 +8940,7 @@ function createBuiltInBrowserWindowService(args: {
 
   async function dispatchKey(input: BuiltInBrowserDispatchKeyArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before dispatching a key.");
-    return runTracedAgentAction(tab, "dispatchKey", input, async () => {
+    return withPurchaseGuard(input, (checkPurchase) => runTracedAgentAction(tab, "dispatchKey", input, async () => {
       const key = stringOrNull(input.key);
       if (!key) throw new Error("Key is required.");
       // Parsed before any side effect, so a refused key records nothing.
@@ -8951,6 +8956,7 @@ function createBuiltInBrowserWindowService(args: {
       } else {
         await captureActionBaseline(tab, input);
       }
+      if (keyMayBuy(key)) await checkPurchase(() => purchaseAt(tab, null, key, null));
       await noteDemoAction(tab, input, "key", { element, label: key });
       await queueDialogResponses(tab, input.dialogResponse);
       const wc = tab.webContents;
@@ -8962,7 +8968,7 @@ function createBuiltInBrowserWindowService(args: {
         }));
       emitStatus();
       return actionResult(tab, input);
-    });
+    }));
   }
 
   async function scroll(input: BuiltInBrowserScrollArgs): Promise<BuiltInBrowserAgentActionResult> {
@@ -9111,6 +9117,16 @@ function createBuiltInBrowserWindowService(args: {
     });
   }
 
+  /** The tab's top frame, for the shared fill (`passwordPageFill.ts`). */
+  const passwordFillPage = (tab: BrowserTabState): PasswordFillPage => ({
+    url: () => (tab.webContents.isDestroyed() ? "" : tab.webContents.getURL()),
+    evaluate: (code) => tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_LOGIN_WORLD_ID, [{ code }]),
+    type: async (selector, text, options) => {
+      await focusElementTarget(tab, { selector }, { select: true, clear: true });
+      if (text) await insertTextForAction(tab, text, null, { perChar: options?.perCharacter === true });
+    },
+  });
+
   /**
    * Sign in to the tab's site with a saved login from Passwords.
    *
@@ -9124,181 +9140,29 @@ function createBuiltInBrowserWindowService(args: {
     const passwords = args.passwords;
     if (!passwords) throw new AdeExpectedError("Passwords & Secrets isn't available on this computer.", "user");
     return runTracedAgentAction(tab, "signin", input, async () => {
-      const pageUrl = tab.webContents.getURL();
-      const target = passwordFillTarget(pageUrl);
-      if (!target) {
-        throw new AdeExpectedError(/^https?:/i.test(pageUrl) ? "Saved logins are only filled on https pages." : "Open the site's sign-in page first.", "user");
-      }
-      const site = target.host;
-      const expectedSite = stringOrNull(input.expectedSite)?.toLowerCase() ?? null;
-      if (expectedSite && expectedSite !== site) {
-        throw new AdeExpectedError(`browser signin --site ${expectedSite} does not match the tab's page (${site}). The site is always the tab's own page; drop --site or open ${expectedSite} in the tab.`, "user");
-      }
-      const wanted = stringOrNull(input.username);
-      // An agent's sign-in (`passwords.signin`) asks for the login's exact
-      // saved address; the person's key button matches the whole site.
-      const exactOrigin = input.exactOrigin === true;
-      const askedItemId = stringOrNull(input.itemId);
-      // A login saved a moment ago on another computer (the sign-in card
-      // saves on the chat's machine) reaches this one on its next sync, so a
-      // miss syncs once before it says there is none.
-      const pick = async () => {
-        if (askedItemId) {
-          const values = await passwords.resolveForFill({ itemId: askedItemId, pageUrl, exactOrigin });
-          return values ? { values, username: null as string | null, itemId: askedItemId } : null;
-        }
-        const logins = await passwords.loginsForPage(pageUrl, { exactOrigin });
-        const chosen = (wanted ? logins.find((login) => login.username === wanted) : null) ?? (wanted ? null : logins[0] ?? null);
-        if (!chosen) return null;
-        const values = await passwords.resolveForFill({ itemId: chosen.id, pageUrl, exactOrigin });
-        return values ? { values, username: chosen.username, itemId: chosen.id } : null;
-      };
-      let picked = await pick();
-      if (!picked) {
-        await passwords.sync();
-        picked = await pick();
-      }
-      if (!picked) {
-        // Not an error: the caller (passwords.signin) may ask the person.
-        emitStatus();
-        const result = await actionResult(tab, input);
-        return { ...result, signin: { site, username: wanted, filled: [], needsLogin: true, pageUrl } } as BuiltInBrowserAgentActionResult;
-      }
-      const { values } = picked;
-      const username = picked.username;
-      const pageOrigin = target.origin;
-      // The page must still be the one the login was picked for: a redirect
-      // mid-fill must not receive the password.
-      const assertSamePage = () => {
-        let current: string | null = null;
-        try {
-          current = new URL(tab.webContents.getURL()).origin;
-        } catch {
-          current = null;
-        }
-        if (current !== pageOrigin) throw new AdeExpectedError(`The page left ${site} before ${BRAND.NAME} could sign in. Nothing was filled.`, "user");
-      };
-      const fields = await tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_LOGIN_WORLD_ID, [{ code: LOGIN_FIELD_FINDER }]) as { username: boolean; password: boolean; code?: boolean } | null;
-      const filled: string[] = [];
-      if (fields?.username && values.username) {
-        assertSamePage();
-        await focusElementTarget(tab, { selector: '[data-ade-fill-target="username"]' }, { select: true, clear: true });
-        await insertTextForAction(tab, values.username, null);
-        filled.push("username");
-      }
-      if (fields?.password) {
-        assertSamePage();
-        await focusElementTarget(tab, { selector: '[data-ade-fill-target="password"]' }, { select: true, clear: true });
-        await insertTextForAction(tab, values.password, null);
-        filled.push("password");
-      }
-      if (fields?.code && values.code) {
-        assertSamePage();
-        await focusElementTarget(tab, { selector: '[data-ade-fill-target="code"]' }, { select: true, clear: true });
-        await insertTextForAction(tab, values.code, null);
-        filled.push("code");
-      }
-      if (filled.length === 0) {
-        throw new AdeExpectedError(fields?.code
-          ? `${site} asks for a code, and the saved login has no authenticator. Read the code from Messages or email (\`ade code wait\`), then type it.`
-          : `No sign-in fields were found on ${site}.`, "user");
-      }
-      logger()?.info("built_in_browser.signin_filled", { tabId: tab.id, fields: filled.join(",") });
+      const signedIn = await fillSavedLoginInPage(passwordFillPage(tab), passwords, input);
+      // `needsLogin` is not an error: the caller (passwords.signin) may ask the person.
+      if (!signedIn.needsLogin) logger()?.info("built_in_browser.signin_filled", { tabId: tab.id, fields: signedIn.filled.join(",") });
       emitStatus();
-      const result = await actionResult(tab, input);
-      return { ...result, signin: { site, username: username ?? values.username, filled, itemId: picked.itemId } } as BuiltInBrowserAgentActionResult;
+      return { ...await actionResult(tab, input), signin: signedIn };
     });
   }
 
   /**
    * Make a new account's password: generate one, type it into the tab's
-   * sign-up form (the password and its confirm box), check the form kept all
-   * of it, then save the login to Passwords. The site is the tab's own page,
-   * as for `signin`; the result names the site and the account, never the
-   * password. Nothing is submitted: the agent sends the form.
+   * sign-up form, check the form kept all of it, then save the login to
+   * Passwords. The site is the tab's own page, as for `signin`; nothing is
+   * submitted: the agent sends the form.
    */
   async function signup(input: BuiltInBrowserSigninArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open the site's sign-up page first.");
     const passwords = args.passwords;
     if (!passwords) throw new AdeExpectedError("Passwords & Secrets isn't available on this computer.", "user");
     return runTracedAgentAction(tab, "signup", input, async () => {
-      if (!(await passwords.enabled())) {
-        throw new AdeExpectedError("Passwords & Secrets is off on this computer. The person can turn it on in Settings › Passwords & Secrets.", "user");
-      }
-      const pageUrl = tab.webContents.getURL();
-      const target = passwordFillTarget(pageUrl);
-      if (!target) {
-        throw new AdeExpectedError(/^https?:/i.test(pageUrl) ? "New passwords are only made on https pages." : "Open the site's sign-up page first.", "user");
-      }
-      const site = target.host;
-      const expectedSite = stringOrNull(input.expectedSite)?.toLowerCase() ?? null;
-      if (expectedSite && expectedSite !== site) {
-        throw new AdeExpectedError(`browser signup --site ${expectedSite} does not match the tab's page (${site}). The site is always the tab's own page; drop --site or open ${expectedSite} in the tab.`, "user");
-      }
-      const fields = await tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_LOGIN_WORLD_ID, [{ code: SIGNUP_FIELD_FINDER }]) as { passwords: number; maxLength: number; username: string | null } | null;
-      if (!fields?.passwords) throw new AdeExpectedError(`No new-password field was found on ${site}. Open the sign-up form first.`, "user");
-      if (fields.maxLength > 0 && fields.maxLength < 12) {
-        throw new AdeExpectedError(`${site}'s password box takes at most ${fields.maxLength} characters, and ${BRAND.NAME} makes passwords of at least 12. Nothing was filled; hand the tab to the person to choose one.`, "user");
-      }
-      const username = stringOrNull(input.username) ?? fields.username;
-      if (username && (await passwords.loginsForPage(pageUrl, { exactOrigin: true })).some((login) => login.username === username)) {
-        throw new AdeExpectedError(`Passwords already has a login for ${username} on ${site}. Sign in with \`ade browser signin\`; the person can change it in Settings › Passwords & Secrets.`, "user");
-      }
-      const password = generateSitePassword(fields.maxLength >= 12 ? Math.min(20, fields.maxLength) : 20);
-      const fieldSelector = (index: number) => `[data-ade-fill-target="new-password-${index}"]`;
-      const clearFields = async () => {
-        for (let index = 0; index < fields.passwords; index += 1) {
-          // Best effort while already failing: the error says the form is not to be sent.
-          await focusElementTarget(tab, { selector: fieldSelector(index) }, { select: true, clear: true })
-            .catch((error: unknown) => logger()?.warn("built_in_browser.signup_clear_failed", { err: error instanceof Error ? error.message : String(error) }));
-        }
-      };
-      const filled: string[] = [];
-      for (let index = 0; index < fields.passwords; index += 1) {
-        let current: string | null = null;
-        try {
-          current = new URL(tab.webContents.getURL()).origin;
-        } catch {
-          current = null;
-        }
-        if (current !== target.origin) {
-          throw new AdeExpectedError(`The page left ${site} before ${BRAND.NAME} finished. Nothing was saved; open the sign-up form again.`, "user");
-        }
-        await focusElementTarget(tab, { selector: fieldSelector(index) }, { select: true, clear: true });
-        await insertTextForAction(tab, password, null);
-        filled.push(index === 0 ? "password" : "confirm password");
-      }
-      // Saved only once the form holds exactly that password (a page script
-      // can trim, refuse or change characters): what Passwords keeps is what
-      // the site gets. Compared as SHA-256 in ADE's isolated world; neither
-      // the value nor its hash comes back, only whether each box matches.
-      const passwordHash = createHash("sha256").update(password, "utf8").digest("hex");
-      const kept = await tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_LOGIN_WORLD_ID, [{
-        code: `(async () => {
-          const hex = (buffer) => Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
-          const boxes = Array.from(document.querySelectorAll('[data-ade-fill-target^="new-password-"]'));
-          const matches = [];
-          for (const box of boxes) matches.push(hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(box.value))) === ${JSON.stringify(passwordHash)});
-          return matches;
-        })()`,
-      }]) as boolean[] | null;
-      if (!Array.isArray(kept) || kept.length !== fields.passwords || kept.some((matches) => matches !== true)) {
-        await clearFields();
-        throw new AdeExpectedError(`${site}'s form changed the new password, so nothing was saved and the boxes were cleared. Hand the tab to the person to choose one.`, "user");
-      }
-      let itemId: string;
-      try {
-        const saved = await passwords.saveLogin({ origins: [target.origin], ...(username ? { username } : {}), password });
-        if (!saved) throw new Error("Passwords did not answer.");
-        itemId = saved.id;
-      } catch (error) {
-        await clearFields();
-        throw new AdeExpectedError(`${BRAND.NAME} could not save the new password for ${site}, so the boxes were cleared; do not submit the form. ${error instanceof Error ? error.message : ""}`.trim(), "user");
-      }
-      logger()?.info("built_in_browser.signup_filled", { tabId: tab.id, fields: filled.join(",") });
+      const signedUp = await fillNewLogin(passwordFillPage(tab), passwords, input, (event, data) => logger()?.warn(event, data));
+      logger()?.info("built_in_browser.signup_filled", { tabId: tab.id, fields: signedUp.filled.join(",") });
       emitStatus();
-      const result = await actionResult(tab, input);
-      return { ...result, signin: { site, username, filled, itemId, created: true } };
+      return { ...await actionResult(tab, input), signin: signedUp };
     });
   }
 
@@ -9645,6 +9509,7 @@ function createBuiltInBrowserWindowService(args: {
     unsubscribeNetworkObserver?.();
     unsubscribeNetworkObserver = null;
     removeTabViewsFromWindow();
+    standIn.dispose();
     for (const tab of tabs) {
       teardownTabCapabilities(tab);
       MANAGED_BROWSER_WEB_CONTENTS.delete(tab.webContents);
@@ -11088,7 +10953,8 @@ function createBuiltInBrowserWindowService(args: {
     return observation;
   };
 
-  const restorePersistedTabs = async (): Promise<void> => {
+  /** Puts the saved tabs back. Their pages load after that. */
+  const restorePersistedTabs = (): void => {
     if (disposed) return;
     const restored = args.restoredState;
     if (!restored?.tabs.length) return;
@@ -11144,6 +11010,9 @@ function createBuiltInBrowserWindowService(args: {
     });
     tabs = restoredTabs;
     activeTabId = restoredTabs[resolvedActiveIndex]?.id ?? restoredTabs[0]?.id ?? null;
+    // From here a status names every saved tab, also one whose page has not
+    // loaded (`pendingRestoreUrl`), so a tab opened now is saved with them.
+    restoringTabs = false;
     const eagerTabs = restoredTabs
       .map((tab, index) => ({ tab, url: saved[index]?.url ?? "about:blank" }))
       .filter(({ tab }) => tab.sleeping == null);
@@ -11155,22 +11024,24 @@ function createBuiltInBrowserWindowService(args: {
       sleepingTabCount,
       droppedAgentTabCount: restored.tabs.length - saved.length,
     });
-    const results = await Promise.allSettled(eagerTabs.map(({ tab, url }) => {
+    // Not awaited: the saved tabs are in place, so a new tab, a link and the
+    // pane's bounds do not wait for a slow page to load.
+    void Promise.allSettled(eagerTabs.map(({ tab, url }) => {
       if (!visible && !needsParkedSurface(tab.id)) {
         setTabBackgroundThrottling(tab, detachedTabMayThrottle(tab));
       }
       return loadUrlSafely(tab.webContents, url);
-    }));
-    restoringTabs = false;
-    if (disposed) return;
-    logger()?.info("built_in_browser.tabs_restore_completed", {
-      collectionKey: args.collection.key,
-      tabCount: restoredTabs.length,
-      eagerTabCount: eagerTabs.length,
-      sleepingTabCount,
-      failedCount: results.filter((result) => result.status === "rejected").length,
+    })).then((results) => {
+      if (disposed) return;
+      logger()?.info("built_in_browser.tabs_restore_completed", {
+        collectionKey: args.collection.key,
+        tabCount: restoredTabs.length,
+        eagerTabCount: eagerTabs.length,
+        sleepingTabCount,
+        failedCount: results.filter((result) => result.status === "rejected").length,
+      });
+      emitStatus();
     });
-    emitStatus();
   };
 
   /**
@@ -11295,6 +11166,8 @@ function createBuiltInBrowserWindowService(args: {
 
   return {
     attachToWindow,
+    /** Its pages have a window to be drawn in (on screen or parked). */
+    hasWindow: (): boolean => Boolean(win && !win.isDestroyed()),
     detachFromWindow,
     getStatus,
     getStatusForInput,

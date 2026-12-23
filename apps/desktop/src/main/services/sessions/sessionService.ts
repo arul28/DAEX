@@ -10,8 +10,8 @@ import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNe
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
-  compareSettledRecencyDesc,
   normalizeSettledCursor,
+  pageOfMergedSessions,
   resolveSessionPageLimits,
   settledRoomFor,
 } from "./sessionPagination";
@@ -38,6 +38,7 @@ import type {
   SessionActivityValue,
   LaneType,
 } from "../../../shared/types";
+import { isAgentChatDroidPermissionMode } from "../../../shared/types/chat";
 import { normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
   createSessionWorkGroupId,
@@ -344,6 +345,9 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(codexApprovalPolicy ? { codexApprovalPolicy: codexApprovalPolicy as TerminalResumeMetadata["launch"]["codexApprovalPolicy"] } : {}),
       ...(codexSandbox ? { codexSandbox: codexSandbox as TerminalResumeMetadata["launch"]["codexSandbox"] } : {}),
       ...(codexConfigSource ? { codexConfigSource: codexConfigSource as TerminalResumeMetadata["launch"]["codexConfigSource"] } : {}),
+      ...(isAgentChatDroidPermissionMode(launchRecord.droidPermissionCeiling)
+        ? { droidPermissionCeiling: launchRecord.droidPermissionCeiling }
+        : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
@@ -1362,12 +1366,19 @@ export function createSessionService({
     return counts;
   };
 
+  // Also the terminals such a chat opened: with no chat row to sit under, each
+  // would stand alone in Work.
   const HIDDEN_CHAT_EXCLUSION_SQL = `not exists (
     select 1
     from session_spawn_lineage slh
-    where slh.session_id = s.id
+    where slh.session_id in (s.id, s.chat_session_id)
       and slh.is_hidden = 1
   )`;
+
+  /** Every chat that is never a Work row (`isHiddenFromWork`): the CTO's, each scout's, each side chat. */
+  const listHiddenChatIds = (): string[] =>
+    db.all<{ id: string }>("select session_id as id from session_spawn_lineage where is_hidden = 1")
+      .map((row) => row.id);
 
   const SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL = `not (
     coalesce(s.settle_override, '') != 'active'
@@ -1569,29 +1580,6 @@ export function createSessionService({
       });
     };
 
-    // The tool-type reads merge several pages, so the page rule applies again
-    // to the merged, newest-first rows.
-    const limitMergedRows = (rows: SessionRow[]): SessionRow[] => {
-      if (settledOnly) {
-        const sorted = [...rows].sort(compareSettledRecencyDesc);
-        return settledOnlyLimit === null ? sorted : sorted.slice(0, settledOnlyLimit);
-      }
-      if (effectiveSettledLimit === null) {
-        return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
-      }
-      const unsettled = rows.filter((row) => !row.settledAt);
-      // With settledAt null on both sides, this matches ACTIVITY_ORDER_BY_SQL.
-      const keptUnsettled = effectiveLimit !== null && unsettled.length > effectiveLimit
-        ? unsettled.sort(compareSettledRecencyDesc).slice(0, effectiveLimit)
-        : unsettled;
-      const settled = rows
-        .filter((row) => row.settledAt)
-        .sort(compareSettledRecencyDesc)
-        .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
-      const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
-      return rows.filter((row) => keptIds.has(row.id));
-    };
-
     if (workPage !== undefined) {
       // The head can contain a mixture of active, settled and rescued parent
       // rows in display order. It is not a contiguous prefix of history.
@@ -1699,7 +1687,7 @@ export function createSessionService({
       }
       const rows = Array.from(rowsById.values())
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
-      return attachSettledSubagentCounts(limitMergedRows(rows).map(mapRow) as TerminalSessionSummary[]);
+      return attachSettledSubagentCounts(pageOfMergedSessions(rows, { limit, settledLimit, settledOnly }).map(mapRow) as TerminalSessionSummary[]);
     }
 
     const rows = fetchRows();
@@ -2189,6 +2177,7 @@ export function createSessionService({
     list,
     upsertSpawnLineage,
     listMissingSpawnLineageSessionIds,
+    listHiddenChatIds,
     listIndexedSubagentIds,
     countSettledNestedSubagents,
 

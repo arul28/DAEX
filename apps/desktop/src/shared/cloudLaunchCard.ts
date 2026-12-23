@@ -210,6 +210,7 @@ export function cloudServerLaunchRequestOf(
   if (!appArgs) return null;
   return {
     launchId: snapshot.launchId,
+    ...(launch.checkoutMode ? { checkoutMode: launch.checkoutMode } : {}),
     // A CLI launch goes as the lane (`cli` stays in `launch.kind`): a server or computer before it runs the lane alone.
     kind: kind === "cli" ? "lane" : kind,
     sizeId: cloud.sizeId as CloudServerLaunchRequest["sizeId"],
@@ -238,6 +239,12 @@ export function cloudServerLaunchRequestOf(
   };
 }
 
+/**
+ * What the join row says while the computer waits for an approval, for an app
+ * that can approve it itself. `url: null` offers no link and no button.
+ */
+export type CloudLaunchApprovalWords = (approval: NonNullable<CloudLaunchRecord["approval"]>) => { detail: string; url: string | null };
+
 /** What one read of the server's record moved on the card. */
 export type CloudLaunchShown = {
   changed: boolean;
@@ -258,7 +265,7 @@ export type CloudLaunchShown = {
 export function showCloudLaunchRecord(
   snapshot: CloudChatLaunchSnapshot,
   server: CloudLaunchRecord,
-  words: { computerName: string; computer: string | null },
+  words: { computerName: string; computer: string | null; approval?: CloudLaunchApprovalWords },
   nowIso: () => string,
 ): CloudLaunchShown {
   const shown: CloudLaunchShown = { changed: false, settled: false, finished: [] };
@@ -282,7 +289,7 @@ export function showCloudLaunchRecord(
     if (status !== "running") shown.settled = true;
   };
   /** One cloud fact of the card, present only while it has a value. */
-  const fact = <K extends "computerInUse" | "snapshot" | "signIn">(key: K, value: ChatLaunchCloudState[K] | null) => {
+  const fact = <K extends "computerInUse" | "snapshot" | "signIn" | "approvalUrl">(key: K, value: ChatLaunchCloudState[K] | null) => {
     if (JSON.stringify(cloud[key] ?? null) === JSON.stringify(value)) return;
     if (value == null) delete cloud[key];
     else cloud[key] = value;
@@ -305,17 +312,23 @@ export function showCloudLaunchRecord(
   // A Mac waits in the server's queue, then starts: the row says the server's sentence while it does.
   const macWaiting = !computerMade && server.os === "mac" ? server.mac?.message?.trim() || null : null;
   show("computer", computerMade ? "done" : "running", macWaiting ?? words.computer);
-  if (!computerMade) return shown;
+  if (!computerMade) {
+    fact("approvalUrl", null);
+    return shown;
+  }
   // Waiting on a sign-in comes after the join: the computer is in the account already.
   const joined = state === "joined" || state === "waiting_for_sign_in" || state === "running" || state === "done" || reported.get("join")?.status === "done";
   if (!joined) {
     const approval = state === "needs_approval" ? server.approval : null;
-    if (approval?.url) cloud.approvalUrl = approval.url;
-    else delete cloud.approvalUrl;
-    show("join", "running", approval ? `Approve "${words.computerName}" joining your account: open ${approval.url} on your phone or in a browser signed in to ${BRAND.NAME}.` : null);
+    const said = !approval ? null : words.approval?.(approval) ?? {
+      detail: `Approve "${words.computerName}" joining your account: open ${approval.url} on your phone or in a browser signed in to ${BRAND.NAME}.`,
+      url: approval.url,
+    };
+    fact("approvalUrl", said?.url || null);
+    show("join", "running", said?.detail ?? null);
     return shown;
   }
-  delete cloud.approvalUrl;
+  fact("approvalUrl", null);
   show("join", "done", null);
   const clone = reported.get("clone");
   show("clone", clone?.status === "done" ? "done" : "running", clone?.detail?.trim() || cloud.projectOrigin.replace(/^github\.com\//i, ""));

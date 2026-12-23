@@ -8,6 +8,7 @@ import {
   ELEVATED_DESKTOP_TITLE,
   MAX_BROWSER_WAIT_TIMEOUT_MS,
 } from "../../../../desktop/src/shared/types/builtInBrowser";
+import { BUILT_IN_BROWSER_RUNTIME_STATUS_METHOD } from "../../../../desktop/src/shared/types/builtInBrowserRuntimeStatus";
 import {
   isBuiltInBrowserBridgeServedMethod,
   isBuiltInBrowserDesktopBridgeMethod,
@@ -39,8 +40,12 @@ import { markExpected } from "../../../../desktop/src/shared/expectedError";
 const REQUEST_TIMEOUT_MS = 30_000;
 const STATUS_PROBE_TIMEOUT_MS = 3_500;
 const CONNECT_TIMEOUT_MS = 3_000;
-/** Status/discovery methods that must fail fast instead of hanging for 30s. */
-const STATUS_PROBE_METHODS = new Set(["getStatus", "listTabsForAgent"]);
+/**
+ * Status/discovery methods that must fail fast instead of hanging for 30s.
+ * `getStatusForRuntime` is the read behind each open chat's Tools poll. A phone's
+ * later requests wait behind that poll, so a hung desktop must not hold it.
+ */
+const STATUS_PROBE_METHODS = new Set(["getStatus", "listTabsForAgent", BUILT_IN_BROWSER_RUNTIME_STATUS_METHOD]);
 /** Ceiling for a login handoff wait. The service's own cap, imported not copied. */
 const MAX_HANDOFF_WAIT_MS = MAX_HANDOFF_TIMEOUT_MS;
 

@@ -1,3 +1,5 @@
+import { webSurveys } from "./surveys";
+import type { BrowserAccountClient } from "../account/client";
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
@@ -7,9 +9,11 @@ import type { AdapterInfra } from "./types";
 import {
   getActiveWebReplaySessionId,
   notifyWebClientAnalyticsPreferenceChanged,
+  tryCaptureWebDirectFeature,
 } from "../preConnectAnalytics";
 
 export type WebAnalyticsNamespace = {
+  surveys?: import("../../../shared/types/productSurveys").ProductSurveyBridge;
   capture(input: Omit<ProductAnalyticsCapture, "surface">): Promise<ProductAnalyticsCaptureResult>;
   getStatus(): Promise<ProductAnalyticsStatus>;
   setEnabled(enabled: boolean): Promise<ProductAnalyticsStatus>;
@@ -57,7 +61,7 @@ function writeEnabledPreference(enabled: boolean): void {
   }
 }
 
-export function createAnalyticsNamespace(infra: AdapterInfra): WebAnalyticsNamespace {
+export function createAnalyticsNamespace(infra: AdapterInfra, account?: BrowserAccountClient): WebAnalyticsNamespace {
   let enabled = readEnabledPreference();
   let consentSyncTail: Promise<void> = Promise.resolve();
   let disconnectedForFailedDisable = false;
@@ -130,14 +134,31 @@ export function createAnalyticsNamespace(infra: AdapterInfra): WebAnalyticsNames
   }
 
   return {
+    ...(account ? { surveys: webSurveys(account) } : {}),
     capture: async (input) => {
       if (!enabled) return DISABLED;
       const replaySessionId = getActiveWebReplaySessionId();
-      return await infra.commands.call<ProductAnalyticsCaptureResult>(
-        "analytics.capture",
-        { ...input, surface: "web", ...(replaySessionId ? { replaySessionId } : {}) },
-        { ...mutation, requireProject: false },
-      );
+      if (!infra.commands.hasAction("analytics.capture")) {
+        return tryCaptureWebDirectFeature(input)
+          ? { accepted: true, reason: "accepted" }
+          : { accepted: false, reason: "not_configured" };
+      }
+      try {
+        const result = await infra.commands.call<ProductAnalyticsCaptureResult>(
+          "analytics.capture",
+          { ...input, surface: "web", ...(replaySessionId ? { replaySessionId } : {}) },
+          { ...mutation, requireProject: false },
+        );
+        if (!result?.accepted && result?.reason === "not_configured" && tryCaptureWebDirectFeature(input)) {
+          return { accepted: true, reason: "accepted" };
+        }
+        return result;
+      } catch (error) {
+        if (tryCaptureWebDirectFeature(input)) {
+          return { accepted: true, reason: "accepted" };
+        }
+        throw error;
+      }
     },
     getStatus,
     setEnabled: async (nextEnabled) => {

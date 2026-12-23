@@ -25,6 +25,12 @@ export type OpenBuiltInBrowserDetail = {
    * the side tools pane; anywhere else, in the system browser.
    */
   keepChatVisible?: boolean;
+  /**
+   * A listener sets this when it brings the Work Browser pane on screen. The
+   * link then waits for that pane (`pendingBrowserLinkOpens`), because only
+   * the pane knows which tabs it shows.
+   */
+  workPaneOpening?: boolean;
 };
 
 /** Where a link was clicked, for the cases where that changes what it means. */
@@ -209,27 +215,37 @@ export function openUrlInAdeBrowser(
   // rather keep the chat in view: the system browser would load this
   // computer's port.
   const keepChatVisible = context?.keepChatVisible === true && !remoteMachine;
+  const detail: OpenBuiltInBrowserDetail = {
+    url: normalized,
+    runtimePin,
+    ...(keepChatVisible ? { keepChatVisible: true } : {}),
+  };
   const openEvent = new CustomEvent<OpenBuiltInBrowserDetail>(ADE_OPEN_BUILT_IN_BROWSER_EVENT, {
-    detail: { url: normalized, runtimePin, ...(keepChatVisible ? { keepChatVisible: true } : {}) },
+    detail,
     cancelable: true,
   });
   const handledBySurface = !window.dispatchEvent(openEvent);
   if (handledBySurface) return;
-  if (remoteMachine) {
-    // The event just revealed the Browser pane; let it open the link once it
-    // mounts, so the URL bar shows the address that was clicked.
-    holdBrowserLinkOpen({ url: normalized, runtimePin: runtimePin ?? remoteMachine }, (link) => {
-      navigateUrlInAdeBrowser(
-        link.url,
-        { newTab: true },
-        // This computer's browser would load this computer's port: never fall back to it.
-        { fallbackToExternal: false },
-        link.runtimePin,
-      );
-    });
+  // The project whose tabs the link's chat shows in its Browser pane. Read at
+  // the click: the person can open another project while the link waits.
+  const projectRoot = (runtimePin ?? windowRuntimeBinding)?.rootPath;
+  const openWithoutPane = () => {
+    navigateUrlInAdeBrowser(
+      normalized,
+      { newTab: true, ...(projectRoot ? { projectRoot } : {}) },
+      // This computer's browser would load this computer's port: never fall back to it.
+      { fallbackToExternal: !remoteMachine },
+      runtimePin ?? remoteMachine,
+    );
+  };
+  // The pane coming on screen opens the link in the tabs it shows. A tab opened
+  // from here can go to another project's tabs, and the pane then shows no page.
+  if (detail.workPaneOpening) {
+    const projectKey = windowRuntimeBinding?.key ?? null;
+    holdBrowserLinkOpen({ url: normalized, runtimePin: runtimePin ?? remoteMachine, projectKey }, openWithoutPane);
     return;
   }
-  navigateUrlInAdeBrowser(normalized, { newTab: true }, {}, runtimePin);
+  openWithoutPane();
 }
 
 export function navigateUrlInAdeBrowser(

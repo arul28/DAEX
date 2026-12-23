@@ -28,7 +28,7 @@ func botRowLine(_ bot: BotSummary, home: BotHomeView) -> String {
     return "No home yet"
   case .machine where home.offline:
     // Only the person's own computer can be offline.
-    return "\(home.label) is offline"
+    return home.offlineSentence
   default:
     break
   }
@@ -509,7 +509,7 @@ struct BotRow: View {
       // The line names the state; keep the unreachable home in the spoken row too.
       switch home.kind {
       case .none: parts.append("No home yet")
-      case .machine where home.offline: parts.append("\(home.label) is offline")
+      case .machine where home.offline: parts.append(home.offlineSentence)
       default: break
       }
     }

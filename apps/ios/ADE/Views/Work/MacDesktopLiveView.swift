@@ -52,11 +52,20 @@ final class MacDesktopLiveSession: ObservableObject {
   @Published private(set) var pictureWidth: Int?
   @Published private(set) var pictureHeight: Int?
 
+  /// Decodes on its own queue, so a scroll or a layout never holds a frame
+  /// back. The feeder is only touched there.
+  private let decodeQueue = DispatchQueue(label: "com.ade.ios.mac-desktop-decode", qos: .userInteractive)
   private let feeder = H264SampleBufferFeeder()
+  /// The last outcome that reached the main actor, and when. Only on
+  /// `decodeQueue`.
+  private let reports = MacDesktopFrameReports()
   private var isStarting = false
   /// Bumped by every stop so a subscribe still in flight cannot land its reply
   /// on a session that was torn down while it waited.
   private var generation = 0
+  /// Bumped on resets and terminal stream endings so in-flight decode outcomes
+  /// from `decodeQueue` cannot overwrite `.ended`/`.failed`/`.idle` with `.live`.
+  private var decodeGeneration: UInt64 = 0
   private weak var service: SyncService?
   private var retryPolicy = AppleStreamRetryPolicy()
   private var firstFrameTask: Task<Void, Never>?
@@ -154,11 +163,11 @@ final class MacDesktopLiveSession: ObservableObject {
         let status = try await service.macDesktopGetStatus(laneId: laneId)
         guard token == generation else { return }
         guard status.supported else {
-          phase = .failed("This machine can't host a lane screen.")
+          phase = .failed("This computer can't give it a private screen.")
           return
         }
         guard let display = status.display else {
-          phase = .failed("The lane's screen is off.")
+          phase = .failed("The screen is off.")
           return
         }
         pictureWidth = display.width
@@ -243,6 +252,7 @@ final class MacDesktopLiveSession: ObservableObject {
   /// machine's live connection, so a retry never wakes a sleeping computer.
   private func retryOrFail(_ message: String) {
     guard let delay = retryPolicy.nextDelay(transient: true, started: true, visible: true) else {
+      decodeGeneration &+= 1
       phase = .failed(message)
       return
     }
@@ -270,6 +280,7 @@ final class MacDesktopLiveSession: ObservableObject {
 
   private func resetStream(using service: SyncService, phase: Phase) {
     generation += 1
+    decodeGeneration &+= 1
     isStarting = false
     firstFrameMissed = false
     firstFrameTask?.cancel()
@@ -283,7 +294,10 @@ final class MacDesktopLiveSession: ObservableObject {
     subscriptionRequested = false
     self.phase = phase
     hasFrame = false
-    feeder.reset()
+    decodeQueue.async { [feeder, reports] in
+      feeder.reset()
+      reports.reset()
+    }
   }
 
   /// Drops the subscription and the decoder's state. Safe to call twice, and
@@ -311,11 +325,14 @@ final class MacDesktopLiveSession: ObservableObject {
   func attach(_ layer: AVSampleBufferDisplayLayer) {
     layer.videoGravity = .resizeAspect
     layer.backgroundColor = UIColor.clear.cgColor
-    feeder.attach(layer)
+    // The feeder only takes its renderer, which any one thread may use.
+    nonisolated(unsafe) let layer = layer
+    decodeQueue.async { [feeder] in feeder.attach(layer) }
   }
 
   func detach(_ layer: AVSampleBufferDisplayLayer) {
-    feeder.detach(layer)
+    nonisolated(unsafe) let layer = layer
+    decodeQueue.async { [feeder] in feeder.detach(layer) }
   }
 
   func consume(_ record: MacDesktopStreamRecord) {
@@ -333,6 +350,7 @@ final class MacDesktopLiveSession: ObservableObject {
     switch ended.reason {
     case "unsubscribed":
       if !isStarting {
+        decodeGeneration &+= 1
         firstFrameTask?.cancel()
         firstFrameTask = nil
         retryTask?.cancel()
@@ -347,6 +365,7 @@ final class MacDesktopLiveSession: ObservableObject {
       firstFrameTask = nil
       retryOrFail(ended.message ?? "The desktop connection closed.")
     case "stopped", "display_destroyed", "target_lost", "revoked":
+      decodeGeneration &+= 1
       firstFrameTask?.cancel()
       firstFrameTask = nil
       retryTask?.cancel()
@@ -371,7 +390,24 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   private func noteFrame(_ record: MacDesktopStreamRecord) {
-    switch feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq) {
+    let id = subscriptionId
+    let decodeGen = decodeGeneration
+    decodeQueue.async { [weak self, feeder, reports] in
+      let outcome = feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq)
+      guard reports.isNews(outcome, at: Date()) else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          // A reset or terminal end advances `decodeGeneration`: an in-flight
+          // outcome from before it must not overwrite a stopped or failed phase.
+          guard let self, self.subscriptionId == id, self.decodeGeneration == decodeGen else { return }
+          self.noteOutcome(outcome)
+        }
+      }
+    }
+  }
+
+  private func noteOutcome(_ outcome: H264SampleBufferFeeder.Outcome) {
+    switch outcome {
     case .enqueued:
       retryPolicy.frameDecoded(at: Date())
       if !hasFrame {
@@ -396,6 +432,26 @@ final class MacDesktopLiveSession: ObservableObject {
       return "Live video isn't available from this machine."
     }
     return macDesktopVisibleMessage(for: error)
+  }
+}
+
+/// Which decode outcomes the main actor has to hear: each change, and a steady
+/// picture four times a second. A phase can change under a steady picture (a
+/// reconnect keeps the last frame), so silence would leave it "Connecting".
+private final class MacDesktopFrameReports: @unchecked Sendable {
+  private var last: H264SampleBufferFeeder.Outcome?
+  private var at = Date.distantPast
+
+  func isNews(_ outcome: H264SampleBufferFeeder.Outcome, at now: Date) -> Bool {
+    guard outcome != .held, outcome != last || now.timeIntervalSince(at) >= 0.25 else { return false }
+    last = outcome
+    at = now
+    return true
+  }
+
+  func reset() {
+    last = nil
+    at = .distantPast
   }
 }
 
@@ -686,6 +742,9 @@ final class MacDesktopControlHolder: ObservableObject {
   @Published private(set) var busy = false
   @Published var errorText: String?
   @Published var notice: String?
+  /// The person gave control back with Esc, unlike a lease that only ended:
+  /// the viewer hands the chat's hold back too.
+  var onReturn: (() -> Void)?
   /// When this phone last took the lease, so a poll that began before the
   /// take cannot read as someone else holding it.
   private(set) var takenAt: Date?

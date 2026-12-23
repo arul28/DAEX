@@ -388,16 +388,22 @@ export async function waitForThreadCommentSaves(sessionId: string, timeoutMs: nu
 }
 
 /**
+ * The comments the host holds for the next send right now: excludes any
+ * comment that failed to save or is still saving.
+ */
+export function threadCommentsReadyToSend(sessionId: string): ChatThreadComment[] {
+  return getThreadComments(sessionId).filter(
+    (comment) => comment.includeInNextSend && !failedLocal.has(comment.id) && !savingLocalIds.has(comment.id),
+  );
+}
+
+/**
  * How many comments the host holds for the next send right now: like
  * `countCommentsForNextSend`, but a comment still saving is left out, since
  * the host does not have it yet.
  */
 export function countThreadCommentsReadyToSend(sessionId: string): number {
-  let count = 0;
-  for (const comment of getThreadComments(sessionId)) {
-    if (comment.includeInNextSend && !failedLocal.has(comment.id) && !savingLocalIds.has(comment.id)) count += 1;
-  }
-  return count;
+  return threadCommentsReadyToSend(sessionId).length;
 }
 
 /**

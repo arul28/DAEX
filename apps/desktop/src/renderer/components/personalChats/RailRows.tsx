@@ -38,9 +38,9 @@ const STATUS_TONE_CLASS: Record<SessionStatusTone, string> = {
 type BotRowLine = { text: string; tone: "warn" | "live" | "muted" | "plain" };
 
 /** The one line under a scout's name. Never "asleep" or "offline" for a cloud home. */
-function botRowLine(bot: BotSummary, home: { label: string; offline: boolean }, queued: boolean): BotRowLine {
+function botRowLine(bot: BotSummary, home: { label: string; offline: boolean; awake: boolean }, queued: boolean): BotRowLine {
   if (bot.status?.needsYou) return { text: "Needs you", tone: "warn" };
-  if (home.offline) return { text: "Machine offline", tone: "muted" };
+  if (home.offline) return { text: home.awake ? "Not connected" : "Machine offline", tone: "muted" };
   if (queued) return { text: "On its way", tone: "live" };
   if (bot.status?.working) return { text: botActivityLine(bot.status) ?? "Working", tone: "live" };
   return { text: home.label, tone: "plain" };
@@ -106,6 +106,8 @@ type ScoutRowProps = {
   pinned: boolean;
   homeLabel: string;
   offline: boolean;
+  /** Offline here, but the computer is on: only not connected. */
+  awake: boolean;
   queued: boolean;
   menuOpen: boolean;
   onClick: (id: string, event: ReactMouseEvent) => void;
@@ -121,6 +123,7 @@ export const ScoutRow = memo(function ScoutRow({
   pinned,
   homeLabel,
   offline,
+  awake,
   queued,
   menuOpen,
   onClick,
@@ -129,7 +132,7 @@ export const ScoutRow = memo(function ScoutRow({
   onDragEnd,
 }: ScoutRowProps) {
   const badges = botBadges(bot);
-  const line = botRowLine(bot, { label: homeLabel, offline }, queued);
+  const line = botRowLine(bot, { label: homeLabel, offline, awake }, queued);
   return (
     <div
       className="ade-rail-row"

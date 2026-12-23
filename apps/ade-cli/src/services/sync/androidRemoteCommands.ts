@@ -10,6 +10,7 @@ import type {
   AndroidTouchEvent,
 } from "../../../../desktop/src/shared/types/androidEmulator";
 import type { AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import { controlGrantCommand, offersLiveInput } from "./deviceControlGrant";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import {
   parseForeignCallerSessionId,
@@ -35,6 +36,11 @@ import {
  * - **Status carries no secret.** The stream token stays out of every answer
  *   here. A remote viewer gets the picture through `android.streamTicket`, a
  *   single-use relay ticket, as `apple.streamTicket`.
+ * - **A ticket never allows input.** A viewer may hold one. Its socket takes
+ *   live touch and hinge messages only while `android.controlGrant`, a
+ *   controller's command, holds for that viewer: 30 s at a time, for the
+ *   lane's own device, and not while another chat holds the device lease.
+ *   Every message is checked again (`appleStreamLiveInput.ts`).
  * - SDK setup stays local on personal computers. Only a Cloud host accepts
  *   setup from a controller, with explicit licence consent on each install.
  */
@@ -188,7 +194,11 @@ const ANDROID_INVOKE_LANE_FREE: ReadonlySet<string> = new Set(ANDROID_LANE_FREE_
 
 const ANDROID_BUTTONS: ReadonlySet<string> = new Set(ANDROID_HARDWARE_KEYS);
 
-export type AndroidRemoteCommandHandler = (payload: Record<string, unknown>) => Promise<unknown>;
+export type AndroidRemoteCommandHandler = (
+  payload: Record<string, unknown>,
+  /** The asking device as the connection knows it, never as the payload says. */
+  context?: { peerId?: string | null },
+) => Promise<unknown>;
 
 export type AndroidRemoteCommandEntry = {
   action: SyncRemoteCommandAction;
@@ -254,7 +264,7 @@ export function createAndroidRemoteCommandHandlers(deps: {
     {
       action: "android.streamTicket",
       policy: { viewerAllowed: true },
-      handler: async (payload) => {
+      handler: async (payload, context) => {
         const laneId = laneOf(payload, "android.streamTicket");
         if (!streamRelay) throw new Error("The Android stream relay is not available in this runtime.");
         // The relay starts the stream when the viewer's socket attaches; a
@@ -278,11 +288,29 @@ export function createAndroidRemoteCommandHandlers(deps: {
           codec: "h264",
           pointWidth: sized ? Math.min(lcdWidth, lcdHeight) : null,
           pointHeight: sized ? Math.max(lcdWidth, lcdHeight) : null,
+          peerId: context?.peerId ?? null,
         });
-        // The viewer may send a live finger (`android.input` kind `touch`).
-        return { ...ticket, liveTouch: true };
+        return {
+          ...ticket,
+          // The viewer may send a live finger (`android.input` kind `touch`).
+          liveTouch: true,
+          multiTouch: true,
+          // The socket can take live input. This viewer may send it only after
+          // `android.controlGrant`.
+          liveInput: offersLiveInput(ticket, streamRelay),
+        };
       },
     },
+    controlGrantCommand({
+      action: "android.controlGrant",
+      streamRelay,
+      target: (payload) => ({
+        laneId: laneOf(payload, "android.controlGrant"),
+        chatSessionId: asString(payload.chatSessionId),
+        // The AVD name. The relay takes it only while it is the lane's own.
+        deviceUdid: requireString(payload.deviceUdid, "android.controlGrant requires deviceUdid."),
+      }),
+    }),
     {
       action: "android.input",
       policy: { viewerAllowed: false, controllerAllowed: true },

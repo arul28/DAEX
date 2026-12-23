@@ -18,6 +18,7 @@ import { captureStarPromptAnalytics } from "../../../lib/starPillActivity";
 import { isInvitePillVisible, useInvitePillPrefs } from "../../../lib/invitePill";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { useTourOpen } from "../../../onboarding/useTourOpen";
+import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import type { GitHubRepoStarState, OpenProjectBinding } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
 
@@ -53,7 +54,8 @@ export function StarRepoPill() {
   );
   const inviteUp = isInvitePillVisible(useInvitePillPrefs(), useCloudAccount());
   const tourOpen = useTourOpen();
-  const visible = !tourOpen && !inviteUp && isStarPillVisible(prefs, Date.now(), lastErrorAt);
+  const github = useGithubAccountApp();
+  const visible = !tourOpen && !inviteUp && github.connected && isStarPillVisible(prefs, Date.now(), lastErrorAt);
   const showing = starPillShowing(prefs);
   const reducedMotion = usePrefersReducedMotion();
   const [thanks, setThanks] = useState<ThanksPhase>("none");

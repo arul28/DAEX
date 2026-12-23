@@ -6,6 +6,7 @@ import { LaneMenuGroups } from "../LaneContextMenu";
 import { buildLaneMenuGroups, type LaneMenuArgs } from "../laneContextMenuItems";
 import { PointMenu } from "./PointMenu";
 import { useLaneShareMenu } from "../../laneShare/useLaneShareMenu";
+import { useCloudLaneMenu } from "../../cloudLane/useCloudLaneMenu";
 
 const noop = () => {};
 
@@ -50,6 +51,7 @@ export function LaneSidebarContextMenu({
   const openIn = resolveOpenInTarget({ worktreePath: lane?.worktreePath, binding: runtimePin ?? projectBinding });
   // Sharing is asked of the lane's own machine (the pin), like every write here.
   const share = useLaneShareMenu({ laneId: lane?.id ?? null, laneName: lane?.name ?? null, laneType: lane?.laneType ?? null, pin: runtimePin });
+  const cloud = useCloudLaneMenu({ laneId: lane?.id ?? null, laneName: lane?.name ?? null, pin: runtimePin, onClose });
   const args: LaneMenuArgs = {
     laneId: menu.laneId,
     lane,
@@ -70,6 +72,7 @@ export function LaneSidebarContextMenu({
     omitTabActions: true,
     ...(openIn ? { openIn } : {}),
     share,
+    cloud,
   };
 
   return (

@@ -270,7 +270,7 @@ export function PersonalChatsPage({
   useEffect(() => {
     const openPersonalBrowser = (rawEvent: Event) => {
       const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
-      if (!event.detail?.url || isWebClientMode()) return;
+      if (event.defaultPrevented || !event.detail?.url || isWebClientMode()) return;
       event.preventDefault();
       const toBrowserTab = hasContentRef.current || (toolPanelRef.current !== "browser" && browserTabOpenRef.current);
       if (toBrowserTab && event.detail.keepChatVisible) {

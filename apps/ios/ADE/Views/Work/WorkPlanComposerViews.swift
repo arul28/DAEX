@@ -57,6 +57,7 @@ struct WorkPlanProviderHeader: View {
   let plan: WorkPendingPlanApprovalModel
   var fallbackProvider: String? = nil
   var showsChevron: Bool = true
+  @Environment(\.ctoBotAvatar) private var scout
 
   private var resolvedProvider: String? {
     workPlanResolvedProvider(source: plan.source, fallbackProvider: fallbackProvider)
@@ -75,7 +76,7 @@ struct WorkPlanProviderHeader: View {
         size: 16
       )
 
-      Text(plan.providerHeaderVerb(fallbackProvider: fallbackProvider))
+      Text(plan.providerHeaderVerb(fallbackProvider: fallbackProvider, scout: scout))
         .font(.footnote.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
@@ -187,6 +188,7 @@ struct WorkPlanComposerStrip: View {
   }
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.ctoBotAvatar) private var scout
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -225,7 +227,7 @@ struct WorkPlanComposerStrip: View {
     }
     .animation(reduceMotion ? nil : .snappy, value: rejectFlowVisible)
     .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(workChatSurfaceProviderName(resolvedProvider)) plan ready")
+    .accessibilityLabel("\(workCardAskerName(scout, provider: resolvedProvider)) plan ready")
   }
 
   private var reviewButton: some View {
@@ -246,7 +248,7 @@ struct WorkPlanComposerStrip: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(ADEPressableCardStyle())
-    .accessibilityLabel("\(plan.providerHeaderVerb(fallbackProvider: fallbackProvider)). Review full plan.")
+    .accessibilityLabel("\(plan.providerHeaderVerb(fallbackProvider: fallbackProvider, scout: scout)). Review full plan.")
     .accessibilityHint("Opens the full plan sheet.")
   }
 
@@ -302,11 +304,12 @@ struct WorkPlanComposerStrip: View {
 /// sheet so the two cannot drift.
 func workApprovalCardHeadline(
   _ approval: WorkPendingApprovalModel,
-  fallbackProvider: String?
+  fallbackProvider: String?,
+  scout: CtoBotAvatarContext?
 ) -> String {
-  let providerName = workChatSurfaceProviderName(fallbackProvider)
+  let askerName = workCardAskerName(scout, provider: fallbackProvider)
   let title = approval.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  return "\(providerName) · \(title.isEmpty ? "Approval" : title)"
+  return "\(askerName) · \(title.isEmpty ? "Approval" : title)"
 }
 
 /// Pinned tool / file-change approval badge shown directly above the composer,
@@ -321,10 +324,11 @@ struct WorkApprovalComposerStrip: View {
   var fallbackProvider: String? = nil
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
 
+  @Environment(\.ctoBotAvatar) private var scout
   @State private var detailPresented = false
 
   private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
-  private var headline: String { workApprovalCardHeadline(approval, fallbackProvider: fallbackProvider) }
+  private var headline: String { workApprovalCardHeadline(approval, fallbackProvider: fallbackProvider, scout: scout) }
   /// The description as shown: masked like every command on screen, then
   /// split so a character a screen would not draw is named, never drawn raw.
   private var shownDescription: String { workRedactCommandLine(approval.description) }
@@ -441,9 +445,10 @@ struct WorkApprovalDetailSheet: View {
   let onDecision: @MainActor (AgentChatApprovalDecision) async -> Void
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.ctoBotAvatar) private var scout
 
   private var accent: Color { ADEColor.providerChatAccent(for: fallbackProvider) }
-  private var headline: String { workApprovalCardHeadline(approval, fallbackProvider: fallbackProvider) }
+  private var headline: String { workApprovalCardHeadline(approval, fallbackProvider: fallbackProvider, scout: scout) }
 
   var body: some View {
     NavigationStack {
@@ -625,6 +630,7 @@ struct WorkAgentCardStrip: View {
 
   @Environment(\.openURL) private var openURL
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.ctoBotAvatar) private var scout
   @State private var opened = false
   @State private var detailsShown = false
   @State private var tapped: String? = nil
@@ -727,7 +733,7 @@ struct WorkAgentCardStrip: View {
             tint: accent,
             size: 12
           )
-          Text(workChatSurfaceProviderName(fallbackProvider))
+          Text(workCardAskerName(scout, provider: fallbackProvider))
             .font(.caption2)
             .foregroundStyle(ADEColor.textSecondary)
           ForEach(viaNames, id: \.self) { server in

@@ -36,22 +36,20 @@ enum ObjCDynamic {
 
     /// `[[Cls alloc] initWithDescriptor:descriptor]`.
     ///
-    /// The `alloc` result is taken *retained* — `alloc` follows the create rule,
-    /// so consuming that +1 is what makes ARC's later release balance. Getting
-    /// this wrong is not a leak you can ignore: `CGVirtualDisplay` tears its
-    /// display down in `dealloc`, so an over-retained object leaves a real
-    /// display on the user's Mac forever.
+    /// `init` takes over the +1 that `alloc` returned and gives it back with its
+    /// result, so that +1 is consumed from the *result* and never from `alloc`.
+    /// Both mistakes are real. One reference too many leaves a display on the
+    /// user's Mac forever, because `CGVirtualDisplay` tears its display down in
+    /// `dealloc`. One too few crashes: an `init` that refuses (macOS does this
+    /// while Screen Sharing owns the displays) has already released the object.
     static func makeInstance(_ className: String, initSelector: String, argument: AnyObject) -> NSObject? {
         guard let cls = NSClassFromString(className) else { return nil }
         let selector = NSSelectorFromString(initSelector)
         guard cls.instancesRespond(to: selector) else { return nil }
         guard let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?
-            .takeRetainedValue() as? NSObject
-        else { return nil }
-        guard let initialised = allocated.perform(selector, with: argument)?
             .takeUnretainedValue() as? NSObject
         else { return nil }
-        return initialised
+        return allocated.perform(selector, with: argument)?.takeRetainedValue() as? NSObject
     }
 
     /// `[[Cls alloc] initWithWidth:height:refreshRate:]`.
@@ -66,12 +64,11 @@ enum ObjCDynamic {
         let selector = NSSelectorFromString("initWithWidth:height:refreshRate:")
         guard cls.instancesRespond(to: selector) else { return nil }
         guard let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?
-            .takeRetainedValue() as? NSObject
+            .takeUnretainedValue() as? NSObject
         else { return nil }
         typealias InitMode = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> Unmanaged<AnyObject>?
         let send = unsafeBitCast(msgSendPointer, to: InitMode.self)
-        guard let returned = send(allocated, selector, width, height, refreshRate) else { return nil }
-        return returned.takeUnretainedValue() as? NSObject
+        return send(allocated, selector, width, height, refreshRate)?.takeRetainedValue() as? NSObject
     }
 
     /// A `BOOL`-returning one-object-argument message.

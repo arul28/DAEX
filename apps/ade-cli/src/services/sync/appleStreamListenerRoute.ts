@@ -24,8 +24,9 @@ export type AppleStreamSocketRouter = {
   hasTicket?(ticket: string): boolean;
   attach(
     socket: {
-      send(data: Uint8Array): void;
+      send(data: Uint8Array | string): void;
       close(code?: number, reason?: string): void;
+      readonly bufferedAmount?: number;
       on(event: "message", listener: (data: unknown, isBinary?: boolean) => void): void;
       on(event: "close" | "error", listener: (...args: unknown[]) => void): void;
     },
@@ -117,23 +118,40 @@ export function appleStreamTokenFromRequest(request: {
  */
 export function tryRouteAppleStreamSocket(
   ws: {
-    send(data: Uint8Array, options?: { compress?: boolean }): void;
+    send(data: Uint8Array | string, options?: { compress?: boolean }): void;
     close(code?: number, reason?: string): void;
+    readonly bufferedAmount?: number;
+    readonly _socket?: { setNoDelay?: (noDelay?: boolean) => void };
     on(event: string, listener: (...args: never[]) => void): void;
   },
-  request: { url?: string | null; headers?: Record<string, unknown> },
+  request: {
+    url?: string | null;
+    headers?: Record<string, unknown>;
+    socket?: { setNoDelay?: (noDelay?: boolean) => void };
+  },
   router: AppleStreamSocketRouter | null = getActiveAppleStreamRouter(),
 ): boolean {
   const ticket = router?.ticketFromUrl(request.url ?? null) ?? null;
   if (!router || !ticket) return false;
+  // Disable Nagle on the interactive stream socket so small delta frames and
+  // live touch/hinge packets leave the kernel immediately without delayed-ACK stalls.
+  request.socket?.setNoDelay?.(true);
+  ws._socket?.setNoDelay?.(true);
   const token = appleStreamTokenFromRequest(request);
   // H.264 access units are already compressed; running them through
   // permessage-deflate burns CPU on both ends for a fraction of a percent.
-  const socket = {
-    send: (data: Uint8Array) => ws.send(data, { compress: false }),
+  const socket: Parameters<AppleStreamSocketRouter["attach"]>[0] = {
+    send: (data: Uint8Array | string) => ws.send(data, { compress: false }),
     close: (code?: number, reason?: string) => ws.close(code, reason),
-    on: (event: string, listener: (...args: never[]) => void) => ws.on(event, listener),
-  } as Parameters<AppleStreamSocketRouter["attach"]>[0];
+    // Read on each use. A direct socket and a pipe this process holds both
+    // report it, and pacing reads it beside the viewer's acks.
+    get bufferedAmount() {
+      return ws.bufferedAmount ?? 0;
+    },
+    on(event: string, listener: (...args: never[]) => void) {
+      ws.on(event, listener);
+    },
+  };
   void router.attach(socket, { ticket, token }).catch(() => {
     try {
       ws.close(1011, "stream unavailable");

@@ -6,64 +6,33 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
+  createBatchYielder,
   cwdIsInScope,
   normalizeExternalSessionLimit,
-  normalizeProviderCwd,
+  readSmallJson,
   resolveHomeDir,
   safeReadDir,
-  safeStat,
+  sessionFileCandidate,
   type ExternalSessionConfigHome,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
 } from "./discoveryUtils";
 import { adeHarnessConfigHomes, uniqueByPath } from "./adeConfigHomes";
 import {
-  acpDiscoveryRecord,
   collectNewestSessions,
   compact,
+  createSessionReader,
   neutralRecord,
-  readJsonlWindow,
   safeLookupId,
-  readSmallJson,
   startsWithAdeGuidance,
-  summarizeNeutralRecords,
   type NeutralSessionRecord,
+  type SessionHistoryFile,
 } from "./discoverAcpShared";
 
-/**
- * Grok CLI (verified against 1.0.40) keeps each session in
- * `$GROK_HOME/sessions/<percent-encoded cwd>/<sessionId>/` (`GROK_HOME`
- * defaults to `~/.grok`):
- *
- * - `summary.json` — `{ info: { id, cwd }, generated_title, session_summary,
- *   created_at, updated_at, last_active_at, current_model_id, session_kind? }`
- * - `chat_history.jsonl` — `{ type: "user", content: [{ type: "text", text }],
- *   synthetic_reason?, prompt_index? }`, `{ type: "assistant", content,
- *   tool_calls }`, `{ type: "tool_result", tool_call_id, content }`, plus
- *   `system` and `reasoning` rows.
- *
- * Unlike most providers the folder name is reversible: it is the cwd,
- * percent-encoded.
- *
- * Three kinds of session are not the user's own TUI work and are left out:
- * `session_kind: "subagent"` children; `session_kind: "headless"` one-shot
- * runs (`grok --single`, which is how ADE runs its naming and metadata
- * tasks); and sessions whose first prompt opens with ADE's guidance block
- * (ADE's own Grok chats, as for Qwen and Kimi). A live ADE chat is also
- * hidden by its chat ref (`acpSessionId`).
- *
- * `updates.jsonl` used to mark an ACP client, but Grok 1.0.46 writes it from
- * its own terminal UI too (verified on a session ADE launched in a terminal,
- * 2026-11-13), so it no longer tells ADE's chats apart from the user's work.
- */
 function grokSessionsDir(args: ExternalSessionDiscoveryArgs): string {
   return path.join(grokConfigHome({ env: args.env ?? process.env, homeDir: resolveHomeDir(args) }), "sessions");
 }
 
-/**
- * The default `sessions` folder, then the one in each preset and route home
- * ADE runs Grok on (`GROK_HOME` names the config folder itself).
- */
 function grokSessionStores(
   args: ExternalSessionDiscoveryArgs,
 ): Array<{ sessionsDir: string; configHome: ExternalSessionConfigHome | null }> {
@@ -97,7 +66,7 @@ function grokContentText(content: unknown): string | null {
   return text || null;
 }
 
-function neutralGrokRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
+export function neutralGrokRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
   if (record.type === "user") {
     if (asString(record.synthetic_reason)) return null;
     const text = grokContentText(record.content);
@@ -108,111 +77,63 @@ function neutralGrokRecord(record: Record<string, unknown>): NeutralSessionRecor
   return null;
 }
 
-type GrokCandidate = {
-  id: string;
-  sessionDir: string;
-  folderCwd: string | null;
-  historyPath: string;
-  mtimeMs: number;
-  size: number;
-  configHome: ExternalSessionConfigHome | null;
-};
-
-function listGrokCandidates(args: ExternalSessionDiscoveryArgs, lookupId: string | null): GrokCandidate[] {
-  const candidates: GrokCandidate[] = [];
-  for (const { sessionsDir, configHome } of grokSessionStores(args)) {
-    candidates.push(...listGrokStoreCandidates(args, sessionsDir, configHome, lookupId));
-  }
-  return candidates;
+function grokSidecar(historyPath: string, name: "summary.json" | "signals.json"): string {
+  return path.join(path.dirname(historyPath), name);
 }
 
-function listGrokStoreCandidates(
+const readGrokSession = createSessionReader({
+  provider: "grok",
+  turns: (records) => compact(records.map(neutralGrokRecord)),
+  sidecars: (file) => [grokSidecar(file.filePath, "summary.json"), grokSidecar(file.filePath, "signals.json")],
+  describe: (file, { complete, openingPrompt }) => {
+    const summary = readSmallJson(grokSidecar(file.filePath, "summary.json"));
+    const kind = asString(summary?.session_kind);
+    if (kind === "subagent" || kind === "headless") return null;
+    const info = asRecord(summary?.info);
+    const model = asString(summary?.current_model_id);
+    const reasoningEffort = asString(summary?.reasoning_effort);
+    const counted = complete ? null : readSmallJson(grokSidecar(file.filePath, "signals.json"))?.userMessageCount;
+    return {
+      id: asString(info?.id),
+      cwd: asString(info?.cwd),
+      title: cleanSessionTitle(asString(summary?.generated_title)) ?? cleanSessionTitle(asString(summary?.session_summary)),
+      createdAt: asEpochMs(summary?.created_at),
+      updatedAt: asEpochMs(summary?.last_active_at) ?? asEpochMs(summary?.updated_at),
+      messageCount: typeof counted === "number" && counted > 0 ? counted : null,
+      launch: model ? { model, ...(reasoningEffort ? { reasoningEffort } : {}) } : null,
+      ownChat: startsWithAdeGuidance(openingPrompt),
+    };
+  },
+});
+
+async function listGrokCandidates(
   args: ExternalSessionDiscoveryArgs,
-  sessionsDir: string,
-  configHome: ExternalSessionConfigHome | null,
   lookupId: string | null,
-): GrokCandidate[] {
-  const candidates: GrokCandidate[] = [];
-  for (const projectEntry of safeReadDir(sessionsDir)) {
-    if (!projectEntry.isDirectory()) continue;
-    const folderCwd = decodeGrokProjectDir(projectEntry.name);
-    // The folder name is the cwd itself, so an out-of-scope folder is skipped
-    // before any session in it is opened.
-    if (folderCwd && !cwdIsInScope(folderCwd, args.scopeRoots)) continue;
-    const projectDir = path.join(sessionsDir, projectEntry.name);
-    const ids = lookupId
-      ? [lookupId]
-      : safeReadDir(projectDir).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-    for (const id of ids) {
-      const sessionDir = path.join(projectDir, id);
-      const historyPath = path.join(sessionDir, "chat_history.jsonl");
-      const stat = safeStat(historyPath);
-      if (!stat?.isFile()) continue;
-      candidates.push({
-        id,
-        sessionDir,
-        folderCwd,
-        historyPath,
-        mtimeMs: Math.floor(stat.mtimeMs),
-        size: stat.size,
-        configHome,
-      });
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<SessionHistoryFile[]> {
+  const candidates: SessionHistoryFile[] = [];
+  for (const { sessionsDir, configHome } of grokSessionStores(args)) {
+    for (const projectEntry of safeReadDir(sessionsDir)) {
+      if (!projectEntry.isDirectory()) continue;
+      const folderCwd = decodeGrokProjectDir(projectEntry.name);
+      if (folderCwd && !cwdIsInScope(folderCwd, args.scopeRoots)) continue;
+      const projectDir = path.join(sessionsDir, projectEntry.name);
+      const ids = lookupId
+        ? [lookupId]
+        : safeReadDir(projectDir).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      for (const id of ids) {
+        const y = yielder.maybeYield();
+        if (y) await y;
+        const candidate = sessionFileCandidate(path.join(projectDir, id, "chat_history.jsonl"), {
+          id,
+          fallbackCwd: folderCwd,
+          configHome,
+        });
+        if (candidate) candidates.push(candidate);
+      }
     }
   }
   return candidates;
-}
-
-function grokRecordFromCandidate(
-  candidate: GrokCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned = false,
-): ExternalSessionDiscoveryRecord | null {
-  const summaryJson = readSmallJson(path.join(candidate.sessionDir, "summary.json"));
-  const sessionKind = asString(summaryJson?.session_kind);
-  if (sessionKind === "subagent" || sessionKind === "headless") return null;
-  const info = asRecord(summaryJson?.info);
-  const cwd = normalizeProviderCwd(asString(info?.cwd) ?? candidate.folderCwd);
-  if (!cwdIsInScope(cwd, scopeRoots)) return null;
-
-  const window = readJsonlWindow(candidate.historyPath, candidate.size);
-  const head = compact(window.head.map(neutralGrokRecord));
-  const firstUser = head.find((record) => record.type === "user");
-  if (!includeAdeOwned && startsWithAdeGuidance(firstUser?.message.content)) return null;
-  const summary = summarizeNeutralRecords("grok", {
-    head,
-    tail: compact(window.tail.map(neutralGrokRecord)),
-    all: window.all ? compact(window.all.map(neutralGrokRecord)) : null,
-  });
-  // A session opened and closed without a prompt is not worth importing.
-  if (!summary.hasPrompt) return null;
-
-  // `signals.json` keeps Grok's own prompt tally; it stands in when the
-  // history was too large to count.
-  const signalsCount = summary.messageCount == null
-    ? readSmallJson(path.join(candidate.sessionDir, "signals.json"))?.userMessageCount
-    : null;
-  const model = asString(summaryJson?.current_model_id);
-  const updatedAt = asEpochMs(summaryJson?.last_active_at) ?? asEpochMs(summaryJson?.updated_at);
-
-  const record = acpDiscoveryRecord({
-    provider: "grok",
-    id: asString(info?.id) ?? candidate.id,
-    cwd,
-    title: cleanSessionTitle(asString(summaryJson?.generated_title))
-      ?? cleanSessionTitle(asString(summaryJson?.session_summary)),
-    preview: summary.preview,
-    messages: summary.messages,
-    createdAt: asEpochMs(summaryJson?.created_at),
-    updatedAt: Math.max(updatedAt ?? 0, candidate.mtimeMs) || null,
-    messageCount: summary.messageCount ?? (typeof signalsCount === "number" ? signalsCount : null),
-    launch: model ? { model } : null,
-    filePath: candidate.historyPath,
-    sourceMtimeMs: candidate.mtimeMs,
-    sizeBytes: candidate.size,
-  });
-  // The ADE home the session lives in, so an import resumes it there.
-  if (candidate.configHome) record.configHome = candidate.configHome;
-  return record;
 }
 
 /** Lists Grok sessions from the provider's own on-disk store. */
@@ -221,10 +142,14 @@ export async function discoverGrokSessions(
 ): Promise<ExternalSessionDiscoveryRecord[]> {
   const lookupId = safeLookupId(args.sessionId);
   if (lookupId === false) return [];
+  const yielder = createBatchYielder(args.scanStats);
+  const candidates = await listGrokCandidates(args, lookupId, yielder);
+  yielder.finish();
   return collectNewestSessions({
-    candidates: listGrokCandidates(args, lookupId),
+    candidates,
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
-    read: (candidate) => grokRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true),
+    scanStats: args.scanStats,
+    read: (candidate) => readGrokSession(candidate, args),
   });
 }

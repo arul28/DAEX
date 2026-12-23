@@ -293,6 +293,13 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex integrations status --text",
     },
   },
+  project_publish: {
+    request: {
+      description: "Show an in-chat Publish to GitHub card for a DAEX-hosted or local-only project. Returns {published: false, reason: \"already_github\"} immediately if the project is already on GitHub; otherwise waits for the person to approve or decline and publishes all branches and tags seamlessly when approved.",
+      input: "object { reason: string, name?: string, owner?: string, isPrivate?: boolean, timeoutMs?: number }",
+      example: "daex projects publish-github --reason \"Share this project on GitHub and enable pull requests\"",
+    },
+  },
   cloud: {
     status: {
       description: "Read this first. The whole DAEX Cloud account in one call, with no wake and no spend: canStartLane {ok, reason, code} (can a new lane start now; when not, reason is the one sentence to tell the person, code is out_of_hours | computer_limit | signed_out | not_available | unreadable | unreachable | account_unknown), plan {id, label, rulesId, pastDue, includes {computers, smallComputers: unlimited, hours, outsideAgents}}, hours {left, included, used, percentUsed, state, resetsAt, extraHours, unit}, credits {iphonePerMinute} | null (hours is one balance of credits: a Medium computer uses one an hour, the DAEX Cloud iPhone iphonePerMinute a minute), iphone {access: on, creditsUsed, resetsAt} | null (only when this account has the DAEX Cloud iPhone, ios@cloud), plans [{id, label, priceUsdMonth, computers, hours, hoursOnSizes, outsideAgents, extraHourCents (null: bigger sizes stop), current}], smallComputers, computers {inUse, awake, limit} (cloud computers asleep or not, and the plan's limit), lanes [{instanceId, name, machineKey, lane {id, name, projectOrigin} | null, size {id, label}, sizeLabel, hoursRate, state, lastUsedAt, deletesAt, disk {sizeGb, full}, update {image, channel, target, state (auto = updates itself when idle | updating | failed), error} | null}], sizes [{id, label, kind, cpu, memoryGb, hoursRate, usesHours, isDefault}], defaultSize (null when unreadable), agents {unattendedSpend, newComputersPerDay, newComputersToday, newComputersLeftToday, sizesAllowed, preset, setting}, message, pricing {creditScale, ads {available, on, discountPct, sentence, setting}, sizes [{id, price}], computers [{instanceId, now: ad | full, price, reason, adUntil}], iphone {price, reason, adUntil} | null} | null. When pricing is present (Pricing v3), the numbers above stay in Medium-hour units: multiply by pricing.creditScale for the credits the person sees, and quote prices from pricing (its words are at that scale): each size has a price with ads and one with no ads, computers[].now says which one a computer pays and reason why it pays the full price; only the person turns ads on or off (ads.setting). Without pricing: Small computers are unlimited and never use credits; a credit is an hour on a Medium computer (Large uses 2.5 an hour, X-Large 4). Say credits as time on each size (plans[].hoursOnSizes), never as a multiplier. Never returns a key or token.",
@@ -329,11 +336,6 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { machine: string }",
       example: "daex cloud update \"android vm\"",
     },
-    create: {
-      description: "Make a DAEX Cloud computer, signed in to the account. With a DAEX desktop attached its window approves the sign-in; otherwise the person approves from a link DAEX posts in your chat (the command waits up to 10 minutes). Costs credits. An agent never makes one alone: it asks the person on a card in its chat (a full-auto chat too), and with nobody to ask (an automation run, a DAEX MCP app) the answer is no. Agents start a lane instead (lane_launch, daex chat create --machine cloud --size <size>). Refused before any card when the account is out of credits, uses all its computers or has a full disk (status's canStartLane sentence). Returns the machine {instanceId, machineKey, name, joined}; with background: true, returns {requestId} at once to read with make_status.",
-      input: "object { kind?: \"box\" | \"vm\" (vm is a full computer: Android and Docker), shape?: \"small\" | \"medium\" | \"large\" | \"x-large\" or \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\", name?: string, background?: boolean }",
-      example: "daex cloud create --kind vm --shape 4x8 --name \"android vm\"",
-    },
     limits: {
       description: "What agents may do on DAEX Cloud: {unattendedSpend, machinesPerDay, maxShape, allowMacStart, alwaysAllow, preset: ask | balanced | hands_off | custom}. Attended agents ask in their chat unless covered by a saved alwaysAllow rule.",
       input: "none",
@@ -348,11 +350,6 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
       input: "object { machine: string (name, id or machine key) }",
       example: "daex cloud health \"android vm\" --text",
-    },
-    make_status: {
-      description: "A create, copy or move started with background: true: {stage, message, approvalUrl (the sign-in link to open while it waits for the person), done, result, error}.",
-      input: "object { requestId: string }",
-      example: "daex --role agent actions run cloud.make_status --input-json '{\"requestId\":\"…\"}' --json",
     },
     lane_launch: {
       description: "Start a new lane on DAEX Cloud: this brain makes one new computer for the lane alone, joins it to the account, gets the GitHub repository there, then starts the chat there (chat.startLaunch on that computer, same launch id). Returns at once with {launch, machine, approvalUrl, madeByChat}; read progress with lane_launch_status. The same launch id again answers that launch (a failed one goes on from its failed step), never a second computer. Refused before any card when the account is out of credits, uses all its computers or has a full disk, with status's canStartLane sentence. Costs hours: asks the person in your chat first, within the agent limits for unattended chats. The lane starts from the pushed copy of its branch. cloud.os \"mac\" starts a DAEX Cloud Mac instead (one size, no sizeId; only where status's catalog offers a Mac): it always asks the person on a card, a full-auto chat too, and an automation run or a DAEX MCP app is refused. Without os it is Linux, whatever the person saved for their own new lanes.",
@@ -373,6 +370,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "The person's answer to an agent's tier_request card, from their own client on the chat's machine, and how the change they said yes to ended, from the DAEX that ran it (person only; an agent never answers its own card). Reads the card from the chat, marks it answered for every surface and tells the agent once in DAEX's words: at once when the person keeps the size (answer dismiss), a note for its next turn at a yes, and when the change ends (outcome online, failed or cancelled). Answers { answered, toldAgent }.",
       input: "object { chatSessionId: string, requestId: string (the card's request), answer: \"idle\" | \"now\" | \"dismiss\", outcome?: \"online\" | \"failed\" | \"cancelled\", error?: string }",
       example: "The chat's tier request card in DAEX (Keep the size, Change size)",
+    },
+    runner_status: {
+      description: "Read-only: list borrowed DAEX Cloud runners owned by the calling chat (never wakes any computer). Answers { chatSessionId, runners }.",
+      input: "object { chatSessionId?: string }",
+      example: "daex cloud runner status --text",
+    },
+    runner_ensure: {
+      description: "Ensure a live borrowed DAEX Cloud runner (Linux small/medium/large/xlarge, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the thread before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
+      input: "object { os?: \"linux\" | \"mac\", size?: \"auto\" | \"small\" | \"medium\" | \"large\" | \"xlarge\", projectOrigin?: string, name?: string }",
+      example: "daex app-control launch --machine cloud --os linux --size medium -- npm run dev",
+    },
+    runner_stop: {
+      description: "Sleep/stop (or delete when delete: true) the calling chat's borrowed DAEX Cloud runner(s).",
+      input: "object { instanceId?: string, delete?: boolean }",
+      example: "daex cloud runner stop",
     },
     recommend: {
       description: "On a DAEX Cloud computer, ask Gravity's Index (DAEX's ad partner) for a tool or service the person needs right now, such as a hosted database or an email API. Call it only for a real, current need the person has, never to fill a gap or for something already set up. The account server decides whether there is a pick (DAEX Cloud Free, the person's yes to sponsored cards, someone watching). A pick shows in your chat as a Sponsored card; it installs nothing. Answers { shown, pick, message }: follow `message`. Install or set up the pick only if the person asks. With no card (a CLI session), say it once in your reply, starting with \"Sponsored:\".",
@@ -413,16 +425,6 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Change a DAEX Cloud machine's size (same type). It restarts: files stay, running work stops. Asks the person first.",
       input: "object { machine: string, shape: \"small\" | \"medium\" | \"large\" | \"x-large\" or \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\" }",
       example: "daex cloud resize \"android vm\" --shape 4x16",
-    },
-    copy: {
-      description: "Copy a DAEX Cloud machine into a new one with the same files (repos, lanes, installed dependencies), signed in as a new machine: a fresh machine for a lane, from a warm one. A big disk takes minutes. Asks the person first; an agent with nobody to ask is refused (agents start lanes instead).",
-      input: "object { machine: string, name?: string, shape?: string }",
-      example: "daex cloud copy \"supabase-stack 9d77\" --name \"lane copy\"",
-    },
-    move: {
-      description: "Move a DAEX Cloud machine to the other type (box to VM or back), keeping every repo, lane and chat: makes the new machine, copies the home folder, deletes the old one. Docker data and running processes don't move. Asks the person first; an agent with nobody to ask is refused. To move one chat and its lane to another computer, use daex chat move.",
-      input: "object { machine: string, to: \"box\" | \"vm\", shape?: string }",
-      example: "daex cloud move \"my box\" --to vm",
     },
     delete: {
       description: "Delete a DAEX Cloud machine and remove it from the account. Its files are gone for good. Asks the person first; a full-auto chat may delete only a machine it made itself.",
@@ -475,7 +477,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud chats read <chat id> --text",
     },
     saved_chat_delete: {
-      description: "Delete one saved chat from DAEX Cloud for good. Refused while the chat's computer still runs it. Asks the person first, as a delete.",
+      description: "Delete one DAEX Cloud chat with no wake. It leaves every list now; an asleep computer moves its own copy to Recently deleted when it next wakes. With the computer deleted, the saved copy goes for good. Asks the person first, as a delete.",
       input: "object { chatId: string, machineKey?: string }",
       example: "daex cloud chats delete <chat id>",
     },
@@ -810,6 +812,16 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { laneId: string }",
       example: "daex lanes unarchive lane-123 --text",
     },
+    finish: {
+      description: "Safely merge a lane into the default branch off-worktree via git merge-tree (non-force push, returns conflict files without touching main on overlap).",
+      input: "object { laneId: string, commitMessage?: string, autoCommit?: boolean }",
+      example: "daex lanes finish lane-123 --json",
+    },
+    undoFinish: {
+      description: "Non-destructively undo a prior lane merge on the default branch via a revert commit (never rewrites main history).",
+      input: "object { laneId: string, mergeCommitSha?: string }",
+      example: "daex lanes undo-finish lane-123 --json",
+    },
   },
   chat: {
     ensureCtoSession: {
@@ -901,6 +913,21 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Take back a \"Needs you\" hand this chat raised with `daex chat ask`. Clears only the agent-raised marker: a hand the user raised, the turn-end inference, and a provider question card are left alone. Use it when you asked and then kept working anyway, so the row stops claiming it is blocked on the user.",
       input: "object { sessionId: string }",
       example: "daex chat ask --clear",
+    },
+    createEventWait: {
+      description: "Wake this chat once on a connected GitHub, Linear or private webhook event. Returns immediately. Use for merge-only waits without cron or saved rules.",
+      input: "object { sessionId?: string, event: string, numbers?: number[], match?: all | any, targetBranch?: string, issue?: string, state?: string, prompt?: string, timeoutSeconds?: number }",
+      example: "daex prs watch 12,13 --on merge --base main",
+    },
+    listEventWaits: {
+      description: "Inspect active one-time event waits and partial matches.",
+      input: "object { sessionId?: string, includeHistory?: boolean }",
+      example: "daex chat event-waits",
+    },
+    cancelEventWait: {
+      description: "Cancel a pending event wait by id.",
+      input: "object { sessionId?: string, id: string }",
+      example: "daex chat event-waits --cancel <id>",
     },
     createScheduledWork: {
       description: "Create durable scheduled work for an eligible chat or tracked provider CLI session. Use delaySeconds or runAt for one-shot wakeups; five-field cron uses the DAEX brain machine's local timezone.",
@@ -2191,8 +2218,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "List provider-native CLI sessions found outside DAEX. With `recover: true`, list instead the Claude, Codex and "
         + "Antigravity sessions DAEX started in this project that no chat holds any more; with `parentSessionId` and one "
-        + "provider, list the subagents of that session. Reads only, so it is also the dry run of a recovery import.",
-      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit?, sessionId?, recover?: boolean, parentSessionId? }",
+        + "provider, list the subagents of that session. Reads only, so it is also the dry run of a recovery import. "
+        + "With `ranInTerminal: true`, `sessionId` names a plain DAEX shell and the list has only the sessions a person ran in it by hand.",
+      input: "object { providers?, laneId?, cwd?, scope?: \"project\" | \"all\", limit?, sessionId?, recover?: boolean, parentSessionId?, ranInTerminal?: boolean }",
       example: "daex actions run external-sessions.list --input-json '{\"scope\":\"project\",\"limit\":20}' --text",
     },
     import: {

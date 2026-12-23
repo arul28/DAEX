@@ -369,7 +369,7 @@ struct WorkUnifiedToolsDrawer: View {
         }
       )
     case .browser:
-      WorkToolsSheet(laneId: laneId, tool: .browser, embedded: true)
+      WorkToolsSheet(laneId: laneId, tool: .browser, embedded: true, chatSessionId: sessionId)
     case .appControl:
       WorkAppControlDeviceToolTabView(
         laneId: laneId,

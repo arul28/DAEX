@@ -106,6 +106,13 @@ import {
 import { demoTypingPlan, typeDemoText } from "../demoVideo/demoPacing";
 import { appControlRecordingKey } from "./appControlRecording";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import {
+  keyMayBuy,
+  purchaseProbeExpression,
+  purchaseStepOfProbe,
+  withPurchaseGuard,
+  type PurchaseStep,
+} from "../../../shared/purchaseGuard";
 
 /**
  * App Control's agent action model.
@@ -128,6 +135,7 @@ import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 /** The slice of the service's CDP client this surface uses. */
 export type AppControlAgentCdpClient = {
   send: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
+  on?: (method: string, listener: (params: unknown) => void) => () => void;
 };
 
 type CdpRuntimeEvaluateResponse<T> = {
@@ -168,6 +176,9 @@ export type AppControlAgentActionDeps<TClient extends AppControlAgentCdpClient =
    */
   observationCacheDir?: string;
 };
+
+/** One capture; a page in mid-change never answers it. */
+const SCREENSHOT_TIMEOUT_MS = 4_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -334,9 +345,30 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     session: AppControlSession,
   ): Promise<AppControlScreenshot> => {
     await deps.enablePageDomain(client);
-    const response = await client.send<CdpScreenshotResponse>("Page.captureScreenshot", {
-      format: "png",
-      fromSurface: true,
+    const capture = async (): Promise<CdpScreenshotResponse> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let stopListening: (() => void) | undefined;
+      try {
+        return await Promise.race([
+          client.send<CdpScreenshotResponse>("Page.captureScreenshot", { format: "png", fromSurface: true }),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`Page.captureScreenshot timed out after ${SCREENSHOT_TIMEOUT_MS}ms.`)), SCREENSHOT_TIMEOUT_MS);
+            stopListening = client.on?.("Page.frameNavigated", (event) => {
+              const frame = isRecord(event) && isRecord(event.frame) ? event.frame : null;
+              if (frame && !frame.parentId) reject(new Error("The page changed during the screenshot."));
+            });
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        stopListening?.();
+      }
+    };
+    // Chromium never answers a capture of a page that is being replaced (a
+    // click that opened another one); the page that replaced it answers.
+    const response = await capture().catch(async () => {
+      await settlePage(evaluatePage(client)).catch(() => {});
+      return await capture();
     });
     const buffer = Buffer.from(response.data, "base64");
     const dimensions = deps.imageDimensions(buffer) ?? { width: 0, height: 0 };
@@ -453,15 +485,21 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         screenshot = await capturePageScreenshotForObservation(client, session);
       } catch (error) {
         const cached = deps.getLastScreencastFrame();
-        if (!cached || cached.sessionId !== session.id) throw error;
-        screenshot = {
-          sessionId: session.id,
-          cdpTargetId: session.cdpTargetId,
-          capturedAt: cached.capturedAt,
-          width: cached.width,
-          height: cached.height,
-          dataUrl: `data:${cached.mimeType};base64,${cached.data}`,
-        };
+        if (cached?.sessionId === session.id) {
+          screenshot = {
+            sessionId: session.id,
+            cdpTargetId: session.cdpTargetId,
+            capturedAt: cached.capturedAt,
+            width: cached.width,
+            height: cached.height,
+            dataUrl: `data:${cached.mimeType};base64,${cached.data}`,
+          };
+        } else if (input.includeDom === false) {
+          throw error;
+        } else {
+          // The elements still answer what the page shows.
+          deps.logger.warn("app_control.observe_screenshot_failed", { sessionId: session.id, error: error instanceof Error ? error.message : String(error) });
+        }
       }
     }
     const domRead = input.includeDom === false
@@ -739,8 +777,17 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   ): Promise<AppControlObservation | null> => {
     if (input.observe === false) return null;
     if (input.waitAfterMs == null) {
-      await settlePage(evaluatePage(client))
-        .catch((error) => deps.logger.debug?.("app_control.settle_interrupted", { error: String(error) }));
+      // An action that opens a page ends the old one, and its settle with it:
+      // the page to settle and to read is then the new one.
+      for (let page = 0; page < 3; page += 1) {
+        try {
+          await settlePage(evaluatePage(client));
+          break;
+        } catch (error) {
+          deps.logger.debug?.("app_control.settle_interrupted", { error: String(error) });
+          await delay(50);
+        }
+      }
     } else {
       const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
       if (waitMs > 0) await delay(waitMs);
@@ -821,8 +868,22 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     });
   };
 
+  /** What a click at a point, or a key, would buy on the page (`shared/purchaseGuard.ts`). */
+  const purchaseAt = async (
+    client: TClient,
+    point: { x: number; y: number } | null,
+    key: string | null,
+    element: AppControlElementSnapshot | null,
+  ): Promise<PurchaseStep | null> => {
+    const probe = await evaluatePage(client)(purchaseProbeExpression(point, key)).catch((error: unknown) => {
+      deps.logger.warn("app_control.purchase_check_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    return purchaseStepOfProbe(probe, demoElementLabel(element));
+  };
+
   const agentClick = async (input: AppControlAgentClickArgs): Promise<AppControlAgentActionResult> =>
-    runAgentAction("dragPath" in input ? "drag" : "click", input, async (client, session, tracker) => {
+    withPurchaseGuard(input, (checkPurchase) => runAgentAction("dragPath" in input ? "drag" : "click", input, async (client, session, tracker) => {
       const path = dragPath(input);
       if (path) {
         const normalizedPath = input.coordinateSpace === "screenshot"
@@ -845,6 +906,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         return drawPath(normalizedPath, (event) => client.send("Input.dispatchMouseEvent", event));
       }
       const point = await resolveAgentPoint(client, session, input, tracker);
+      await checkPurchase(() => purchaseAt(client, { x: point.x, y: point.y }, null, point.element));
       await noteDemoAction(client, session, "click", {
         point: { x: point.x, y: point.y },
         element: point.element,
@@ -868,7 +930,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         button,
         clickCount,
       });
-    });
+    }));
 
   const agentHover = async (input: AppControlAgentHoverArgs): Promise<AppControlAgentActionResult> =>
     runAgentAction("hover", input, async (client, session, tracker) => {
@@ -945,7 +1007,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     });
 
   const agentPress = async (input: AppControlAgentPressArgs): Promise<AppControlAgentActionResult> =>
-    runAgentAction("press", input, async (client, session, tracker) => {
+    withPurchaseGuard(input, (checkPurchase) => runAgentAction("press", input, async (client, session, tracker) => {
       const key = stringOrNull(input.key);
       if (!key) throw new Error("App Control press requires a key.");
       // Parsed before any side effect, so a refused key records nothing.
@@ -961,12 +1023,15 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       } else {
         await captureActionBaseline(client, input, tracker);
       }
+      // The name of a button in a frame the page check cannot read; a text field's name presses nothing.
+      const pressed = element && !/^(?:input|textarea|select)$/i.test(element.tagName ?? "") ? element : null;
+      if (keyMayBuy(key)) await checkPurchase(() => purchaseAt(client, null, key, pressed));
       await noteDemoAction(client, session, "key", { element, label: key });
       await deps.enablePageDomain(client);
       await checkDispatch(client, input);
       await client.send("Input.dispatchKeyEvent", events.down);
       await client.send("Input.dispatchKeyEvent", events.up);
-    });
+    }));
 
   const agentScroll = async (input: AppControlAgentScrollArgs): Promise<AppControlAgentActionResult> =>
     runAgentAction("scroll", input, async (client, session, tracker) => {
@@ -1094,10 +1159,26 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   };
 
 
+  /**
+   * A step made of the caller's own input (a saved login's fill): traced, and
+   * followed by the same page read as a click. `input` goes into the trace,
+   * so it must not hold a value that is typed.
+   */
+  const agentStep = async (
+    action: string,
+    input: AppControlAgentActionArgs,
+    run: (client: TClient) => Promise<void>,
+  ): Promise<AppControlAgentActionResult> =>
+    runAgentAction(action, input, async (client, _session, tracker) => {
+      await captureActionBaseline(client, input, tracker);
+      await run(client);
+    });
+
   return {
     agentSessionFor,
     observationRootFor,
     observe,
+    agentStep,
     agentClick,
     agentHover,
     agentFill,

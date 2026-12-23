@@ -1,4 +1,6 @@
 import path from "node:path";
+import type { ProjectMetadataClient } from "./accountProjectMetadata";
+import type { AccountProjectView } from "../../../shared/accountProject";
 import { ProjectRegistry } from "../../../../../ade-cli/src/services/projects/projectRegistry";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import {
@@ -66,6 +68,8 @@ export function projectNamesOnThisComputer(): LocalNames {
 }
 
 export function createDesktopProjectNames(args: {
+  metadata?: ProjectMetadataClient;
+  linked?(root: string): AccountProjectView | null;
   accountSettings: AccountSettingsPort;
   /** The folder's canonical origin URL (a cached git config read). */
   readOriginUrl: (projectRoot: string) => string | null;
@@ -131,6 +135,11 @@ export function createDesktopProjectNames(args: {
       const scopes = [...new Set(request.scopes)].filter((scope) => scope.startsWith("repo:"));
       await Promise.all(scopes.map(async (scope) => {
         try {
+          const row = args.metadata?.byScope(scope);
+          if (row) {
+            byScope[scope] = row.displayName ?? row.name;
+            return;
+          }
           const decision = await sharedName(args.repositoryKeys(scope, accountUserId));
           if (decision.state === "name") byScope[scope] = decision.name;
           else if (decision.state === "none") clearedScopes.push(scope);
@@ -182,6 +191,13 @@ export function createDesktopProjectNames(args: {
       }
       const value = request.name.trim() ? projectRecordNameValue(request.name) : null;
       if (request.name.trim() && !value) throw new Error("Type a name with at least one letter or number.");
+      const row = rootPath
+        ? args.linked ? args.linked(rootPath) : args.metadata?.linked(new ProjectRegistry().findAtRootPath(rootPath))
+        : args.metadata?.byScope(own);
+      if (row && args.metadata) {
+        const project = await args.metadata.update(row, { displayName: value?.name ?? null });
+        return { saved: "account", name: project.displayName ?? null, project };
+      }
       let accountProblem: string | null = null;
       if (own) {
         const accountUserId = args.accountUserId();

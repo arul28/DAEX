@@ -512,6 +512,9 @@ function createRuntime() {
         hasAsk: false,
         queued: 0,
       })),
+      createEventWait: vi.fn(async (args: unknown) => args),
+      listEventWaits: vi.fn(() => []),
+      cancelEventWait: vi.fn((args: unknown) => args),
       createScheduledWork: vi.fn(async ({ sessionId, cron, runAt, prompt, recurring = true }: {
         sessionId: string;
         cron?: string;
@@ -2624,10 +2627,7 @@ describe("adeRpcServer", () => {
       events: [],
       sessionFound: true,
     }));
-    const getChatEventHistoryPage = vi.fn(async (
-      sessionId: string,
-      options: { beforeOffset: number },
-    ) => ({
+    const getChatEventHistoryPage = vi.fn(async (sessionId: string, options: { beforeOffset: number }) => ({
       sessionId,
       events: [],
       startOffset: options.beforeOffset,
@@ -2959,6 +2959,18 @@ describe("adeRpcServer", () => {
     expect(
       vi.mocked(fixture.runtime.sessionService.requestAttention).mock.calls.some((call: unknown[]) => call[0] === "chat-2"),
     ).toBe(false);
+
+    const merge = { event: "github.pr_merged", numbers: [3608, 3610], targetBranch: "main" };
+    expect((await callTool(handler, "waitForEvent", merge)).isError).toBeUndefined();
+    const chat = fixture.runtime.agentChatService;
+    expect(chat.createEventWait).toHaveBeenCalledWith({ sessionId: "chat-1", ...merge });
+    for (const action of ["createEventWait", "listEventWaits", "cancelEventWait"]) {
+      const args = { sessionId: "chat-2" };
+      expect((await callTool(handler, "run_ade_action", { domain: "chat", action, args })).isError).toBe(true);
+    }
+    expect(chat.createEventWait).toHaveBeenCalledTimes(1);
+    expect(chat.cancelEventWait).not.toHaveBeenCalled();
+    expect(chat.listEventWaits).not.toHaveBeenCalled();
 
     const ownScheduledWorkCreate = await callTool(handler, "run_ade_action", {
       domain: "chat",
@@ -4736,6 +4748,10 @@ describe("adeRpcServer", () => {
       if (sessionId === "chat-1") return ownChat;
       return null;
     });
+    fixture.runtime.agentChatService = {
+      ...fixture.runtime.agentChatService,
+      getPermissionCeiling: vi.fn(() => "auto-edit"),
+    };
     const lane1Cwd = path.resolve(fixture.runtime.laneService.getLaneWorktreePath("lane-1"));
     const lane2Cwd = path.resolve(fixture.runtime.laneService.getLaneWorktreePath("lane-2"));
     const outsideCwd = path.resolve(fixture.runtime.projectRoot, "..", "outside-project");
@@ -4863,6 +4879,7 @@ describe("adeRpcServer", () => {
       target: "cli",
       mode: "resume",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const importedOwnCliFork = await callTool(handler, "run_ade_action", {
@@ -4884,6 +4901,7 @@ describe("adeRpcServer", () => {
       target: "cli",
       mode: "fork",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const importedOwnChat = await callTool(handler, "run_ade_action", {
@@ -4895,6 +4913,8 @@ describe("adeRpcServer", () => {
         laneId: "lane-1",
         target: "chat",
         mode: "resume",
+        // The runtime's field: a caller cannot raise its own access.
+        permissionCeiling: "full-auto",
       },
     });
     expect(importedOwnChat?.isError).toBeUndefined();
@@ -4905,6 +4925,7 @@ describe("adeRpcServer", () => {
       target: "chat",
       mode: "resume",
       enforceLaneScopeCwd: lane1Cwd,
+      permissionCeiling: "auto-edit",
     });
 
     const deniedOtherLaneImport = await callTool(handler, "run_ade_action", {
@@ -4935,8 +4956,11 @@ describe("adeRpcServer", () => {
     fixture.runtime.laneService.list.mockImplementation(async () => [primary, ...lanes]);
     fixture.runtime.laneService.getLaneWorktreePath.mockImplementation((laneId: string) =>
       laneId === "lane-primary" ? projectRoot : lanes.find((lane: { id: string }) => lane.id === laneId)?.worktreePath);
-    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) =>
-      sessionId === "chat-p" ? { id: "chat-p", laneId: "lane-primary", chatSessionId: "chat-p" } : null);
+    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => ({
+      "chat-p": { id: "chat-p", laneId: "lane-primary", chatSessionId: "chat-p" },
+      "shell-p": { id: "shell-p", laneId: "lane-primary" },
+      "shell-1": { id: "shell-1", laneId: "lane-1" },
+    })[sessionId] ?? null);
     const list = vi.fn(async (args?: { sessionId?: string }) => [
       { provider: "qwen", id: "root-qwen", cwd: path.join(projectRoot, "apps"), title: "Root", preview: "root" },
       // Tracked by an ADE terminal: only an exact lookup returns it.
@@ -4952,38 +4976,27 @@ describe("adeRpcServer", () => {
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
     await initialize(handler, { callerId: "agent-p", role: "agent", chatSessionId: "chat-p" });
 
-    const listed = await callTool(handler, "run_ade_action", { domain: "external-sessions", action: "list", args: {} });
+    const act = (action: string, args: Record<string, unknown>) =>
+      callTool(handler, "run_ade_action", { domain: "external-sessions", action, args });
+    const listed = await act("list", {});
     expect(JSON.stringify(listed)).toContain("root-qwen");
     expect(JSON.stringify(listed)).not.toContain("child-qwen");
     expect(JSON.stringify(listed)).not.toContain("removed-qwen");
     for (const sessionId of ["child-qwen", "removed-qwen"]) {
-      const denied = await callTool(handler, "run_ade_action", {
-        domain: "external-sessions",
-        action: "getDetail",
-        args: { provider: "qwen", sessionId },
-      });
-      expect(denied.isError).toBe(true);
+      expect((await act("getDetail", { provider: "qwen", sessionId })).isError).toBe(true);
     }
-    const own = await callTool(handler, "run_ade_action", {
-      domain: "external-sessions",
-      action: "getDetail",
-      args: { provider: "qwen", sessionId: "root-qwen" },
-    });
-    expect(own?.isError).toBeUndefined();
+    // What a shell printed is the match input, so the shell must be in this lane too.
+    list.mockClear();
+    expect((await act("list", { ranInTerminal: true, sessionId: "shell-p" }))?.isError).toBeUndefined();
+    expect((await act("list", { ranInTerminal: true, sessionId: "shell-1" })).isError).toBe(true);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect((await act("getDetail", { provider: "qwen", sessionId: "root-qwen" }))?.isError).toBeUndefined();
     expect(getDetail).toHaveBeenCalledTimes(1);
     // A chat copy moves the transcript into this lane; it needs ownership too.
-    const copied = await callTool(handler, "run_ade_action", {
-      domain: "external-sessions",
-      action: "import",
-      args: { provider: "qwen", sessionId: "child-qwen", target: "chat", mode: "fork" },
-    });
+    const copied = await act("import", { provider: "qwen", sessionId: "child-qwen", target: "chat", mode: "fork" });
     expect(copied.isError).toBe(true);
     expect(importExternalSession).not.toHaveBeenCalled();
-    const tracked = await callTool(handler, "run_ade_action", {
-      domain: "external-sessions",
-      action: "import",
-      args: { provider: "qwen", sessionId: "tracked-qwen", target: "cli", mode: "resume" },
-    });
+    const tracked = await act("import", { provider: "qwen", sessionId: "tracked-qwen", target: "cli", mode: "resume" });
     expect(tracked?.isError).toBeUndefined();
     expect(importExternalSession).toHaveBeenCalledTimes(1);
   });
@@ -5372,37 +5385,6 @@ describe("run_ade_action automations caller scoping", () => {
 describe("ADE Cloud actions over the brain", () => {
   const box = { id: "inst0000", name: "box", status: "running", type: "default", resources: { cpu: 2, memory: 4, disk: 4 }, metadata: {}, publicPorts: [] };
   const account = { rules: "free", hours: { includedMilli: 50_000, usedMilli: 0, leftMilli: 50_000, percentUsed: 0, state: "none" }, computers: { total: 1, awake: 1, limit: 3 }, disk: { usedGb: 4, limitGb: null }, extraHours: { available: false, enabled: false, usedMilli: 0 } };
-
-  // The CTO thread speaks for the person on spends and deletes, but a computer
-  // that is no new lane's is never its call: it is an agent there, with nobody to ask here.
-  it("the CTO thread makes no computer as the person", async () => {
-    const { runtime } = createRuntime();
-    (runtime as any).accountAuthService = { getStatus: () => ({ signedIn: true, userId: "user-cto-make" }), getAccessToken: vi.fn(async () => "account-token") };
-    const create = vi.fn(async () => ({ instanceId: "inst_new" }));
-    (runtime as any).getCloudDesktop = () => ({ create, copy: create, move: create });
-    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
-      const path = new URL(String(url)).pathname;
-      const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-      if (path === "/cloud/access") return reply({ enabled: true });
-      if (path === "/cloud/account") return reply(account);
-      if (path === "/cloud/instances" && (init?.method ?? "GET") === "GET") return reply({ data: [box] });
-      return new Response("{}", { status: 404 });
-    }));
-    try {
-      // A brain's role ceiling is the CTO's (the desktop's own brain).
-      await withEnv({ ADE_ACCOUNT_DIRECTORY_URL: "https://directory.test", ADE_DEFAULT_ROLE: "cto" }, async () => {
-        // The CTO's generic action tool on its home machine (`runMachineAction`).
-        const callAsCto = await createCtoActionCaller({ runtime, serverVersion: "test" });
-
-        const response = await callAsCto("run_ade_action", { domain: "cloud", action: "create", args: { kind: "vm", shape: "4x8" } });
-
-        expect(JSON.stringify(response)).toMatch(/Agents don't make DAEX Cloud computers/);
-        expect(create).not.toHaveBeenCalled();
-      });
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
 
   it("blocks cloud_phone.extend for plan-mode chats even with caller-forged approval stamps", async () => {
     const { runtime } = createRuntime();

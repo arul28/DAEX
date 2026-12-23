@@ -1,6 +1,7 @@
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { captureError } from "../../../shared/sentry/capture";
 import {
   CLOUD_CONNECT_GITHUB_TITLE,
@@ -591,6 +592,7 @@ export function useAdeCloudComposer(input: {
   // when that memory changes, or "no GitHub origin" stays on Send.
   useSyncExternalStore(subscribeProjectOriginMemory, projectOriginMemoryVersion, projectOriginMemoryVersion);
   const originUrl = originUrlForBinding(input.tabBinding);
+  const isDaexOrigin = isDaexHostedRemote(originUrl);
   // Can a new computer clone this repository with the account's credentials?
   // Asked before Send (account-level, no pin), once per repository, so a
   // private repository with no git credential that follows the account is a
@@ -602,7 +604,7 @@ export function useAdeCloudComposer(input: {
   // stays mounted while the person connects GitHub in Settings.
   const [gitPreflight, setGitPreflight] = useState<{ originUrl: string; result: CloudGitPreflight | null } | null>(null);
   const [gitPreflightRead, setGitPreflightRead] = useState(0);
-  const preflightWanted = mode && newLane && input.showControls && Boolean(originUrl);
+  const preflightWanted = mode && newLane && input.showControls && Boolean(originUrl) && !isDaexOrigin;
   useEffect(() => {
     if (!preflightWanted || !originUrl) return undefined;
     const read = window.ade?.cloud?.gitPreflight;
@@ -726,7 +728,7 @@ export function useAdeCloudComposer(input: {
         actions: [],
       };
     }
-    const problem = cloudLaneLaunchStartRefusal({
+    const rawProblem = cloudLaneLaunchStartRefusal({
       args: {
         kind: input.isCliDraft ? "cli" : "chat",
         mode: "foreground",
@@ -739,9 +741,13 @@ export function useAdeCloudComposer(input: {
       },
       originUrl,
     });
+    // Validated DAEX-hosted origins (`git.ade-app.dev/p/<slug>`) boot Cloud directly without GitHub.
+    const problem = rawProblem && isDaexOrigin && (rawProblem.code === "no_github" || rawProblem.short === "Needs GitHub.")
+      ? null
+      : rawProblem;
     // Not on GitHub: Publish is the way through, right where Send stopped (the desktop's header owns it).
     if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: problem.code === "no_github" && !isWebClientMode() ? ["publish"] : [] };
-    if (gitRefusal) {
+    if (!isDaexOrigin && gitRefusal) {
       return {
         tone: "blocked",
         message: gitRefusal.message,
@@ -749,7 +755,7 @@ export function useAdeCloudComposer(input: {
         actions: ["github"],
       };
     }
-    if (githubAccessBlock) return cloudGithubAccessNotice(githubAccessBlock);
+    if (!isDaexOrigin && githubAccessBlock) return cloudGithubAccessNotice(githubAccessBlock);
     return null;
   }, [
     antigravityCarried,
@@ -758,6 +764,7 @@ export function useAdeCloudComposer(input: {
     draft.doBlock,
     gitRefusal,
     githubAccessBlock,
+    isDaexOrigin,
     draft.tierId,
     draft.os,
     draft.macOffer,

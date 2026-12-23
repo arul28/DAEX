@@ -1,3 +1,5 @@
+import type { CancelEventWaitArgs, ChatEventWait, CreatedEventWait, CreateEventWaitArgs, ListEventWaitsArgs } from "../shared/chatEventWait";
+import { copyOperations, hostedCreateInput, projectSyncOptions } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
@@ -49,7 +51,7 @@ import type {
   ComposioWhereScope,
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
@@ -243,9 +245,9 @@ import type {
   CtoCloudHomeEvent,
   CtoCloudHomeMethod,
 } from "../shared/ctoCloudHome";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
-import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
+import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaneBackup, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
@@ -1274,6 +1276,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -2612,6 +2615,7 @@ async function callRemoteProjectActionIfBound<T>(
 // pin still reaches the lane's computer.
 
 const adeCloudAccountReader = createAdeCloudAccountReader({
+  hosted: (input) => ipcRenderer.invoke(IPC.projectsReadHosted, input),
   cloud: () => ({
     projectOverview: (origin: string) => ipcRenderer.invoke(IPC.adeCloudProjectOverview, { origin }),
     gitSummary: (machineKey: string, laneId: string) => ipcRenderer.invoke(IPC.adeCloudGitSummary, { machineKey, laneId }),
@@ -4302,6 +4306,7 @@ const remoteAutomationsEventFanout = createRemoteRuntimeFanout<AutomationsEventP
     "runs-updated",
     "webhook-status-updated",
     "ingress-updated",
+    "event-waits-updated",
     "webhook-deliveries-updated",
   ],
   extract: (payload) => toAutomationsRuntimeEvent(payload),
@@ -6104,6 +6109,7 @@ function toAutomationsRuntimeEvent(
     payload.type !== "runs-updated" &&
     payload.type !== "webhook-status-updated" &&
     payload.type !== "ingress-updated" &&
+    payload.type !== "event-waits-updated" &&
     payload.type !== "webhook-deliveries-updated"
   ) {
     return null;
@@ -6419,6 +6425,14 @@ const ptyExitEventFanout = createIpcEventFanout<PtyExitEvent>(IPC.ptyExit);
 // its own callback, so two subscriptions of one function stay two.
 const laneLifecycleEventFanout = createIpcEventFanout<LaneLifecycleEvent>(IPC.lanesLifecycleEvent);
 const cloudStatusChangedFanout = createIpcEventFanout<unknown>(IPC.cloudStatusChanged);
+const githubStatusChangedFanout = createIpcEventFanout<GitHubStatus>(
+  IPC.githubStatusChanged,
+  () => {
+    githubStatusCache.clear();
+    githubRemoteStatusCache.clear();
+    githubAppInstallationStatusCache.clear();
+  },
+);
 const cloudExternalApprovalsFanout = createIpcEventFanout<CloudExternalApprovalRequest[]>(IPC.cloudExternalApprovalsChanged);
 // A sign-in or sign-out, another account, or a computer that rested and saved
 // again: the ADE Cloud reads kept for this window are stale. The one fanout
@@ -7002,6 +7016,12 @@ const adeBridge = {
     restore: bindScopedInvoke<ArchiveActionArgs, ArchiveActionResult>("archive", "restore", IPC.archiveRestore),
     delete: bindScopedInvoke<ArchiveActionArgs, ArchiveActionResult>("archive", "delete", IPC.archiveDelete),
   },
+  projects: {
+    ...copyOperations((method, args, targetId) => ipcRenderer.invoke(IPC.projectsCopyOperation, { method, args, targetId })),
+    createHosted: (args) => ipcRenderer.invoke(IPC.projectsCreateHosted, hostedCreateInput(args)),
+    nameFromPrompt: (args, _pin) => ipcRenderer.invoke(IPC.projectsNameFromPrompt, args),
+  } satisfies import("../shared/projectCopyPlan").ProjectOperations,
+  accountProjects: { list: () => ipcRenderer.invoke(IPC.projectAccountList) },
   project: {
     openRepo: async (args?: { rootPath?: string; trustGitOwnership?: boolean }): Promise<ProjectInfo | null> => {
       // `clearAround` runs its cleanup callback both before AND after the
@@ -7104,8 +7124,14 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountList, pin?.kind === "remote" ? { targetId: pin.targetId } : {}),
     // The brain of the tab read a changed account project list. Machine-wide
     // news, so it follows the tab's runtime: no pin.
-    onAccountListChanged: (cb: () => void): (() => void) =>
-      remoteAccountProjectsChangedFanout.subscribe(() => cb()),
+    onAccountListChanged: (cb: () => void): (() => void) => {
+      const changed = () => { projectIconCache.clear(); cb(); };
+      const stop = remoteAccountProjectsChangedFanout.subscribe(changed);
+      ipcRenderer.on(IPC.projectAccountListChanged, changed);
+      return () => { stop(); ipcRenderer.removeListener(IPC.projectAccountListChanged, changed); };
+    },
+    accountMetadata: async (id: string, patch: AccountProjectMetadata): Promise<AccountProjectView> =>
+      ipcRenderer.invoke(IPC.projectAccountMetadata, { id, patch }),
     accountAdd: async (origin: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
     accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>
@@ -7196,7 +7222,8 @@ const adeBridge = {
       pinned: boolean,
     ): Promise<RecentProjectSummary[]> =>
       writeRecentProjects(() => ipcRenderer.invoke(IPC.projectSetRecentPinned, { key, pinned })),
-    createLocal: bindInvokeWithArg<CreateProjectInput, CreateProjectResult>(IPC.projectCreateLocal),
+    createLocal: async (input: CreateProjectInput): Promise<CreateProjectResult> =>
+      ipcRenderer.invoke(IPC.projectCreateLocal, { ...input, ...projectSyncOptions(input) }),
     clone: bindInvokeWithArg<CloneProjectInput, CloneProjectResult>(IPC.projectClone),
     getDefaultParentDir: bindInvoke<string>(IPC.projectGetDefaultParentDir),
     getSnapshot: bindScopedInvokeWithoutArgs<AdeProjectSnapshot>("ade_project", "getSnapshot", IPC.projectStateGetSnapshot),
@@ -7408,7 +7435,7 @@ const adeBridge = {
       id: string,
       input: CreateProjectInput,
     ): Promise<RemoteRuntimeProjectRecord> =>
-      ipcRenderer.invoke(IPC.remoteRuntimeCreateProject, { id, input }),
+      ipcRenderer.invoke(IPC.remoteRuntimeCreateProject, { id, input: { ...input, ...projectSyncOptions(input) } }),
     cloneProject: async (
       id: string,
       input: CloneProjectInput,
@@ -8965,6 +8992,16 @@ const adeBridge = {
     onUpdate: subscribeUsageUpdateEvents,
   },
   lanes: {
+    finish: async (args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null) => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../shared/types/lanes").LaneFinishResult>(pin, "lane", "finish", { args });
+      clearGitReadCaches();
+      return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesFinish, args);
+    },
+    undoFinish: async (args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null) => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../shared/types/lanes").LaneUndoFinishResult>(pin, "lane", "undoFinish", { args });
+      clearGitReadCaches();
+      return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesUndoFinish, args);
+    },
     list: async (
       args: ListLanesArgs = {},
       pin?: OpenProjectBinding | null,
@@ -10806,6 +10843,12 @@ const adeBridge = {
           ),
       );
     },
+    createEventWait: async (args: CreateEventWaitArgs, pin?: OpenProjectBinding | null): Promise<CreatedEventWait> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "createEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCreateEventWait, args)),
+    listEventWaits: async (args: ListEventWaitsArgs | undefined, pin?: OpenProjectBinding | null): Promise<ChatEventWait[]> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "listEventWaits", { args }, () => ipcRenderer.invoke(IPC.agentChatListEventWaits, args)),
+    cancelEventWait: async (args: CancelEventWaitArgs, pin?: OpenProjectBinding | null): Promise<ChatEventWait> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "cancelEventWait", { args }, () => ipcRenderer.invoke(IPC.agentChatCancelEventWait, args)),
     createScheduledWork: async (
       args: AgentChatCreateScheduledWorkArgs,
       pin?: OpenProjectBinding | null,
@@ -12080,6 +12123,16 @@ const adeBridge = {
       const stamped = asUserInput(args);
       return callIosSimulatorActionOr(pin, "drag", { args: stamped }, () =>
         ipcRenderer.invoke(IPC.iosSimulatorDrag, stamped),
+      );
+    },
+    /** One phase of a finger that is down now: the device moves under a drag instead of after it. */
+    touch: async (
+      args: IosSimulatorTouchArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ ok: true }> => {
+      const stamped = asUserInput(args);
+      return callIosSimulatorActionOr(pin, "touch", { args: stamped }, () =>
+        ipcRenderer.invoke(IPC.iosSimulatorTouch, stamped),
       );
     },
     swipe: async (
@@ -15132,20 +15185,11 @@ const adeBridge = {
     onStatusChanged: (cb: (status: GitHubStatus) => void, pin?: OpenProjectBinding | null): (() => void) => {
       const removePinned = subscribePinnedFanoutEvents(pin, remoteGitHubStatusChangedFanout, cb, "github.onStatusChanged");
       if (removePinned) return removePinned;
-      const listener = (
-        _event: Electron.IpcRendererEvent,
-        payload: GitHubStatus,
-      ) => {
-        githubStatusCache.clear();
-        githubRemoteStatusCache.clear();
-        githubAppInstallationStatusCache.clear();
-        cb(payload);
-      };
-      ipcRenderer.on(IPC.githubStatusChanged, listener);
+      const removeLocal = githubStatusChangedFanout((status) => cb(status));
       const removeRemote = subscribeRemoteGitHubStatusChangedEvents(cb);
       return () => {
         removeRemote();
-        ipcRenderer.removeListener(IPC.githubStatusChanged, listener);
+        removeLocal();
       };
     },
   },
@@ -15329,9 +15373,6 @@ const adeBridge = {
   },
   cloud: {
     getStatus: (): Promise<CloudStatus | null> => ipcRenderer.invoke(IPC.cloudGetStatus),
-    onCreateProgress: bindEvent<CloudCreateProgress>(IPC.cloudCreateProgress),
-    cancelCreate: (requestId: string): Promise<{ cancelled: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudCancelCreate, { requestId }),
     listMachines: (): Promise<CloudMachinesResult | null> => ipcRenderer.invoke(IPC.cloudListMachines),
     /** True while this window is in front and the person moved or typed in the last few minutes. */
     personIsHere: (): Promise<boolean> => ipcRenderer.invoke(IPC.cloudPersonIsHere),
@@ -15425,12 +15466,6 @@ const adeBridge = {
     redeemInvite: (code: string): Promise<CloudInviteRedeemOutcome> => ipcRenderer.invoke(IPC.cloudRedeemInvite, { code }),
     openBillingPortal: (): Promise<{ opened: boolean }> => ipcRenderer.invoke(IPC.cloudOpenBillingPortal),
     openFreeUnlock: (): Promise<{ opened: boolean; unlocked: boolean }> => ipcRenderer.invoke(IPC.cloudOpenFreeUnlock),
-    copyMachine: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }): Promise<{ started: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudCopyMachine, args),
-    moveMachine: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }): Promise<{ started: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudMoveMachine, args),
-    reconnectMachine: (args: { requestId: string; instanceId: string }): Promise<{ started: boolean }> =>
-      ipcRenderer.invoke(IPC.cloudReconnectMachine, args),
     /** ADE Cloud's status changed; read it again. */
     onStatusChanged: (cb: () => void): (() => void) => cloudStatusChangedFanout(() => cb()),
     /** Pending out-of-chat approval cards (terminal CLI and DAEX MCP). */
@@ -15450,6 +15485,7 @@ const adeBridge = {
       delete: (args: CloudSavedChatDeleteArgs): Promise<void> => ipcRenderer.invoke(IPC.cloudSavedChatsDelete, args),
       deleteLane: (args: CloudSavedLaneDeleteArgs): Promise<void> => ipcRenderer.invoke(IPC.cloudSavedChatsDeleteLane, args),
       settle: (args: CloudSavedChatsSettleArgs): Promise<CloudSavedChatsSettleResult> => ipcRenderer.invoke(IPC.cloudSavedChatsSettle, args),
+      edit: (args: CloudSavedSessionsEditArgs): Promise<CloudSessionEditResponse> => ipcRenderer.invoke(IPC.cloudSavedChatsEdit, args),
       /** One proof picture a saved chat cited: account-level, by the chat's own saved copy, so no pin. */
       readProof: (args: CloudSavedChatProofArgs): Promise<CloudSavedChatProofResult | null> => ipcRenderer.invoke(IPC.cloudSavedChatsReadProof, args),
     },
@@ -16247,6 +16283,7 @@ const adeBridge = {
     readBrowserTabFrame: async (
       args: {
         tabId: string;
+        laneId?: string | null;
         maxWidth?: number | null;
         viewport?: BuiltInBrowserRemoteViewport | null;
         ifNoneMatchCapturedAt?: string | null;
@@ -16262,7 +16299,7 @@ const adeBridge = {
     },
     /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
     sendBrowserTabInput: async (
-      args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+      args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: boolean }> => callPinnedOrBoundRuntimeActionOr<{ ok: boolean }>(
       pin,

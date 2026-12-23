@@ -61,10 +61,19 @@ export function projectSidebarTabForPath(pathname: string): string | null {
   return match?.to ?? null;
 }
 
-/** The hosted web client only surfaces the tabs in `WEB_CLIENT_TAB_PATHS`. */
-export function visibleProjectSidebarTabs(tabs: ProjectSidebarTab[]): ProjectSidebarTab[] {
-  if (!isWebClientMode()) return tabs;
-  return tabs.filter((tab) => WEB_CLIENT_TAB_PATHS.has(tab.to));
+/**
+ * Filter sidebar tabs by the web allowlist and the current project's change-request
+ * capability (non-GitHub projects hide `/prs` while keeping Automations on Mod+5).
+ */
+export function visibleProjectSidebarTabs(
+  tabs: ProjectSidebarTab[],
+  options?: { hidePrs?: boolean },
+): ProjectSidebarTab[] {
+  let result = isWebClientMode() ? tabs.filter((tab) => WEB_CLIENT_TAB_PATHS.has(tab.to)) : tabs;
+  if (options?.hidePrs) {
+    result = result.filter((tab) => tab.to !== "/prs");
+  }
+  return result;
 }
 
 /** Where a tab opens. PRs reopens the last PR route of this project. */
