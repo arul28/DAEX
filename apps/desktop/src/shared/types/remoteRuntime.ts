@@ -615,6 +615,14 @@ export type RemoteRuntimeCapabilities = {
    * brain, which sends every terminal's output.
    */
   ptyDataFilter?: boolean;
+  /**
+   * `runtimeEvents.subscribe` takes `chatSessionIds` and
+   * `runtimeEvents.setChatEventFilter` changes a subscription's list: the brain
+   * sends streaming chat deltas only for the sessions a window shows/retains
+   * while always forwarding lifecycle/meta/attention edge events. Absent on an
+   * older brain, which sends every chat event.
+   */
+  chatEventFilter?: boolean;
   /** The brain runs `chat.saveTempAttachmentPart` (a paste in parts). Absent on an older brain. */
   chatAttachmentParts?: boolean;
   /** `ade/actions/call` takes `backgroundJob` (a long action followed by id). Absent on an older brain. */

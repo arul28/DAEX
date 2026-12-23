@@ -13,8 +13,10 @@ import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./clo
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import type { createCloudMachines } from "./cloudMachines";
 import type { CloudProvider } from "./cloudProvider";
+import { redirectGoneTargets } from "../machines/goneTargets";
 import type { MachineConnector } from "../machines/machineConnector";
 import type { CloudLaneBackup } from "../../../../../account-directory/src/cloud/contract";
+import { keepAwakeOf } from "../../../../../account-directory/src/cloud/computerCommands";
 import { BRAND } from "../../../shared/brand";
 
 function textArg(args: Record<string, unknown>, key: string): string {
@@ -46,13 +48,26 @@ export function registerCloudLaneLifeIpc(args: {
   logger: Logger;
 }): CloudLaneLife {
   const { logger, remote } = args;
-  const connectMachine = async (machineKey: string): Promise<{ targetId: string }> => {
+  const connectMachine = async (machineKey: string, options?: { forceReconnect?: boolean }): Promise<{ targetId: string }> => {
     // Contract C2: a moved lane's new computer is paired once (woken first
-    // when asleep); after that its saved connection is reused.
-    const result = await args.machineConnector.connect(machineKey);
+    // when asleep); after that its saved connection is reused unless a resize
+    // rebooted the box and asks for a fresh socket (`forceReconnect`).
+    const result = await args.machineConnector.connect(machineKey, options);
     if (!result.ok) throw new Error(result.message);
     if (result.address.kind !== "remote") throw new Error("The lane's computer is this computer.");
     return { targetId: result.address.targetId };
+  };
+  const readLiveAgentWork = async (machineKey: string): Promise<"idle" | "busy" | "setup" | "unknown"> => {
+    const address = args.machineConnector.addressFor(machineKey);
+    if (!address || address.kind !== "remote") return "unknown";
+    const answer = await remote.callConnectedMachineMethod<{ busy?: unknown; reasons?: unknown } | null>(
+      address.targetId,
+      "cloud.busyState",
+      {},
+      { timeoutMs: 3_000 },
+    );
+    if (!answer.connected || !answer.value || typeof answer.value !== "object") return "unknown";
+    return keepAwakeOf(JSON.stringify(answer.value));
   };
   const life = createCloudLaneLife({
     recordsDir: path.join(app.getPath("userData"), "cloud-lane-jobs"),
@@ -61,6 +76,19 @@ export function registerCloudLaneLifeIpc(args: {
     copyDeps: args.copyDeps,
     forgetMachineConnections: args.forgetMachineConnections,
     connectMachine,
+    readLiveAgentWork,
+    onLaneMoved: (move) => {
+      redirectGoneTargets(move.from.machineKey, move.to.machineKey);
+      if (move.laneId) {
+        sendToAllWindows(IPC.cloudLaneMoved, {
+          laneId: move.laneId,
+          laneName: move.laneName,
+          from: move.from,
+          to: move.to,
+          at: move.at,
+        });
+      }
+    },
     // How a change an agent asked for ended, to that chat's own machine by its pin.
     chatCalls: {
       callAction: async (pin, request) => {
@@ -119,6 +147,8 @@ export function registerCloudLaneLifeIpc(args: {
         return life.listJobs();
       case "retryJob":
         return await life.retryJob({ jobId: textArg(callArgs, "jobId") });
+      case "promoteJobNow":
+        return await life.promoteJobNow({ jobId: textArg(callArgs, "jobId") });
       case "cancelJob":
         return await life.cancelJob({ jobId: textArg(callArgs, "jobId") });
       case "dismissJob":

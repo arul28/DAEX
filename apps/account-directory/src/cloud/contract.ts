@@ -1053,7 +1053,7 @@ export type CloudIdleHeldKind =
 export type CloudUpdateChannel = "stable" | "beta";
 export type CloudUpdateState = "updating" | "failed";
 /** Why an update started: a person, the idle computer itself, a wake of a resting computer, the cron while it slept, or the rollback. */
-export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback";
+export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback" | "wake_rollback";
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {
@@ -4142,6 +4142,8 @@ export type CloudMoveRecord = {
   /** The new computer's size; null when it isn't one of the four sizes. */
   sizeId: CloudTierId | null;
   state: CloudMoveState;
+  /** The server job's current step (e.g. `wait_idle`, `make`, `copy`, `register`). Left out by an older server. */
+  step?: string;
   /** One plain sentence for the UI. */
   message: string;
   approvalUrl: string | null;

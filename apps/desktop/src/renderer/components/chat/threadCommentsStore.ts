@@ -12,6 +12,7 @@ import {
   type ChatThreadCommentSelection,
 } from "../../../shared/threadComments";
 import { withChatPin } from "./chatMachinePin";
+import { consumePendingOpenBundleThreadComments } from "./remoteChatOpenBundle";
 import {
   dropAppliedHeldChange,
   dropHeldComment,
@@ -534,10 +535,43 @@ export async function reconcileThreadComments(sessionId: string, pin: OpenProjec
   }
 }
 
-export async function refreshThreadComments(sessionId: string, pin: OpenProjectBinding | null | undefined): Promise<void> {
+export async function refreshThreadComments(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+  options?: { preferOpenBundle?: boolean },
+): Promise<void> {
   const api = threadCommentsApi();
   if (!api || !pin) return;
   try {
+    if (options?.preferOpenBundle && pin.kind === "remote") {
+      // Register a pending-read sentinel BEFORE yielding/awaiting `openBundle`
+      // so any concurrent user edit/create/delete (`read.changed = true`) or
+      // live `session_meta_updated` snapshot (`pendingReads.delete`) supersedes
+      // the bundled snapshot instead of being overwritten by stale data.
+      const read = { changed: false };
+      pendingReads.set(sessionId, read);
+      let shouldFallbackToReconcile = false;
+      try {
+        // Yield one microtask so the sibling `loadHistory` effect in this commit
+        // starts `chat.openBundle` and registers its pending threadComments seed
+        // before we decide whether to send a standalone `listThreadComments` RPC.
+        await Promise.resolve();
+        if (pendingReads.get(sessionId) !== read) return;
+        const seeded = await consumePendingOpenBundleThreadComments(sessionId, pin);
+        if (pendingReads.get(sessionId) !== read) return;
+        if (seeded.hit) {
+          if (!read.changed) {
+            setThreadComments(sessionId, seeded.comments);
+            return;
+          }
+          if (!bySession.get(sessionId)?.length) return;
+        }
+        shouldFallbackToReconcile = true;
+      } finally {
+        if (pendingReads.get(sessionId) === read) pendingReads.delete(sessionId);
+      }
+      if (!shouldFallbackToReconcile) return;
+    }
     await reconcileThreadComments(sessionId, pin, api);
   } catch {
     // An older or offline host may have no comment actions. Keep the last list.
@@ -589,7 +623,7 @@ export function useThreadComments(
     const reconnected = connectionMark && last?.connectionMark !== connectionMark;
     const finishedWithComments = last?.turnActive && !turnActive && pinRef.current.kind === "remote" && bySession.get(sessionId)?.length;
     if (reopened || reconnected || finishedWithComments) {
-      void refreshThreadComments(sessionId, pinRef.current);
+      void refreshThreadComments(sessionId, pinRef.current, { preferOpenBundle: Boolean(reopened || reconnected) });
     }
   }, [connectionMark, pinKey, sessionId, turnActive]);
   return comments;

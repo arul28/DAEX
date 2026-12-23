@@ -141,8 +141,10 @@ export const SCENE_SETTLE_QUIET_MS = 600;
 export const SCENE_SETTLE_MAX_MS = 4_000;
 
 /**
- * The hosted web client serves this same policy as a response header for
- * `/scene-frame.html` (`src/renderer/webclient/public/_headers`). Change both.
+ * The hosted web client serves the matching browser policy as a response header
+ * for `/scene-frame.html` (`src/renderer/webclient/public/_headers`, where
+ * `font-src` stays `data:` since browsers have no `ade-scene:` scheme).
+ * Keep all other directives in sync.
  */
 export const SCENE_CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
@@ -150,7 +152,7 @@ export const SCENE_CONTENT_SECURITY_POLICY = [
   "style-src 'unsafe-inline'",
   "img-src data: blob:",
   "media-src data: blob:",
-  "font-src data:",
+  "font-src ade-scene: data:",
   "connect-src 'none'",
   "form-action 'none'",
   "base-uri 'none'",

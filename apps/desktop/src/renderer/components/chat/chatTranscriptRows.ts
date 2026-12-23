@@ -23,6 +23,7 @@ import {
   subagentAgentKey,
   SUBAGENT_PLACEHOLDER_SUMMARY,
   isSubagentPlaceholderSummary,
+  isSubagentStandbySummary,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
 import { backgroundCommandLabel } from "../../../shared/chatScheduledWork";
@@ -243,11 +244,15 @@ export type SubagentSpawnAnchorRenderEvent = {
   label?: string | null;
   background: boolean;
   status: "running";
+  /** True when a persistent swarm/team worker is parked idle waiting for messages. */
+  standby?: boolean;
   /** Last meaningful progress summary (placeholder summaries never displace a real one). */
   statusLine: string | null;
   lastToolName: string | null;
   toolCount: number | null;
   startedAt: string;
+  /** Timestamp of the latest lifecycle event on this anchor (used to freeze elapsed clocks when paused/standby). */
+  updatedAt?: string;
   /** A reopened card has no settled end or prior result. */
   endedAt?: null;
   resultSummary?: null;
@@ -948,6 +953,8 @@ type SubagentAnchorState = {
    */
   workflowProgress: AgentChatWorkflowProgress | null;
   workflowName: string | null;
+  standby: boolean;
+  updatedAt: string;
 };
 
 type CollapseTranscriptContext = {
@@ -3112,10 +3119,12 @@ function spawnAnchorEvent(
     label: state.label,
     background: state.background,
     status: "running",
+    ...(state.standby ? { standby: true } : {}),
     statusLine: state.statusLine,
     lastToolName: state.lastToolName,
     toolCount: state.toolCount,
     startedAt: state.startedAt,
+    updatedAt: state.updatedAt,
     endedAt: null,
     resultSummary: null,
     childSessionId: state.childSessionId,
@@ -3294,6 +3303,8 @@ function handleSubagentLifecycleEvent(
       parentToolUseId: null,
       workflowProgress: null,
       workflowName: null,
+      standby: false,
+      updatedAt: timestamp,
     };
     anchors.set(agentKey, state);
     if (taskId) anchors.set(taskId, state);
@@ -3357,7 +3368,9 @@ function handleSubagentLifecycleEvent(
       // the card. Reuse the same anchor and row key, but clear run-specific
       // state so the new invocation reads as running on every client.
       state.status = "running";
+      state.standby = false;
       state.startedAt = timestamp;
+      state.updatedAt = timestamp;
       state.endedAt = null;
       state.progressSummary = null;
       state.statusLine = null;
@@ -3394,7 +3407,12 @@ function handleSubagentLifecycleEvent(
       const lastToolName = subagentText(event.lastToolName);
       if (lastToolName) state.lastToolName = lastToolName;
       if (typeof event.usage?.toolUses === "number") state.toolCount = event.usage.toolUses;
+      state.standby = event.standby === true || isSubagentStandbySummary(event.summary);
+      state.updatedAt = timestamp;
       if (state.status === "running") state.status = "running";
+    } else {
+      state.standby = false;
+      state.updatedAt = timestamp;
     }
     state.statusLine = computeStatusLine(state);
 

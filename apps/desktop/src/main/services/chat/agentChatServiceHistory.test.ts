@@ -1836,6 +1836,63 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("extends includeLeadingMessage past a single maxBytes tail and across interleaved telemetry/reasoning so scenes never clip", async () => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "claude-opus" });
+      const transcript = path.join(tmpRoot, "transcripts", `${id}.chat.jsonl`);
+      const makeText = (sequence: number, text: string, messageId = "m-scene"): AgentChatEventEnvelope => ({
+        sessionId: id,
+        timestamp: `2026-09-23T10:00:${String(sequence).padStart(2, "0")}.000Z`,
+        sequence,
+        event: { type: "text", text, turnId: "turn-scene", messageId },
+      });
+      const envelopes: AgentChatEventEnvelope[] = [
+        {
+          sessionId: id,
+          timestamp: "2026-09-23T09:59:00.000Z",
+          sequence: 1,
+          event: { type: "user_message", text: "Compare the three shapes", turnId: "turn-scene" },
+        },
+        makeText(2, `Intro.\n\n\`\`\`scene\n<div class="cards">${"a".repeat(900)}`),
+        {
+          sessionId: id,
+          timestamp: "2026-09-23T10:00:03.000Z",
+          sequence: 3,
+          event: { type: "tokens", inputTokens: 100, outputTokens: 50, turnId: "turn-scene" },
+        },
+        makeText(4, `ud iPhone.">Build shape B</button></div><style>${"b".repeat(900)}</style>`),
+        {
+          sessionId: id,
+          timestamp: "2026-09-23T10:00:05.000Z",
+          sequence: 5,
+          event: { type: "reasoning", text: "finishing", turnId: "turn-scene" },
+        },
+        makeText(6, `<script>ade.ready();</script>\n\`\`\`\n\nThree ways out.`),
+      ];
+      fs.writeFileSync(transcript, envelopes.map((entry) => `${JSON.stringify(entry)}\n`).join(""), "utf8");
+      vi.mocked(parseAgentChatTranscript).mockImplementation((text) => String(text)
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as AgentChatEventEnvelope));
+
+      // `maxBytes: 1_500` is smaller than the full scene reply (~2.6 KB), so a
+      // single-budget disk tail read would slice off sequence 2 (` ```scene `).
+      // `includeLeadingMessage: true` must read past 1x maxBytes and cross
+      // interleaved `tokens` / `reasoning` events to keep sequence 2 intact.
+      const opened = await service.getChatEventHistory(id, {
+        maxEvents: 3,
+        maxBytes: 1_500,
+        includeLeadingMessage: true,
+      });
+      expect(opened.events.map((entry) => entry.sequence)).toEqual([2, 3, 4, 5, 6]);
+      const joined = opened.events
+        .filter((entry) => entry.event.type === "text")
+        .map((entry) => (entry.event as { text: string }).text)
+        .join("");
+      expect(joined).toContain("```scene");
+      expect(joined).toContain("Three ways out.");
+    });
+
     it("cuts a byte-capped snapshot at the turn boundary and reports old approvals separately", async () => {
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });

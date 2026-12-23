@@ -1661,8 +1661,13 @@ function WorkViewAreaUnmemoized({
   // machine reconnects its rows leave the list; the open chat stays open
   // instead of the view jumping to another chat or to the new chat draft.
   const heldActiveSessionRef = useRef<{ session: TerminalSessionSummary; pin: OpenProjectBinding | null } | null>(null);
-  if (listedActiveSession && heldActiveSessionRef.current?.session !== listedActiveSession) {
-    heldActiveSessionRef.current = { session: listedActiveSession, pin: resolveSessionRuntimePin?.(listedActiveSession) ?? null };
+  const listedActivePin = listedActiveSession ? resolveSessionRuntimePin?.(listedActiveSession) ?? null : null;
+  if (
+    listedActiveSession
+    && (heldActiveSessionRef.current?.session !== listedActiveSession
+      || heldActiveSessionRef.current?.pin?.key !== listedActivePin?.key)
+  ) {
+    heldActiveSessionRef.current = { session: listedActiveSession, pin: listedActivePin };
   }
   const held = !showingDraft && !listedActiveSession && heldActiveSessionRef.current?.session.id === activeItemId
     ? heldActiveSessionRef.current

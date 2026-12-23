@@ -1283,7 +1283,12 @@ import {
   ORPHAN_SUBAGENT_CHAT_ENDED_SUMMARY,
   ORPHAN_SUBAGENT_NO_REPORT_SUMMARY,
 } from "../../../shared/chatOrphanRunReconcile";
-import { messageAlignedSnapshotStart, samePhasedTextItem, turnAlignedSnapshotStart } from "../../../shared/chatSnapshotBoundary";
+import {
+  hasClippedLeadingAssistantMessage,
+  messageAlignedSnapshotStart,
+  samePhasedTextItem,
+  turnAlignedSnapshotStart,
+} from "../../../shared/chatSnapshotBoundary";
 import { defaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import {
   accountBalanceModelWeight,
@@ -21837,6 +21842,8 @@ export function createAgentChatService(args: {
     turnBoundaryAligned?: boolean;
     /** Allow the event count cut to move to the start of a streamed reply. */
     includeLeadingMessage?: boolean;
+    /** Optional override for alignment lookbehind byte budget. */
+    alignExtraBytes?: number;
     /** Report re-admitted approvals in `pinnedEvents` instead of `events`. */
     separatePinnedEvents?: boolean;
     /** Receives the window before approvals are re-admitted ahead of it. */
@@ -21875,10 +21882,11 @@ export function createAgentChatService(args: {
       const sizeOf = requestedMaxBytes == null ? estimateEnvelopeChars : estimateEnvelopeBytes;
       const naturalStart = parentVisibleLength - budgeted.length;
       const align = args.turnBoundaryAligned ? turnAlignedSnapshotStart : messageAlignedSnapshotStart;
+      const alignBudget = args.alignExtraBytes ?? responseMaxChars;
       const alignedStart = align(
         parentVisibleMerged,
         naturalStart,
-        responseMaxChars,
+        alignBudget,
         (index) => sizeOf(parentVisibleMerged[index]!),
       );
       if (alignedStart < naturalStart) budgeted = parentVisibleMerged.slice(alignedStart);
@@ -22011,10 +22019,17 @@ export function createAgentChatService(args: {
     if (row.status === "detached") ensureManagedSession(trimmedId);
     const { maxEvents, requestedMaxBytes, responseMaxChars } = chatEventHistoryLimits(options);
     const tailBytes = requestedMaxBytes == null ? CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES : responseMaxChars;
-    const transcriptHistory = await readTranscriptEnvelopesForSessionIdAsync(
+    const alignLeadingMessage = options?.includeLeadingMessage === true;
+    const alignExtraBytes = alignLeadingMessage && !options?.turnBoundaryAligned
+      ? Math.max(responseMaxChars, 512 * 1024)
+      : responseMaxChars;
+    const initialReadBytes = (options?.turnBoundaryAligned || alignLeadingMessage)
+      ? Math.max(tailBytes * 2, alignExtraBytes)
+      : tailBytes;
+    let transcriptHistory = await readTranscriptEnvelopesForSessionIdAsync(
       trimmedId,
       // An aligned cut may reach back up to one more budget for its boundary.
-      options?.turnBoundaryAligned ? tailBytes * 2 : tailBytes,
+      initialReadBytes,
       options?.signal,
     );
     // A rested orchestration parent may never have been detached itself.
@@ -22025,17 +22040,58 @@ export function createAgentChatService(args: {
       ensureManagedSession(trimmedId);
     }
     const window: { events: readonly AgentChatEventEnvelope[] } = { events: [] };
-    const snapshot = buildChatEventHistorySnapshot({
+    let snapshot = buildChatEventHistorySnapshot({
       sessionId: trimmedId,
       maxEvents,
       requestedMaxBytes,
       responseMaxChars,
       turnBoundaryAligned: options?.turnBoundaryAligned === true,
-      includeLeadingMessage: options?.includeLeadingMessage === true,
+      includeLeadingMessage: alignLeadingMessage,
+      alignExtraBytes,
       separatePinnedEvents: options?.separatePinnedEvents === true,
       windowOut: window,
       transcriptHistory,
     });
+    // Bounded lookbehind when a very long reply (>512 KiB) is still clipped at
+    // the head of the truncated tail read: widen once up to 1 MiB so opening
+    // fences / scene headers are never chopped.
+    const maxLeadingMessageLookbehindBytes = Math.min(
+      CHAT_EVENT_HISTORY_TRANSCRIPT_MAX_BYTES,
+      1_024 * 1024,
+    );
+    if (
+      alignLeadingMessage
+      && !options?.turnBoundaryAligned
+      && transcriptHistory.truncated
+      && initialReadBytes < maxLeadingMessageLookbehindBytes
+      && (
+        hasClippedLeadingAssistantMessage(window.events, { allowStreamingUnclosedTail: true })
+        || (
+          window.events.length > 0
+          && window.events[0] === transcriptHistory.envelopes[0]
+          && window.events[0]!.event.type === "text"
+        )
+      )
+    ) {
+      transcriptHistory = await readTranscriptEnvelopesForSessionIdAsync(
+        trimmedId,
+        maxLeadingMessageLookbehindBytes,
+        options?.signal,
+      );
+      window.events = [];
+      snapshot = buildChatEventHistorySnapshot({
+        sessionId: trimmedId,
+        maxEvents,
+        requestedMaxBytes,
+        responseMaxChars,
+        turnBoundaryAligned: false,
+        includeLeadingMessage: true,
+        alignExtraBytes: maxLeadingMessageLookbehindBytes,
+        separatePinnedEvents: options?.separatePinnedEvents === true,
+        windowOut: window,
+        transcriptHistory,
+      });
+    }
     const historyGeneration = getChatLogState(trimmedId)?.historyGeneration;
     const withCursor: AgentChatEventHistorySnapshot = {
       ...snapshot,
@@ -46697,6 +46753,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     dialect: AcpDialect,
     permissionMode?: string | null,
+    hadPriorAcpSession = false,
   ): void => {
     const modeNote = dialect.degradationNoteForMode?.(permissionMode);
     // The chat's model now, so a mid-chat switch onto a model with a hole shows it.
@@ -46707,10 +46764,22 @@ export function createAgentChatService(args: {
       ...(modelNote ? [modelNote] : []),
     ];
     if (!notes.length) return;
+    const persisted = readPersistedState(managed.session.id);
     if (!managed.acpDegradationNotesShown) {
-      managed.acpDegradationNotesShown = new Set(
-        readPersistedState(managed.session.id)?.acpDegradationNotesShown ?? [],
-      );
+      managed.acpDegradationNotesShown = new Set(persisted?.acpDegradationNotesShown ?? []);
+    }
+    // After a computer move, resize, or capsule restore the chat already had a prior
+    // ACP session before this turn started: silently seed static dialect/mode notes so
+    // resuming a chat never injects a mid-conversation notice, while brand-new chats
+    // still receive turn-1 notes and explicit model switches still surface model holes.
+    let dirty = false;
+    if (hadPriorAcpSession) {
+      for (const note of [...dialect.degradationNotes, ...(modeNote ? [modeNote] : [])]) {
+        if (!managed.acpDegradationNotesShown.has(note)) {
+          managed.acpDegradationNotesShown.add(note);
+          dirty = true;
+        }
+      }
     }
     let emitted = false;
     for (const note of notes) {
@@ -46719,7 +46788,7 @@ export function createAgentChatService(args: {
       emitted = true;
       emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: note });
     }
-    if (emitted) persistChatState(managed);
+    if (emitted || dirty) persistChatState(managed);
   };
 
   /** Fold a config-option report into the session's snapshot and publish it. */
@@ -48007,6 +48076,7 @@ export function createAgentChatService(args: {
           ...(event.label ? { label: event.label } : {}),
           ...(event.description ? { description: event.description } : {}),
           summary: event.summary,
+          ...(event.standby ? { standby: true } : {}),
           ...(event.lastToolName ? { lastToolName: event.lastToolName } : {}),
           ...(event.usage ? { usage: event.usage } : {}),
           taskType,
@@ -48197,6 +48267,15 @@ export function createAgentChatService(args: {
       laneDirectiveKey: args.laneDirectiveKey,
       onDispatched: args.onDispatched,
     });
+    // Snapshot whether this chat already ran a prior ACP session BEFORE
+    // `showTurnBeforeRuntime` / `ensureAcpSessionRuntime` seed and persist a new
+    // `acpSessionId` for turn 1. Do NOT check `lastModelStepAt`, which any
+    // previous provider sets (switching Claude -> Antigravity must still show
+    // Antigravity's limits notice).
+    const hadPriorAcpSession = Boolean(
+      readPersistedState(managed.session.id)?.acpSessionId
+      || managed.seededAcpSessionId,
+    );
     // The agent process can take a second to start (and to resume the session):
     // the turn shows as working meanwhile.
     const shownEarly = showTurnBeforeRuntime(managed, turnId, emitUserMessage);
@@ -48271,7 +48350,7 @@ export function createAgentChatService(args: {
       throw refusedBehindRunningTurn(QUEUE_FULL_BEHIND_ACTIVE_TURN);
     }
 
-    emitAcpDegradationNotes(managed, runtime.dialect, runtime.permissionMode);
+    emitAcpDegradationNotes(managed, runtime.dialect, runtime.permissionMode, hadPriorAcpSession);
     const devinCloudTurn = isDevinCloudAcpSession(managed.session) ? managed.session.devinCloud ?? null : null;
     // The first turn of a fresh cloud session sets the VM up on the lane
     // branch; a rejoined session already stands on it.

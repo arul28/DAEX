@@ -165,6 +165,13 @@ export function resolveCloudTurnCutShort(args: {
   optimisticOutgoing: boolean;
   isCloudChat: boolean;
   computerResting: boolean;
+  /**
+   * True while an awake cloud chat has not yet settled a live history read for
+   * its current open/connection (e.g. showing a stale disk/RAM/saved-copy tail
+   * while `openBundle` / live reconnect is still in flight). Suppresses false
+   * `"stopped"` flashes without hiding `"slept"` for resting computers.
+   */
+  awaitingLiveHistory?: boolean;
   events: readonly AgentChatEventEnvelope[];
 }): "slept" | "stopped" | null {
   if (
@@ -192,7 +199,9 @@ export function resolveCloudTurnCutShort(args: {
     return null;
   }
   if (!transcriptHasUnfinishedTurn(args.events)) return null;
-  return args.computerResting ? "slept" : "stopped";
+  if (args.computerResting) return "slept";
+  if (args.awaitingLiveHistory) return null;
+  return "stopped";
 }
 
 /**

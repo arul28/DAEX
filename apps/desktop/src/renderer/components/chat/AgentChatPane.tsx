@@ -360,6 +360,7 @@ import {
   type CloudTranscriptDiskCacheEntry,
 } from "../../state/cloudTranscriptDiskCache";
 import { isRemoteOrCloudChatSession } from "../../state/cloudTranscriptPrefetch";
+import { hasClippedLeadingAssistantMessage } from "../../../shared/chatSnapshotBoundary";
 import { ThreadEntityProvider } from "./threadEntities";
 import { useSessionLifecyclePillVisible } from "../work/useSessionLifecycleSnapshot";
 import {
@@ -643,6 +644,8 @@ import { noteCloudAdsSent, noteCloudAdsSentInChat, type CloudAdsProofTarget } fr
 import { askCloudCliStart } from "../cloudLane/cloudCliStartNotice";
 import { useFollowLaneMoves } from "../cloudLane/useFollowLaneMoves";
 import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
+import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
+import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
@@ -702,7 +705,7 @@ import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
-import { cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { cloudQueueWaitExpiresAtMs, cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
@@ -1656,12 +1659,12 @@ const QUIET_COMMIT_MAX_WAIT_MS = 2_500;
  * it waits for the next work beat (`lib/workBeat.ts`) instead of the next
  * frame. The first text after a pause still shows in the next frame.
  */
-const STREAM_FLUSH_GAP_MS = 250;
+const STREAM_FLUSH_GAP_MS = 100;
 /**
  * Longest a chat that was just opened holds the other chats' background work
  * while it waits for its transcript (see `openPaintHoldRef`).
  */
-const OPEN_PAINT_HOLD_MAX_MS = 1_000;
+const OPEN_PAINT_HOLD_MAX_MS = 200;
 
 type LiveTranscript = {
   store: ChatLiveEventsStore;
@@ -1739,7 +1742,7 @@ const LOCAL_CHAT_OPEN_TAIL_EVENTS = 120;
  * bounds a locked Work pane, which used to keep the window of every chat it
  * had ever shown (the tabbed pane prunes against its roster instead).
  */
-const MAX_RECENTLY_VIEWED_CHATS = 2;
+const MAX_RECENTLY_VIEWED_CHATS = 4;
 
 /** `recent` with `left` in front, without `shown`, at most MAX_RECENTLY_VIEWED_CHATS long. */
 function rememberRecentlyViewedChat(
@@ -1763,7 +1766,7 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
-const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 2 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
 const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
@@ -2408,6 +2411,12 @@ type AgentChatSessionViewCache = {
    * older history (the pane's `trimmedHeadSessionsRef`).
    */
   headTrimmed?: boolean;
+  /** True when promoted from IndexedDB/disk cache rather than live RAM state. */
+  fromDiskCache?: boolean;
+  /** Origin recorded in the cloud disk cache (`live`, hover `prefetch`, `saved`). */
+  diskSource?: "live" | "prefetch" | "saved";
+  /** Tail byte offset & generation from the host snapshot for `afterOffset` delta resume. */
+  resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null;
   cachedAtMs: number;
   estimatedBytes: number;
 };
@@ -2475,10 +2484,27 @@ function scheduleIdleViewCacheReclaim(): void {
   }, IDLE_VIEW_CACHE_RECLAIM_DELAY_MS);
 }
 
+function shouldSuppressClippedCachedView(
+  cached: AgentChatSessionViewCache | null,
+  canFetchLive: boolean,
+): boolean {
+  if (!cached || !canFetchLive) return false;
+  if (!cached.fromDiskCache && !cached.headTrimmed) return false;
+  return hasClippedLeadingAssistantMessage(cached.events, { allowStreamingUnclosedTail: true });
+}
+
 function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChatSessionViewCache {
   const existing = diskCacheViewByEntry.get(entry);
   if (existing) return existing;
   const derived = deriveRuntimeState(entry.events);
+  const resumeMeta =
+    typeof entry.tailEndOffset === "number" && typeof entry.historyGeneration === "number"
+      ? {
+          routeKey: entry.routeKey ?? null,
+          offset: entry.tailEndOffset,
+          generation: entry.historyGeneration,
+        }
+      : null;
   const view: AgentChatSessionViewCache = {
     events: entry.events,
     turnActive: entry.turnActive && derived.turnActive,
@@ -2486,6 +2512,9 @@ function viewCacheFromDiskEntry(entry: CloudTranscriptDiskCacheEntry): AgentChat
     pendingSteers: derived.pendingSteers,
     historyCursor: entry.historyCursor,
     headTrimmed: entry.headTrimmed,
+    fromDiskCache: true,
+    diskSource: entry.source,
+    resumeMeta,
     cachedAtMs: entry.updatedAtMs,
     estimatedBytes: entry.estimatedBytes,
   };
@@ -2509,6 +2538,7 @@ function syncCloudTranscriptDiskCacheForView(
   turnActive: boolean,
   historyCursor: number | null,
   headTrimmed: boolean,
+  resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null,
 ): void {
   if (events.length === 0) {
     deleteCloudTranscriptDiskCache(sessionId);
@@ -2517,11 +2547,22 @@ function syncCloudTranscriptDiskCacheForView(
   if (!isRemoteOrCloudChatSession(sessionId)) {
     return;
   }
+  const resumeFields = resumeMeta === undefined
+    ? {}
+    : resumeMeta === null
+      ? { tailEndOffset: null, historyGeneration: null, routeKey: null }
+      : {
+          tailEndOffset: resumeMeta.offset,
+          historyGeneration: resumeMeta.generation,
+          routeKey: resumeMeta.routeKey,
+        };
   const input = {
     events,
     turnActive,
     historyCursor,
     headTrimmed: historyCursor == null && headTrimmed,
+    ...resumeFields,
+    source: "live" as const,
     model: cachedModelFromSessionSummary(lastLockedSessionSummaryById.get(sessionId)),
   };
   const wrote = turnActive
@@ -2614,6 +2655,7 @@ function writeAgentChatSessionViewCache(
   maxEvents = MAX_SELECTED_CHAT_SESSION_EVENTS,
   detached = false,
   headTrimmed = false,
+  resumeMeta?: { routeKey: string | null; offset: number; generation: number } | null,
 ): void {
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED) return;
   // A DETACHED view is skipped, never evicted: it is an older transcript
@@ -2622,16 +2664,23 @@ function writeAgentChatSessionViewCache(
   // were current. Any previously cached (attached) entry is still coherent and
   // is left in place.
   if (detached) return;
+  // Preserve existing delta-resume metadata when omitted (e.g. `loadOlderHistory`,
+  // `flushQueuedEvents`, `appendRetainedChatSessionEvents`); only explicit
+  // `null` clears it.
+  const existingCached = agentChatSessionViewCacheBySessionId.get(sessionId);
+  const resolvedResumeMeta = resumeMeta === undefined
+    ? (existingCached?.resumeMeta ?? null)
+    : resumeMeta;
   // Cheap count check first so an oversized list never pays for the byte walk.
   if (events.length > maxEvents) {
     removeAgentChatSessionViewCache(sessionId);
-    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
     return;
   }
   const estimatedBytes = estimateAgentChatSessionViewBytes(events);
   if (!shouldCacheAgentChatSessionView(events.length, maxEvents, estimatedBytes)) {
     removeAgentChatSessionViewCache(sessionId);
-    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
+    syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
     return;
   }
   removeAgentChatSessionViewCache(sessionId);
@@ -2642,12 +2691,14 @@ function writeAgentChatSessionViewCache(
     pendingSteers: derived.pendingSteers,
     historyCursor,
     headTrimmed: historyCursor == null && headTrimmed,
+    fromDiskCache: false,
+    resumeMeta: resolvedResumeMeta,
     cachedAtMs: Date.now(),
     estimatedBytes,
   });
   // Persist remote/cloud chats to the bounded IndexedDB mirror (coalesced async)
   // so reopening after reload, project switch, or cloud sleep paints in 0 ms.
-  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed);
+  syncCloudTranscriptDiskCacheForView(sessionId, events, derived.turnActive, historyCursor, headTrimmed, resumeMeta);
   // Total bytes are recomputed from the live entries on each write (one number
   // per cached chat), so no running counter can drift. The list of entries is
   // built only when the cache is over its limit: this runs on every flush of a
@@ -6861,6 +6912,27 @@ function AgentChatPaneContent({
    * another machine re-downloaded its whole recent window every time.
    */
   const historyResumeBySessionRef = useRef<Map<string, { routeKey: string | null; offset: number; generation: number }>>(new Map());
+  /** Bounded per-session count of automatic immediate older-page fetches triggered to heal a clipped leading reply. */
+  const clippedHealAttemptsBySessionRef = useRef<Map<string, number>>(new Map());
+  /**
+   * `(sessionId, pinKey, connectionMark)` keys that have settled a live
+   * (non-saved-copy) history read in this pane. Suppresses false `"stopped"`
+   * cut-short banners while an awake cloud chat renders a stale cached tail
+   * ahead of `chat.openBundle`.
+   */
+  const [settledLiveHistoryKeys, setSettledLiveHistoryKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const markLiveHistorySettled = useCallback((key: string) => {
+    setSettledLiveHistoryKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      if (next.size >= 32) {
+        const oldest = next.values().next().value;
+        if (oldest !== undefined) next.delete(oldest);
+      }
+      next.add(key);
+      return next;
+    });
+  }, []);
   // Sessions an AUTHORITATIVE history read reported as absent while we still
   // had events on screen. We keep rendering those events rather than blanking
   // the pane; the marker is what a later pass surfaces as "chat no longer
@@ -7328,6 +7400,31 @@ function AgentChatPaneContent({
   // same job the bar above the box shows (`useChatCloudLaneJob`).
   const chatLaneJob = useChatCloudLaneJob(chatEffectiveBinding, selectedSession?.laneId ?? null);
   const chatLaneChangeKind = chatLaneJob?.phase === "running" ? chatLaneJob.kind : null;
+  const chatLaneOnlineEndedAt = chatLaneJob?.phase === "online" && !chatLaneJob.requestResumePending
+    ? (chatLaneJob.endedAt ?? chatLaneJob.updatedAt)
+    : null;
+  const [chatLaneHandoffExpired, setChatLaneHandoffExpired] = useState(false);
+  useEffect(() => {
+    if (!chatLaneOnlineEndedAt) {
+      setChatLaneHandoffExpired(false);
+      return;
+    }
+    const left = 60_000 - (Date.now() - Date.parse(chatLaneOnlineEndedAt));
+    if (!(left > 0)) {
+      setChatLaneHandoffExpired(true);
+      return;
+    }
+    setChatLaneHandoffExpired(false);
+    const timer = window.setTimeout(() => setChatLaneHandoffExpired(true), left);
+    return () => window.clearTimeout(timer);
+  }, [chatLaneOnlineEndedAt]);
+  const chatLaneTransitioning = chatLaneJob != null && (
+    cloudLaneJobIsLive(chatLaneJob)
+    || (chatLaneJob.phase === "online" && (
+      chatLaneJob.requestResumePending === true
+      || !chatLaneHandoffExpired
+    ))
+  );
   const chatLaneJobRef = useRef<CloudLaneJobSnapshot | null>(null);
   chatLaneJobRef.current = chatLaneJob;
   // The chat's own machine says, in its Work row, that no turn runs there: the
@@ -7341,7 +7438,7 @@ function AgentChatPaneContent({
     && rowSaysTurnEnded(eventsBySession[selectedSessionId], selectedChatRow)
     ? selectedSessionId
     : null;
-  const restingChatSessionId = chatComputerResting || chatComputerGone ? selectedSessionId : null;
+  const restingChatSessionId = !chatLaneTransitioning && (chatComputerResting || chatComputerGone) ? selectedSessionId : null;
   const idleChatSessionId = restingChatSessionId ?? rowEndedChatSessionId;
   const turnActiveBySession = useMemo(
     () => (idleChatSessionId && turnActiveBySessionState[idleChatSessionId]
@@ -7462,9 +7559,14 @@ function AgentChatPaneContent({
     (chatRuntimePin ?? projectBinding)?.kind === "remote",
     // Read when the notice renders: the saved-chats read marks a chat whose
     // cloud computer no longer exists (no connection, or gone from the list).
-    paneNotice != null && selectedSessionId != null
+    // Suppress while a resize/move handoff is actively finishing.
+    !chatLaneTransitioning
+      && paneNotice != null && selectedSessionId != null
       && savedChatComputerGone(chatForeignPin, selectedSessionId),
     chatCloudLane ? (chatCloudLane.laneName.trim() || laneLabel?.trim() || null) : null,
+    chatLaneTransitioning
+      ? { toLabel: cloudSizeLabel(cloudAccountNow(), chatLaneJob?.toSizeId ?? null) }
+      : null,
   );
   // A project chat on another machine, shown here: this desktop runs its
   // agent's browser commands in the browser the user can see, wherever the
@@ -7861,9 +7963,14 @@ function AgentChatPaneContent({
     cloudTranscriptDiskCacheRevision,
     cloudTranscriptDiskCacheRevision,
   );
+  const canFetchLiveForRenderedChat = !chatComputerAway && !isAccountAnsweredPin(chatRuntimePin);
+  const peekedViewCache = renderedSessionId ? peekAgentChatSessionViewCache(renderedSessionId) : null;
+  const usablePeekedViewCache = shouldSuppressClippedCachedView(peekedViewCache, canFetchLiveForRenderedChat)
+    ? null
+    : peekedViewCache;
   const selectedEvents = renderedSessionId
     ? eventsBySession[renderedSessionId]
-      ?? peekAgentChatSessionViewCache(renderedSessionId)?.events
+      ?? usablePeekedViewCache?.events
       ?? EMPTY_CHAT_EVENTS
     : EMPTY_CHAT_EVENTS;
   // The model of the chat this pane shows. The summary names it; when the
@@ -8010,7 +8117,7 @@ function AgentChatPaneContent({
     && !chatLaunch
     && selectedEvents.length === 0
     && !eventsBySession[renderedSessionId]
-    && !peekAgentChatSessionViewCache(renderedSessionId),
+    && !usablePeekedViewCache,
   );
   const renderedHeadTrimmedOrPaged = Boolean(
     renderedSessionId
@@ -11490,6 +11597,7 @@ function AgentChatPaneContent({
     }
     backfillCappedSessionsRef.current.delete(sessionId);
     missingHistorySessionsRef.current.delete(sessionId);
+    clippedHealAttemptsBySessionRef.current.delete(sessionId);
     setSyncPendingBySession((prev) => (sessionId in prev ? { ...prev, [sessionId]: false } : prev));
     delete detachedLiveEventsBySessionRef.current[sessionId];
     delete detachedSponsoredTailBySessionRef.current[sessionId];
@@ -11538,6 +11646,22 @@ function AgentChatPaneContent({
   const applyCachedSessionView = useCallback((sessionId: string): boolean => {
     const cached = readAgentChatSessionViewCache(sessionId);
     if (!cached) return false;
+    // Never flash an obviously clipped disk/trimmed cache (raw closing scene
+    // HTML/JS) when the chat's runtime is reachable and `openBundle` is about
+    // to deliver the aligned message.
+    const canFetchLive = !chatComputerAwayRef.current && !isAccountAnsweredPin(chatRuntimePinRef.current);
+    if (shouldSuppressClippedCachedView(cached, canFetchLive)) return false;
+    // Seed delta-resume state from persisted disk metadata so reopening after
+    // reload or idle cache reclaim can fetch an `afterOffset` delta instead of
+    // re-downloading 256 KiB.
+    if (
+      !historyResumeBySessionRef.current.has(sessionId)
+      && cached.resumeMeta
+      && cached.historyCursor != null
+      && !cached.headTrimmed
+    ) {
+      historyResumeBySessionRef.current.set(sessionId, cached.resumeMeta);
+    }
     loadedHistoryRef.current.add(sessionId);
     applyOlderHistoryCursor(
       sessionId,
@@ -11851,6 +11975,9 @@ function AgentChatPaneContent({
       ));
       const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
+      if (!isAccountAnsweredPin(historyPin)) {
+        markLiveHistorySettled(`${sessionId}\0${historyPin?.key ?? ""}\0${connectionMark}`);
+      }
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
       if (merged === existing) {
@@ -11877,6 +12004,7 @@ function AgentChatPaneContent({
         maxHistoryEvents,
         detachedHistorySessionsRef.current.has(sessionId),
         trimmedHeadSessionsRef.current.has(sessionId),
+        historyResumeBySessionRef.current.get(sessionId) ?? null,
       );
       commitSessionViewState(
         sessionId,
@@ -11913,7 +12041,7 @@ function AgentChatPaneContent({
       inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
-  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId]);
+  }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId, markLiveHistorySettled]);
 
   /**
    * Resolves `true` once the backoff elapses, or `false` if the wait was
@@ -13267,12 +13395,23 @@ function AgentChatPaneContent({
     const remoteTail = pin?.kind === "remote" && !isBoundScopePane
       && !detachedHistorySessionsRef.current.has(readableSessionId);
     if (remoteTail) {
+      const heldForFreshCheck = eventsBySessionRef.current[readableSessionId] ?? [];
+      const cachedMeta = peekAgentChatSessionViewCache(readableSessionId);
+      const cacheNeedsImmediateReconcile =
+        !restoredFromCache
+        || trimmedHeadSessionsRef.current.has(readableSessionId)
+        || olderHistoryCursorRef.current[readableSessionId] == null
+        || cachedMeta?.diskSource === "prefetch"
+        || hasClippedLeadingAssistantMessage(heldForFreshCheck, { allowStreamingUnclosedTail: true });
       const remaining = () => remoteHistoryFreshMs(
         pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
       );
-      const freshMs = remaining();
+      const freshMs = cacheNeedsImmediateReconcile ? 0 : remaining();
       if (freshMs > 0) {
         historyReadDueRef.current = false;
+        if (!isAccountAnsweredPin(pin)) {
+          markLiveHistorySettled(`${readableSessionId}\0${pin.key}\0${remoteConnectionMarkNow(pin.targetId)}`);
+        }
         // A silent pump gap leaves the tail unchanged. If the chat stays
         // open until expiry and no newer read landed, reconcile it once.
         const timer = window.setTimeout(() => {
@@ -13360,7 +13499,70 @@ function AgentChatPaneContent({
       if (handle != null) window.clearTimeout(handle);
       cancelDeferredReconcile();
     };
-  }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
+  }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, markLiveHistorySettled, preloadHistory, readableSessionId]);
+
+  // Defense-in-depth against older cloud brains or partial windows: if the
+  // rendered transcript has older history AND its leading assistant message
+  // still starts mid-fence / mid-scene, fetch the earlier page IMMEDIATELY
+  // (0 ms — bypassing both `OLDER_HISTORY_AUTO_FILL_DELAY_MS` on local and
+  // `autoFillOlderHistory: false` on remote), bounded to 2 attempts/session.
+  const renderedEventsForClipCheck = renderedSessionId ? eventsBySession[renderedSessionId] : undefined;
+  const renderedLeadingMessageClipped = useMemo(
+    () => Boolean(
+      !subagentView
+      && renderedSessionId
+      && renderedEventsForClipCheck?.length
+      && hasClippedLeadingAssistantMessage(renderedEventsForClipCheck, { allowStreamingUnclosedTail: true }),
+    ),
+    [renderedEventsForClipCheck, renderedSessionId, subagentView],
+  );
+  const renderedHasOlderForClipHeal = Boolean(
+    !subagentView
+    && renderedSessionId
+    && (
+      (olderHistoryCursorBySession[renderedSessionId] ?? 0) > 0
+      || (
+        olderHistoryCursorBySession[renderedSessionId] == null
+        && (
+          trimmedHeadSessionIds.has(renderedSessionId)
+          || (
+            hasVisibleChatThreadEvents(renderedEventsForClipCheck ?? [])
+            && residentHeadHasOlderEvents(renderedEventsForClipCheck)
+          )
+        )
+      )
+    ),
+  );
+  const renderedLoadingOlderForClipHeal = Boolean(renderedSessionId && olderHistoryLoadingBySession[renderedSessionId]);
+  const renderedOlderErrorForClipHeal = renderedSessionId ? olderHistoryErrorBySession[renderedSessionId] ?? null : null;
+  useEffect(() => {
+    if (
+      !canFetchLiveForRenderedChat
+      || !isTileVisible
+      || !renderedSessionId
+      || selectedChatCold
+      || !renderedLeadingMessageClipped
+      || !renderedHasOlderForClipHeal
+      || renderedLoadingOlderForClipHeal
+      || renderedOlderErrorForClipHeal
+    ) {
+      return;
+    }
+    const attempts = clippedHealAttemptsBySessionRef.current.get(renderedSessionId) ?? 0;
+    if (attempts >= 2) return;
+    clippedHealAttemptsBySessionRef.current.set(renderedSessionId, attempts + 1);
+    void loadOlderHistory(renderedSessionId, chatRuntimePinRef.current, { backfill: false });
+  }, [
+    canFetchLiveForRenderedChat,
+    isTileVisible,
+    loadOlderHistory,
+    renderedHasOlderForClipHeal,
+    renderedLeadingMessageClipped,
+    renderedLoadingOlderForClipHeal,
+    renderedOlderErrorForClipHeal,
+    renderedSessionId,
+    selectedChatCold,
+  ]);
 
   // Same cloud-computer record the header's cloud button reads, so the chat's
   // wake line never says "Waking the computer…" while the header already says "Awake".
@@ -13371,6 +13573,28 @@ function AgentChatPaneContent({
   );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
   const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
+  const chatCloudComputerAsleep = chatCloudComputer?.state === "asleep" || chatCloudComputer?.state === "stopped";
+  const chatCloudComputerUpdateFailed = chatCloudComputer?.updateFailed ?? null;
+  const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
+  const cloudQueueWaitExpiresAt = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitExpiresAtMs(cloudQueuedBubbles.open, {
+    laneChange: chatLaneChangeKind,
+    wake: cloudQueue.wake?.state,
+    computerAwake: chatCloudComputerAwake,
+    computerUpdating: chatCloudComputerUpdating,
+    computerAsleep: chatCloudComputerAsleep,
+    computerUpdateFailed: chatCloudComputerUpdateFailed,
+    wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
+    connected: Boolean(chatConnectionMark),
+  })), [chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueuedBubbles.open, scopeComputerResting]);
+  useEffect(() => {
+    if (cloudQueueWaitExpiresAt == null) return;
+    const remainingMs = cloudQueueWaitExpiresAt - Date.now();
+    if (remainingMs <= 0) return;
+    const timer = window.setTimeout(() => {
+      setCloudQueueWaitExpiryTick((tick) => tick + 1);
+    }, remainingMs + 50);
+    return () => window.clearTimeout(timer);
+  }, [cloudQueueWaitExpiresAt]);
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
@@ -13378,10 +13602,22 @@ function AgentChatPaneContent({
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
     computerUpdating: chatCloudComputerUpdating,
+    computerAsleep: chatCloudComputerAsleep,
+    computerUpdateFailed: chatCloudComputerUpdateFailed,
+    wakeRequestedAtMs: cloudQueue.wakeRequestedAtMs ?? null,
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAsleep, chatCloudComputerAwake, chatCloudComputerUpdateFailed, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.wakeRequestedAtMs, cloudQueue.waking, cloudQueueWaitExpiryTick, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  const cloudQueuedBubbleNote = subagentView
+    ? null
+    : scopeComputerResting
+      ? "On its way"
+      : !cloudQueueWait && cloudQueuedBubbles.open.length > 0 && chatCloudComputerAsleep
+        ? (chatCloudComputerUpdateFailed
+            ? "Last update failed — wake to recover"
+            : "Computer is asleep — wake to send")
+        : null;
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
   // sends a chat's events to a client that has read that chat. One forced
@@ -14275,6 +14511,7 @@ function AgentChatPaneContent({
         const meta = envelope.event;
         if (Array.isArray(meta.threadComments)) setThreadComments(envelope.sessionId, meta.threadComments);
         if (meta.historyInvalidated === true) {
+          clippedHealAttemptsBySessionRef.current.delete(envelope.sessionId);
           invalidateRecentChatHistoryEvents(chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current, envelope.sessionId);
           if (envelope.sessionId === selectedSessionIdRef.current) void loadHistory(envelope.sessionId, { force: true });
         }
@@ -24925,6 +25162,18 @@ function AgentChatPaneContent({
       ? renderedSession.backgroundWork.workingCount > 0
       : (renderedSession?.activeBackgroundTaskCount ?? 0) > 0
   );
+  const currentLiveHistoryKey = selectedSessionId
+    ? `${selectedSessionId}\0${chatRuntimePinKey ?? ""}\0${chatConnectionMark}`
+    : null;
+  const awaitingLiveHistoryForCutShort = Boolean(
+    !chatComputerResting
+    && selectedSessionId
+    && (
+      isAccountAnsweredPin(chatRuntimePin)
+      || syncPendingBySession[selectedSessionId] === true
+      || (currentLiveHistoryKey != null && !settledLiveHistoryKeys.has(currentLiveHistoryKey))
+    ),
+  );
   const cloudTurnCutShort = useMemo(() => resolveCloudTurnCutShort({
     hasSession: Boolean(selectedSessionId),
     renderedMatchesSelected: renderedSessionId === selectedSessionId,
@@ -24946,8 +25195,10 @@ function AgentChatPaneContent({
     optimisticOutgoing: optimisticOutgoingMessage?.sessionId === selectedSessionId,
     isCloudChat: Boolean(chatComputerResting || chatCloudComputer || chatCloudInstanceId || isCloudChatPin(chatRuntimePin)),
     computerResting: chatComputerResting,
+    awaitingLiveHistory: awaitingLiveHistoryForCutShort,
     events: selectedEvents,
   }), [
+    awaitingLiveHistoryForCutShort,
     chatScope?.busy,
     chatCloudComputer,
     chatCloudInstanceId,
@@ -25990,7 +26241,7 @@ function AgentChatPaneContent({
       onStopTerminalWatch={chatTerminalWatches.stop}
       terminalWatchesLoadFailure={chatTerminalWatches.loadFailure}
       onRetryTerminalWatches={chatTerminalWatches.retry}
-      runtimeAlive={selectedSession?.runtimeAlive}
+      runtimeAlive={chatComputerGone ? false : selectedSession?.runtimeAlive}
       childChatStatuses={knownChatStatusesById}
       waitingSubagentKeys={waitingSubagentKeys}
       events={selectedEvents}
@@ -26901,7 +27152,7 @@ function AgentChatPaneContent({
         parentLaneId={selectedSession?.laneId ?? null}
         snapshots={selectedSubagentSnapshots}
         childChatStatuses={knownChatStatusesById}
-        runtimeAlive={selectedSession?.runtimeAlive}
+        runtimeAlive={chatComputerGone ? false : selectedSession?.runtimeAlive}
         taskProgress={selectedTaskProgress}
       />
     </button>
@@ -28438,7 +28689,7 @@ function AgentChatPaneContent({
   );
   return (
     <AgentChatApiProvider scope={chatScope}>
-    <ChatRuntimeScopeProvider pin={chatRuntimePin} binding={chatEffectiveBinding} laneId={chatScopeLaneId} sessionId={renderedSessionId} machineRests={chatComputerResting}>
+    <ChatRuntimeScopeProvider pin={chatRuntimePin} binding={chatEffectiveBinding} laneId={chatScopeLaneId} sessionId={renderedSessionId} machineRests={chatComputerResting} computerGone={chatComputerGone} runtimeAlive={selectedSession?.runtimeAlive}>
     <ChatMachineWakeProvider>
     <ChatWorkspacePathProvider value={chatWorkspacePaths}>
     <>
@@ -28734,7 +28985,7 @@ function AgentChatPaneContent({
                       <ChatTerminalRevealContext.Provider value={subagentView ? false : chatTerminalVisible ? revealCodeBlockTerminal : null}>
                       <SponsoredOutletsContext.Provider value={sponsoredSlotHidden ? null : sponsoredOutlets}>
                       <CloudQueuedBubbleContext.Provider value={subagentView ? null : cloudQueue.cancel}>
-                      <CloudQueuedBubbleNoteContext.Provider value={scopeComputerResting && !subagentView ? "On its way" : null}>
+                      <CloudQueuedBubbleNoteContext.Provider value={cloudQueuedBubbleNote}>
                       <LiveChatMessageList
                         liveTranscript={subagentView ? null : liveTranscript}
                         key={renderedSessionId ?? "chat-draft"}

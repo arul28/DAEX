@@ -1,7 +1,15 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { SCENE_CONTENT_SECURITY_POLICY } from "../../../shared/chatScene";
-import { createSceneDocumentStore, parseSceneRequestId } from "./sceneDocumentStore";
+import {
+  createSceneDocumentStore,
+  parseSceneRequestId,
+  respondToSceneFontRequest,
+  respondToSceneProtocolRequest,
+} from "./sceneDocumentStore";
 import { clampSceneCaptureRect, decodeScenePngDataUrl, resolveSceneCaptureRect } from "./sceneSnapshot";
 
 describe("scene document store", () => {
@@ -95,6 +103,61 @@ describe("scene document store", () => {
     expect(parseSceneRequestId("ade-scene:///view/abc123")).toBe("abc123");
     expect(parseSceneRequestId("ade-scene://view/abc%2Fdef")).toBe("abc/def");
     expect(parseSceneRequestId("https://view/abc123")).toBeNull();
+  });
+
+  it("serves allowlisted bundled WOFF2 fonts with immutable cache and CORS headers, and 404s everything else", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-scene-fonts-"));
+    try {
+      const rendererDir = path.join(tempRoot, "renderer");
+      const assetsDir = path.join(rendererDir, "assets");
+      fs.mkdirSync(assetsDir, { recursive: true });
+      const geistBytes = Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x01, 0x02, 0x03, 0x04]);
+      fs.writeFileSync(path.join(assetsDir, "Geist-Variable-abc123.woff2"), geistBytes);
+
+      const monoFile = path.join(
+        tempRoot,
+        "node_modules",
+        "@fontsource-variable",
+        "jetbrains-mono",
+        "files",
+        "jetbrains-mono-latin-wght-normal.woff2",
+      );
+      fs.mkdirSync(path.dirname(monoFile), { recursive: true });
+      const monoBytes = Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x05, 0x06, 0x07, 0x08]);
+      fs.writeFileSync(monoFile, monoBytes);
+
+      const roots = { appPath: tempRoot, rendererDir };
+
+      // Packaged asset resolution
+      const geistRes = respondToSceneProtocolRequest("ade-scene://font/geist.woff2", roots);
+      expect(geistRes.status).toBe(200);
+      expect(geistRes.headers["Content-Type"]).toBe("font/woff2");
+      expect(geistRes.headers["Cache-Control"]).toBe("public, max-age=31536000, immutable");
+      expect(geistRes.headers["Access-Control-Allow-Origin"]).toBe("*");
+      expect(geistRes.headers["Referrer-Policy"]).toBe("no-referrer");
+      expect(Buffer.from(geistRes.body as Uint8Array).equals(geistBytes)).toBe(true);
+
+      // Dev node_modules fallback resolution
+      const monoRes = respondToSceneProtocolRequest("ade-scene://font/jetbrains-mono.woff2", roots);
+      expect(monoRes.status).toBe(200);
+      expect(Buffer.from(monoRes.body as Uint8Array).equals(monoBytes)).toBe(true);
+
+      // Strict allowlist: unknown slugs, traversal, non-font schemes all 404 without CORS.
+      for (const badUrl of [
+        "ade-scene://font/other.woff2",
+        "ade-scene://font/../../etc/passwd",
+        "ade-scene://font/..%2Fgeist.woff2",
+        "ade-scene://font/geist.woff2/extra",
+        "ade-scene://font/",
+        "https://font/geist.woff2",
+      ]) {
+        const res = respondToSceneFontRequest(badUrl, roots);
+        expect(res.status, badUrl).toBe(404);
+        expect(res.headers["Access-Control-Allow-Origin"], badUrl).toBeUndefined();
+      }
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
 

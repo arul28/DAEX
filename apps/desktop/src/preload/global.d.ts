@@ -3713,6 +3713,8 @@ declare global {
             includeLeadingMessage?: boolean;
             maxEvents?: number;
             maxBytes?: number;
+            afterOffset?: number;
+            historyGeneration?: number;
           },
           pin: OpenProjectBinding,
         ) => Promise<AgentChatEventHistorySnapshot>;

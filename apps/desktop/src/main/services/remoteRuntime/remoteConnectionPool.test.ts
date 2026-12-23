@@ -1608,6 +1608,52 @@ describe("RemoteConnectionPool", () => {
     expect(filter.onChange).toBeNull();
   });
 
+  it.each([
+    { brainTakesFilter: true },
+    { brainTakesFilter: false },
+  ])("sends chatSessionIds filter only to a brain advertising chatEventFilter ($brainTakesFilter)", async ({ brainTakesFilter }) => {
+    const client = createClient();
+    client.call.mockImplementation(async (method: string) => {
+      if (method === "runtimeEvents.subscribe") return { subscriptionId: "runtime-events-12", nextCursor: 0, hasMore: false };
+      return { applied: true };
+    });
+    const result = connectResult("1.0.0");
+    if (brainTakesFilter && result.capabilities) result.capabilities = { ...result.capabilities, chatEventFilter: true };
+    bootstrapRemoteRuntimeMock.mockResolvedValueOnce({ client, ssh: createSsh(), result });
+    const pool = new RemoteConnectionPool({} as RemoteTargetRegistry, "1.0.0");
+    let activeSessions: string[] | null = ["sess-a"];
+    let ready = false;
+    const chatFilter = {
+      current: () => activeSessions,
+      onChange: null as ((ids: string[] | null) => Promise<void>) | null,
+      ready: Promise.resolve(),
+      markReady: () => { ready = true; },
+    };
+
+    const cleanup = await pool.subscribeEventsForTarget(
+      target, "project-1", { replay: false }, vi.fn(), undefined, undefined, { chatEventFilter: chatFilter },
+    );
+    activeSessions = ["sess-a", "sess-b"];
+    await chatFilter.onChange?.(activeSessions);
+
+    const subscribeParams = client.call.mock.calls.find(([method]) => method === "runtimeEvents.subscribe")?.[1];
+    const filterChanges = client.call.mock.calls.filter(([method]) => method === "runtimeEvents.setChatEventFilter");
+    if (brainTakesFilter) {
+      expect(subscribeParams).toMatchObject({ chatSessionIds: ["sess-a"] });
+      expect(filterChanges.map(([, params]) => params)).toEqual([
+        { subscriptionId: "runtime-events-12", chatSessionIds: ["sess-a", "sess-b"] },
+      ]);
+      expect(ready).toBe(true);
+    } else {
+      expect(subscribeParams).not.toHaveProperty("chatSessionIds");
+      expect(chatFilter.onChange).toBeNull();
+      expect(filterChanges).toHaveLength(0);
+      expect(ready).toBe(true);
+    }
+    cleanup();
+    expect(chatFilter.onChange).toBeNull();
+  });
+
   it("captures sender id before window destroy and invalidates filter signature after timeout/failure", async () => {
     let destroyed = false;
     const destroyListeners: Array<() => void> = [];

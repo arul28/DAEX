@@ -11471,7 +11471,7 @@ export function registerIpc({
           sceneStillFileLabel(title),
           "png",
         );
-        fs.writeFileSync(artifactPath, bytes);
+        await fs.promises.writeFile(artifactPath, bytes);
         const record: SceneStillRecord = {
           uri: toProjectArtifactUri(projectRoot, artifactPath),
           artifactId: null,

@@ -69,7 +69,9 @@ import type {
 import { getSerializedBufferedEventJson, type BufferedEvent } from "./eventBuffer";
 import {
   isHighVolumeRuntimeEvent,
+  passesChatEventFilter,
   passesPtyDataFilter,
+  readChatEventFilter,
   readPtyDataIds,
   runtimeEventFrameLaneId,
 } from "./runtimeEventVolume";
@@ -277,6 +279,12 @@ type RuntimeEventSubscription = {
    * `runtimeEvents.setPtyDataFilter` changes it; personal-chat streams have none.
    */
   ptyDataFilter?: { ids: Set<string> | null };
+  /**
+   * The chat sessions whose streaming deltas this subscription sends, or null
+   * for all (fail-open wildcard). Lifecycle/attention edges always pass.
+   * `runtimeEvents.setChatEventFilter` changes it.
+   */
+  chatEventFilter?: { ids: Set<string> | null };
 };
 
 function decodeSearchQueryResult(
@@ -531,6 +539,13 @@ export type MultiProjectRpcHandlerOptions = {
   saveCloudForRest?: ((args: { capsules: boolean }) => Promise<unknown>) | null;
   /** On a cloud computer: sends the messages queued for its existing chats (`ade cloud messages drain`). */
   drainCloudMessages?: (() => Promise<unknown>) | null;
+  /** On a cloud computer: reads live in-memory busy state for wait-for-idle probes (`cloud.busyState`). */
+  readCloudBusyState?: (() => Promise<{
+    busy: boolean;
+    reasons: string[];
+    waitingOnPerson?: boolean;
+    updatedAt: number;
+  }>) | null;
   /** On a cloud computer: keeps it awake while `run` works (a first clone), and counts the end as use. */
   holdCloudWork?: (<T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>) | null;
   /** `ade providers sign-in --remote` and its code and status companions (remoteProviderSignIn.ts). */
@@ -1052,6 +1067,7 @@ const RUNTIME_METHODS = new Set([
   "cloud.workState",
   "cloud.saveForRest",
   "cloud.drainMessages",
+  "cloud.busyState",
   "providers.remoteSignInStart",
   "providers.remoteSignInStatus",
   "providers.remoteSignInCode",
@@ -1122,6 +1138,7 @@ const RUNTIME_METHODS = new Set([
   "runtimeEvents.subscribe",
   "runtimeEvents.unsubscribe",
   "runtimeEvents.setPtyDataFilter",
+  "runtimeEvents.setChatEventFilter",
   "appControl.setFrameDemand",
   "sync.switchHost",
   "sync.getStatus",
@@ -3213,6 +3230,8 @@ export function createMultiProjectRpcRequestHandler(
     const includeHighVolumeEvents = params.includeHighVolumeEvents === true;
     // Terminal output only for the terminals the client shows (null: all).
     const ptyDataFilter = { ids: readPtyDataIds(params.ptyDataIds) };
+    // Streaming chat deltas only for sessions the client shows/retains (null: all).
+    const chatEventFilter = { ids: readChatEventFilter(params.chatSessionIds) };
     // The machine scope (a computer's own settings) streams its runtime's
     // events the same way (`scopeFor`); it has no App Control frames.
     const scope = await scopeFor(projectId);
@@ -3228,7 +3247,8 @@ export function createMultiProjectRpcRequestHandler(
       // picture of the same screen, so a dropped frame costs nothing and a
       // buffered one costs the transport.
       if (!includeHighVolumeEvents && isHighVolumeRuntimeEvent(event)) return false;
-      return passesPtyDataFilter(event, ptyDataFilter.ids);
+      return passesPtyDataFilter(event, ptyDataFilter.ids)
+        && passesChatEventFilter(event, chatEventFilter.ids);
     };
     const unsubscribe = scope.runtime.eventBuffer.subscribe((event) => {
       if (shouldForward(event))
@@ -3260,6 +3280,7 @@ export function createMultiProjectRpcRequestHandler(
         releaseLegacyFrameDemand?.();
       },
       ptyDataFilter,
+      chatEventFilter,
     });
 
     const replayResult = replay
@@ -3416,6 +3437,27 @@ export function createMultiProjectRpcRequestHandler(
     const filter = eventSubscriptions.get(subscriptionId)?.ptyDataFilter;
     if (!filter) return { applied: false };
     filter.ids = readPtyDataIds(params.ptyDataIds);
+    return { applied: true };
+  };
+
+  /**
+   * Changes which chat sessions' streaming deltas a subscription sends.
+   * Lifecycle/meta/attention edges always pass; passing null fails open.
+   */
+  const setRuntimeEventChatEventFilter = (params: Record<string, unknown>) => {
+    const subscriptionId =
+      typeof params.subscriptionId === "string"
+        ? params.subscriptionId.trim()
+        : "";
+    if (!subscriptionId) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "runtimeEvents.setChatEventFilter requires subscriptionId.",
+      );
+    }
+    const filter = eventSubscriptions.get(subscriptionId)?.chatEventFilter;
+    if (!filter) return { applied: false };
+    filter.ids = readChatEventFilter(params.chatSessionIds);
     return { applied: true };
   };
 
@@ -3999,6 +4041,10 @@ export function createMultiProjectRpcRequestHandler(
           // (send only these terminals' output), and
           // `runtimeEvents.setPtyDataFilter` changes the list of a subscription.
           ptyDataFilter: true,
+          // `runtimeEvents.subscribe` takes `chatSessionIds` and
+          // `runtimeEvents.setChatEventFilter` changes a subscription's list
+          // (always forwarding lifecycle/attention edges).
+          chatEventFilter: true,
           // `ade/actions/call` takes `backgroundJob: { id, waitMs }`: a long
           // action runs once per id, and a call sent again joins it.
           backgroundActionJobs: true,
@@ -4808,6 +4854,12 @@ export function createMultiProjectRpcRequestHandler(
     if (method === "cloud.drainMessages") {
       if (!options.drainCloudMessages) throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, "This runtime can't send queued chat messages.");
       return await options.drainCloudMessages();
+    }
+    // Lightweight read-only live busy probe for wait-for-idle clients (0 ms
+    // staleness, zero exec overhead). Returns null on non-cloud brains.
+    if (method === "cloud.busyState") {
+      if (!options.readCloudBusyState) return null;
+      return await options.readCloudBusyState();
     }
 
     if (method === "keepAwake.call") {
@@ -6350,6 +6402,10 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "runtimeEvents.setPtyDataFilter") {
       return setRuntimeEventPtyDataFilter(params);
+    }
+
+    if (method === "runtimeEvents.setChatEventFilter") {
+      return setRuntimeEventChatEventFilter(params);
     }
 
     if (method === "appControl.setFrameDemand") {

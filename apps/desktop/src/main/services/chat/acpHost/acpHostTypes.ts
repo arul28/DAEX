@@ -447,6 +447,7 @@ export type AcpBackgroundEvent =
     agentType?: string | null;
     model?: string | null;
     summary: string;
+    standby?: boolean;
     lastToolName: string | null;
     usage?: AgentChatSubagentUsage;
     taskType?: AcpBackgroundTaskType;

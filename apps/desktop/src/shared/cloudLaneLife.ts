@@ -280,6 +280,8 @@ export type CloudLaneJobSnapshot = {
   requestedByChat: string | null;
   /** That request card's id, so the card matches this job and no later one. Absent on older records. */
   requestId?: string | null;
+  /** True once a tier-request job is online while the asking chat is still being told to resume. */
+  requestResumePending?: boolean;
   /**
    * A resize that also grows the disk: the disk's new size in GB. Null (or
    * absent, from an older record) keeps the disk as it is.
@@ -327,6 +329,7 @@ export type CloudLaneLifeMethod =
   | "changeTier"
   | "listJobs"
   | "retryJob"
+  | "promoteJobNow"
   | "cancelJob"
   | "dismissJob";
 
@@ -342,6 +345,7 @@ export type CloudLaneLifeResults = {
   changeTier: CloudLaneJobSnapshot;
   listJobs: CloudLaneJobSnapshot[];
   retryJob: CloudLaneJobSnapshot | null;
+  promoteJobNow: CloudLaneJobSnapshot | null;
   cancelJob: CloudLaneJobSnapshot | null;
   dismissJob: CloudLaneJobSnapshot | null;
 };

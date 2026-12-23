@@ -141,6 +141,19 @@ export function isCloudChatPin(pin: OpenProjectBinding | null | undefined): pin 
   return isSavedChatsPin(pin) || isCloudPin(pin);
 }
 
+export type MovedCloudLaneLookup = (match: {
+  laneId?: string | null;
+  fromInstanceId?: string | null;
+  machineKey?: string | null;
+}) => string | null;
+
+let movedCloudLaneLookup: MovedCloudLaneLookup | null = null;
+
+/** Registers the live lane-jobs store lookup without creating a state <-> component import cycle. */
+export function registerMovedCloudLaneLookup(lookup: MovedCloudLaneLookup): void {
+  movedCloudLaneLookup = lookup;
+}
+
 /**
  * The account key of the cloud computer behind a connection, or null. A
  * connection's own fields may not carry it (ADE Web's target has none, and
@@ -704,6 +717,11 @@ export type SavedChatReach = {
    * (an older server, files with the message): wake, then send, as before.
    */
   queueSend?: (target: SavedChatQueueTarget, args: Parameters<AgentChatApi["send"]>[0]) => Promise<"sent" | "unsupported">;
+  /**
+   * Optional override resolving a moved lane's new machine key during a
+   * live/recent move handoff (defaults to `movedCloudLaneMachineKeyFor`).
+   */
+  movedMachineKeyFor?: (match: { laneId?: string | null; fromInstanceId?: string | null; machineKey?: string | null }) => string | null;
 };
 
 /**
@@ -1189,8 +1207,16 @@ export function withSavedChatReads(
         : readOr(args.sessionId, pin, () => api.getSummary(args, pin), async (gone) => savedOrCachedSummary(gone));
     },
     send: (args, pin) => withMoveSentence(async () => {
+      const resolveMovedKey = (match: { laneId?: string | null; fromInstanceId?: string | null; machineKey?: string | null }) =>
+        reach?.movedMachineKeyFor?.(match) ?? movedCloudLaneLookup?.(match) ?? null;
       const location = locate(args.sessionId, pin);
-      if (location?.computerGone) throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
+      if (location?.computerGone) {
+        const movedKey = resolveMovedKey({ laneId: location.row.laneId ?? null, machineKey: location.machineKey });
+        if (movedKey && reach?.queueSend && await reach.queueSend({ machineKey: movedKey, chatId: location.chatId, row: location.row }, args) === "sent") {
+          return;
+        }
+        throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
+      }
       // A computer this window never connected to (another desktop made it):
       // reach it by its machine key, which wakes it, then send there.
       // So is an ADE Cloud computer this window has a connection to that went
@@ -1200,7 +1226,22 @@ export function withSavedChatReads(
         // Picks made while the chat rested reach it before this send.
         await applyDirectSendPicks(args.sessionId, location, (picks) => wakeOnRefusal(pin, args.sessionId, (callPin) => api.updateSession({ sessionId: args.sessionId, ...picks }, callPin), true));
         const target = args.clientSendId && reach?.queueSend ? cloudConnectionQueueTarget(pin, args.sessionId) : null;
-        if (!target || !reach?.queueSend) return wakeOnRefusal(pin, args.sessionId, (callPin) => sendDirect(args, callPin));
+        if (!target || !reach?.queueSend) {
+          try {
+            return await wakeOnRefusal(pin, args.sessionId, (callPin) => sendDirect(args, callPin));
+          } catch (error) {
+            if (goneConnection(error) && pin?.kind === "remote" && reach?.queueSend) {
+              const movedKey = resolveMovedKey({
+                fromInstanceId: pin.hostname ?? null,
+                machineKey: cloudConnectionMachineKey(pin.targetId),
+              });
+              if (movedKey && await reach.queueSend({ machineKey: movedKey, chatId: args.sessionId, row: { provider: null, model: null } }, args) === "sent") {
+                return;
+              }
+            }
+            throw error;
+          }
+        }
         return sendToCloudComputer(target, reach.queueSend, args, pin);
       }
       // The account's queue keeps the message and wakes the computer; the
