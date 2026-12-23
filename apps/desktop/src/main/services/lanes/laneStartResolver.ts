@@ -10,7 +10,9 @@ import {
   type GitRunResult,
 } from "../git/git";
 import { isGitObjectId } from "../git/gitHeadFs";
+import { snapshotFolderTree } from "../git/folderSnapshot";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
+import { startEmptyRepository } from "./emptyRepositoryStart";
 import {
   laneStartRefLabel,
   laneStartSourceBranch,
@@ -60,8 +62,9 @@ function branchListingError(result: GitRunResult): Error {
 
 /**
  * The error for a start branch that does not resolve. A repository with no
- * commit at all (a fresh `git init`) has no branch to start from yet, and
- * "wasn't found" would send the user looking for a branch that cannot exist.
+ * commit at all, where DAEX couldn't make the first one, has no branch to
+ * start from yet, and "wasn't found" would send the user looking for a branch
+ * that cannot exist.
  */
 async function missingStartBranchError(projectRoot: string, refs: readonly string[], message: string): Promise<Error> {
   const anyRef = await runGit(["for-each-ref", "--count=1", "--format=%(refname)"], { cwd: projectRoot, timeoutMs: 10_000 });
@@ -94,7 +97,8 @@ async function missingStartBranchError(projectRoot: string, refs: readonly strin
  *
  * Never throws for a fallback it can explain: a failed fetch uses the last
  * fetched copy, a missing remote branch uses the local one (and the reverse),
- * and each fallback adds a note. It throws only when the branch exists nowhere.
+ * and each fallback adds a note. A repository with no commit gets its first one
+ * (`emptyRepositoryStart.ts`). It throws only when the branch exists nowhere.
  */
 export async function resolveLaneStart(args: {
   start: LaneStart;
@@ -122,6 +126,13 @@ export async function resolveLaneStart(args: {
   }
   const notes: string[] = [];
   const remoteRef = `origin/${sourceBranch}`;
+  /** A repository with no commit at all starts from its remote's work, or from the first commit made now. */
+  const emptyRepositoryStart = async (): Promise<ResolvedLaneStart | null> => {
+    const empty = await startEmptyRepository(projectRoot, args.primary);
+    if (empty.kind === "fetched") return await resolveLaneStart({ ...args, skipFetch: true, fetchedRemote: null });
+    if (empty.kind === "no") return null;
+    return { start, sourceBranch: empty.branch, startRef: empty.startRef, startSha: empty.sha, copyFrom: empty.copyFrom, notes: empty.notes };
+  };
 
   if (start.on === "remote") {
     if (!args.skipFetch) {
@@ -140,6 +151,8 @@ export async function resolveLaneStart(args: {
       notes.push(`${sourceBranch} isn't on the remote yet; started from your local ${sourceBranch}.`);
       return { start, sourceBranch, startRef: sourceBranch, startSha: localSha, copyFrom: null, notes };
     }
+    const empty = await emptyRepositoryStart();
+    if (empty) return empty;
     throw await missingStartBranchError(
       projectRoot,
       [`refs/remotes/${remoteRef}`, `refs/heads/${sourceBranch}`],
@@ -152,6 +165,8 @@ export async function resolveLaneStart(args: {
   if (!startSha) {
     startSha = await verifyCommit(`refs/remotes/${remoteRef}`, projectRoot);
     if (!startSha) {
+      const empty = await emptyRepositoryStart();
+      if (empty) return empty;
       throw await missingStartBranchError(
         projectRoot,
         [`refs/heads/${sourceBranch}`, `refs/remotes/${remoteRef}`],
@@ -175,8 +190,7 @@ export async function resolveLaneStart(args: {
 /**
  * Copy a folder's uncommitted work (staged, unstaged and untracked, minus
  * ignored files) into another worktree of the same repository, as unstaged
- * changes. The source folder and its index are never written: the snapshot is
- * built in a temporary index.
+ * changes. The source folder and its index are never written.
  *
  * Returns the number of files the copy touched; 0 when there was nothing to copy.
  */
@@ -184,32 +198,9 @@ export async function copyUncommittedChanges(args: {
   fromPath: string;
   toPath: string;
 }): Promise<number> {
+  const treeSha = await snapshotFolderTree(args.fromPath);
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ade-lane-copy-"));
   try {
-    const indexPathResult = await runGit(["rev-parse", "--git-path", "index"], { cwd: args.fromPath, timeoutMs: 10_000 });
-    const tmpIndex = path.join(tmpDir, "index");
-    if (indexPathResult.exitCode !== 0) {
-      throw new Error(indexPathResult.stderr.trim() || "Couldn't find the folder's git index.");
-    }
-    // Start from the folder's real index. Only a folder with no index yet may
-    // start empty: an empty index would turn ignored-but-tracked files into
-    // deletions in the copy.
-    const indexPath = path.resolve(args.fromPath, indexPathResult.stdout.trim());
-    try {
-      await fs.promises.copyFile(indexPath, tmpIndex);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        throw new Error(`Couldn't read the folder's git index. ${error instanceof Error ? error.message : String(error)}`.trim());
-      }
-    }
-    const env = { GIT_INDEX_FILE: tmpIndex };
-    // A personal `core.safecrlf` must not refuse a file ADE only snapshots.
-    const add = await runGit(["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "add", "-A"], { cwd: args.fromPath, timeoutMs: 120_000, env });
-    if (add.exitCode !== 0) throw new Error(add.stderr.trim() || "Couldn't read the uncommitted changes.");
-    const tree = await runGit(["write-tree"], { cwd: args.fromPath, timeoutMs: 60_000, env });
-    const treeSha = tree.exitCode === 0 ? tree.stdout.trim() : "";
-    if (!treeSha) throw new Error(tree.stderr.trim() || "Couldn't snapshot the uncommitted changes.");
-
     const patchPath = path.join(tmpDir, "changes.patch");
     const diff = await runGit(
       ["diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", `--output=${patchPath}`, "HEAD", treeSha],

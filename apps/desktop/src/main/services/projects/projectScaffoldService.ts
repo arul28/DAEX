@@ -399,7 +399,7 @@ export function createProjectScaffoldService({
         await recordDaexCredentialHelper(rootPath, gitHost, launcher);
       }
 
-      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath, written)) {
+      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath, written, { sharedFirstCommit: Boolean(daexRemoteUrl) })) {
         throw codedError("Could not create the initial commit.", "initial_commit_failed");
       }
       if (daexRef) {
@@ -555,10 +555,17 @@ export function createProjectScaffoldService({
    * repository has no commits yet. Uses the user's configured Git identity when
    * present, or a one-shot `-c` fallback (`DAEX <noreply@ade-app.dev>`) without
    * writing to the user's Git config.
+   *
+   * `sharedFirstCommit`: on top of the first commit that every computer makes
+   * (`firstCommit.ts`). A cloud computer can start on the project before this
+   * folder's first push, and both then share their history.
    */
-  const createInitialCommitIfEmpty = async (rootPath: string, written: readonly string[] = []): Promise<boolean> => {
+  const createInitialCommitIfEmpty = async (rootPath: string, written: readonly string[] = [], options: { sharedFirstCommit?: boolean } = {}): Promise<boolean> => {
     const headCheck = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 });
     if (headCheck.exitCode === 0) return false;
+    if (options.sharedFirstCommit && !await startBranchAtFirstCommit(rootPath, "main")) {
+      logger.warn("project_scaffold.shared_first_commit_failed", { rootPath });
+    }
 
     const dataDir = resolveProjectAdeDir(rootPath);
     const dataFiles = [".gitignore", ...ADE_TRACKED_PLACEHOLDER_PATHS].map((rel) =>

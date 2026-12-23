@@ -1,0 +1,101 @@
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
+import { BRAND } from "../../../shared/brand";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { EMPTY_TREE, startBranchAtFirstCommit, writeFirstCommit } from "../git/firstCommit";
+import { snapshotFolderTree } from "../git/folderSnapshot";
+import { runGit } from "../git/git";
+import { GIT_REMOTE_FETCH_TIMEOUT_MS } from "../git/gitTimeouts";
+import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
+import type { LaneStartFolder } from "./laneStartResolver";
+
+const LOCAL_TIMEOUT_MS = 10_000;
+const REMOTE_LOOK_TIMEOUT_MS = 20_000;
+const FIRST_PUSH_TIMEOUT_MS = 60_000;
+
+const REMOTE_NOT_REACHED_NOTE =
+  `${BRAND.NAME} couldn't reach this project online, so the lane starts empty. If the project has files there, pull them when you're online.`;
+
+export type EmptyRepositoryStart =
+  /** The remote has work, and it is fetched now: resolve the start again. */
+  | { kind: "fetched" }
+  /** The repository has its first commit now, and the lane starts there. */
+  | { kind: "started"; branch: string; startRef: string; sha: string; copyFrom: LaneStartFolder | null; notes: string[] }
+  /** Not an empty repository, or it can't start this way. */
+  | { kind: "no" };
+
+type Remote = "none" | "empty" | "has_work" | "not_reached";
+
+async function lookAtRemote(cwd: string): Promise<Remote> {
+  const origin = await runGit(["config", "--get", "remote.origin.url"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  if (origin.exitCode !== 0 || !origin.stdout.trim()) return "none";
+  const refs = await runGitWithGithubAuthFallback(["ls-remote", "origin"], { cwd, timeoutMs: REMOTE_LOOK_TIMEOUT_MS });
+  if (refs.exitCode !== 0) return "not_reached";
+  return refs.stdout.trim() ? "has_work" : "empty";
+}
+
+/**
+ * A DAEX Cloud computer's push of the first commit, so the project has a
+ * branch online from its first lane on. Only to the branch name the remote
+ * gave with the clone. A refusal is no reason to stop: the lane starts anyway.
+ */
+async function pushFirstCommit(cwd: string, branch: string): Promise<boolean> {
+  const upstream = await runGit(["config", "--get", `branch.${branch}.merge`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  if (upstream.stdout.trim() !== `refs/heads/${branch}`) return false;
+  const pushed = await runGitWithGithubAuthFallback(
+    ["push", "--no-verify", "origin", `${FIRST_COMMIT.oid}:refs/heads/${branch}`],
+    { cwd, timeoutMs: FIRST_PUSH_TIMEOUT_MS },
+  );
+  if (pushed.exitCode !== 0) return false;
+  // A one-branch clone of an empty repository has no fetch rule, so Git noted nothing about origin.
+  const fetchRule = await runGit(["config", "--get-all", "remote.origin.fetch"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  if (fetchRule.exitCode !== 0) {
+    await runGit(["config", "remote.origin.fetch", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  }
+  return (await runGit(["update-ref", `refs/remotes/origin/${branch}`, FIRST_COMMIT.oid], { cwd, timeoutMs: LOCAL_TIMEOUT_MS })).exitCode === 0;
+}
+
+/**
+ * The start of a lane in a repository with no commit at all: DAEX makes the
+ * first one (`FIRST_COMMIT`, no files), so a person is never asked to. The
+ * remote is looked at before: work there is fetched and used instead. Files
+ * in the main folder that were never committed go to the lane as uncommitted
+ * changes; when they can't be read, the answer is `no`.
+ */
+export async function startEmptyRepository(projectRoot: string, primary: LaneStartFolder | null): Promise<EmptyRepositoryStart> {
+  const git = (args: string[]) => runGit(args, { cwd: projectRoot, timeoutMs: LOCAL_TIMEOUT_MS });
+  const refs = await git(["for-each-ref", "--count=1", "--format=%(refname)"]);
+  if (refs.exitCode !== 0 || refs.stdout.trim()) return { kind: "no" };
+  const head = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  const branch = head.exitCode === 0 ? head.stdout.trim() : "";
+  if (!branch) return { kind: "no" };
+
+  const useRemoteWork = async (): Promise<EmptyRepositoryStart> => {
+    await runGitWithGithubAuthFallbackOrThrow(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], {
+      cwd: projectRoot,
+      timeoutMs: GIT_REMOTE_FETCH_TIMEOUT_MS,
+    });
+    return { kind: "fetched" };
+  };
+  const remote = await lookAtRemote(projectRoot);
+  if (remote === "has_work") return await useRemoteWork();
+
+  const files = primary ? await snapshotFolderTree(primary.worktreePath).catch(() => null) : EMPTY_TREE;
+  if (files === null || !await writeFirstCommit(projectRoot)) return { kind: "no" };
+
+  let pushed = false;
+  if (remote === "empty" && isAdeCloudComputer()) {
+    pushed = await pushFirstCommit(projectRoot, branch);
+    // Refused because somebody was faster: their work is the start.
+    if (!pushed && await lookAtRemote(projectRoot) === "has_work") return await useRemoteWork();
+  }
+
+  if (!await startBranchAtFirstCommit(projectRoot, branch)) return { kind: "no" };
+  return {
+    kind: "started",
+    branch,
+    startRef: pushed ? `origin/${branch}` : branch,
+    sha: FIRST_COMMIT.oid,
+    copyFrom: files === EMPTY_TREE ? null : primary,
+    notes: remote === "not_reached" ? [REMOTE_NOT_REACHED_NOTE] : [],
+  };
+}
