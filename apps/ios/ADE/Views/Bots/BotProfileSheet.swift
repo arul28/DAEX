@@ -78,8 +78,10 @@ struct BotProfileSheet: View {
   private func load(_ tab: BotProfileTab) async {
     switch tab {
     case .activity:
+      async let texts: Void = model.loadTexts(sync: syncService)
       await model.loadActivity(bot, sync: syncService)
       await model.loadMemory(bot, sync: syncService)
+      await texts
     case .memory:
       await model.loadMemory(bot, sync: syncService)
     case .computer:
@@ -101,6 +103,7 @@ struct BotProfileSheet: View {
     if let unreachableLine, home.offline {
       ADEEmptyStateView(symbol: "desktopcomputer", title: "Machine offline", message: unreachableLine, tint: bot.look.tintColor)
     } else {
+      BotTextingNote(bot: bot, texts: model.texts)
       CtoSectionTitle(title: "Now")
       let open = model.children.filter { $0.endedAt == nil && $0.status != "ended" && ($0.status == "active" || $0.awaitingInput == true) }
       if working {

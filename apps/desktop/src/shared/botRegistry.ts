@@ -85,6 +85,13 @@ export const BOT_PINS_SETTING_KEY = `${BOT_SETTING_KEY_PREFIX}pins`;
 /** The account's groups row (`BotGroups`): one key, not a part of one bot. */
 export const BOT_GROUPS_SETTING_KEY = `${BOT_SETTING_KEY_PREFIX}groups`;
 
+/**
+ * The scout the person texts from Messages (`BotTexting`): one key for the
+ * account, written by the account server when texting is set up or turned off.
+ * The scout's home computer reads it to know that texts come to it.
+ */
+export const BOT_TEXTING_SETTING_KEY = `${BOT_SETTING_KEY_PREFIX}texting`;
+
 const CHAT_PIN_PREFIX = "chat:";
 const PIN_PART_MAX = 200;
 const isPinPart = (value: string): boolean => value.length > 0 && value.length <= PIN_PART_MAX && !/[\s:]/.test(value);
@@ -772,7 +779,7 @@ function readBrain(value: unknown): BotBrain | undefined {
 
 function readStatus(value: unknown): BotStatus | undefined {
   if (!isRecordObject(value) || value.v !== 1) return undefined;
-  const { homeDeviceId, sessionId, lastReplySeq, lastReplyAt, needsYou, needsYouSince, working, activity, notice, updatedAt } = value;
+  const { homeDeviceId, sessionId, lastReplySeq, lastReplyAt, needsYou, needsYouSince, working, activity, notice, texts, updatedAt } = value;
   if (!isNonEmptyString(homeDeviceId) || !isStringOrNull(sessionId ?? null) || !isCount(lastReplySeq)
     || !isStringOrNull(lastReplyAt ?? null) || typeof needsYou !== "boolean" || !isStringOrNull(needsYouSince ?? null)
     || typeof working !== "boolean" || !isNonEmptyString(updatedAt)) {
@@ -791,6 +798,7 @@ function readStatus(value: unknown): BotStatus | undefined {
     activity: working ? readActivityLine(activity) : null,
     // Optional too: a bad value reads as none.
     notice: readStatusNotice(notice),
+    ...(texts === true ? { texts: true as const } : {}),
     updatedAt,
   };
 }
@@ -846,6 +854,7 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
   const parsed: Parsed[] = [];
   let pinned: string[] = [];
   let rawGroups: BotGroup[] = [];
+  let texting: BotRegistryParse["texting"];
   for (const [key, row] of newest) {
     if (key === BOT_PINS_SETTING_KEY) {
       pinned = row.deleted ? [] : parseBotPins(row.value);
@@ -853,6 +862,11 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
     }
     if (key === BOT_GROUPS_SETTING_KEY) {
       rawGroups = row.deleted ? [] : parseBotGroups(row.value);
+      continue;
+    }
+    if (key === BOT_TEXTING_SETTING_KEY) {
+      const value = row.deleted ? null : row.value;
+      if (isRecordObject(value) && value.v === 1 && isBotId(value.botId)) texting = { botId: value.botId, at: typeof value.at === "string" ? value.at : "" };
       continue;
     }
     if (row.deleted) continue;
@@ -971,5 +985,13 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
     members: group.members.map((member) => (isBotId(member) ? merged[member] ?? member : member)),
   }));
   const groups = pruneBotGroups(mappedGroups, (id) => summaries.has(id));
-  return { bots, deleted, skipped, pins, groups, ...(Object.keys(merged).length ? { merged } : {}) };
+  return {
+    bots,
+    deleted,
+    skipped,
+    pins,
+    groups,
+    ...(texting && !deletedAt.has(texting.botId) ? { texting: { ...texting, botId: merged[texting.botId] ?? texting.botId } } : {}),
+    ...(Object.keys(merged).length ? { merged } : {}),
+  };
 }

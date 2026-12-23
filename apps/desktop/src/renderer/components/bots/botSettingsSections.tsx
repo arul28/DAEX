@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { ArrowsLeftRight, Bell, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
+import { ArrowsLeftRight, Bell, ChatCircleText, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isSameProject } from "../../../shared/botRegistry";
 import type { BotSummary } from "../../../shared/types/bots";
@@ -13,12 +13,13 @@ import { deleteBotAsPerson, deleteBotConfirmCopy } from "./botActions";
 import { useBotHome, useLocalDeviceId, type BotHomeView } from "./botHome";
 import { useBotProjectOptions } from "./botProjectOptions";
 import { BotMoveSheet } from "./BotComputerPanel";
+import { TextingSection, useScoutTexts } from "./BotTexting";
 import { botLookTintVar } from "./botTheme";
 import "./botPill.css";
 
 /**
- * A scout's workspace sections in Settings (Computer, Project, Notifications,
- * Delete) and its home badge. Shared by a scout's settings on /bots and the
+ * A scout's workspace sections in Settings (Computer, Project, Texting,
+ * Notifications, Delete) and its home badge. Shared by a scout's settings on /bots and the
  * project CTO's on /cto.
  */
 
@@ -39,7 +40,10 @@ export function useBotWorkspaceExtraSections(
   home: BotHomeView,
   onDeleted: () => void,
   onMoveOverride?: (() => void) | null,
+  /** Settings is open: the texting state is read only then. */
+  active = true,
 ): CtoSettingsExtraSection[] {
+  const texting = useScoutTexts(active && bot != null);
   return useMemo<CtoSettingsExtraSection[]>(() => {
     if (!bot) return [];
     return [
@@ -61,6 +65,15 @@ export function useBotWorkspaceExtraSections(
         group: "workspace",
         render: () => <ProjectSection bot={bot} />,
       },
+      ...(texting ? [{
+        id: "texting",
+        label: "Texting",
+        description: `Text ${bot.name} from your phone's Messages app.`,
+        icon: <ChatCircleText size={14} weight="bold" />,
+        tone: "green" as const,
+        group: "workspace" as const,
+        render: () => <TextingSection bot={bot} view={texting} />,
+      }] : []),
       {
         id: "notifications",
         label: "Notifications",
@@ -81,7 +94,7 @@ export function useBotWorkspaceExtraSections(
         render: () => <DeleteSection bot={bot} onDeleted={onDeleted} />,
       },
     ];
-  }, [bot, home, onDeleted, onMoveOverride]);
+  }, [bot, home, onDeleted, onMoveOverride, texting]);
 }
 
 /**
@@ -95,7 +108,7 @@ export function useScoutWorkspaceSettings(
   onMoveOverride: () => void,
 ): { extraSections: CtoSettingsExtraSection[]; homeBadge: BotHomeBadge | null } {
   const home = useBotHome(bot, active);
-  const extraSections = useBotWorkspaceExtraSections(bot, home, onDeleted, onMoveOverride);
+  const extraSections = useBotWorkspaceExtraSections(bot, home, onDeleted, onMoveOverride, active);
   return { extraSections, homeBadge: bot ? botHomeBadgeFor(home) : null };
 }
 

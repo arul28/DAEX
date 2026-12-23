@@ -1186,6 +1186,20 @@
       ]
     },
     {
+      "name": "ade_scout_texts",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "Texting a scout: a phone set up, turned on or off, a day with texts, a text nobody's computer picked up, quiet warnings, seats running out, and a day someone wasn't offered it because every seat was taken. Never a number, a name or a word of a text.",
+      "properties": [
+        "client",
+        "step",
+        "reason"
+      ]
+    },
+    {
       "name": "ade_free_models_refused",
       "platforms": [
         "server"

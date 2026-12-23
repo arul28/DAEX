@@ -200,3 +200,15 @@ export function cachedHmacSha256Key(secret: string): Promise<CryptoKey> {
   }
   return imported;
 }
+
+/**
+ * A keyed hash of `value`, the same for every account: how a row is found by
+ * something that must not be readable from the database (a phone number has too
+ * few values for a plain hash). `label` keeps one use apart from another.
+ */
+export async function keyedHash(env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">, label: string, value: string): Promise<string | null> {
+  const raw = env.CLOUD_CHAT_MASTER_KEY?.trim();
+  if (!raw) return null;
+  const key = await cachedHmacSha256Key(`ade.cloud.keyed-hash.v1\0${raw}`);
+  return toBase64(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(`${label}\0${value}`))));
+}

@@ -17,6 +17,8 @@ final class BotPageModel: ObservableObject {
   /// A resting cloud scout's last saved tools (the account copy); nil until read.
   @Published var savedToolUse: [SessionToolUse]?
   @Published var routines: [AgentChatScheduledWorkItem] = []
+  /// Texting from Messages, as the account server answers it; nil until read (or an older server).
+  @Published var texts: ScoutTexts?
   @Published var loading: Set<String> = []
   @Published var errors: [String: String] = [:]
   /// Bumped after each saved write: the settings pages say "Saved".
@@ -76,6 +78,14 @@ final class BotPageModel: ObservableObject {
       let summary = try await client.botCopyToolUse(botId: bot.id, origin: origin)
       return summary.available ? (summary.copy?.toolUse ?? []) : []
     }) { savedToolUse = $0 }
+  }
+
+  /// Account data: no computer is asked or woken. A failed read keeps what was known.
+  func loadTexts(sync: SyncService) async {
+    await read("texts", {
+      guard let client = await sync.cloudServerClient() else { return texts }
+      return try await client.scoutTexts()
+    }) { texts = $0 }
   }
 
   /// Every routine, finished ones too: Settings shows what recently ran.

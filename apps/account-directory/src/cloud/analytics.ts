@@ -538,6 +538,31 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
   })());
 }
 
+/* ---- Texting a scout (`scoutTexts.ts`) ---- */
+
+export type ScoutTextsEvent = {
+  /**
+   * `active_day`: a day with at least one text. `offline`: a text nobody's computer picked up.
+   * `missed`: a day an account wasn't offered it because every seat was taken. `seats` (low, full): the seats run out.
+   */
+  step: "set_up" | "on" | "active_day" | "offline" | "warned" | "off" | "missed" | "seats";
+  reason?: string;
+};
+
+/** One `ade_scout_texts` per account, step and key. Never a number, a name or a word of a text. */
+export function captureScoutTexts(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, event: ScoutTextsEvent, key: string, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_scout_texts",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-scout-texts-v1:${userId}:${event.step}:${event.reason ?? ""}:${key}`),
+      timestamp: new Date(now).toISOString(),
+      properties: { client: "account", step: event.step, ...(event.reason ? { reason: event.reason } : {}), $geoip_disable: true },
+    });
+  })());
+}
+
 /* ---- DAEX Free Models refusals (`freeModels.ts`) ---- */
 
 /** The refusal's closed code: what the call's answer says in `error.code`. */

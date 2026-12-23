@@ -17,7 +17,7 @@ import {
  * a dated entry to `changelog` below. A second change on the same date keeps
  * this date and adds `.2` to those two versions.
  */
-const LAST_UPDATED = "December 18, 2026";
+const LAST_UPDATED = "December 22, 2026";
 /** Also the security contact on `/security`. */
 export const CONTACT_EMAIL = "arulsharma1028@gmail.com";
 
@@ -166,6 +166,14 @@ const sections: Section[] = [
     ],
   },
   {
+    id: "texting",
+    title: "Texting a scout",
+    body: [
+      "Where it is offered, you can text one of your scouts from the Messages app. It is off until you enter your phone number and send the first text yourself. Photon provides the scout's number. Photon and Apple's iMessage carry the texts, so Photon gets your phone number, the scout's name and picture, and everything you and the scout text each other, including pictures and files. Don't text passwords or keys; the scout sends you to DAEX for those.",
+      "DAEX's account server keeps your number encrypted, the scout's number and when you last texted. It passes each text to the computer your scout runs on and does not keep it; your scout's chat does. DAEX never sells your number or uses it for marketing, and only your scout texts it. DAEX deletes the number when you turn texting off, reply STOP, go 15 days without a text (after two warning emails), or delete your account.",
+    ],
+  },
+  {
     id: "analytics",
     title: "Product analytics (PostHog)",
     body: [
@@ -267,6 +275,7 @@ const sections: Section[] = [
           "Clerk — sign-in and account profiles.",
           "Stripe — payments and billing.",
           "Resend — DAEX's emails.",
+          "Photon — texts between you and a scout, when you turn on texting.",
           "Cloudflare — this website, DAEX's servers, databases and storage, the connection relay, the vault and key service, and diagnostic reports.",
           "Product Hunt — the featured badge on this website.",
           "X (Twitter) — ad conversion measurement for website visits, download clicks and web sign-ups.",
@@ -357,8 +366,9 @@ const sections: Section[] = [
       "When DAEX makes a material change, it updates this page and the date at the top, adds an entry below, and shows a one-time notice in the desktop app, DAEX on the web and the iPhone app. If you keep using DAEX after a change, you accept the changed policy.",
       {
         list: [
-          `${LAST_UPDATED} — Gravity's pixel on this website: it now also reports clicks on the download buttons, and the site turns off its options to read what you type into forms, to copy other ad tags and analytics data, and to read your browser's Topics interests. Also described the browser fingerprint the pixel sends to recognise the same browser again.`,
-          `${LAST_UPDATED} — Ads in DAEX Cloud chats: you can give an ad a thumbs up or a thumbs down. DAEX's server tells Gravity your reaction, with the ad's own tracking link, the chat's scrambled session ID, your scrambled ID, and your IP address and app or browser details; a thumbs down also hides that ad. Nothing is sent while ads are off. Ad requests from the DAEX app for iPhone and iPad now also name the app (its App Store ID), so Gravity can send ads the app can draw.`,
+          `${LAST_UPDATED} — Texting a scout: if you turn it on, your phone number and your texts with that scout go through Photon and Apple's iMessage. DAEX's server keeps your number encrypted until you turn texting off.`,
+          `December 18, 2026 — Gravity's pixel on this website: it now also reports clicks on the download buttons, and the site turns off its options to read what you type into forms, to copy other ad tags and analytics data, and to read your browser's Topics interests. Also described the browser fingerprint the pixel sends to recognise the same browser again.`,
+          `December 18, 2026 — Ads in DAEX Cloud chats: you can give an ad a thumbs up or a thumbs down. DAEX's server tells Gravity your reaction, with the ad's own tracking link, the chat's scrambled session ID, your scrambled ID, and your IP address and app or browser details; a thumbs down also hides that ad. Nothing is sent while ads are off. Ad requests from the DAEX app for iPhone and iPad now also name the app (its App Store ID), so Gravity can send ads the app can draw.`,
           `December 17, 2026 — DAEX advertises in other AI apps through Gravity. Unless website analytics is off, your browser sends Global Privacy Control, or you are in the EU, the EEA, the UK or Switzerland, this website runs Gravity's ad pixel and keeps the Gravity ad click you arrived with for 30 days, and the desktop app and CLI sign-in page passes through daex.dev to carry it. For accounts that came from a Gravity ad, or signed up in the United States or Canada, DAEX tells Gravity when the account is created, when it first runs an agent and when it first starts a paid plan, with the account email (hashed by Gravity), the sign-up IP address and browser, and any Gravity click identifiers, so Gravity can credit an ad it showed. Turning ads off, website analytics off or Global Privacy Control stops it. So DAEX's ads skip people who already use DAEX, DAEX may give Gravity hashed account emails (never for accounts with ads off or Global Privacy Control). Ad requests in DAEX Cloud chats now also carry your plan, the app and the kind of chat, for Gravity's reports only, and a privacy signal (US: told about ads, not turned off; EU, EEA, UK and Switzerland: GDPR applies).`,
           `December 17, 2026 — Promo codes: described how this website keeps a promo code from a link, how a code is added when you create your account, that product analytics records when a code is accepted, refused or paid, and which records stay after you delete your account: a promo code that gave you credits, and hashes of the computers your account was seen on.`,
           `December 16, 2026 — DAEX Free Models: some models now run without Gravity. Choosing GPT-6.1 Terra or GPT-6.2 Sol sends that chat, through OpenRouter, to the model's maker, OpenAI, or another host that serves the model for it, whenever you first turned DAEX Free Models on. A GLM or DeepSeek chat may still go to another provider only after you agree to the updated notice. The provider gets what the chat sends the model and a scrambled session ID, and not your IP address, your email or any detail of your account. DAEX also keeps a daily count of what your use of these models cost, to show what is left of the day.`,

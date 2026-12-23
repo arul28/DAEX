@@ -65,6 +65,7 @@ import {
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
+import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
@@ -3190,6 +3191,8 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
   if (isPhoneViewerRequest(path, request.method)) return handlePhoneViewer();
   // The provider's status webhook: its Standard Webhooks signature is the proof, never an account token.
   if (isAgent37WebhookRequest(path, request.method)) return handleAgent37Webhook(request, env, Date.now(), { provider: providerFor(env), waitUntil });
+  // Photon's events for people texting their scout: its Standard Webhooks signature is the proof.
+  if (isScoutTextsWebhookRequest(path, request.method)) return handleScoutTextsWebhook(request, env, Date.now(), waitUntil);
   // The new computer's join has no account token yet: its one-time code is the proof.
   if (isLaunchJoinRequest(path, request.method)) {
     return providerCall(() => handleLaunchJoin(request, env, path, { provider: providerFor(env), now: Date.now() }));
@@ -3505,6 +3508,8 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     }
     return routeBotShelf(request, url, env, userId);
   }
+  // Texting a scout from Messages: rows, Photon and the two relays, no computer.
+  if (isScoutTextsRequest(path)) return routeScoutTexts(request, path, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.linearQuery) return routeLinearQuery(request, env, caller.userId, now, waitUntil);
   if (path === CLOUD_EDGE_PATHS.jiraSearch) return routeJiraSearch(request, env, caller.userId, now);
   if (path === CLOUD_EDGE_PATHS.jiraIssue) return routeJiraIssue(request, env, caller.userId, now);

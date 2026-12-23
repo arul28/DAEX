@@ -297,6 +297,7 @@ import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { MachineRemovalComposer } from "./MachineRemovalCard";
+import { ScoutTextingComposer } from "./ScoutTextingCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestComposer, passwordLoginSelfAnswers } from "./PasswordLoginCard";
 import {
@@ -11291,6 +11292,21 @@ function AgentChatComposerImpl({
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers); }}
+            />
+          );
+        }
+
+        if (askQuestionRequest && nativeCard?.kind === "scout-texting") {
+          // The texting setup card. This window sets it up with the account;
+          // the scout's computer closes the card once the first text is in.
+          return (
+            <ScoutTextingComposer
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              onDecline={() => { void onApproval("decline"); }}
             />
           );
         }

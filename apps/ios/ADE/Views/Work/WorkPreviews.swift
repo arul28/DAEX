@@ -2286,6 +2286,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case botSettingsMemory = "bot-settings-memory"
   case botSettingsComputer = "bot-settings-computer"
   case botSettingsOffline = "bot-settings-offline"
+  case botSettingsTexting = "bot-settings-texting"
   /// The launch update gate: the phone's cover (App Store, TestFlight) and a
   /// machine's card (from the phone, too old, ADE Cloud). See `UpdateGateViews.swift`.
   case updateGatePhone = "update-gate-phone"
@@ -2318,6 +2319,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
   /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
   /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
+  /// A scout's texting setup card; `-scoutTexts` picks the step (`BotsPreviews`).
+  case scoutTextingCard = "scout-texting-card"
   case applePlanPreview = "apple-plan-preview"
   case applePlanTest = "apple-plan-test"
   case applePlanNamed = "apple-plan-named"
@@ -2884,6 +2887,8 @@ struct ADEPreviewScreenHost: View {
       BotSettingsPreviewScreen(route: .home)
     case .botSettingsOffline:
       BotSettingsPreviewScreen(route: .memory, offline: true)
+    case .botSettingsTexting:
+      BotSettingsPreviewScreen(route: ProcessInfo.processInfo.arguments.contains("-scoutTextsHome") ? nil : .texting, texts: BotsPreviewData.texts)
     case .updateGatePhone:
       PhoneUpdateGatePreviewHost()
     case .updateGatePhoneTestFlight:
@@ -2977,6 +2982,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanNamed: WorkApplePlanCardPreview(variant: "named")
     case .applePlanNamedLong: WorkApplePlanCardPreview(variant: "named-long")
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
+    case .scoutTextingCard: ScoutTextingCardPreview()
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
     case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")

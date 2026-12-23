@@ -252,6 +252,8 @@ export type BotStatus = {
    * write none and ignore it.
    */
   notice?: BotStatusNotice | null;
+  /** This home can text for the scout (`botTexting.ts`). Older builds write none: texting isn't offered there. */
+  texts?: true;
   updatedAt: string;
 };
 
@@ -359,6 +361,12 @@ export type BotRegistryParse = {
    * dropped from their members. Absent from an older brain's answer: no groups.
    */
   groups?: BotGroup[];
+  /**
+   * The scout the person texts from Messages (`bots.texting`). Only its home
+   * computer needs it; an app asks the account server (`CloudScoutTexts`).
+   * Absent: none, or an older brain's answer.
+   */
+  texting?: { botId: BotId; at: string };
   /**
    * CTO ids that stand for another live CTO: a renamed repository has one CTO
    * (the oldest), and the id of each of its other addresses names it. A CTO

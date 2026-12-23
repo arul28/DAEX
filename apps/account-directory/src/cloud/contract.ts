@@ -4634,7 +4634,123 @@ export const CLOUD_EDGE_PATHS = {
   internalEventWake: "/cloud/internal/event-wake",
   /** The webhook relay's read of the accounts deleted in the last day (`accountErasure.ts`). */
   internalDeletedAccounts: "/cloud/internal/deleted-accounts",
+  /** `GET` / `POST` / `DELETE`: texting a scout from the phone's Messages app (`CloudScoutTexts`). */
+  scoutTexts: "/cloud/scout-texts",
+  /** `POST`: the scout's home computer picks up the line its texts arrive on (`CloudScoutTextsConnected`). */
+  scoutTextsConnect: "/cloud/scout-texts/connect",
+  /** `POST`: the scout's home computer texts the person (`CloudScoutTextSend`). */
+  scoutTextsSend: "/cloud/scout-texts/send",
+  /** `POST`: Photon's signed events (`photon.ts`). */
+  scoutTextsWebhook: "/cloud/scout-texts/webhook",
 } as const;
+/** `/cloud/scout-texts/files/:id`: a picture or file the person texted. */
+export const cloudScoutTextFilePath = (fileId: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}/files/${encodeURIComponent(fileId)}`;
+
+/* ---- Texting a scout from Messages (`scoutTexts.ts`) ---- */
+
+/** Days with no text before the number is taken back, and the two days a warning email goes out. */
+export const CLOUD_SCOUT_TEXTS_QUIET_DAYS = { firstWarning: 10, lastWarning: 14, release: 15 } as const;
+/** Texts one account may send its scout in a UTC day, and texts its scout may send back. Photon allows 5,000 a day for everyone together. */
+export const CLOUD_SCOUT_TEXTS_PER_DAY = 200;
+/** The longest single text; the scout's home splits a longer answer. */
+export const CLOUD_SCOUT_TEXT_MAX_CHARS = 4_000;
+/** The largest contact photo a client may send (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES = 96 * 1024;
+/** The largest file a scout may text (bytes, before base64). */
+export const CLOUD_SCOUT_TEXT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * `GET /cloud/scout-texts`: what this account sees.
+ * - `hidden`: texting isn't offered (switched off, or every spot is taken). Show nothing.
+ * - `off`: not set up.
+ * - `pending`: set up, waiting for the person's first text (`link` opens it).
+ * - `on`: texting `botId` at `number`.
+ */
+export type CloudScoutTexts =
+  | { state: "hidden" }
+  | { state: "off"; problem?: CloudScoutTextsProblem }
+  | {
+    state: "pending";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** The text the person sends first; it carries the code that proves the phone is theirs. */
+    firstText: string;
+    /** Opens Messages with `firstText` typed (`sms:`). */
+    link: string;
+    expiresAt: number;
+    problem?: CloudScoutTextsProblem;
+  }
+  | {
+    state: "on";
+    botId: string;
+    number: string;
+    phoneLast4: string;
+    /** Opens the chat in Messages. */
+    link: string;
+    since: number;
+    lastTextAt: number | null;
+    problem?: CloudScoutTextsProblem;
+  };
+
+/**
+ * What last kept texting from working, for the setup screens and the scout's
+ * own check (`daex scouts texting`). Gone once a text gets through.
+ * - `not_imessage`: it came as a green text, whose sender can be faked.
+ * - `wrong_code`: the first text didn't carry the code.
+ * - `wrong_sender`: the first text came from an email address or another number.
+ * - `expired`: nobody sent the first text in time.
+ * - `limit`: the day's texts are used up.
+ */
+export type CloudScoutTextsProblem = { kind: "not_imessage" | "wrong_code" | "wrong_sender" | "expired" | "limit"; at: number };
+
+/** `POST /cloud/scout-texts`: set up texting, or move it to another scout. */
+export type CloudScoutTextsSetup = {
+  botId: string;
+  /** The scout's name, for its contact. */
+  name: string;
+  /** The person's own mobile number. May be left out when only the scout changes. */
+  phone?: string | null;
+  /** The scout's face, base64 JPEG, for its contact. */
+  photo?: string | null;
+};
+
+/** `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted. */
+export type CloudScoutTextsConnected = { hookId: string | null };
+
+/** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
+export type CloudScoutTextSend =
+  | { botId: string; kind: "typing"; active: boolean }
+  | { botId: string; kind: "text"; text: string; key: string }
+  /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
+  | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
+  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string };
+
+/** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
+export type CloudScoutTextSent = { ok: true; messageId: string | null };
+
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. */
+export type CloudScoutTextEvent =
+  | {
+    v: 1;
+    type: "text";
+    id: string;
+    botId: string;
+    text: string;
+    files: Array<{ id: string }>;
+    at: string;
+  }
+  | {
+    v: 1;
+    type: "choice";
+    id: string;
+    botId: string;
+    /** The `choices` message that was answered. */
+    messageId: string;
+    choice: string;
+    at: string;
+  };
+
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */
 export const cloudBotCopyPath = (botId: string): string => `/cloud/bots/${encodeURIComponent(botId)}/copy`;
 /** `/cloud/instances/:id/event-wakes`: the topics that wake this computer at rest. */

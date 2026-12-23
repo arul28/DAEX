@@ -192,9 +192,28 @@ enum BotsPreviewData {
     ]
   }
 
+  /// `-adePreviewScreen bot-settings-texting -scoutTexts <off|pending|problem|on|other>`; `scout-texting-card` and `bot-profile-activity` take the same
+  /// (`-scoutTextsHome` shows the settings home instead of the page).
+  static var texts: ScoutTexts { texts(UserDefaults.standard.string(forKey: "scoutTexts")) }
+
+  static func texts(_ kind: String?) -> ScoutTexts {
+    let line = ScoutTexts.Line(botId: releaseId, number: "+14155550142", phoneLast4: "0199", link: URL(string: "sms:+14155550142"))
+    switch kind {
+    case "problem":
+      var refused = line
+      refused.problem = .wrongSender
+      return .pending(refused)
+    case "pending": return .pending(line)
+    case "on": return .on(line)
+    case "other": return .on(.init(botId: docsId, number: line.number, phoneLast4: line.phoneLast4, link: line.link))
+    default: return .off
+    }
+  }
+
   static func model(_ id: String) -> BotPageModel {
     let model = BotPageModel(botId: id)
     model.isFixture = true
+    if UserDefaults.standard.string(forKey: "scoutTexts") != nil { model.texts = texts }
     model.identity = CtoPreviewData.snapshot.identity
     model.memory = CtoPreviewData.memory
     model.routines = CtoPreviewData.routines
@@ -358,6 +377,7 @@ struct BotScreenPreviewScreen: View {
 struct BotSettingsPreviewScreen: View {
   var route: BotSettingsRoute? = nil
   var offline = false
+  var texts: ScoutTexts? = nil
   @StateObject private var model = BotsPreviewData.model(BotsPreviewData.releaseId)
 
   var body: some View {
@@ -373,7 +393,40 @@ struct BotSettingsPreviewScreen: View {
       initialRoute: route,
       onDeleted: {}
     )
-    .onAppear { BotsPreviewData.loadStore() }
+    .onAppear {
+      BotsPreviewData.loadStore()
+      model.texts = texts
+    }
   }
 }
+/// `-adePreviewScreen scout-texting-card -scoutTexts <off|pending|problem|on|other|flow>`:
+/// the texting setup card as the chat shows it. `flow` plays the whole setup.
+struct ScoutTextingCardPreview: View {
+  @State private var texts = BotsPreviewData.texts
+
+  var body: some View {
+    let bot = BotsPreviewData.bot(BotsPreviewData.releaseId)
+    VStack {
+      Spacer()
+      WorkScoutTextingCard(
+        card: WorkScoutTextingCardModel(botId: bot.id, name: bot.name),
+        busy: false,
+        onDecline: {},
+        fixture: texts,
+        fixtureLook: bot.look
+      )
+      .padding(.horizontal, 14)
+      .padding(.bottom, 24)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .task {
+      guard UserDefaults.standard.string(forKey: "scoutTexts") == "flow" else { return }
+      for (wait, kind) in [(16.0, "pending"), (5.0, "on")] {
+        try? await Task.sleep(for: .seconds(wait))
+        texts = BotsPreviewData.texts(kind)
+      }
+    }
+  }
+}
+
 #endif

@@ -1,7 +1,7 @@
 /**
  * The cards ADE draws itself in place of a plain question: the private secret
- * card, the connect card, the MCP server card, the computer removal card and
- * the secure sign-in card. The composer, the
+ * card, the connect card, the MCP server card, the computer removal card, the
+ * secure sign-in card and the texting setup card. The composer, the
  * transcript and the chat pane each ask which one a request is; this is the
  * one place that answers, so a new card is added here once.
  */
@@ -20,6 +20,7 @@ import { readMachineRemovalRequestCard, type MachineRemovalRequestCard } from ".
 import { readMcpServerRequestCard, type McpServerRequestCard } from "./mcpServerRequest";
 import { readPasswordLoginRequestCard, type PasswordLoginRequestCard } from "./passwordLoginRequest";
 import { readProjectSecretRequestCard, type ProjectSecretRequestCard } from "./projectSecretRequest";
+import { readScoutTextingRequestCard, type ScoutTextingRequestCard } from "./scoutTexting";
 import { readApplePlanCard, type ApplePlanCardMetadata } from "./applePlan";
 import type { PendingInputRequest } from "./types/chat";
 
@@ -32,7 +33,8 @@ export type NativeInputCard =
   | { kind: "connection-approval"; card: ConnectionApprovalCardMetadata }
   | { kind: "composio-connect"; card: ComposioConnectCardMetadata }
   | { kind: "cloud-lane-approval"; card: CloudLaneApprovalCardMetadata }
-  | { kind: "apple-plan"; card: ApplePlanCardMetadata };
+  | { kind: "apple-plan"; card: ApplePlanCardMetadata }
+  | { kind: "scout-texting"; card: ScoutTextingRequestCard };
 
 export function readNativeInputCard(
   request: Pick<PendingInputRequest, "providerMetadata"> | null | undefined,
@@ -56,6 +58,8 @@ export function readNativeInputCard(
   if (cloudLaneApproval) return { kind: "cloud-lane-approval", card: cloudLaneApproval };
   const applePlan = readApplePlanCard(request);
   if (applePlan) return { kind: "apple-plan", card: applePlan };
+  const scoutTexting = readScoutTextingRequestCard(request);
+  if (scoutTexting) return { kind: "scout-texting", card: scoutTexting };
   return null;
 }
 
@@ -72,5 +76,6 @@ export function cardShowsOwnError(card: NativeInputCard | null): boolean {
     || card?.kind === "connection-approval"
     || card?.kind === "composio-connect"
     || card?.kind === "cloud-lane-approval"
-    || card?.kind === "apple-plan";
+    || card?.kind === "apple-plan"
+    || card?.kind === "scout-texting";
 }

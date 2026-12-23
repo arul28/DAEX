@@ -22,6 +22,7 @@ let workMessageSourceNotePrefixes = [
   "DAEX note: sent through DAEX MCP by",
   "DAEX note: the CTO chat sent this message",
   "DAEX note: a question from",
+  "DAEX note: the person sent this by text from their phone.",
   "ADE note: another agent sent this message, not the person in this chat.",
   "ADE note: this message came through ADE from a terminal",
 ]

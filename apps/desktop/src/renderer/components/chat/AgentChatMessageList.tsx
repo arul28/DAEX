@@ -310,6 +310,7 @@ import { ApplePlanReceipt } from "./ApplePlanCard";
 import { ComposioConnectReceipt, ConnectionApprovalReceipt } from "./ConnectionApprovalCard";
 import { McpServerRequestReceipt } from "./LazyMcpServerCard";
 import { MachineRemovalReceipt } from "./MachineRemovalCard";
+import { ScoutTextingReceipt } from "./ScoutTextingCard";
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { PasswordLoginRequestReceipt } from "./PasswordLoginCard";
 import { isQuestionKind } from "../../../shared/pendingInputAnswers";
@@ -3547,7 +3548,9 @@ function renderEvent(
       ? event.metadata.remoteMcp.label.trim()
       : event.metadata?.sideChat
         ? "your side chat"
-        : "";
+        : event.metadata?.phoneText
+          ? "Messages"
+          : "";
     // Lane sharing: a guest's message names its author (set by the host).
     // The owner's own messages stay unlabelled, as before.
     const guestAuthor = parseMessageAuthor(event.metadata?.author);
@@ -4952,6 +4955,10 @@ function renderEvent(
           answers={options?.resolvedInputAnswers?.get(event.itemId)}
         />
       );
+    }
+
+    if (nativeCard?.kind === "scout-texting") {
+      return <ScoutTextingReceipt card={nativeCard.card} resolution={isResolved ? (resolvedState ?? "cancelled") : null} />;
     }
 
     if (nativeCard?.kind === "connection-approval") {

@@ -145,6 +145,8 @@ struct BotStatus: Hashable {
   var updatedAt: String
   /// What it is doing, in one plain line (at most 80 characters), while it works.
   var activity: String? = nil
+  /// Its home can text for it. Older homes write none: texting isn't offered there.
+  var texts = false
 }
 
 /// A scout as every list shows it.
@@ -758,7 +760,8 @@ enum BotRegistry {
       needsYouSince: needsYouSince.value,
       working: working,
       updatedAt: updatedAt,
-      activity: activityLine(object["activity"])
+      activity: activityLine(object["activity"]),
+      texts: isBool(object["texts"]) == true
     )
   }
 

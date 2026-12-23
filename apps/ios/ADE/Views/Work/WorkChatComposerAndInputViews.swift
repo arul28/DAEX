@@ -1463,6 +1463,8 @@ struct WorkStructuredQuestionCard: View {
           requestId: question.id,
           macName: applePlanMacName
         )
+      } else if let textingCard = question.scoutTextingCard {
+        WorkScoutTextingCard(card: textingCard, busy: busy, onDecline: { _ = await onDecline() })
       } else {
         standardQuestionBody
       }

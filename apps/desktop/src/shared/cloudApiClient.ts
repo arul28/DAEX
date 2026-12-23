@@ -119,7 +119,8 @@ import {
   type CloudBotLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
 import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
-import { cloudInstanceMacViewPath } from "../../../account-directory/src/cloud/contract";
+import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
+import { cloudInstanceMacViewPath, cloudScoutTextFilePath } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
@@ -1064,6 +1065,24 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** The skills every scout shares and the "about you" notes (`origin`: only what that project's scouts see). */
     botShelf: (origin?: string | null) =>
       orNullOn404(() => request<CloudBotShelf>("GET", `${CLOUD_EDGE_PATHS.botsShelf}${origin ? `?origin=${encodeURIComponent(origin)}` : ""}`)),
+    /* Texting a scout from Messages (`scoutTexts.ts` on the server). Null: an older server without it. */
+    /** What this account sees: hidden, off, waiting for the first text, or on. */
+    scoutTexts: () => orNullOn404(() => request<CloudScoutTexts>("GET", CLOUD_EDGE_PATHS.scoutTexts)),
+    /** Sets up texting, or moves it to another scout. */
+    setUpScoutTexts: (setup: CloudScoutTextsSetup) =>
+      request<CloudScoutTexts>("POST", CLOUD_EDGE_PATHS.scoutTexts, { body: setup }),
+    turnOffScoutTexts: () => orNullOn404(() => request<CloudScoutTexts>("DELETE", CLOUD_EDGE_PATHS.scoutTexts)),
+    /** From the scout's home computer: the relay hook its texts wait on. */
+    connectScoutTexts: (botId: string) =>
+      orNullOn404(() => request<CloudScoutTextsConnected>("POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { body: { botId } })),
+    /** From the scout's home computer: one text, question, file or typing mark to the person. */
+    sendScoutText: (send: CloudScoutTextSend) =>
+      request<CloudScoutTextSent>("POST", CLOUD_EDGE_PATHS.scoutTextsSend, { body: send, timeoutMs: timeoutMs * 2 }),
+    /** A picture or file the person texted. Null once it is gone. */
+    scoutTextFile: async (fileId: string): Promise<{ bytes: ArrayBuffer; contentType: string } | null> => {
+      const response = await orNullOn404(() => request<Response>("GET", cloudScoutTextFilePath(fileId), { rawResponse: true, timeoutMs: timeoutMs * 2 }));
+      return response ? { bytes: await response.arrayBuffer(), contentType: response.headers.get("content-type") ?? "application/octet-stream" } : null;
+    },
     /** One fixed Linear read with the project's connection; 409 `linear_needs_renewal` / `linear_not_connected` say why not. */
     linearQuery: (query: CloudLinearQueryRequest) =>
       orNullOn404(() => request<CloudLinearQueryResult>("POST", CLOUD_EDGE_PATHS.linearQuery, { body: query })),

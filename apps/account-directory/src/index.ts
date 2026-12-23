@@ -18,6 +18,7 @@ import { runCloudMoves } from "./cloud/moves";
 import { sweepStaleBackupUploads } from "./cloud/laneBackups";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
 import { runIdleCleanup } from "./cloud/idleCleanup";
+import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
 import { handleCloudBillingPublicRequest, isCloudBillingPublicRequest, reportExtraHours } from "./cloud/billing";
@@ -439,6 +440,9 @@ export default Sentry.withSentry(sentryOptions, {
           const provider = createComputerProvider(env);
           if (provider) await runBotComputerReleases(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
         }),
+        // Texting a scout: unfinished setups, unanswered texts and quiet
+        // numbers. One small read; nothing when nobody texts.
+        settle("cloud_scout_texts", () => runScoutTextsCron(env, Date.now(), (promise) => ctx.waitUntil(promise))),
         settle("cloud_idle_cleanup", async () => {
           const provider = createComputerProvider(env);
           if (provider) await runIdleCleanup(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));

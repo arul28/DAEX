@@ -27,6 +27,7 @@ import type { BotHomeView } from "./botHome";
 import { BotAppsPanel } from "./BotAppsPanel";
 import { BotComputerPanel } from "./BotComputerPanel";
 import { BotReadFailed } from "./BotReadFailed";
+import { TextingNote } from "./BotTexting";
 
 export type BotPanelTab = "activity" | "apps" | "memory" | "computer";
 
@@ -255,6 +256,7 @@ export function BotSidePanel({
         </div>
       </header>
       <div className="ade-cto-panel-body">
+        {tab === "activity" && !home.offline ? <TextingNote bot={bot} onAsked={sheet ? onClose : undefined} /> : null}
         {tab === "activity" ? (
           <BotActivityTab bot={bot} home={home} sessionId={sessionId} turnActive={turnActive} liveStep={liveStep} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
         ) : tab === "apps" ? (

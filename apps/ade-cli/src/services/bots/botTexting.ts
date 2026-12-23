@@ -1,0 +1,808 @@
+/**
+ * DAEX Scouts: texting a scout from Messages, on the scout's home computer.
+ *
+ * The account server (`scoutTexts.ts` there) owns the number, checks who
+ * sent each text and puts it on a webhook relay hook. This picks texts up
+ * from that hook while the texted scout lives here, sends each into the
+ * scout's own chat as the person's message, and texts the answer back.
+ *
+ * - One scout per account (the `bots.texting` row). Its home connects; every
+ *   other computer does nothing.
+ * - A text's answer is the last message of the turn that read it. A quick
+ *   reply mid-turn is texted at once. A child or another scout reporting back
+ *   later is texted too while the conversation is by text.
+ * - A question goes out with choices to tap, one question at a time. A card
+ *   only the person may answer (a secret, a sign-in, spending) is never
+ *   asked or answered by text: the text links to the scout in DAEX.
+ * - What it still owes is on disk (`texting.json`), so a restart mid-turn
+ *   still answers.
+ * - Raw errors are never texted.
+ */
+import path from "node:path";
+import fs from "node:fs";
+import type { CloudScoutTextEvent, CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { stageAttachmentBytes } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
+import { isDroppedSteerDeliveryState, isParentVisibleTranscriptEnvelope, steerReachedModel } from "../../../../desktop/src/shared/chatTranscript";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { buildDeeplink } from "../../../../desktop/src/shared/deeplinks";
+import { isRedirectablePendingRequest, optionsForQuestion } from "../../../../desktop/src/shared/pendingInputAnswers";
+import { pendingInputIsAnswerable, pendingInputItemId, resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../../desktop/src/shared/pendingInputCommand";
+import type { AgentChatEventEnvelope, AgentChatEventMetadata, AgentChatFileRef, PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import type { BotId } from "../../../../desktop/src/shared/types/bots";
+import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
+import { createWebhookRelayDrain } from "../../../../desktop/src/main/services/automations/webhookRelayDrain";
+import type { AgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
+import { isPersonAuthoredUserMessage } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
+import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
+import { cardTimeoutMs, cardWasDeclined, joinInFlight } from "../../../../desktop/src/main/services/chat/chatCardRequest";
+import {
+  readScoutTextingRequestCard,
+  SCOUT_TEXTING_DONE_VALUE,
+  SCOUT_TEXTING_QUESTION_ID,
+  SCOUT_TEXTING_REQUEST_METADATA_KEY,
+  scoutTextingReport,
+  type ScoutTextingReport,
+} from "../../../../desktop/src/shared/scoutTexting";
+import { textBubbles } from "./botTextFormat";
+
+type TextEvent = Extract<CloudScoutTextEvent, { type: "text" }>;
+type Chat = Pick<AgentChatService, "sendMessage" | "listPendingInputs" | "respondToInput" | "requestChatInput" | "respondToDaexCard">;
+/** The texted scout's chat, on this computer. */
+export type BotTextingHost = { chat: Chat; sessionId: string; attachmentsDir: string };
+
+/** What `daex scouts texting setup` tells the scout. */
+export type ScoutTextingSetupResult = { status: "on" | "declined" | "timed_out" | "not_available" | "unknown"; next: string };
+
+export type BotTextingDeps = {
+  /** The account's `bots.texting` row (`BotRegistryParse.texting`). */
+  texting: () => { botId: BotId; at: string } | null;
+  isHere: (botId: BotId) => boolean;
+  isDeleted: (botId: BotId) => boolean;
+  /** Starts the scout's chat service when it isn't up, and its chat when it has none. */
+  host: (botId: BotId) => Promise<BotTextingHost>;
+  api: () => Promise<CloudApiClient | null>;
+  readAccountToken: () => Promise<string | null>;
+  relayBaseUrl: () => string;
+  fetchImpl: typeof fetch;
+  stateDir: string;
+  logger: Logger;
+  now: () => number;
+};
+
+/** The question now out as a text. */
+type Asked = {
+  itemId: string;
+  /** The question of the request being asked, from 0. */
+  index: number;
+  /** `--answer`-style answers to its earlier questions. */
+  answers: string[];
+  /** The poll's id, when it has choices to tap. */
+  messageId: string | null;
+  /** Only the person may answer it, in DAEX. */
+  inApp: boolean;
+};
+
+type State = {
+  v: 1;
+  botId: BotId | null;
+  sessionId: string | null;
+  /** Where the person last wrote to this scout, and when they last texted. */
+  lastFrom: "text" | "app";
+  lastTextAt: number;
+  /** Texts the scout has not read yet (`phoneText.id`), oldest first. */
+  unread: string[];
+  /** The running turn read a text: its last message is the answer. */
+  owed: boolean;
+  asked: Asked | null;
+  /** Texts that came while a question the person must answer first was open. */
+  held: TextEvent[];
+  /** Relay deliveries already handled, newest last. */
+  seen: string[];
+};
+
+const STATE_FILE = "texting.json";
+const SEEN_MAX = 200;
+const HELD_MAX = 10;
+/** A conversation counts as "by text" this long after the person's last text. */
+const BY_TEXT_MS = 24 * 60 * 60_000;
+/** Messages drops the typing dots after about a minute. */
+const TYPING_REFRESH_MS = 45_000;
+const TYPING_MAX_MS = 15 * 60_000;
+/** A failed turn often goes on by itself (another model, a retry): wait before saying so. */
+const SNAG_DELAY_MS = 25_000;
+/** An `approval_request` is often answered by DAEX at once. */
+const ASK_DELAY_MS = 400;
+const CONNECT_RETRY_MS = [30_000, 60_000, 5 * 60_000, 15 * 60_000] as const;
+const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
+const HANDLE_TRIES = 3;
+const HANDLE_RETRY_MS = 15_000;
+const QUESTION_CHARS = 1_200;
+const POLL_MAX = 12;
+const POLL_LABEL_CHARS = 100;
+const SCOUT_FILE_MAX_BYTES = 8 * 1024 * 1024;
+/** How often an open setup card asks the account server whether the first text is in. */
+const SETUP_POLL_MS = 3_000;
+
+const YES = /^(y|yes|yep|yeah|yup|sure|ok|okay|approve|approved|accept|allow|go|go ahead|do it|👍)[.!]*$/i;
+const NO = /^(n|no|nope|nah|deny|denied|decline|reject|stop|don'?t|do not|👎)[.!]*$/i;
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); });
+const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+
+const freshState = (botId: BotId | null): State =>
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, asked: null, held: [], seen: [] });
+
+const EXTENSIONS: Record<string, string> = {
+  "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic", "image/heif": "heif",
+  "application/pdf": "pdf", "text/plain": "txt", "text/csv": "csv", "video/mp4": "mp4", "video/quicktime": "mov",
+  "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/x-caf": "caf",
+};
+const FILE_TYPES: Record<string, string> = Object.fromEntries(Object.entries(EXTENSIONS).map(([type, extension]) => [extension, type]));
+
+function eventOf(raw: Buffer): CloudScoutTextEvent | null {
+  try {
+    const event = JSON.parse(raw.toString("utf8")) as Partial<CloudScoutTextEvent> | null;
+    if (event?.v !== 1 || typeof event.id !== "string" || !event.id || typeof event.botId !== "string") return null;
+    if (event.type === "text") return typeof event.text === "string" && Array.isArray(event.files) ? event as CloudScoutTextEvent : null;
+    return event.type === "choice" && typeof event.choice === "string" && typeof event.messageId === "string" ? event as CloudScoutTextEvent : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What one step of a request asks: its words, and the choices when they fit a poll. */
+function stepOf(request: PendingInputRequest, index: number): { text: string; options: string[] } {
+  const question = request.questions?.[index];
+  const words = (...parts: Array<string | null | undefined>) =>
+    clip([...new Set(parts.map((part) => part?.trim()).filter(Boolean))].join("\n\n"), QUESTION_CHARS);
+  if (!pendingInputIsAnswerable(request)) {
+    const card = question ? optionsForQuestion(request, question, 0).map((option) => option.label.trim()) : [];
+    return { text: words(request.title, request.description) || "Can I go ahead?", options: card.length >= 2 && fitsPoll(card) ? card : ["Approve", "No"] };
+  }
+  const offered = question ? optionsForQuestion(request, question, index) : request.options ?? [];
+  const labels = offered.map((option) => option.label.trim());
+  const text = question ? words(question.question || question.header) : words(request.title, request.description);
+  const details = offered.filter((option) => option.description?.trim()).map((option) => `${option.label.trim()}: ${option.description!.trim()}`);
+  if (!labels.length) return { text, options: [] };
+  if (!question?.multiSelect && fitsPoll(labels)) return { text: words(text, details.join("\n")), options: labels };
+  const list = offered.map((option, at) => `${at + 1}. ${option.label.trim()}${option.description?.trim() ? `: ${option.description.trim()}` : ""}`).join("\n");
+  return { text: `${words(text, list)}\n\n${question?.multiSelect ? "Reply with the numbers you want, like 1, 3." : "Reply with a number."}`, options: [] };
+}
+
+function fitsPoll(labels: string[]): boolean {
+  return labels.length >= 2 && labels.length <= POLL_MAX && labels.every((label) => label && label.length <= POLL_LABEL_CHARS)
+    && new Set(labels).size === labels.length;
+}
+
+/** A request that must never go through a text: only the person may answer it, or an answer is a secret. */
+const mustBeInApp = (request: PendingInputRequest): boolean =>
+  isUserOnlyConsentCard(request.providerMetadata) || (request.questions ?? []).some((question) => question.isSecret);
+
+export function createBotTexting(deps: BotTextingDeps) {
+  const { logger, now } = deps;
+  const file = path.join(deps.stateDir, STATE_FILE);
+  let disposed = false;
+  /** The texting row this computer acts on (`botId|at`), or "" for none. */
+  let currentKey = "";
+  let hookId: string | null = null;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  let snagTimer: ReturnType<typeof setTimeout> | null = null;
+  let askTimer: ReturnType<typeof setTimeout> | null = null;
+  let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
+  let outbox: Promise<unknown> = Promise.resolve();
+  const tries = new Map<string, number>();
+  /** The assistant message being written now, and whether the running turn is a report coming back (a child, a scout). */
+  let message = { key: "", text: "", ended: true };
+  let reaction: string | null = null;
+  let turnReports = false;
+  let releasing = false;
+  /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
+  let lastSentAt: number | null = null;
+  let sendFailed: string | null = null;
+  const setups = new Map<string, Promise<ScoutTextingSetupResult>>();
+
+  const load = (): State => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State>;
+      if (saved?.v === 1) return { ...freshState(null), ...saved };
+    } catch {
+      // Missing or unreadable: nothing is owed.
+    }
+    return freshState(null);
+  };
+  let state = load();
+  const save = (): void => {
+    try {
+      fs.mkdirSync(deps.stateDir, { recursive: true, mode: 0o700 });
+      writeFileAtomic(file, JSON.stringify(state), { mode: 0o600 });
+    } catch (error) {
+      logger.warn("bots.texting_state_not_saved", { error: errorText(error) });
+    }
+  };
+
+  const linkOf = (botId: BotId): string => buildDeeplink({ kind: "bot", botId }, { form: "https" });
+  const byText = (): boolean => state.lastFrom === "text" && now() - state.lastTextAt < BY_TEXT_MS;
+
+  /* ── Out ── */
+
+  /** One send, in order after the ones before it. Null when it could not go. */
+  const send = (botId: BotId, body: CloudScoutTextSend): Promise<{ messageId: string | null } | null> => {
+    const run = async (): Promise<{ messageId: string | null } | null> => {
+      for (let attempt = 0; !disposed; attempt += 1) {
+        try {
+          const api = await deps.api();
+          if (!api) throw new Error("signed out");
+          const answer = await api.sendScoutText(body);
+          if (body.kind !== "typing") {
+            lastSentAt = now();
+            sendFailed = null;
+          }
+          return answer;
+        } catch (error) {
+          const refused = error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408;
+          if (refused || body.kind === "typing" || attempt >= SEND_RETRY_MS.length) {
+            const code = error instanceof CloudApiError ? error.code : "error";
+            if (body.kind !== "typing") sendFailed = code;
+            logger.warn("bots.text_not_sent", { botId, kind: body.kind, code });
+            // Turned off, or moved to another scout: the row says so soon.
+            if (error instanceof CloudApiError && error.code === "not_texting") stopLine();
+            return null;
+          }
+          await wait(SEND_RETRY_MS[attempt]!);
+        }
+      }
+      return null;
+    };
+    const sent = outbox.then(run, run);
+    outbox = sent;
+    return sent;
+  };
+
+  const say = (botId: BotId, text: string, key: string): Promise<unknown> => send(botId, { botId, kind: "text", text, key });
+
+  const reply = (botId: BotId, markdown: string, key: string): void => {
+    textBubbles(markdown, linkOf(botId)).forEach((text, index) => void say(botId, text, `${key}:${index}`));
+  };
+
+  const stopTyping = (): void => {
+    if (!typing) return;
+    clearInterval(typing.timer);
+    typing = null;
+  };
+  /** Typing dots, kept up while the scout works. The first one also tells the server this computer has the text. */
+  const startTyping = (botId: BotId): void => {
+    void send(botId, { botId, kind: "typing", active: true });
+    if (typing) {
+      typing.until = now() + TYPING_MAX_MS;
+      return;
+    }
+    const timer = setInterval(() => {
+      if (disposed || !typing || now() > typing.until || state.asked) return stopTyping();
+      void send(botId, { botId, kind: "typing", active: true });
+    }, TYPING_REFRESH_MS);
+    timer.unref?.();
+    typing = { timer, until: now() + TYPING_MAX_MS };
+  };
+
+  /* ── Questions ── */
+
+  const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
+    host.chat.listPendingInputs({ sessionId: host.sessionId }).requests[0] ?? null;
+
+  const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
+    const itemId = pendingInputItemId(request);
+    stopTyping();
+    if (mustBeInApp(request)) {
+      state.asked = { itemId, index: 0, answers: [], messageId: null, inApp: true };
+      save();
+      await say(botId, `I need you in ${BRAND.NAME} for this one: ${linkOf(botId)}`, `ask:${itemId}:app`);
+      return;
+    }
+    const step = stepOf(request, index);
+    // Saved before it is sent: an answer can beat the send's own reply.
+    state.asked = { itemId, index, answers, messageId: null, inApp: false };
+    save();
+    const key = `ask:${itemId}:${index}`;
+    if (!step.options.length) return void await say(botId, step.text, key);
+    const sent = await send(botId, { botId, kind: "choices", text: step.text, options: step.options, key });
+    if (state.asked?.itemId === itemId && state.asked.index === index) {
+      state.asked.messageId = sent?.messageId ?? null;
+      save();
+    }
+  };
+
+  /** Texts the scout's open question, once, while the conversation is by text. */
+  const askIfOpen = async (botId: BotId): Promise<void> => {
+    if (disposed || !currentKey || !byText()) return;
+    const host = await deps.host(botId);
+    const request = openRequest(host);
+    if (request && pendingInputItemId(request) !== state.asked?.itemId) await ask(botId, request, 0, []);
+  };
+  const askSoon = (botId: BotId): void => {
+    if (askTimer) return;
+    askTimer = setTimeout(() => {
+      askTimer = null;
+      askIfOpen(botId).catch((error: unknown) => logger.warn("bots.text_question_failed", { botId, error: errorText(error) }));
+    }, ASK_DELAY_MS);
+    askTimer.unref?.();
+  };
+
+  const answerWith = async (host: BotTextingHost, request: PendingInputRequest, flags: Partial<PendingInputResponseFlags>): Promise<void> => {
+    const { itemId, decision, answers, responseText } = resolvePendingInputResponse([request], true, { sessionId: host.sessionId, itemId: pendingInputItemId(request), ...flags });
+    state.asked = null;
+    // What the scout does with the answer is texted, whoever started the turn.
+    state.owed = true;
+    save();
+    await host.chat.respondToInput({ sessionId: host.sessionId, itemId, decision, ...(answers ? { answers } : {}), ...(responseText ? { responseText } : {}) });
+  };
+
+  /**
+   * The person's words or tap for the open question. True: they answered it
+   * (or were told how to). False: it is a message of its own.
+   */
+  const takeAnswer = async (botId: BotId, host: BotTextingHost, request: PendingInputRequest, words: string, eventId: string): Promise<boolean> => {
+    const itemId = pendingInputItemId(request);
+    const asked = state.asked?.itemId === itemId ? state.asked : null;
+    if (!asked) return false;
+    if (asked.inApp) {
+      await say(botId, `I'm still waiting on you in ${BRAND.NAME}: ${linkOf(botId)}`, `wait:${eventId}`);
+      return false;
+    }
+    if (!pendingInputIsAnswerable(request)) {
+      const label = stepOf(request, 0).options.find((option) => option.toLowerCase() === words.toLowerCase());
+      const card = request.questions?.[0] ? optionsForQuestion(request, request.questions[0], 0) : [];
+      const picked = label ? card.find((option) => option.label.trim() === label) : undefined;
+      if (picked) await answerWith(host, request, { options: [picked.value] });
+      else if (YES.test(words)) await answerWith(host, request, { decision: "accept" });
+      else if (NO.test(words)) await answerWith(host, request, { decision: "decline" });
+      else return false;
+      return true;
+    }
+    const question = request.questions?.[asked.index];
+    const offered = question ? optionsForQuestion(request, question, asked.index) : request.options ?? [];
+    const matches = (value: string): boolean => /^\d+$/.test(value)
+      ? Boolean(offered[Number(value) - 1])
+      : offered.some((option) => [option.label, option.value].some((name) => name.trim().toLowerCase() === value.toLowerCase()));
+    const parts = question?.multiSelect && !matches(words) ? words.split(/\s*(?:,|\band\b|\n)\s*/i).filter(Boolean) : [words];
+    if (offered.length && !parts.every(matches) && (question?.allowsFreeform ?? request.allowsFreeform) === false) {
+      await say(botId, `I need one of these: ${offered.map((option) => option.label.trim()).join(", ")}`, `again:${eventId}`);
+      return true;
+    }
+    const answers = question
+      ? [...asked.answers, ...(parts.every(matches) ? parts : [words]).map((value) => `${asked.index + 1}=${value}`)]
+      : parts;
+    if (request.questions && asked.index + 1 < request.questions.length) await ask(botId, request, asked.index + 1, answers);
+    else await answerWith(host, request, question ? { answers } : { options: answers });
+    return true;
+  };
+
+  /* ── In ── */
+
+  const download = async (host: BotTextingHost, files: TextEvent["files"]): Promise<AgentChatFileRef[]> => {
+    const refs: AgentChatFileRef[] = [];
+    for (const { id } of files) {
+      const api = await deps.api();
+      if (!api) throw new Error("signed out");
+      const found = await api.scoutTextFile(id);
+      if (!found) continue;
+      const contentType = found.contentType.split(";")[0]!.trim().toLowerCase();
+      const { path: saved } = await stageAttachmentBytes({
+        content: Buffer.from(found.bytes),
+        filename: `text-${id.slice(-8)}.${EXTENSIONS[contentType] ?? "bin"}`,
+        attachmentsDir: host.attachmentsDir,
+      });
+      refs.push({ path: saved, type: contentType.startsWith("image/") ? "image" : "file", mimeType: contentType });
+    }
+    return refs;
+  };
+
+  const deliver = async (host: BotTextingHost, event: TextEvent): Promise<void> => {
+    const attachments = await download(host, event.files);
+    if (!event.text.trim() && !attachments.length) return;
+    if (!state.unread.includes(event.id)) state.unread.push(event.id);
+    save();
+    try {
+      await host.chat.sendMessage({
+        sessionId: host.sessionId,
+        text: event.text,
+        ...(attachments.length ? { attachments } : {}),
+        metadata: { phoneText: { id: event.id } },
+        clientSendId: `text:${event.id}`,
+        sentByUser: true,
+      }, { routeActiveToSteer: true });
+    } catch (error) {
+      state.unread = state.unread.filter((id) => id !== event.id);
+      save();
+      throw error;
+    }
+  };
+
+  /** Sends the scout what waited behind a question, once none is open. A text it can't take yet stays. */
+  const releaseHeld = async (botId: BotId): Promise<void> => {
+    if (releasing || !state.held.length) return;
+    releasing = true;
+    try {
+      const host = await deps.host(botId);
+      while (state.held.length && !openRequest(host)) {
+        const next = state.held[0]!;
+        await deliver(host, next);
+        state.held = state.held.filter((event) => event.id !== next.id);
+        save();
+      }
+    } catch (error) {
+      logger.warn("bots.text_not_taken", { botId, held: true, error: errorText(error) });
+    } finally {
+      releasing = false;
+    }
+  };
+
+  const handle = async (botId: BotId, event: CloudScoutTextEvent): Promise<void> => {
+    startTyping(botId);
+    const host = await deps.host(botId);
+    state.sessionId = host.sessionId;
+    state.lastFrom = "text";
+    state.lastTextAt = now();
+    save();
+    const request = openRequest(host);
+    if (event.type === "choice") {
+      // A tap on an older question changes nothing.
+      if (!request || !state.asked || (state.asked.messageId && state.asked.messageId !== event.messageId)) {
+        stopTyping();
+        await say(botId, "That one's already answered.", `stale:${event.id}`);
+        return;
+      }
+      await takeAnswer(botId, host, request, event.choice.trim(), event.id);
+      return;
+    }
+    const words = event.text.trim();
+    if (request) {
+      if (words && await takeAnswer(botId, host, request, words, event.id)) return;
+      if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
+        // As in the chat: a message instead of a yes declines the card and says what to do.
+        await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
+        state.asked = null;
+      } else if (request.blocking !== false) {
+        // The chat takes no message until this is answered: ask it (if it wasn't), and send this after.
+        state.held = [...state.held, event].slice(-HELD_MAX);
+        save();
+        if (state.asked?.itemId !== pendingInputItemId(request)) await ask(botId, request, 0, []);
+        return;
+      }
+    }
+    await releaseHeld(botId);
+    await deliver(host, event);
+  };
+
+  const receive = async (request: { rawBody: Buffer }): Promise<{ outcome: string }> => {
+    const event = eventOf(request.rawBody);
+    const botId = state.botId;
+    if (!event || !botId || event.botId !== botId || state.seen.includes(event.id)) return { outcome: "ignored" };
+    try {
+      await handle(botId, event);
+    } catch (error) {
+      const tried = (tries.get(event.id) ?? 0) + 1;
+      tries.set(event.id, tried);
+      logger.warn("bots.text_not_taken", { botId, tried, error: errorText(error) });
+      if (tried < HANDLE_TRIES) {
+        retryDrainTimer ??= setTimeout(() => {
+          retryDrainTimer = null;
+          void drain.drain();
+        }, HANDLE_RETRY_MS);
+        retryDrainTimer.unref?.();
+        // Not taken: the relay keeps it for the retry.
+        throw error;
+      }
+      stopTyping();
+      await say(botId, "Sorry, I couldn't get to that. Try again in a minute.", `failed:${event.id}`);
+    }
+    tries.delete(event.id);
+    state.seen = [...state.seen, event.id].slice(-SEEN_MAX);
+    save();
+    return { outcome: "accepted" };
+  };
+
+  const drain = createWebhookRelayDrain({
+    listRelayHookIds: () => (hookId ? [hookId] : []),
+    readAccountToken: deps.readAccountToken,
+    relayBaseUrl: deps.relayBaseUrl,
+    fetchImpl: deps.fetchImpl,
+    logger,
+    receive,
+  });
+
+  /* ── The scout's chat, as it happens ── */
+
+  const noteUserMessage = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): void => {
+    const metadata: AgentChatEventMetadata | null | undefined = event.metadata;
+    const read = event.steerId ? steerReachedModel(event.deliveryState) : event.deliveryState !== "queued";
+    if (!event.steerId && read) {
+      if (snagTimer) clearTimeout(snagTimer);
+      snagTimer = null;
+      message = { key: "", text: "", ended: true };
+      reaction = null;
+      turnReports = Boolean(metadata?.spawnCompletion || metadata?.botReply);
+    }
+    const textId = metadata?.phoneText?.id;
+    if (textId) {
+      if (event.steerId && isDroppedSteerDeliveryState(event.deliveryState) && state.unread.includes(textId)) {
+        // The turn ended before the scout read it. In DAEX the row offers to send it again; a text can't.
+        state.unread = state.unread.filter((id) => id !== textId);
+        save();
+        void say(botId, "I missed your last text. Can you send it again?", `missed:${textId}`);
+        return;
+      }
+      if (!read || !state.unread.includes(textId)) return;
+      state.unread = state.unread.filter((id) => id !== textId);
+      state.owed = true;
+      save();
+      startTyping(botId);
+    } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata) && state.lastFrom !== "app") {
+      state.lastFrom = "app";
+      save();
+    }
+  };
+
+  const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
+    // Written after a restart for a turn that only waited on an answer.
+    if (event.waitedOnPerson) return;
+    const words = message.text.trim();
+    const emoji = reaction;
+    message = { key: "", text: "", ended: true };
+    reaction = null;
+    const answers = state.owed || (turnReports && byText());
+    turnReports = false;
+    if (!answers) return;
+    stopTyping();
+    if (event.status === "completed") {
+      if (words) reply(botId, words, key);
+      else if (emoji) void say(botId, emoji, key);
+      state.owed = false;
+      save();
+      logger.info("bots.text_answered", { botId, chars: words.length });
+      return;
+    }
+    if (event.status === "interrupted") {
+      // The person pressed Stop in DAEX. (A restart ends no turn here: `owed` stays for the turn that goes on.)
+      state.owed = false;
+      save();
+      return;
+    }
+    // A report's own failure isn't something the person asked about by text.
+    if (!state.owed) return;
+    snagTimer ??= setTimeout(() => {
+      snagTimer = null;
+      state.owed = false;
+      save();
+      void say(botId, `I ran into a problem and couldn't finish that. Here's where I got to: ${linkOf(botId)}`, `${key}:snag`);
+    }, SNAG_DELAY_MS);
+    snagTimer.unref?.();
+  };
+
+  /** Every event of the chat services here; returns at once for any chat but the texted scout's. */
+  const noteEvent = (envelope: AgentChatEventEnvelope): void => {
+    const botId = state.botId;
+    if (!currentKey || !botId || envelope.sessionId !== state.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return;
+    const { event } = envelope;
+    switch (event.type) {
+      case "user_message":
+        noteUserMessage(botId, event);
+        return;
+      case "text": {
+        const id = event.messageId ?? event.itemId ?? "";
+        if (event.phase === "partial_answer" && id.startsWith("cto-reply:")) {
+          // `replyNow`: an answer in the middle of the work.
+          if (state.owed || state.unread.length) reply(botId, event.text, `now:${id}`);
+          return;
+        }
+        if (message.ended || (id && message.key && id !== message.key)) message = { key: id, text: "", ended: false };
+        message.text += event.text;
+        message.key ||= id;
+        return;
+      }
+      case "tool_call":
+        if (!event.parentItemId) message.ended = true;
+        return;
+      case "user_message_reaction":
+        reaction = event.emoji;
+        return;
+      case "approval_request":
+      case "structured_question":
+        askSoon(botId);
+        return;
+      case "pending_input_resolved":
+        if (state.asked?.itemId === event.itemId) {
+          state.asked = null;
+          save();
+        }
+        // Another may wait behind it; texts held for it can go now.
+        askSoon(botId);
+        void wait(ASK_DELAY_MS * 2).then(() => releaseHeld(botId));
+        return;
+      case "done":
+        noteDone(botId, event, `done:${event.turnId}:${envelope.sequence ?? 0}`);
+        return;
+      default:
+    }
+  };
+
+  /* ── The line ── */
+
+  function stopLine(): void {
+    if (connectTimer) clearTimeout(connectTimer);
+    connectTimer = null;
+    hookId = null;
+    drain.stop();
+    stopTyping();
+  }
+
+  const connect = async (key: string, botId: BotId, attempt = 0): Promise<void> => {
+    try {
+      const api = await deps.api();
+      if (!api) throw new Error("signed out");
+      const answer = await api.connectScoutTexts(botId);
+      if (disposed || key !== currentKey) return;
+      hookId = answer?.hookId ?? null;
+      // Null: the server says this scout isn't the one texted, or it has no texting.
+      if (!hookId) return;
+      logger.info("bots.texting_connected", { botId });
+      drain.start();
+      // The chat this scout has now: its turns may already owe an answer from before a restart.
+      if (state.owed || state.asked || state.unread.length || state.held.length) state.sessionId = (await deps.host(botId)).sessionId;
+      // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.
+      if (state.asked || state.held.length) {
+        askSoon(botId);
+        await releaseHeld(botId);
+      }
+    } catch (error) {
+      if (disposed || key !== currentKey) return;
+      logger.warn("bots.texting_connect_failed", { botId, attempt, error: errorText(error) });
+      connectTimer = setTimeout(() => void connect(key, botId, attempt + 1), CONNECT_RETRY_MS[Math.min(attempt, CONNECT_RETRY_MS.length - 1)]);
+      connectTimer.unref?.();
+    }
+  };
+
+  /** The account's scouts changed (or this brain started): connect, move or stop. Cheap when nothing did. */
+  const refresh = (): void => {
+    if (disposed) return;
+    const row = deps.texting();
+    const here = row && deps.isHere(row.botId) ? row : null;
+    const key = here ? `${here.botId}|${here.at}` : "";
+    if (key === currentKey) return;
+    const before = currentKey ? state.botId : null;
+    currentKey = key;
+    stopLine();
+    if (!here) {
+      if (before && deps.isDeleted(before)) {
+        // Its number goes back; nobody can text a scout that is gone.
+        deps.api().then((api) => api?.turnOffScoutTexts()).catch((error: unknown) => logger.warn("bots.texting_not_turned_off", { botId: before, error: errorText(error) }));
+      }
+      return;
+    }
+    if (state.botId !== here.botId) {
+      state = freshState(here.botId);
+      save();
+    }
+    void connect(key, here.botId);
+  };
+
+  /* ── What the scout itself can do about it ── */
+
+  /** `daex scouts texting`: what works, what doesn't and what to do, for any scout hosted here. */
+  const report = async (botId: BotId): Promise<ScoutTextingReport> => {
+    const api = await deps.api();
+    const texts = api ? await api.scoutTexts().catch(() => null) : null;
+    const texted = Boolean(currentKey) && state.botId === botId;
+    return scoutTextingReport({
+      botId,
+      texts,
+      here: {
+        pickingUp: texted && hookId !== null,
+        lastSentAt: texted ? lastSentAt : null,
+        sendFailed: texted ? sendFailed : null,
+        waitingOnAnswer: texted && state.asked !== null,
+      },
+    });
+  };
+
+  const textsOn = async (botId: BotId): Promise<boolean> => {
+    const texts = await (await deps.api())?.scoutTexts();
+    return texts?.state === "on" && texts.botId === botId;
+  };
+
+  /**
+   * `daex scouts texting setup`: a card in the scout's chat with the whole
+   * setup on it. The person's own app does each step, so the scout never
+   * handles the number; this only waits, and closes the card once it is on.
+   */
+  const setUp = (botId: BotId, name: string, timeoutMs?: number): Promise<ScoutTextingSetupResult> => joinInFlight(setups, botId, async () => {
+    const before = await report(botId);
+    if (before.texting === "on" || before.texting === "not_available" || before.texting === "unknown") return { status: before.texting, next: before.next };
+    const host = await deps.host(botId);
+    const cardOf = () => host.chat.listPendingInputs({ sessionId: host.sessionId }).requests
+      .find((request) => readScoutTextingRequestCard(request)?.botId === botId);
+    let checking = false;
+    const poll = setInterval(() => {
+      if (checking || disposed) return;
+      checking = true;
+      textsOn(botId).then(async (on) => {
+        const card = on ? cardOf() : undefined;
+        if (card) {
+          await host.chat.respondToDaexCard({ sessionId: host.sessionId, itemId: pendingInputItemId(card), decision: "accept", answers: { [SCOUT_TEXTING_QUESTION_ID]: [SCOUT_TEXTING_DONE_VALUE] } });
+        }
+      }).catch((error: unknown) => logger.warn("bots.texting_setup_check_failed", { botId, error: errorText(error) })).finally(() => { checking = false; });
+    }, SETUP_POLL_MS);
+    poll.unref?.();
+    try {
+      const answer = await host.chat.requestChatInput({
+        chatSessionId: host.sessionId,
+        title: `Text ${name} from iMessage`,
+        body: "Enter your iPhone's number, then send the first text.",
+        timeoutMs: cardTimeoutMs({ timeoutMs }),
+        allowsFreeform: false,
+        eventDescription: `Text ${name} from iMessage`,
+        providerMetadata: { [SCOUT_TEXTING_REQUEST_METADATA_KEY]: { botId, name } },
+        beforeAccept: async () => {
+          if (!await textsOn(botId)) throw new Error("Send the first text from your iPhone, then try again.");
+        },
+        questions: [{
+          id: SCOUT_TEXTING_QUESTION_ID,
+          header: "Texting",
+          // What an app too old for the card, a notification, and `daex chat pending` show.
+          question: "Enter your iPhone's number here, then send the first text. No box for it? Update DAEX.",
+          allowsFreeform: false,
+          options: [{ label: "Done", value: SCOUT_TEXTING_DONE_VALUE, recommended: true }],
+        }],
+      });
+      if (answer.timedOut) return { status: "timed_out", next: "Nobody finished the card. Leave it, and offer again only if they bring it up." };
+      if (cardWasDeclined(answer)) return { status: "declined", next: "They closed the card. Don't raise it again unless they ask." };
+      return { status: "on", next: "Texting is on, and you already texted them a hello and your contact card. Tell them in one line that they can text you now." };
+    } finally {
+      clearInterval(poll);
+    }
+  });
+
+  return {
+    refresh,
+    noteEvent,
+    report,
+    setUp,
+    /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
+    hookId: (): string | null => hookId,
+    /**
+     * `daex scouts text` from the scout's own chat. Null when that chat isn't
+     * the texted scout's here.
+     */
+    async sendFromScout(sessionId: string, args: { text: string; filePath: string | null }): Promise<{ sent: true } | null> {
+      const { botId } = state;
+      if (!currentKey || !botId) return null;
+      state.sessionId ??= (await deps.host(botId)).sessionId;
+      if (state.sessionId !== sessionId) return null;
+      const key = `scout:${now()}`;
+      const bubbles = textBubbles(args.text, linkOf(botId));
+      if (args.filePath) {
+        const stat = await fs.promises.stat(args.filePath).catch(() => null);
+        if (!stat?.isFile()) throw new Error(`There's no file at ${args.filePath}.`);
+        if (stat.size > SCOUT_FILE_MAX_BYTES) throw new Error("That file is over 8 MB, too large to text.");
+        const name = path.basename(args.filePath);
+        const contentType = FILE_TYPES[path.extname(name).slice(1).toLowerCase().replace("jpeg", "jpg")] ?? "application/octet-stream";
+        const dataBase64 = (await fs.promises.readFile(args.filePath)).toString("base64");
+        if (!await send(botId, { botId, kind: "file", name, contentType, dataBase64, key: `${key}:file` })) throw new Error("That file couldn't be texted. Try again in a minute.");
+      }
+      for (const [index, text] of bubbles.entries()) {
+        if (!await send(botId, { botId, kind: "text", text, key: `${key}:${index}` })) throw new Error("That couldn't be texted. Try again in a minute.");
+      }
+      return { sent: true };
+    },
+    dispose(): void {
+      disposed = true;
+      stopLine();
+      for (const timer of [retryDrainTimer, snagTimer, askTimer]) if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+export type BotTexting = ReturnType<typeof createBotTexting>;

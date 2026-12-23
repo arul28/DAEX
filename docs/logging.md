@@ -522,6 +522,11 @@ with person property `$set: { cloud_comp: true | false }`; owner bonus credit
 grants emit `ade_cloud_action` (`action: "owner_bonus"`, `origin: "owner"`).
 No notes, emails, or free-form strings are ever sent.
 
+**Texting a scout.** The account server sends `ade_scout_texts` with a closed
+`step`: `set_up`, `on`, `active_day` (a day with at least one text, so weekly
+use and spots in use can be read), `offline`, `warned` or `off` (with a closed
+`reason`). Never a phone number, a name or a word of a text.
+
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`
 `app_store_connect_connected`, `app_store_connect_verified` or
