@@ -455,9 +455,12 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
   const mode = options.mode ?? "auto";
   const shouldRepairSharedScaffold = mode === "shared" || (mode === "auto" && hasSharedAdeScaffold(paths));
   const gitignorePath = path.join(paths.adeDir, ".gitignore");
-  const writeOwnIgnoreFile = (kind: "create_file" | "rewrite"): void => {
+  const ignoreFile = readTextOrNull(gitignorePath);
+  const ignoreFileIsOwn = ignoreFile?.replace(/\r\n/g, "\n") === buildAdeGitignore();
+  const writeOwnIgnoreFile = (): void => {
+    if (ignoreFileIsOwn) return;
     fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
-    actions.push({ kind, relativePath: ".gitignore" });
+    actions.push({ kind: ignoreFile === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
   };
 
   if (shouldRepairSharedScaffold) {
@@ -469,7 +472,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     if (linkExcludeAction) actions.push(linkExcludeAction);
   } else if (isLinkedWorktree(projectRoot)) {
     // Git reads the shared exclude file here, and the main checkout may share files under the folder.
-    if (!ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)) writeOwnIgnoreFile("create_file");
+    if (!ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)) writeOwnIgnoreFile();
   } else {
     const localExcludeAction = ensureAdeLocalExcludeRule(projectRoot, paths.adeDir);
     if (localExcludeAction) actions.push(localExcludeAction);
@@ -486,14 +489,10 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     // Opening a project changes nothing git shows: a `.gitignore` the
     // repository tracks stays as it is, and a missing one is not made. The
     // person's keys come first: DAEX writes its own when nothing else hides them.
-    const existing = readTextOrNull(gitignorePath);
-    if (existing?.replace(/\r\n/g, "\n") !== buildAdeGitignore()) {
-      const leaveIt = (existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath);
-      const hidden = leaveIt
-        && ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)
-        && !gitWouldShowSecrets(projectRoot, paths.adeDir);
-      if (!hidden) writeOwnIgnoreFile(existing === null ? "create_file" : "rewrite");
-    }
+    const leaveIt = !ignoreFileIsOwn && ((ignoreFile === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath));
+    const hidden = leaveIt
+      && !gitWouldShowSecrets(projectRoot, paths.adeDir, ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger));
+    if (!hidden) writeOwnIgnoreFile();
   }
   if (mode === "shared") {
     // No `ade.yaml`. The committed shared config is retired: projectConfigService

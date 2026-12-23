@@ -287,7 +287,11 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // The upload was dropped while this part was on its way: its objects were deleted without this one.
   const after = await readRow(env, userId, machineKey, laneId);
   if (after?.pending_upload_id !== uploadId && after?.upload_id !== uploadId) {
-    await bucket.delete(key);
+    const target = { key, exact: true };
+    await sweepStatement(env, userId, target, Date.now()).run();
+    await sweep(env, [target]).catch((error: unknown) => {
+      logCloud("cloud.backup_objects_left", { userId, message: error instanceof Error ? error.message : "unknown" });
+    });
     return uploadGone();
   }
   return json({ ok: true, bytes: plain.byteLength });

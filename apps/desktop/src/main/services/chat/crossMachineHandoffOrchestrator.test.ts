@@ -1464,6 +1464,18 @@ describe("handoff git bundle", () => {
     expect(events.indexOf("first landed")).toBeLessThan(events.indexOf("second bound"));
     expect(events).toContain("second refused");
     expect(fs.readFileSync(path.join(lanePath, "edit.txt"), "utf8")).toBe("from the first move\n");
+
+    // A move that fails after its files arrived is undone, but not when someone changed the lane meanwhile.
+    git(lanePath, "checkout", "--quiet", "--", ".");
+    const hooks = makeTempDir("ade-failing-hook-");
+    git(destination, "config", "core.hooksPath", hooks);
+    const failWith = (step: string) => fs.writeFileSync(path.join(hooks, "post-checkout"), `#!/bin/sh\n${step}\nexit 1\n`, { mode: 0o755 });
+    failWith("");
+    await expect(land("handoff:race-3", second, () => {})).rejects.toThrow();
+    expect(git(lanePath, "status", "--porcelain=v1")).toBe("");
+    failWith("echo mine >> edit.txt");
+    await expect(land("handoff:race-4", second, () => {})).rejects.toThrow();
+    expect(fs.readFileSync(path.join(lanePath, "edit.txt"), "utf8")).toBe("from the second move\nmine\n");
   });
 
   it("carries unpushed commits and every working-tree change, unstaged, without touching the source", async () => {

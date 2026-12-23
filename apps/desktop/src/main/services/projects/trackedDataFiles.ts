@@ -23,7 +23,7 @@ import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { buildAdeGitignore } from "../../../shared/adeLayout";
 import { foldsCase } from "../../../shared/pathCase";
 import { captureProblem } from "../../../shared/sentry/capture";
-import { knownGitExecutable, runGit } from "../git/git";
+import { knownGitExecutable, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_CONFIG_OVERRIDE_ARGS, GIT_NO_PROMPT_ENV, GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
 import { getErrorMessage, isEnoentError } from "../shared/utils";
@@ -45,7 +45,9 @@ type KnownFiles = {
   /** Null when git could not say. */
   files: ReadonlySet<string> | null;
   at: number;
-  /** What `gitWouldShowSecrets` heard from git, and the two `.gitignore` texts it heard it for. */
+  /** Nothing was listed, as there was no data folder. An open that finds one lists. */
+  noFolder?: boolean;
+  /** What `gitWouldShowSecrets` heard from git, and what it heard it for. */
   shows?: { rules: string; answer: boolean };
 };
 const known = new Map<string, KnownFiles>();
@@ -57,9 +59,9 @@ function knownFiles(projectRoot: string, index: string): KnownFiles | null {
 }
 
 /** One git command on this thread, with the git program, options and env of the git runner (`runGit`). */
-function runGitNow(projectRoot: string, args: readonly string[], input?: string): SpawnSyncReturns<string> {
+function runGitNow(cwd: string, args: readonly string[], input?: string): SpawnSyncReturns<string> {
   return spawnSync(knownGitExecutable(), [...GIT_CONFIG_OVERRIDE_ARGS, ...args], {
-    cwd: projectRoot,
+    cwd,
     encoding: "utf8",
     env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV, ...GIT_NO_PROMPT_ENV },
     input: input ?? "",
@@ -114,9 +116,13 @@ function hasNoDataFolder(projectRoot: string): boolean {
 /** Reads the answer off the main thread, so the synchronous callers of this open start no process. */
 export async function primeTrackedDataFiles(projectRoot: string): Promise<void> {
   const index = indexIdentity(projectRoot);
-  if (index === null || knownFiles(projectRoot, index)) return;
+  if (index === null) return;
+  // The synchronous questions start the git program this finds (`knownGitExecutable`).
+  await resolveGitExecutable();
+  const kept = knownFiles(projectRoot, index);
+  if (kept && !kept.noFolder) return;
   if (hasNoDataFolder(projectRoot)) {
-    known.set(pathKey(projectRoot), { index, files: NONE, at: Date.now() });
+    known.set(pathKey(projectRoot), { index, files: NONE, at: Date.now(), noFolder: true });
     return;
   }
   const listed = await runGit(LIST_ARGS, {
@@ -198,12 +204,14 @@ const NEVER_IN_GIT = [
 
 /**
  * Whether the repository's own ignore rules let git see the person's keys and
- * DAEX's database in `adeDir`, so a commit of everything would carry them. Asked
- * when DAEX's rules are in the repository's exclude file: only a `!` rule can
- * win over those, so git is asked only when there is one no build of DAEX
- * wrote. True also when git could not say: the keys come first.
+ * DAEX's database in `adeDir`, so a commit of everything would carry them.
+ * `excluded`: DAEX's rules are in the repository's exclude file. Only a `!` rule
+ * can win over those, so git is asked only when there is one no build of DAEX
+ * wrote. Without them git is always asked. True also when git could not say:
+ * the keys come first.
  */
-export function gitWouldShowSecrets(projectRoot: string, adeDir: string): boolean {
+export function gitWouldShowSecrets(projectRoot: string, adeDir: string, excluded: boolean): boolean {
+  if (!resolveGitMetadataDirectory(projectRoot)) return true;
   const usual = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
   const texts = [projectRoot, adeDir].map((dir) => {
     try {
@@ -212,18 +220,23 @@ export function gitWouldShowSecrets(projectRoot: string, adeDir: string): boolea
       return "";
     }
   });
-  if (!texts.some((text) => text.split(/\r?\n/).some((line) => line.startsWith("!") && !usual.has(line.trim())))) return false;
-  if (!knowsTrackedFiles(projectRoot)) return true;
+  if (excluded && !texts.some((text) => text.split(/\r?\n/).some((line) => line.startsWith("!") && !usual.has(line.trim())))) return false;
+  const tracked = trackedDataFiles(projectRoot);
+  if (!tracked) return true;
   const index = indexIdentity(projectRoot);
   const kept = index === null ? null : knownFiles(projectRoot, index);
-  const rules = texts.join("\0");
+  const rules = [excluded, ...texts].join("\0");
   if (kept?.shows?.rules === rules) return kept.shows.answer;
-  const asked = NEVER_IN_GIT.map((file) => path.join(adeDir, file)).filter((file) => !repositoryTracks(projectRoot, file));
-  const heard = runGitNow(
-    projectRoot,
-    ["check-ignore", "--no-index", "-z", "--stdin"],
-    asked.map((file) => `${path.relative(projectRoot, file).replace(/\\/g, "/")}\0`).join(""),
-  );
+  // An ignore rule does nothing for a file the repository tracks.
+  const asked = NEVER_IN_GIT.filter((file) => !tracked.has(comparable(`${path.basename(adeDir)}/${file}`)));
+  let heard: SpawnSyncReturns<string>;
+  try {
+    // From inside the folder: git answers nothing behind a link or a submodule from the project's root.
+    heard = runGitNow(fs.realpathSync(adeDir), ["check-ignore", "--no-index", "-z", "--stdin"], asked.map((file) => `${file}\0`).join(""));
+  } catch (error) {
+    reportUnreadable("check_ignore", projectRoot, getErrorMessage(error));
+    return true;
+  }
   // 0: some are ignored, 1: none is.
   if (heard.error || (heard.status !== 0 && heard.status !== 1)) {
     reportUnreadable("check_ignore", projectRoot, heard.error?.message ?? heard.stderr.trim());

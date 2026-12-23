@@ -322,8 +322,9 @@ async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: Lan
     (read != null && (await isAncestor(cwd, commit, read.tip)) === true) || (await countNotOnGithub(cwd, commit, base)) === 0;
   if (branch && read !== branch && !(await carries(branch.tip))) {
     const defaultHead = await resolveCommit(cwd, "refs/remotes/origin/HEAD");
-    // A squash-merged branch that GitHub deleted: its changes are in the default branch.
-    if (!defaultHead || !(await changesAlreadyIn(cwd, defaultHead, branch.tip, GIT_TIMEOUT_MS))) return { read, leftOut: WORK_ON_TWO_BRANCHES_SENTENCE };
+    // A squash-merged branch that GitHub deleted: its changes are in the default branch GitHub has now.
+    const merged = defaultHead != null && (await countNotOnGithub(cwd, defaultHead, base)) === 0 && (await changesAlreadyIn(cwd, defaultHead, branch.tip, GIT_TIMEOUT_MS));
+    if (!merged) return { read, leftOut: WORK_ON_TWO_BRANCHES_SENTENCE };
   }
   for (const save of setAside) {
     const files = save.uncommitted && (await savedFilesOf(cwd, save)) !== read?.workingTree;

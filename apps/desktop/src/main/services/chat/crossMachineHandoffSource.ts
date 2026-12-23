@@ -775,10 +775,14 @@ export function createCrossMachineBatchSource(deps: {
       const submodule = await describeUnsavedSubmoduleWork(summary.worktreePath);
       if (submodule) return { changed: true, reason: `${label}: ${submodule}` };
       for (const name of localBranchNamesOfLaneRef(summary.branchRef)) {
-        const tip = await deps.runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${name}^{commit}`], { cwd: summary.worktreePath, timeoutMs: 15_000 });
-        if (tip.exitCode !== 0) continue;
-        const carried = await deps.runGit(["merge-base", "--is-ancestor", tip.stdout.trim(), item.carriedHeadSha], { cwd: summary.worktreePath, timeoutMs: 30_000 });
-        if (carried.exitCode !== 0) return { changed: true, reason: `${label} has commits on its branch the move did not carry.` };
+        const tip = await deps.runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${name}`], { cwd: summary.worktreePath, timeoutMs: 15_000 });
+        // 1: no branch of that name. Anything else says nothing about the lane's work.
+        if (tip.exitCode === 1) continue;
+        const carried = tip.exitCode === 0
+          ? await deps.runGit(["merge-base", "--is-ancestor", tip.stdout.trim(), item.carriedHeadSha], { cwd: summary.worktreePath, timeoutMs: 30_000 })
+          : tip;
+        if (carried.exitCode === 1) return { changed: true, reason: `${label} has commits on its branch the move did not carry.` };
+        if (carried.exitCode !== 0) throw new Error(`${BRAND.NAME} could not read ${label}.`);
       }
       if (work.lanes.some((lane) => lane.laneId === item.sourceLaneId && lane.setAside)) {
         return { changed: true, reason: `${label} has files set aside that the move did not carry.` };

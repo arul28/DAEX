@@ -177,7 +177,7 @@ function treeOf(dir: string): Record<string, string> {
   return out;
 }
 
-const backupLanes = (worktreePath: string) => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, projectKey: "github.com/acme/web" }] });
+const backupLanes = (worktreePath: string) => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, branch: BRANCH, projectKey: "github.com/acme/web" }] });
 const save = (server: ReturnType<typeof fakeServer>, worktreePath: string, machineKey = "key-old") =>
   runLaneBackups({ api: server.api, instanceId: "box", machineKey, logger, lanes: backupLanes(worktreePath), mayGoOn: () => true, retryPauseMs: 0 });
 
@@ -386,6 +386,14 @@ describe("lane backups", () => {
       git(source, "push", "-q", "origin", BRANCH);
       write(path.join(source, "sub"), "lib.ts", "export const lib = 2;\n");
     }, "inside a submodule"],
+    ["commits on a branch the folder left, in a default branch GitHub no longer has", (source, origin) => {
+      const branch = git(source, "rev-parse", BRANCH);
+      git(source, "checkout", "-q", "main");
+      git(origin, "branch", "-D", BRANCH);
+      git(source, "update-ref", "refs/remotes/origin/main", branch);
+      git(source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+      write(source, "main.ts", "export const main = 1;\n");
+    }, "both have work"],
     ["Repository out of reach", (source) => {
       git(source, "remote", "set-url", "origin", path.join(root, "gone.git"));
     }, "couldn't reach the repository"],

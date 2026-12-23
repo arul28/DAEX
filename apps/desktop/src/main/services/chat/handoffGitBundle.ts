@@ -368,6 +368,23 @@ export async function readSavedTreeSha(args: { repoPath: string; commit: string;
   }
 }
 
+/**
+ * Whether undoing a landing deletes nobody's work: the lane is still at the
+ * tip, and each of its files is as the tip or as the snapshot has it. A lane
+ * that can't be read counts as changed.
+ */
+async function holdsOnlyWhatLanded(worktreePath: string, tip: string, snapshot: string): Promise<boolean> {
+  try {
+    if ((await resolveCommit(worktreePath, "HEAD")) !== tip) return false;
+    const files = await readHandoffWorkingTreeSha({ worktreePath });
+    const differs = (commit: string) => gitFiles(worktreePath, ["diff", "--no-renames", "--name-only", "-z", commit, files]);
+    const fromTip = new Set(await differs(tip));
+    return !(await differs(snapshot)).some((file) => fromTip.has(file));
+  } catch {
+    return false;
+  }
+}
+
 /** Refuses before hashing when untracked files are clearly too big to carry. */
 export async function precheckUntrackedSize(cwd: string): Promise<void> {
   const listed = await runGit(["ls-files", "--others", "--exclude-standard", "-z"], {
@@ -665,13 +682,8 @@ export async function applyHandoffGitBundle(args: {
   }
   const g = (gitArgs: string[]): string[] => [...hardening, ...gitArgs];
   const undo: Array<() => Promise<void>> = [];
-  // Set when a wait for the index lock found the lane changed by another
-  // writer. The rollback of an existing lane (a hard reset, removing the
-  // arriving files) would then delete that writer's work, so it is skipped:
-  // the lane keeps what it has, and the handoff fails with the lock error.
-  let laneChangedDuringWait = false;
-  // The snapshot's files were (or were about to be) written into the lane.
-  let filesWritten = false;
+  // The lane the snapshot's files were (or were about to be) written into.
+  let writtenInto: string | null = null;
   const ignore = async (fn: () => Promise<unknown>): Promise<void> => {
     try {
       await fn();
@@ -766,10 +778,11 @@ export async function applyHandoffGitBundle(args: {
       }
       landedOnExistingLane = true;
       undo.push(async () => {
-        if (laneChangedDuringWait) return;
+        // A commit made here meanwhile stays on the branch.
+        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) return;
         // Before the snapshot's files are written, `--keep` moves the branch back and stops at an edit made meanwhile.
-        // After, the lane was clean and unchanged up to that step, so a hard reset loses nothing of the user's.
-        await ignore(() => runGit(["reset", filesWritten ? "--hard" : "--keep", "--quiet", current], { cwd: worktreePath, timeoutMs: GIT_TIMEOUT_MS }));
+        // After, `holdsOnlyWhatLanded` has found no edit, so a hard reset loses nothing of the user's.
+        await ignore(() => runGit(["reset", writtenInto ? "--hard" : "--keep", "--quiet", current], { cwd: worktreePath, timeoutMs: GIT_TIMEOUT_MS }));
       });
     } else {
       const ref = `refs/heads/${branch}`;
@@ -825,7 +838,7 @@ export async function applyHandoffGitBundle(args: {
       }
       if (landedOnExistingLane) {
         undo.push(async () => {
-          if (laneChangedDuringWait || !filesWritten) return;
+          if (!writtenInto) return;
           for (const relative of added) {
             await ignore(async () => fs.rmSync(path.join(worktreePath, relative), { force: true }));
           }
@@ -836,18 +849,14 @@ export async function applyHandoffGitBundle(args: {
       // editor's status refresh) gets a short wait. The checkout overwrites
       // tracked files without asking, so each try runs only on a lane still
       // at the tip with nothing changed and no new file in the way.
-      const stopIfLaneChanged = (error: unknown): never => {
-        laneChangedDuringWait = true;
-        throw error;
-      };
       const stopUnlessUntouched = async (error: unknown): Promise<void> => {
-        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) stopIfLaneChanged(error);
-        if (await gitOut(worktreePath, ["status", "--porcelain=v1"])) stopIfLaneChanged(error);
-        if (await findLocalFileCollision(worktreePath, tip, added)) stopIfLaneChanged(error);
+        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) throw error;
+        if (await gitOut(worktreePath, ["status", "--porcelain=v1"])) throw error;
+        if (await findLocalFileCollision(worktreePath, tip, added)) throw error;
       };
       // Someone may work in a lane that was here before. A lane made for this has no one in it yet.
       if (landedOnExistingLane) await stopUnlessUntouched(new Error("The destination lane changed during the handoff, so the uncommitted changes were not put on it. Hand off again."));
-      filesWritten = true;
+      writtenInto = worktreePath;
       await gitWriteOutWhenLockFrees(worktreePath, g(["checkout", "--no-overlay", snapshot, "--", "."]), stopUnlessUntouched);
       // A new file that git ignores here was staged on purpose (`git add -f`). Only the index shows it to git,
       // so it stays staged; without that, git would call the lane clean and the file would be nobody's work.
@@ -859,17 +868,19 @@ export async function applyHandoffGitBundle(args: {
       // clean, so the check is that the index and the files still match the
       // snapshot exactly: nothing staged or edited by anyone else.
       await gitWriteOutWhenLockFrees(worktreePath, g(reset), async (lockError) => {
-        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) stopIfLaneChanged(lockError);
-        if (!(await gitOk(worktreePath, ["diff", "--cached", "--quiet", snapshot, "--"]))) stopIfLaneChanged(lockError);
-        if (!(await gitOk(worktreePath, ["diff", "--quiet", "--"]))) stopIfLaneChanged(lockError);
+        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) throw lockError;
+        if (!(await gitOk(worktreePath, ["diff", "--cached", "--quiet", snapshot, "--"]))) throw lockError;
+        if (!(await gitOk(worktreePath, ["diff", "--quiet", "--"]))) throw lockError;
       });
     }
     undo.length = 0;
   } catch (error) {
-    // Another writer changed the lane during a wait for the index lock: no
-    // undo step runs. Deleting a new lane, its branch or the arriving files
-    // would delete that writer's work with them.
-    if (!laneChangedDuringWait) for (const step of undo.reverse()) await step();
+    // Someone else changed the lane while the files landed: no undo step runs.
+    // Deleting a new lane, its branch or the arriving files would delete that
+    // work with them.
+    if (!writtenInto || !snapshot || (await holdsOnlyWhatLanded(writtenInto, tip, snapshot))) {
+      for (const step of undo.reverse()) await step();
+    }
     undo.length = 0;
     throw error;
   } finally {
