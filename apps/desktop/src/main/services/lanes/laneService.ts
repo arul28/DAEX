@@ -53,7 +53,7 @@ import { runGitPushOrThrow } from "../git/gitPushFailure";
 import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
-import { changesAlreadyIn } from "../git/branchSafety";
+import { changesAlreadyIn, hasLocalBranch } from "../git/branchSafety";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
 import { isWithinDir, normalizeBranchName, parseDiffNameOnly, pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
@@ -10491,10 +10491,7 @@ export function createLaneService({
         const result = await runGit(["rev-list", "--count", ref, "--not", "--remotes"], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
         if (result.exitCode === 0) return Number.parseInt(result.stdout.trim(), 10) || 0;
         // A branch that no longer exists holds no commits; any other failure is unreadable.
-        if (ref.startsWith("refs/heads/")) {
-          const exists = await runGit(["show-ref", "--verify", "--quiet", ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS });
-          if (exists.exitCode === 1) return 0;
-        }
+        if (ref.startsWith("refs/heads/") && !(await hasLocalBranch(cwd, ref.slice("refs/heads/".length)))) return 0;
         const reason = result.timedOut ? "timed out" : result.stderr.trim().split(/\r?\n/, 1)[0] || `exit ${result.exitCode}`;
         throw new Error(`${BRAND.NAME} couldn't count the commits on ${ref} that GitHub doesn't have (${reason}).`);
       };

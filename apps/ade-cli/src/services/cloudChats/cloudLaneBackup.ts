@@ -63,7 +63,7 @@ import {
 } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { runGit } from "../../../../desktop/src/main/services/git/git";
-import { changesAlreadyIn } from "../../../../desktop/src/main/services/git/branchSafety";
+import { changesAlreadyIn, hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
 import { listFreedLaneSaves } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
 import { GIT_NO_LAZY_FETCH_ENV } from "../../../../desktop/src/main/services/git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
@@ -274,8 +274,7 @@ async function readBranchWork(cwd: string, laneRef: string, base: GithubBase): P
     tip = await resolveCommit(cwd, `refs/heads/${name}`);
     branch = name;
     if (tip) break;
-    const known = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${name}`], { cwd, timeoutMs: 15_000, env: READ_ENV });
-    if (known.exitCode !== 1) throw new Error(`${BRAND.NAME} couldn't read this lane's branch.`);
+    if (await hasLocalBranch(cwd, name)) throw new Error(`${BRAND.NAME} couldn't read this lane's branch.`);
   }
   if (!tip) return null;
   const [tipTree, ahead] = await Promise.all([

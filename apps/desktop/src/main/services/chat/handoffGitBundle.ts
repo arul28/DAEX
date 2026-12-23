@@ -317,9 +317,9 @@ async function refuseChangedSecrets(topLevel: string, between: string[], env?: N
  * The tree the working tree would commit as, untracked files included and
  * ignored files excluded. Built in a private copy of the index so the user's
  * staging is untouched; copying (rather than `read-tree HEAD`) keeps the stat
- * cache and sparse-checkout bits.
+ * cache and sparse-checkout bits. `including`: files read even when ignored.
  */
-export async function readHandoffWorkingTreeSha(args: { worktreePath: string }): Promise<string> {
+export async function readHandoffWorkingTreeSha(args: { worktreePath: string; including?: string[] }): Promise<string> {
   const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
   // A lean main folder hides most files from git; work put there would read as unchanged.
   await revealLeanPrimaryWork(topLevel);
@@ -336,6 +336,7 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
     await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
     // The index has HEAD's live folders now, so what differs is the person's edit to a file the repository keeps there.
     await recordInIndex(topLevel, env, await changedSinceIndex(topLevel, env, SHARED_LIVE_DIR_PATHSPECS));
+    await recordInIndex(topLevel, env, { gone: [], there: args.including ?? [] });
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);
@@ -376,10 +377,10 @@ export async function readSavedTreeSha(args: { repoPath: string; commit: string;
 async function holdsOnlyWhatLanded(worktreePath: string, tip: string, snapshot: string): Promise<boolean> {
   try {
     if ((await resolveCommit(worktreePath, "HEAD")) !== tip) return false;
-    const files = await readHandoffWorkingTreeSha({ worktreePath });
-    const differs = (commit: string) => gitFiles(worktreePath, ["diff", "--no-renames", "--name-only", "-z", commit, files]);
-    const fromTip = new Set(await differs(tip));
-    return !(await differs(snapshot)).some((file) => fromTip.has(file));
+    const differ = (from: string, to: string) => gitFiles(worktreePath, ["diff", "--no-renames", "--name-only", "-z", from, to]);
+    const files = await readHandoffWorkingTreeSha({ worktreePath, including: await differ(tip, snapshot) });
+    const fromTip = new Set(await differ(tip, files));
+    return !(await differ(snapshot, files)).some((file) => fromTip.has(file));
   } catch {
     return false;
   }

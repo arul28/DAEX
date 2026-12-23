@@ -394,6 +394,11 @@ describe("lane backups", () => {
       git(source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
       write(source, "main.ts", "export const main = 1;\n");
     }, "both have work"],
+    ["a branch git can't read, which the folder left", (source) => {
+      git(source, "checkout", "-q", "main");
+      write(source, "main.ts", "export const main = 1;\n");
+      write(source, `.git/refs/heads/${BRANCH}`, "damaged\n");
+    }, "couldn't read"],
     ["Repository out of reach", (source) => {
       git(source, "remote", "set-url", "origin", path.join(root, "gone.git"));
     }, "couldn't reach the repository"],

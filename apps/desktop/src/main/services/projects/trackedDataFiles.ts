@@ -24,7 +24,7 @@ import { buildAdeGitignore } from "../../../shared/adeLayout";
 import { foldsCase } from "../../../shared/pathCase";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { knownGitExecutable, resolveGitExecutable, runGit } from "../git/git";
-import { GIT_CONFIG_OVERRIDE_ARGS, GIT_NO_PROMPT_ENV, GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
+import { GIT_CONFIG_OVERRIDE_ARGS, GIT_ENGLISH_MESSAGES_ENV, GIT_NO_PROMPT_ENV, GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
 import { getErrorMessage, isEnoentError } from "../shared/utils";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
@@ -39,14 +39,14 @@ const LIST_TIMEOUT_MS = 5_000;
 const LIST_MAX_BYTES = 16 * 1024 * 1024;
 
 const NONE: ReadonlySet<string> = new Set();
+/** With no data folder on disk, the root `.gitignore` is the one file DAEX could change. Not listed, it counts as tracked. */
+const NO_FOLDER: ReadonlySet<string> = new Set([".gitignore"]);
 const FAILED_READ_KEPT_MS = 60_000;
 type KnownFiles = {
   index: string;
   /** Null when git could not say. */
   files: ReadonlySet<string> | null;
   at: number;
-  /** Nothing was listed, as there was no data folder. An open that finds one lists. */
-  noFolder?: boolean;
   /** What `gitWouldShowSecrets` heard from git, and what it heard it for. */
   shows?: { rules: string; answer: boolean };
 };
@@ -63,7 +63,7 @@ function runGitNow(cwd: string, args: readonly string[], input?: string): SpawnS
   return spawnSync(knownGitExecutable(), [...GIT_CONFIG_OVERRIDE_ARGS, ...args], {
     cwd,
     encoding: "utf8",
-    env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV, ...GIT_NO_PROMPT_ENV },
+    env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV, ...GIT_NO_PROMPT_ENV, ...GIT_ENGLISH_MESSAGES_ENV },
     input: input ?? "",
     maxBuffer: LIST_MAX_BYTES,
     timeout: LIST_TIMEOUT_MS,
@@ -120,9 +120,9 @@ export async function primeTrackedDataFiles(projectRoot: string): Promise<void> 
   // The synchronous questions start the git program this finds (`knownGitExecutable`).
   await resolveGitExecutable();
   const kept = knownFiles(projectRoot, index);
-  if (kept && !kept.noFolder) return;
+  if (kept && kept.files !== NO_FOLDER) return;
   if (hasNoDataFolder(projectRoot)) {
-    known.set(pathKey(projectRoot), { index, files: NONE, at: Date.now(), noFolder: true });
+    known.set(pathKey(projectRoot), { index, files: NO_FOLDER, at: Date.now() });
     return;
   }
   const listed = await runGit(LIST_ARGS, {
@@ -237,12 +237,14 @@ export function gitWouldShowSecrets(projectRoot: string, adeDir: string, exclude
     reportUnreadable("check_ignore", projectRoot, getErrorMessage(error));
     return true;
   }
+  // A link to a folder that is in no repository: nothing behind it can be committed.
+  const inNoRepository = heard.status === 128 && /not a git repository/i.test(heard.stderr);
   // 0: some are ignored, 1: none is.
-  if (heard.error || (heard.status !== 0 && heard.status !== 1)) {
+  if (heard.error || (heard.status !== 0 && heard.status !== 1 && !inNoRepository)) {
     reportUnreadable("check_ignore", projectRoot, heard.error?.message ?? heard.stderr.trim());
     return true;
   }
-  const answer = heard.stdout.split("\0").filter(Boolean).length < asked.length;
+  const answer = !inNoRepository && heard.stdout.split("\0").filter(Boolean).length < asked.length;
   if (kept) kept.shows = { rules, answer };
   return answer;
 }

@@ -30,6 +30,7 @@ import { canonicalGitOriginUrl, gitRemoteIdentity } from "../github/githubSshAli
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { localBranchNamesOfLaneRef } from "../../../shared/laneBaseResolution";
 import type { GitRunOptions, GitRunResult } from "../git/git";
+import { hasLocalBranch } from "../git/branchSafety";
 import { describeUnsavedSubmoduleWork } from "../git/worktreeState";
 import type { AdeDb } from "../state/kvDb";
 import { writeFileAtomic } from "../state/durableFile";
@@ -775,12 +776,8 @@ export function createCrossMachineBatchSource(deps: {
       const submodule = await describeUnsavedSubmoduleWork(summary.worktreePath);
       if (submodule) return { changed: true, reason: `${label}: ${submodule}` };
       for (const name of localBranchNamesOfLaneRef(summary.branchRef)) {
-        const tip = await deps.runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${name}`], { cwd: summary.worktreePath, timeoutMs: 15_000 });
-        // 1: no branch of that name. Anything else says nothing about the lane's work.
-        if (tip.exitCode === 1) continue;
-        const carried = tip.exitCode === 0
-          ? await deps.runGit(["merge-base", "--is-ancestor", tip.stdout.trim(), item.carriedHeadSha], { cwd: summary.worktreePath, timeoutMs: 30_000 })
-          : tip;
+        if (!(await hasLocalBranch(summary.worktreePath, name, deps.runGit))) continue;
+        const carried = await deps.runGit(["merge-base", "--is-ancestor", `refs/heads/${name}`, item.carriedHeadSha], { cwd: summary.worktreePath, timeoutMs: 30_000 });
         if (carried.exitCode === 1) return { changed: true, reason: `${label} has commits on its branch the move did not carry.` };
         if (carried.exitCode !== 0) throw new Error(`${BRAND.NAME} could not read ${label}.`);
       }

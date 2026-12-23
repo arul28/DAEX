@@ -279,18 +279,19 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
   });
 
-  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; linkedWorktree?: true; gitCannotAnswer?: true }]>([
+  it.each<[string, { rules: Record<string, string>; staysClean?: true; gitFolderElsewhere?: true; sharesNothing?: true; linkedWorktree?: true; gitCannotAnswer?: true }]>([
     ["the data folder's own rules show them", { rules: { ".ade/.gitignore": SHOWS_KEYS } }],
     ["the root rules show them", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" } }],
     ["the repository only shares a folder of its own", { rules: { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, staysClean: true }],
     // As in a submodule: `.git` is a file that names the git folder.
     ["the git folder is somewhere else", { rules: {}, staysClean: true, gitFolderElsewhere: true }],
-    ["a worktree of another checkout, which shares nothing", { rules: {}, linkedWorktree: true }],
+    ["the root rules show them in a project that shares nothing", { rules: { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" }, sharesNothing: true }],
+    ["a worktree of another checkout, which shares nothing", { rules: {}, sharesNothing: true, linkedWorktree: true }],
     ["git can't answer while the project opens", { rules: { ".ade/.gitignore": SHOWS_KEYS }, gitCannotAnswer: true }],
-  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, linkedWorktree, gitCannotAnswer }) => {
+  ])("a commit of everything never carries the person's keys: %s", (_what, { rules, staysClean, gitFolderElsewhere, sharesNothing, linkedWorktree, gitCannotAnswer }) => {
     let root = makeTempDir("ade-project-own-rules-");
     git(root, ["init", ...(gitFolderElsewhere ? [`--separate-git-dir=${path.join(makeTempDir("ade-project-git-folder-"), "git")}`] : [])]);
-    for (const [file, text] of Object.entries({ [linkedWorktree ? "a.md" : ".ade/skills/a/SKILL.md"]: "shared\n", ...rules })) {
+    for (const [file, text] of Object.entries({ [sharesNothing ? "a.md" : ".ade/skills/a/SKILL.md"]: "shared\n", ...rules })) {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       fs.writeFileSync(path.join(root, file), text, "utf8");
     }

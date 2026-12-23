@@ -263,10 +263,14 @@ function isLinkedWorktree(projectRoot: string): boolean {
   return gitDir !== null && fs.existsSync(path.join(gitDir, "commondir"));
 }
 
+/** A repository's exclude rules reach neither through a link nor into a repository of its own. */
+const excludeRulesReach = (adeDir: string): boolean =>
+  !fs.lstatSync(adeDir).isSymbolicLink() && !fs.existsSync(path.join(adeDir, ".git"));
+
 /**
  * The data folder's ignore rules, kept in the repository's local exclude file:
- * for a linked worktree, and for a project that shares files under the folder
- * but whose `.gitignore` there is missing or is not the one this build writes.
+ * for a project that shares files under the folder but whose `.gitignore`
+ * there is missing or is not the one this build writes.
  * An open leaves that file alone, so git still needs these rules to leave
  * DAEX's runtime state out. Spelled as a glob for the same reason as
  * `LEGACY_LINK_EXCLUDE_RULE`. The folder's own `.gitignore` wins over them.
@@ -274,8 +278,7 @@ function isLinkedWorktree(projectRoot: string): boolean {
  */
 function ensureDataFolderExcludeRules(projectRoot: string, adeDir: string, actions: AdeSyncAction[], logger?: Logger | null): boolean {
   const excludePath = sharedGitInfoExcludePath(projectRoot);
-  // The rules reach neither through a link nor into a repository of its own.
-  if (!excludePath || fs.lstatSync(adeDir).isSymbolicLink() || fs.existsSync(path.join(adeDir, ".git"))) return false;
+  if (!excludePath || !excludeRulesReach(adeDir)) return false;
   const folder = `/[.]${path.basename(adeDir).slice(1)}/`;
   const rules = buildAdeGitignore().split("\n")
     .filter((line) => line && !line.startsWith("#"))
@@ -470,12 +473,13 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     if (scrubRootGitignoreAction) actions.push(scrubRootGitignoreAction);
     const linkExcludeAction = ensureLegacyLinkExcludeRule(projectRoot);
     if (linkExcludeAction) actions.push(linkExcludeAction);
-  } else if (isLinkedWorktree(projectRoot)) {
-    // Git reads the shared exclude file here, and the main checkout may share files under the folder.
-    if (!ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)) writeOwnIgnoreFile();
   } else {
-    const localExcludeAction = ensureAdeLocalExcludeRule(projectRoot, paths.adeDir);
+    // Git reads no exclude file of a linked worktree's own, and the one it reads is the main checkout's too.
+    const linkedWorktree = isLinkedWorktree(projectRoot);
+    const localExcludeAction = linkedWorktree ? null : ensureAdeLocalExcludeRule(projectRoot, paths.adeDir);
     if (localExcludeAction) actions.push(localExcludeAction);
+    const excluded = !linkedWorktree && excludeRulesReach(paths.adeDir);
+    if (resolveGitMetadataDirectory(projectRoot) && gitWouldShowSecrets(projectRoot, paths.adeDir, excluded)) writeOwnIgnoreFile();
   }
 
   for (const entry of ADE_LAYOUT_DEFINITIONS) {
