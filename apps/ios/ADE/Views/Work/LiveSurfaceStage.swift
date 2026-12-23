@@ -31,6 +31,16 @@ struct LiveSurfaceTouchRules: Equatable {
   var liveDrag = false
 }
 
+/// A fixture screen opens with the orb's menu showing
+/// (`-adePreviewOpenStageMenu`). Never outside a debug build.
+let liveSurfacePreviewOpensMenu: Bool = {
+  #if DEBUG
+  return ProcessInfo.processInfo.arguments.contains("-adePreviewOpenStageMenu")
+  #else
+  return false
+  #endif
+}()
+
 /// The keyboard's way to the surface.
 struct LiveSurfaceKeys {
   let text: (String) -> Void

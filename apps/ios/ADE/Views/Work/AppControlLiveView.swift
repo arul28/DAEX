@@ -61,7 +61,7 @@ struct AppControlViewer: View {
   @ObservedObject private var turns = LiveStageTurns.shared
   /// Off each time the viewer opens, and after every stop of the stream.
   @StateObject private var control = AppControlInputController()
-  @State private var menuOpen = false
+  @State private var menuOpen = liveSurfacePreviewOpensMenu
   @State private var keyboardOn = false
   @State private var hint: String?
   @State private var hintTask: Task<Void, Never>?

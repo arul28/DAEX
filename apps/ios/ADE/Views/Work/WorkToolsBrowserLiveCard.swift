@@ -96,7 +96,7 @@ struct WorkToolsBrowserLiveCard: View {
   @Environment(\.duoLayout) private var duo
   @ObservedObject private var turns = LiveStageTurns.shared
   @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
-  @State private var menuOpen = false
+  @State private var menuOpen = liveSurfacePreviewOpensMenu
   @State private var keyboardOn = false
   @State private var zoom = MacDesktopZoom.identity
   @State private var stageSize = CGSize.zero
