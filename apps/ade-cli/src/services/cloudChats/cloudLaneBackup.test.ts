@@ -9,7 +9,7 @@ import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/servi
 import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
 import { removeDeletedLaneSnapshot, saveDeletedLaneSnapshot } from "../../../../desktop/src/main/services/lanes/deletedLaneSnapshots";
-import { createBackupLaneLister, prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, runLaneBackups } from "./cloudLaneBackup";
+import { createBackupLaneLister, prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, runLaneBackups } from "./cloudLaneBackup";
 import { symlinksSupported } from "../../test/symlinks";
 
 /**
@@ -150,7 +150,7 @@ function makeUnpushedWork(source: string): void {
   git(source, "commit", "-q", "-am", "two");
   write(source, "edit.txt", "v2 staged\n");
   git(source, "add", "edit.txt");
-  write(source, "edit.txt", "v3 unstaged\n");
+  write(source, "feature.ts", "export const a = 2; // unstaged\n");
   fs.rmSync(path.join(source, "gone.txt"));
   write(source, "notes/new file.md", "untracked\n");
   write(source, "image.bin", Buffer.from([0, 1, 2, 255, 254, 0, 10]));
@@ -367,11 +367,6 @@ describe("lane backups", () => {
 
   // Work the lane's files don't hold, or a GitHub nobody could check: the lane is not saved and its backup stays.
   it.each<[string, (source: string, origin: string) => void, string]>([
-    ["a staged version the files went back from", (source) => {
-      write(source, "edit.txt", "v2 staged\n");
-      git(source, "add", "edit.txt");
-      write(source, "edit.txt", "v1\n");
-    }, "staged changes"],
     ["a change inside a submodule", (source) => {
       const sub = path.join(root, "sub.git");
       git(root, "init", "--bare", "-q", "-b", "main", sub);
@@ -546,6 +541,26 @@ describe("lane backups", () => {
     git(source, "push", "-q", origin, "x");
     expect(await round()).toMatchObject({ state: "current", failed: 0 });
     expect(storedHeads()).toEqual([git(source, "rev-parse", "main")]);
+  }, TEST_TIMEOUT_MS);
+
+  it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {
+    const { origin, source } = seedOrigin();
+    write(source, "edit.txt", "v2 staged\n");
+    git(source, "add", "edit.txt");
+    write(source, "edit.txt", "v1\n");
+    const server = fakeServer();
+    expect(await save(server, source)).toMatchObject({ state: "current", saved: 1, clean: 1, failed: 0 });
+    const stored = [...server.rows.values()];
+    expect(await save(server, source)).toMatchObject({ state: "current", saved: 0, failed: 0 });
+    // The same row object: nothing was uploaded again, and nothing was deleted.
+    expect([...server.rows.values()][0]).toBe(stored[0]);
+    expect(server.deleted).toEqual([]);
+
+    const target = copyBranchClone(origin);
+    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    expect(git(target, "show", `${BRANCH}-staged:edit.txt`)).toBe("v2 staged");
+    expect(git(target, "rev-parse", `${BRANCH}-staged^`)).toBe(git(source, "rev-parse", "HEAD"));
+    expect(git(target, "status", "--porcelain")).toBe("");
   }, TEST_TIMEOUT_MS);
 
   it("a main folder with no commit: nothing in it is clean, a file in it comes back on a new computer, and a commit beside it is never called clean", async () => {

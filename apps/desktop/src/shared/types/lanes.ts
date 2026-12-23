@@ -732,9 +732,10 @@ export type DeletedLaneSnapshot = {
 /**
  * A commit kept alongside the lane's HEAD: `remote` is the tip of the remote
  * branch the delete removed, `previous` the lane's branch when its folder had
- * moved to another one.
+ * moved to another one, `staged` the staged version of files edited further
+ * after `git add` (an older DAEX skips this one).
  */
-export type DeletedLaneTip = { label: "remote" | "previous"; commit: string };
+export type DeletedLaneTip = { label: "remote" | "previous" | "staged"; commit: string };
 
 export type RestoreDeletedLaneArgs = { id: string };
 

@@ -775,6 +775,15 @@ for the current branch tips.
   `branch:<hash>`, before the lanes. The work check (`cloudPushWork.ts`) and the
   dashboard name it; a free never pushes it. When GitHub doesn't say which pull
   requests it has, or git can't tell, the branch counts as not saved.
+- **A staged version that was edited further** (`git add`, then another edit) is
+  in neither the last commit nor the files. It is one more entry,
+  `staged:<hash>`: one commit on the lane's last commit, the same one in each
+  round (`readStagedVersionCommit`). The lane's own backup does not change, so
+  an older DAEX restores it. The lane is saved only when this entry is. It comes
+  back as the branch `<branch>-staged`, and never moves a branch that exists.
+  DAEX never pushes it: the work check names it, and a free puts it on that
+  branch before it commits the files. A deleted lane's save keeps it too, and a
+  move keeps the old computer.
 - **A save never lets go of the only copy.** A backup whose commits are still on
   a local branch stays, and is not replaced, until GitHub or another backup of
   the same round has them.

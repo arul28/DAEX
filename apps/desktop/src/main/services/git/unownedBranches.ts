@@ -34,6 +34,11 @@ export const UNOWNED_BRANCH_ID_PREFIX = "branch:";
 export const unownedBranchId = (projectRoot: string, name: string): string =>
   `${UNOWNED_BRANCH_ID_PREFIX}${createHash("sha256").update(`${path.resolve(projectRoot)}\0${name}`, "utf8").digest("hex").slice(0, 32)}`;
 
+/** The same for a lane's staged version that its files no longer hold. */
+export const STAGED_VERSION_ID_PREFIX = "staged:";
+export const stagedVersionId = (laneId: string): string =>
+  `${STAGED_VERSION_ID_PREFIX}${createHash("sha256").update(laneId, "utf8").digest("hex").slice(0, 32)}`;
+
 /** Git's whole answer. An error or an answer that was cut off is "can't tell", never "nothing". */
 async function wholeAnswer(cwd: string, args: string[], stdin?: string): Promise<{ lines: string[]; stderr: string }> {
   const result = await runGit(args, { cwd, timeoutMs: READ_TIMEOUT_MS, maxOutputBytes: MAX_OUTPUT_BYTES, env: READ_ENV, ...(stdin != null ? { stdin } : {}) });

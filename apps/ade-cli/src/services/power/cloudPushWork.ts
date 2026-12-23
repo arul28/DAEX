@@ -2,12 +2,18 @@
  * "Push all work to GitHub" on a cloud computer (`ade cloud push-work`): commits
  * every project's lanes as they stand and pushes them. The primary lane is only
  * counted, since its branch is usually the default one, and so is a local
- * branch that no lane names (`unownedBranches.ts`).
+ * branch that no lane names (`unownedBranches.ts`) and a staged version that a
+ * lane's files no longer hold. Before a push commits such a lane's files, that
+ * version is put on a branch of its own, which is never pushed.
  */
 
 import type { AdeRuntime } from "../../bootstrap";
 import { classifyGitPushFailure } from "../../../../desktop/src/main/services/git/gitPushFailure";
-import { readUnownedBranches, unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
+import { readUnownedBranches, stagedVersionId, unownedBranchId } from "../../../../desktop/src/main/services/git/unownedBranches";
+import { runGitOrThrow } from "../../../../desktop/src/main/services/git/git";
+import { hasLocalBranch } from "../../../../desktop/src/main/services/git/branchSafety";
+import { readStagedVersionCommit, stagedBranchName } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
+import { localBranchNamesOfLaneRef } from "../../../../desktop/src/shared/laneBaseResolution";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import { freezeCloudComputerForMoveDelete } from "./cloudDeleteFreeze";
@@ -107,8 +113,9 @@ type PushRuntime = Pick<AdeRuntime, "gitService"> & Partial<Pick<AdeRuntime, "pr
  */
 async function pushLane(
   runtime: PushRuntime,
-  lane: { id: string; worktreePath: string },
+  lane: { id: string; worktreePath: string; branchRef: string },
   dirty: boolean,
+  staged: string | null,
   message: string,
 ): Promise<{ error: unknown; reason?: CloudPushWorkFailReason; secretFiles?: string[] } | null> {
   const laneId = lane.id;
@@ -122,6 +129,8 @@ async function pushLane(
     const before = await checkPushForSecrets(lane.worktreePath, secretValues, dirty ? "uncommitted" : "unpushed");
     if (!before.ok) return stopped(before);
     if (dirty) {
+      // Staging the files replaces the staged version.
+      if (staged) await keepStagedVersion(lane, staged);
       // `git add -A` honours .gitignore: files git ignores are never committed or pushed.
       await runtime.gitService.stageAll({ laneId, paths: [] });
       // A computer with no git identity commits with ADE's (the runtime's `commitIdentityFallback`).
@@ -139,6 +148,19 @@ async function pushLane(
   } catch (error) {
     return { error, reason: githubFailReason(error) };
   }
+}
+
+const stagedBranchOf = (lane: { branchRef: string }): string => stagedBranchName(localBranchNamesOfLaneRef(lane.branchRef)[0] ?? null);
+
+/** Puts the staged version on its branch. A branch of that name with something else on it is not moved: the lane then stays as it is. */
+async function keepStagedVersion(lane: { worktreePath: string; branchRef: string }, staged: string): Promise<void> {
+  const opts = { cwd: lane.worktreePath, timeoutMs: 15_000 };
+  const name = stagedBranchOf(lane);
+  if (await hasLocalBranch(lane.worktreePath, name)) {
+    if ((await runGitOrThrow(["rev-parse", `refs/heads/${name}`], opts)).trim() === staged) return;
+    throw new Error(`The branch ${name} exists already, so ${BRAND.NAME} left this lane's staged version where it is.`);
+  }
+  await runGitOrThrow(["update-ref", `refs/heads/${name}`, staged, ""], opts);
 }
 
 export async function pushCloudComputerWork(args: {
@@ -217,12 +239,22 @@ export async function pushCloudComputerWork(args: {
         if (setAside) entry.setAside = true;
         const pushable = dirty || ahead > 0;
         if (!pushable && !setAside) continue;
+        let staged: string | null = null;
+        try {
+          if (dirty) staged = await readStagedVersionCommit({ worktreePath: lane.worktreePath });
+        } catch (error) {
+          entry.state = "failed";
+          tally.failed += 1;
+          args.logger?.warn("cloud.push_work_lane_unreadable", { laneId: lane.id, error: errorText(error) });
+          continue;
+        }
         if (primary || args.check || !pushable) {
           entry.state = "unpushed";
           if (primary) tally.skipped += 1;
+          if (staged) tally.lanes.push({ laneId: stagedVersionId(lane.id), laneName: `${lane.name} (staged version)`, branchRef: stagedBranchOf(lane), primary: false, dirty: false, ahead: 1, state: "unpushed" });
           continue;
         }
-        const failure = await pushLane(runtime, lane, dirty, message);
+        const failure = await pushLane(runtime, lane, dirty, staged, message);
         if (!failure) {
           entry.state = setAside ? "unpushed" : "pushed";
           tally.pushed += 1;

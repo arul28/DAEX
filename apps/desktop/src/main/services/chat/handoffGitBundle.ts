@@ -376,6 +376,54 @@ export async function readSavedTreeSha(args: { repoPath: string; commit: string;
   }
 }
 
+const STAGED_COMMIT_ENV: NodeJS.ProcessEnv = {
+  GIT_AUTHOR_NAME: BRAND.NAME,
+  GIT_AUTHOR_EMAIL: "staged@ade.invalid",
+  GIT_AUTHOR_DATE: "946684800 +0000",
+  GIT_COMMITTER_NAME: BRAND.NAME,
+  GIT_COMMITTER_EMAIL: "staged@ade.invalid",
+  GIT_COMMITTER_DATE: "946684800 +0000",
+};
+
+/** The branch a lane's staged version comes back on. No branch of that name is ever moved. */
+export const stagedBranchName = (branch: string | null): string => `${branch || "lane"}-staged`;
+
+/**
+ * The staged version of a folder as one commit on its last commit, when it
+ * holds a file's content that neither that commit nor the files on disk hold
+ * (`git add`, then a further edit). Null when nothing would be lost without
+ * it, and with a merge conflict, where the index holds no version of its own.
+ * Read through a private copy of the index, with what
+ * `readHandoffWorkingTreeSha` leaves out left out too. The same version gives
+ * the same commit each time. No ref names it. Throws when git can't say.
+ */
+export async function readStagedVersionCommit(args: { worktreePath: string; head?: string }): Promise<string | null> {
+  const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
+  const realIndex = path.resolve(topLevel, await gitOut(topLevel, ["rev-parse", "--git-path", "index"]));
+  if (!fs.existsSync(realIndex)) return null;
+  const head = await resolveCommit(topLevel, args.head ?? "HEAD");
+  // Nothing committed yet: there is no commit to put it on, and the caller names one when it can.
+  if (!head) return null;
+  const tempDir = makeTempDir();
+  try {
+    const indexPath = path.join(tempDir, "index");
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
+    fs.copyFileSync(realIndex, indexPath);
+    if (await gitOut(topLevel, ["ls-files", "--unmerged"], env)) return null;
+    const notOnDisk = new Set(await gitFiles(topLevel, ["diff", "--name-only", "--no-renames", "--ignore-submodules=dirty", "-z"], env));
+    if (notOnDisk.size === 0) return null;
+    const holdsMore = async (tree: string): Promise<boolean> =>
+      (await gitFiles(topLevel, ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", head, tree])).some((file) => notOnDisk.has(file));
+    const staged = await gitOut(topLevel, ["write-tree"], env);
+    if (!(await holdsMore(staged))) return null;
+    const tree = await readSavedTreeSha({ repoPath: topLevel, commit: staged, base: head });
+    if (tree !== staged && !(await holdsMore(tree))) return null;
+    return await gitOut(topLevel, ["commit-tree", tree, "-p", head, "-m", `Staged version, kept by ${BRAND.NAME}`], STAGED_COMMIT_ENV);
+  } finally {
+    removeTempDir(tempDir);
+  }
+}
+
 /**
  * Whether undoing a landing deletes nobody's work: the lane is still at the
  * tip, and each of its files is as the tip or as the snapshot has it. A lane
