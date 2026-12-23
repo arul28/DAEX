@@ -526,18 +526,18 @@ describe("session entry policy", () => {
     });
   });
 
-  it("ends an agent that hangs while it opens a stored session, and a fresh process opens the same one", async () => {
+  it("opens a stored session on a fresh process when the agent hangs, and leaves the other chat on the first one alone", async () => {
     const agents: MockAcpAgent[] = [];
-    const spawn = () => {
-      const agent = createMockAcpAgent();
-      const hangs = agents.push(agent) === 1;
-      agent.on(ACP_METHOD.sessionResume, hangs ? () => new Promise(() => {}) : () => ({ result: {} }));
-      return agent.child;
+    const spawnOverride = () => {
+      const hangs = agents.push(createMockAcpAgent()) === 1;
+      agents.at(-1)!.on(ACP_METHOD.sessionNew, respondWithSession("other-chat"));
+      agents.at(-1)!.on(ACP_METHOD.sessionResume, hangs ? () => new Promise(() => {}) : () => ({ result: {} }));
+      return agents.at(-1)!.child;
     };
     const harness = makeHarness({ ...acpDialectFor("antigravity"), sessionOpenTriesMs: [20, 5_000] });
-    const session = await withDeadline("open", harness.open({ existingSessionId: "kept-session", adeHasTranscript: true, spawnOverride: spawn }));
-    expect(session).toMatchObject({ sessionId: "kept-session", entryPlan: { mode: "resume" } });
-    expect(agents).toHaveLength(2);
+    await withDeadline("other chat", harness.open({ spawnOverride }));
+    expect(await withDeadline("open", harness.open({ existingSessionId: "kept-session", spawnOverride }))).toMatchObject({ sessionId: "kept-session", entryPlan: { mode: "resume" } });
+    expect([agents.length, harness.exits.length]).toEqual([2, 0]);
   });
 
   it("sends the grok auto-mode neutralizer after session/new, not before", async () => {

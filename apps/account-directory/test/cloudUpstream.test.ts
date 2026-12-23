@@ -7,7 +7,7 @@
  * issue, and that a merged pull request counts.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { handleOwnerUpstream, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
+import { handleOwnerUpstream, refuseUpstreamRetry, routeUpstream, upstreamLaneStatements, upstreamReposOfComputer } from "../src/cloud/upstream";
 import type { AccountLaneIndexEntry, CloudUpstreamHome } from "../src/cloud/contract";
 import type { CloudEnv } from "../src/cloud/store";
 import { sqliteD1 } from "./sqliteD1";
@@ -130,7 +130,9 @@ it("gives an issue to one person at a time, and back when that person's launch c
   launched(first!, launch, "running");
   expect((await home(first!)).tasks).toHaveLength(1);
   expect(await takenAt(NOW + 45 * 60_000)).toBe("upstream");
-  // Its person cannot start it a second time.
+  // Its person cannot start it a second time, not even at the same moment, before the launch is known.
+  expect((await take(first!, 3)).status).toBe(409);
+  sql.exec("delete from cloud_launches");
   expect((await take(first!, 3)).status).toBe(409);
 
   launched(first!, launch, "failed");
@@ -138,6 +140,25 @@ it("gives an issue to one person at a time, and back when that person's launch c
   expect((await home(first!)).tasks.map((task) => task.launch)).toEqual(["failed"]);
   expect(await takenAt(NOW + 45 * 60_000)).toBeNull();
   expect((await take(second!, 4, 1, NOW + 45 * 60_000)).status).toBe(200);
+  // Then a Retry of the failed launch does not work on it beside that person.
+  expect((await refuseUpstreamRetry(env, first!, `${LAUNCH}${launch}`, NOW + 46 * 60_000))?.status).toBe(409);
+  expect(await refuseUpstreamRetry(env, second!, `${LAUNCH}4`, NOW + 46 * 60_000)).toBeNull();
+});
+
+it("frees an issue whose pull request ended without anybody looking", async () => {
+  open("all");
+  await owner({ repo: "kite-ui/kite" });
+  await take("user_a", 1);
+  await published("user_a", 1, { branch: "branch-20", prNumber: 20 });
+  const takenAt = async (at: number) => (await home("user_b", at)).issues.find((issue) => issue.number === 1)?.taken?.by ?? null;
+  expect(await takenAt(NOW + HOUR)).toBe("upstream");
+  // GitHub's full list of open ones has it, then it does not.
+  github["/repos/kite-ui/kite/pulls"] = [pull(20)];
+  sql.exec("delete from cloud_upstream_github");
+  expect(await takenAt(NOW + 48 * HOUR)).toBe("upstream");
+  github["/repos/kite-ui/kite/pulls"] = [];
+  sql.exec("delete from cloud_upstream_github");
+  expect(await takenAt(NOW + 48 * HOUR)).toBeNull();
 });
 
 it("counts a merged pull request after its lane is gone, one from a fork, and a second one after a closed one", async () => {
@@ -182,13 +203,13 @@ it("shows a merge while the project's lists still have the pull request open, an
   expect(await stateAt(3)).toBe("closed");
 });
 
-it("keeps a task's repository off the person's projects on a DAEX Cloud computer, and not on their own", async () => {
+it("keeps a task's repository off the person's projects on the task's own computer only", async () => {
   open("all");
   await owner({ repo: "kite-ui/kite" });
   await take("user_a", 1);
-  sql.exec(`insert into cloud_computers (instance_id, user_id, machine_key, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
-    values ('i-1', 'user_a', 'CLOUD-KEY', 'work', 2, 4, 20, 1000, 'running', 0, 0)`);
+  sql.exec(`insert into cloud_computers (instance_id, user_id, machine_key, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+    values ('i-1', 'user_a', 'CLOUD-KEY', '${LAUNCH}1', 'work', 2, 4, 20, 1000, 'running', 0, 0), ('i-2', 'user_a', 'other-cloud', 'x', 'work', 2, 4, 20, 1000, 'running', 0, 0)`);
   expect([...await upstreamReposOfComputer(env, "user_a", "cloud-key")]).toEqual(["kite-ui/kite"]);
-  expect([...await upstreamReposOfComputer(env, "user_a", "own-mac")]).toEqual([]);
+  expect([...await upstreamReposOfComputer(env, "user_a", "other-cloud")]).toEqual([]);
   expect([...await upstreamReposOfComputer(env, "user_b", "cloud-key")]).toEqual([]);
 });

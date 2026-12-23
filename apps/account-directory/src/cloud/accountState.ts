@@ -183,7 +183,7 @@ export async function buildAccountState(
           return null;
         })
       : Promise.resolve<PhoneRow[]>([]),
-    upstreamAccountState(env, userId, settings).catch((error: unknown) => {
+    upstreamAccountState(env, userId, now, settings).catch((error: unknown) => {
       reportCloudFailure("cloud.upstream.account_state_failed", { message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),

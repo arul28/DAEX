@@ -52,7 +52,8 @@ export async function launchUpstreamTask(input: {
       config: {
         ...config,
         kickoffPrompt: text,
-        branchOverride: "",
+        // Its own name: from a fork, the branch alone says whose pull request it is.
+        branchOverride: `${launchIssue.branchName}-${launchId.slice(0, 8)}`,
         nativeControls,
         presetLaunch: preset ? { presetId: preset.presetId, harness: preset.harness, model: preset.launchModelId } : null,
       },

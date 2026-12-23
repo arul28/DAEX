@@ -120,8 +120,10 @@ it: the iPhone app does not have it.
 5. The page can read its tasks before the server has the launch. The chat page
    reads again until its task is in the list.
 6. The server finds the lane's pull request in the account's lane index, or by
-   the lane's branch when it comes from the person's fork. It reads the state on
-   GitHub. A merged one counts for good, also after the lane is deleted.
+   the lane's branch when it comes from the person's fork. The branch ends with
+   the start of the task's id, so two people on one issue never share a name.
+   The server reads the state on GitHub. A merged one counts for good, also
+   after the lane is deleted.
 
 ## Who has an issue
 
@@ -129,12 +131,16 @@ it: the iPhone app does not have it.
 |---|---|
 | A start with no launch behind it | 30 minutes (`CLOUD_UPSTREAM_CLAIM_MS`) |
 | Work with no pull request | One day |
-| An open or draft pull request | Until it is merged or closed |
+| An open or draft pull request | Until it is merged or closed, or GitHub's full list of open ones does not have it any more |
 | A merged pull request, and the issue is still open | Seven days |
 | A closed pull request | Free at once, also for the same person |
 
 An assignee on GitHub, or any open pull request that closes the issue, takes it
 too.
+
+A Retry of a failed launch takes the issue again (`refuseUpstreamRetry`), and is
+refused when somebody else has it by then. Two starts of one person at the same
+moment give one task.
 
 ## Limits
 

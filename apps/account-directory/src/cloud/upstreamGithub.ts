@@ -282,13 +282,13 @@ export async function readGithub<const Reads extends ReadonlyArray<Read<unknown>
   return answers as { [K in keyof Reads]: Reads[K] extends Read<infer T> ? UpstreamAnswer<T> : never };
 }
 
-/** The later pages of a list whose first one is full, up to `MAX_PAGES`, as one list. */
+/** A list with its later pages, up to `MAX_PAGES`, as one. */
 export async function readAllPages<T>(
   env: UpstreamGithubEnv,
   lists: ReadonlyArray<{ first: UpstreamAnswer<UpstreamPage<T>>; read: (at: number) => Read<UpstreamPage<T>> }>,
   now: number,
   waitUntil?: CloudWaitUntil,
-): Promise<Array<UpstreamAnswer<T[]>>> {
+): Promise<Array<UpstreamAnswer<UpstreamPage<T>>>> {
   const found = lists.map(({ first }) => ({ last: first, items: first.state === "ok" ? [...first.value.items] : [] }));
   for (let at = 2; at <= MAX_PAGES; at += 1) {
     const open = found.flatMap((entry, index) => (entry.last.state === "ok" && entry.last.value.full ? [{ entry, read: lists[index]!.read(at) }] : []));
@@ -299,7 +299,7 @@ export async function readAllPages<T>(
       if (entry.last.state === "ok") entry.items.push(...entry.last.value.items);
     });
   }
-  return found.map(({ last, items }) => (last.state === "ok" ? { state: "ok", value: items } : last));
+  return found.map(({ last, items }) => (last.state === "ok" ? { state: "ok", value: { items, full: last.value.full } } : last));
 }
 
 /** Asks GitHub for one key, unless another caller just did. What GitHub refuses keeps the answer there was. */
