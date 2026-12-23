@@ -396,6 +396,8 @@ import type { ComputerUseArtifactListArgs } from "../../../../desktop/src/shared
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
 import type { MacDesktopSyncStream, MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
+import { createSurfaceStreamRemoteCommandHandlers } from "../surfaceStream/surfaceStreamRemoteCommands";
 import {
   createAppleRemoteCommandHandlers,
   type AppleDeviceRemoteService,
@@ -854,6 +856,11 @@ type SyncRemoteCommandServiceArgs = {
   androidDeviceService?: AndroidDeviceRemoteService | null;
   /** The brain's stream relay for Android; absent, a remote viewer gets screenshots only. */
   androidStreamRelay?: AppleStreamTicketIssuer | null;
+  /**
+   * Live video of App Control apps and browser tabs. Absent on a chat-only
+   * runtime; the viewers then read picture by picture.
+   */
+  surfaceStreams?: SurfaceStreamService | null;
   /**
    * Deterministic stamp of the sync host's in-memory lane presence
    * (`devicesOpen`). The host decorates lane list/detail payloads with
@@ -7013,6 +7020,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
     workToolsStateService.readBrowserTabFrame({
       tabId: requireString(payload.tabId, "workTools.readBrowserTabFrame requires tabId."),
       maxWidth: payload.maxWidth,
+      // The picture comes as live video: only what the tab says about itself.
+      ...(payload.live === true ? { live: true } : {}),
       ...(typeof payload.ifNoneMatchCapturedAt === "string"
         ? { ifNoneMatchCapturedAt: payload.ifNoneMatchCapturedAt }
         : {}),
@@ -7808,6 +7817,8 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     const viewerLabel = asTrimmedString(payload.viewerLabel);
     const maxFps = typeof payload.maxFps === "number" && Number.isFinite(payload.maxFps) ? payload.maxFps : null;
     const acknowledgements = payload.acknowledgements === true;
+    // The picture comes as live video: the subscription only carries control.
+    const pictures = payload.pictures !== false;
     return await stream.subscribe({
       laneId: requireString(payload.laneId, "appControl.streamSubscribe requires laneId."),
       subscriptionId: requireString(payload.subscriptionId, "appControl.streamSubscribe requires subscriptionId."),
@@ -7815,6 +7826,7 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       ...(viewerLabel ? { viewerLabel } : {}),
       ...(maxFps != null ? { maxFps } : {}),
       ...(acknowledgements ? { acknowledgements: true } : {}),
+      ...(pictures ? {} : { pictures: false }),
       sink,
     });
   });
@@ -8133,6 +8145,17 @@ function registerAndroidRemoteCommands({ args, register }: RemoteCommandRegistra
   });
   for (const entry of entries) {
     register(entry.action, entry.policy, async (payload) => entry.handler(payload));
+  }
+}
+
+/** App Control apps and browser tabs as live video (`surfaceStreamRemoteCommands.ts`). */
+function registerSurfaceStreamRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  if (!args.surfaceStreams) return;
+  for (const entry of createSurfaceStreamRemoteCommandHandlers(args.surfaceStreams)) {
+    // The peer from the connection, never from the payload: it ties a ticket
+    // and the control grant for it to one device.
+    register(entry.action, entry.policy, async (payload, context) =>
+      entry.handler(payload, { peerId: context.attachmentOwner ?? null }));
   }
 }
 
@@ -10446,6 +10469,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   registerAppleRemoteCommands({ args, register });
   registerCloudPhoneRemoteCommands({ args, register });
   registerAndroidRemoteCommands({ args, register });
+  registerSurfaceStreamRemoteCommands({ args, register });
   registerWebhookRemoteCommands({ args, register });
   registerAutomationRuleRemoteCommands({ args, register });
   registerProviderAccountRemoteCommands({ args, register });

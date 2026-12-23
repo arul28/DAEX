@@ -648,10 +648,10 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: "all",
     read: [
       "getLaneState", "readObservationPreview", "listDevServers", "probePort", "noteWatching",
-      "readBrowserTabFrame", "listHolds", "waitForHandBack",
+      "readBrowserTabFrame", "surfaceStreamTicket", "listHolds", "waitForHandBack",
     ],
     write: [
-      "setActiveTool", "show", "acknowledgeShow", "stopDevServer", "sendBrowserTabInput",
+      "setActiveTool", "show", "acknowledgeShow", "stopDevServer", "sendBrowserTabInput", "surfaceControlGrant",
       "takeOver", "handBack", "handoff", "cancelHandoff",
     ],
   },

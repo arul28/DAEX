@@ -50,6 +50,8 @@ import {
   type WorkToolsObservationPreview,
 } from "../../../../desktop/src/shared/types/workTools";
 import type { WorkToolShowResult } from "../../../../desktop/src/shared/types/workToolShow";
+import type { SurfaceControlGrant, SurfaceStreamTicket } from "../../../../desktop/src/shared/types/surfaceStream";
+import { surfaceUnavailable, type SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AgentDeviceActivity, WorkToolShowRequests } from "./workToolShowRequests";
 import { createToolHoldActions, type ToolHoldActions, type ToolHolds, type ToolOpenForHandoff } from "./toolHolds";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
@@ -191,10 +193,13 @@ export type WorkToolsStateServiceArgs = {
     tabId: string;
     maxWidth: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    live?: boolean;
     ifNoneMatchCapturedAt?: string | null;
   }) => Promise<BuiltInBrowserRemoteTabFrame | null>) | null;
   /** A person's input into one browser tab from another machine (Take control). */
   sendBrowserTabInput?: ((input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>) | null;
+  /** Live video of browser tabs and apps. Absent on a runtime with neither. */
+  surfaceStreams?: Pick<SurfaceStreamService, "loopbackTicket" | "loopbackGrant"> | null;
   /** The daemon's own App Control service, when it has one. */
   getAppControlStatus?: WorkToolsAppControlStatusReader | null;
   /**
@@ -299,8 +304,17 @@ export type WorkToolsStateService = ToolHoldActions & {
     tabId?: unknown;
     maxWidth?: unknown;
     viewport?: unknown;
+    /** True: the caller has the tab as live video, so only what the tab says about itself. */
+    live?: unknown;
     ifNoneMatchCapturedAt?: unknown;
   } | null): Promise<BuiltInBrowserRemoteTabFrame | null>;
+  /**
+   * A browser tab or a lane's app as live video, for a desktop viewer: the
+   * ticket names a loopback socket on this machine.
+   */
+  surfaceStreamTicket(args: Record<string, unknown> | null): Promise<SurfaceStreamTicket>;
+  /** Lets that viewer's socket carry a person's input for a short time, or ends it. */
+  surfaceControlGrant(args: Record<string, unknown> | null): Promise<SurfaceControlGrant>;
   /** A person's click, scroll or typing into a browser tab from another machine. */
   sendBrowserTabInput(args: { tabId?: unknown; event?: unknown } | null): Promise<{ ok: boolean }>;
   /**
@@ -1035,6 +1049,7 @@ export function createWorkToolsStateService(
           tabId,
           maxWidth: Number.isFinite(maxWidth) && maxWidth > 0 ? Math.min(1_920, Math.round(maxWidth)) : null,
           ...(viewport ? { viewport } : {}),
+          ...(input?.live === true ? { live: true } : {}),
           ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
         });
       } catch (error) {
@@ -1054,6 +1069,16 @@ export function createWorkToolsStateService(
         if (error instanceof DesktopBridgeUnavailableError) return { ok: false };
         throw error;
       }
+    },
+
+    async surfaceStreamTicket(input) {
+      if (!args.surfaceStreams) throw surfaceUnavailable();
+      return await args.surfaceStreams.loopbackTicket(input ?? {});
+    },
+
+    async surfaceControlGrant(input) {
+      if (!args.surfaceStreams) throw surfaceUnavailable();
+      return await args.surfaceStreams.loopbackGrant(input ?? {});
     },
 
     async readObservationPreview(input) {

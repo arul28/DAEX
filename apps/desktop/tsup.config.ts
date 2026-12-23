@@ -50,6 +50,7 @@ export default defineConfig({
     "main/packagedRuntimeSmoke": "src/main/packagedRuntimeSmoke.ts",
     "preload/preload": "src/preload/preload.ts",
     "preload/browserMedia": "src/preload/browserMedia.ts",
+    "preload/liveVideoEncoder": "src/preload/liveVideoEncoder.ts",
     "preload/startupRecovery": "src/preload/startupRecoveryPreload.ts",
     "preload/originMigrate": "src/preload/originMigratePreload.ts"
   },

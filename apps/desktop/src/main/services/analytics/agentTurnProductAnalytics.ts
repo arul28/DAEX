@@ -411,6 +411,33 @@ export function captureAppControlAnalytics(args: {
 }
 
 /**
+ * One coarse fact when somebody opens a live view of the lane's app or of a
+ * browser tab: which of the two, and whether this machine could send video or
+ * only pictures. Per outcome per installation per UTC day, so four accepted
+ * events a day at most. Never the app, the page, the lane or the viewer.
+ */
+export function captureLiveSurfaceAnalytics(args: {
+  analytics: AgentTurnAnalytics | null | undefined;
+  surface: "app-control" | "browser";
+  codec: "h264" | "jpeg";
+}): void {
+  const action = args.surface === "browser" ? "browser_live_view" : "app_control";
+  const outcome = args.codec === "h264" ? "viewed_video" : "viewed_pictures";
+  // Called while a viewer opens: a broken analytics handle must never fail it.
+  try {
+    args.analytics?.captureInternal({
+      event: "ade_feature_used",
+      surface: "api",
+      dedupeKey: `work_${action}:${outcome}`,
+      minimumIntervalMs: MAC_DESKTOP_ANALYTICS_MIN_INTERVAL_MS,
+      properties: { feature: "work", action, outcome },
+    });
+  } catch {
+    // Dropped: analytics is best-effort.
+  }
+}
+
+/**
  * One coarse fact when this client's Claude hooks were ignored because
  * another client already configured the joined session. Identity only —
  * no hook names, payloads, or transcripts. Dedupe per session with a

@@ -158,6 +158,7 @@ import {
   BUILT_IN_BROWSER_VIEW_CORNER_RADIUS,
 } from "../../../shared/types";
 import type { ComputerUseActionEffect } from "../../../shared/types/agentObservation";
+import type { SurfaceInputEvent } from "../../../shared/types/surfaceStream";
 import type { BuiltInBrowserRemoteViewport } from "../../../shared/types/builtInBrowser";
 import { normalizeBuiltInBrowserRemoteViewport } from "../../../shared/builtInBrowserEmulation";
 import {
@@ -227,6 +228,7 @@ import {
 } from "./builtInBrowserRecordingViewport";
 import { pageGuard, settleDomPage, settlePage, validatePageGuardValue } from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
+import { createBuiltInBrowserLiveView, type BuiltInBrowserLiveTab } from "./builtInBrowserLiveView";
 import { startBrowserLocalPreview } from "./builtInBrowserLocalPreview";
 import { createUrlLoader, isAllowedNavigationUrl, normalizeBrowserUrl, urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
@@ -919,9 +921,10 @@ export type BrowserTabState = {
  * is exactly why device presets used to change the label and nothing else.
  * `recording-viewport` is the same override, held for a recording
  * tab (see `BUILT_IN_BROWSER_RECORDING_VIEWPORT`); it steps aside for a preset and
- * for DevTools rather than blocking either.
+ * for DevTools rather than blocking either. `live-input` lasts while a person
+ * on another device drives the tab, and steps aside for DevTools too.
  */
-export type BrowserDebuggerHoldOwner = "network" | "emulation" | "recording-viewport";
+export type BrowserDebuggerHoldOwner = "network" | "emulation" | "recording-viewport" | "live-input";
 
 /**
  * Side-channel for the parts of a login handoff that are not the browser's job:
@@ -2485,6 +2488,7 @@ export function createBuiltInBrowserService(args: {
       tabId?: string | null;
       maxWidth?: number | null;
       viewport?: unknown;
+      live?: boolean;
       ifNoneMatchCapturedAt?: unknown;
     }): BuiltInBrowserRemoteTabFrame | null {
       const tabId = typeof input.tabId === "string" ? input.tabId.trim() : "";
@@ -2495,6 +2499,7 @@ export function createBuiltInBrowserService(args: {
           tabId,
           maxWidth: input.maxWidth ?? null,
           viewport: normalizeBuiltInBrowserRemoteViewport(input.viewport),
+          live: input.live === true,
           ifNoneMatchCapturedAt: normalizeBuiltInBrowserIfNoneMatchCapturedAt(input.ifNoneMatchCapturedAt),
         })
         : null;
@@ -2506,6 +2511,18 @@ export function createBuiltInBrowserService(args: {
       if (!tabId || !event) return { ok: false };
       const service = allWindowServices().find((entry) => entry.hasLiveTab(tabId));
       return service ? await service.sendRemoteHumanInput({ tabId, event }) : { ok: false };
+    },
+    /** One tab as a live video source. Bridge-served, like every `…ForRuntime` here. */
+    async openLiveTabForRuntime(input: { tabId: string; maxLongEdge: number }): Promise<BuiltInBrowserLiveTab | null> {
+      const service = allWindowServices().find((entry) => entry.hasLiveTab(input.tabId));
+      return service ? await service.liveView.open(input.tabId, input.maxLongEdge) : null;
+    },
+    async sendLiveInputForRuntime(input: { tabId: string; events: readonly SurfaceInputEvent[] }): Promise<{ ok: boolean }> {
+      const service = allWindowServices().find((entry) => entry.hasLiveTab(input.tabId));
+      return service ? await service.liveView.input(input.tabId, input.events) : { ok: false };
+    },
+    async endLiveInputForRuntime(input: { tabId: string }): Promise<void> {
+      await allWindowServices().find((entry) => entry.hasLiveTab(input.tabId))?.liveView.endInput(input.tabId);
     },
     keepTab(input: BuiltInBrowserTabArgs, sourceWindow?: BrowserWindow | null): BuiltInBrowserStatus {
       return serviceForInput(input, sourceWindow).keepTab(input);
@@ -7246,13 +7263,15 @@ function createBuiltInBrowserWindowService(args: {
     tabId: string;
     maxWidth?: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    /** The viewer has the tab as live video: keep the watch (and its layout) for the least it costs. */
+    live?: boolean;
     ifNoneMatchCapturedAt?: string | null;
   }): BuiltInBrowserRemoteTabFrame | null {
     const tab = tabs.find((entry) => entry.id === input.tabId && !entry.webContents.isDestroyed());
     if (!tab) return null;
     const { frame, ...viewport } = tabCapabilities.watchTabForRemote({
       tabId: tab.id,
-      maxWidth: input.maxWidth ?? null,
+      ...(input.live ? { maxWidth: 80, fps: 1 } : { maxWidth: input.maxWidth ?? null }),
       viewport: input.viewport ?? null,
     });
     const ifNoneMatch = normalizeBuiltInBrowserIfNoneMatchCapturedAt(input.ifNoneMatchCapturedAt);
@@ -7264,7 +7283,7 @@ function createBuiltInBrowserWindowService(args: {
       url: status.url,
       title: status.title,
       isLoading: status.isLoading,
-      frame: unchanged ? null : frame,
+      frame: unchanged || input.live ? null : frame,
       ...(unchanged ? { unchanged: true, frameCapturedAt: frame!.capturedAt } : {}),
       ...viewport,
       pendingHttpAuth: status.pendingHttpAuth ?? null,
@@ -7296,16 +7315,22 @@ function createBuiltInBrowserWindowService(args: {
       keepTabForPerson(tab, "input");
       return { ok: true };
     }
-    // One event at a time per tab, in arrival order: a keystroke routed into
-    // a cross-site frame waits on the debugger, and the next one must not
-    // overtake it (characters dropped or swapped). The chain removes itself
-    // once it drains, so a closed tab leaves nothing behind.
-    const previous = remoteInputChains.get(tab.id) ?? Promise.resolve();
-    const run = previous.then(() => dispatchRemoteHumanInput(tab, event));
+    return queueRemoteInput(tab.id, () => dispatchRemoteHumanInput(tab, event));
+  }
+
+  /**
+   * One event at a time per tab, in arrival order: a keystroke routed into a
+   * cross-site frame waits on the debugger, and the next one must not overtake
+   * it (characters dropped or swapped). The chain removes itself once it
+   * drains, so a closed tab leaves nothing behind.
+   */
+  function queueRemoteInput<T>(tabId: string, send: () => Promise<T>): Promise<T> {
+    const previous = remoteInputChains.get(tabId) ?? Promise.resolve();
+    const run = previous.then(send);
     const tail = run.then(() => undefined, () => undefined);
-    remoteInputChains.set(tab.id, tail);
+    remoteInputChains.set(tabId, tail);
     void tail.then(() => {
-      if (remoteInputChains.get(tab.id) === tail) remoteInputChains.delete(tab.id);
+      if (remoteInputChains.get(tabId) === tail) remoteInputChains.delete(tabId);
     });
     return run;
   }
@@ -11288,6 +11313,37 @@ function createBuiltInBrowserWindowService(args: {
 
   hasPreviewWatchers = (tabId) => tabCapabilities.hasPreviewWatchers(tabId);
 
+  /** A person on another device watching or driving a tab live. */
+  const liveView = createBuiltInBrowserLiveView({
+    tabById,
+    logger,
+    queueInput: queueRemoteInput,
+    holdCaptureSurface: async (tabId) => {
+      const release = acquireCaptureHold(tabId);
+      await waitForWarmToFinish(tabId);
+      return release;
+    },
+    overriddenViewport: (tab) => {
+      if (tab.emulation) {
+        return { width: tab.emulation.width, height: tab.emulation.height, scale: tabCapabilities.emulationInputScale(tab) };
+      }
+      return tabUsesRecordingViewport(tab)
+        ? { ...BUILT_IN_BROWSER_RECORDING_VIEWPORT, scale: recordingViewport.inputScale(tab) }
+        : null;
+    },
+    viewBounds: (tab) => tab.view?.getBounds() ?? null,
+    displayScaleFactor: () => (win && !win.isDestroyed()
+      ? screen.getDisplayMatching(win.getBounds()).scaleFactor
+      : screen.getPrimaryDisplay().scaleFactor),
+    acquireDebuggerHold: (tab) => acquireDebuggerHold(tab, "live-input"),
+    releaseDebuggerHold: (tab) => releaseDebuggerHold(tab, "live-input"),
+    dispatchPageMouseEvent,
+    withPointSession: pointFrameInput.withPointSession,
+    sendToFocusedFrame: sendRemoteInputToFocusedFrame,
+    sendDebuggerCommand,
+    keepTabForPerson: (tab) => keepTabForPerson(tab, "input"),
+  });
+
   const tabRestorationPromise = args.waitForProfileMigration()
     .then(restorePersistedTabs)
     .catch((error) => {
@@ -11335,6 +11391,7 @@ function createBuiltInBrowserWindowService(args: {
     hasLiveTab,
     captureTabFrameForRemote,
     sendRemoteHumanInput,
+    liveView,
     startHandoff,
     endHandoff,
     waitForHandoff,

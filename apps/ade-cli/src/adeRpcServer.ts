@@ -5596,8 +5596,11 @@ function scopeWorkToolsAdeActionArgs(
       laneId: resolveChatSessionLaneId(runtime, session) ?? null,
     };
   }
-  if (action === "readBrowserTabFrame" || action === "sendBrowserTabInput") {
-    // A person watching (or driving) a tab from another machine. An agent
+  if (
+    action === "readBrowserTabFrame" || action === "sendBrowserTabInput"
+    || action === "surfaceStreamTicket" || action === "surfaceControlGrant"
+  ) {
+    // A person watching (or driving) a tab or the lane's app from another machine. An agent
     // reads pages with `ade browser observe` and acts with its own commands,
     // which keep ownership, presence and access checks; these keep none.
     if (!isUserClient) {
@@ -6468,6 +6471,8 @@ const WORK_TOOLS_ALWAYS_SCOPED_ACTIONS = new Set([
   "stopDevServer",
   "readBrowserTabFrame",
   "sendBrowserTabInput",
+  "surfaceStreamTicket",
+  "surfaceControlGrant",
 ]);
 
 /**

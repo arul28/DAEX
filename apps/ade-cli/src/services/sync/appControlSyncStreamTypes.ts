@@ -179,6 +179,11 @@ export type AppControlSyncStreamSubscribeArgs = {
   maxFps?: number | null;
   /** Opt in to per-frame `ackId` tagging and end-to-end `appControl.streamAck` pacing. */
   acknowledgements?: boolean;
+  /**
+   * False: send no frames. The viewer has the app as live video and needs the
+   * subscription for the commands that act on it (windows, reload, size, logs).
+   */
+  pictures?: boolean;
   sink?: AppControlSyncStreamSink;
 };
 
@@ -232,6 +237,7 @@ export type Subscription = {
   laneId: string;
   connectionId: string;
   viewerLabel: string | null;
+  pictures: boolean;
   sink: AppControlSyncStreamSink;
   result: SyncAppControlStreamSubscribeResult;
   minIntervalMs: number;

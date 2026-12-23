@@ -154,7 +154,10 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   let nextAckId = 1;
   let lastDemandedLanesKey: string | null = null;
   const reportFrameDemand = (): void => {
-    const laneIds = [...subscriptionsByLane.keys()].sort();
+    const laneIds = [...subscriptionsByLane]
+      .filter(([, laneSubs]) => [...laneSubs].some((subscription) => subscription.pictures))
+      .map(([laneId]) => laneId)
+      .sort();
     const key = laneIds.join("\u0000");
     if (key === lastDemandedLanesKey) return;
     lastDemandedLanesKey = key;
@@ -265,7 +268,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         const laneSubs = subscriptionsByLane.get(laneId);
         if (!laneSubs || laneSubs.size === 0) return;
         for (const subscription of [...laneSubs]) {
-          if (subscription.ended) continue;
+          if (subscription.ended || !subscription.pictures) continue;
           if (subscription.pending !== null) subscription.droppedFrames += 1;
           subscription.pending = frameEvent.frame;
           // If a rate, byte-budget, or backpressure retry timer is already
@@ -849,6 +852,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         laneId,
         connectionId: args.connectionId,
         viewerLabel: cleanId(args.viewerLabel),
+        pictures: args.pictures !== false,
         sink,
         result,
         minIntervalMs: 1_000 / maxFps,
@@ -889,6 +893,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         viewerLabel: subscription.viewerLabel,
         maxFps,
       });
+      if (!subscription.pictures) return result;
       // The newest frame goes out on the next tick, after the command reply,
       // so the client has registered its handler for this subscription id.
       // A lane nobody was watching streamed nothing, so its cached frame can be

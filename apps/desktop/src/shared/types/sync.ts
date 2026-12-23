@@ -4050,6 +4050,10 @@ export type SyncRemoteCommandAction =
   | "workTools.closeBrowserTab"
   | "workTools.readBrowserTabFrame"
   | "workTools.sendBrowserTabInput"
+  // The tab as live video (viewer-allowed), and one viewer's permission to send
+  // live input on that socket (controller-only, never queued).
+  | "workTools.browserStreamTicket"
+  | "workTools.browserControlGrant"
   | "workTools.listDevServers"
   | "workTools.openBrowserTab"
   | "workTools.noteWatching"
@@ -4120,6 +4124,9 @@ export type SyncRemoteCommandAction =
   | "appControl.reload"
   | "appControl.resizeWindow"
   | "appControl.logs"
+  // The app as live video and live input on its socket, as for a browser tab.
+  | "appControl.streamTicket"
+  | "appControl.controlGrant"
   // Apple device environment. `apple.status` and `apple.streamTicket` are
   // viewer-allowed (the phone is view-only); everything that drives or
   // provisions a device is controller-only, so a viewer role cannot tap.

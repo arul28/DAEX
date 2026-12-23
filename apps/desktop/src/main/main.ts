@@ -549,6 +549,7 @@ import { createBuiltInBrowserService } from "./services/builtInBrowser/builtInBr
 import { createBuiltInBrowserHandoffSessionListener } from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
+import { createLiveVideoEncoderHost } from "./services/liveVideo/liveVideoEncoderHost";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
@@ -3095,6 +3096,9 @@ app.whenReady().then(async () => {
   const appControlScreencastRecorder = createAppControlScreencastRecorderHost({
     logger: builtInBrowserBridgeLogger,
   });
+  // Live video of browser tabs and App Control apps for viewers on other
+  // devices. It opens no window until someone watches.
+  const liveVideo = createLiveVideoEncoderHost({ logger: builtInBrowserBridgeLogger });
   let builtInBrowserBridgeServer: ReturnType<typeof startBuiltInBrowserDesktopBridgeServer> | null = null;
   // "Update & restart" pressed on another machine, forwarded by this machine's
   // brain. Built once the update service exists, further down.
@@ -3132,6 +3136,7 @@ app.whenReady().then(async () => {
       logger: builtInBrowserBridgeLogger,
       appControlScreencastRecorder,
       demoEngine: chromiumDemoEngine,
+      liveVideo,
       getAppUpdateInstaller: () => remoteUpdateInstaller,
       desktopSettings: createDesktopAppSettings({
         browser: builtInBrowserService,
@@ -11524,6 +11529,7 @@ app.whenReady().then(async () => {
         // ignore
       }
       try {
+        liveVideo.dispose();
         appControlScreencastRecorder.dispose();
         chromiumDemoEngine.dispose();
       } catch {

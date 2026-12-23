@@ -282,6 +282,7 @@ import {
   captureChatHandoffReplayAnalytics,
   captureChatSideChatAnalytics,
   captureAppControlAnalytics,
+  captureLiveSurfaceAnalytics,
   captureMacDesktopAnalytics,
   captureAppleDeviceAnalytics,
   captureAndroidDeviceAnalytics,
@@ -343,6 +344,8 @@ import {
 } from "./services/builtInBrowser/desktopBridgeClient";
 import { createAppControlRecorderBridgeClient } from "./services/builtInBrowser/appControlRecorderBridgeClient";
 import { createDemoEngineBridgeClient } from "./services/builtInBrowser/demoEngineBridgeClient";
+import { createLiveVideoBridgeClient } from "./services/builtInBrowser/liveVideoBridgeClient";
+import { createSurfaceStreamService } from "./services/surfaceStream/surfaceStreamService";
 import { createDesktopSettingsBridgeClient } from "./services/builtInBrowser/desktopSettingsBridgeClient";
 import type { DesktopAppSettingsPort } from "../../desktop/src/shared/desktopAppSettings";
 import { desktopBridgeSocketMissing } from "./services/builtInBrowser/desktopBridgeConnection";
@@ -3569,8 +3572,40 @@ export async function createAdeRuntime(args: {
       });
       teardown.push(() => unsubscribeScreenHolds());
     }
+    // Live video of the lane's app and the browser's tabs, for phones, the web
+    // client and desktops, with a controller's input on the same socket.
+    // App Control works with no desktop attached (its own pictures, as they are).
+    const surfaceStreams = appControlService || builtInBrowserBridge
+      ? createSurfaceStreamService({
+        logger,
+        appControl: appControlService
+          ? {
+              getStatus: appControlService.getStatus,
+              subscribeEvents: appControlEventsFromRuntimeBuffer(eventBuffer),
+              getLatestFrame: appControlService.getLatestFrame,
+              click: appControlService.click,
+            }
+          : null,
+        bridge: createLiveVideoBridgeClient({ socketPath: builtInBrowserBridgeSocketPath }),
+        desktopAttached: desktopBridgeAttached,
+        // The runtime projection holds this project's tabs only.
+        browserTabOpen: async (tabId) =>
+          (await builtInBrowserBridge?.getStatusForRuntime())?.tabs.some((tab) => tab.id === tabId) ?? false,
+        noteAppControlUse: (laneId) => macDesktopService?.noteLaneScreenUse?.(laneId),
+        onViewerOpened: (surface, codec) =>
+          captureLiveSurfaceAnalytics({ analytics: productAnalyticsService, surface, codec }),
+      })
+      : null;
+    if (surfaceStreams) {
+      const detachSurfaceStreamRoute = setActiveAppleStreamRouter(surfaceStreams.router);
+      teardown.push(() => {
+        detachSurfaceStreamRoute();
+        surfaceStreams.dispose();
+      });
+    }
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
+      surfaceStreams,
       toolHolds,
       // A hand-off names a tool the chat has open: the lane's screen, or a
       // screen or device lease it holds. A host without the service can't tell.
@@ -6132,6 +6167,7 @@ export async function createAdeRuntime(args: {
         appleDeviceService: iosSimulatorService,
         androidDeviceService: androidEmulatorService,
         androidStreamRelay,
+        surfaceStreams,
         getWebhookAutomations: () => createWebhookRemoteSource({
           automationService,
           webhooks: automationIngressService?.webhooks,

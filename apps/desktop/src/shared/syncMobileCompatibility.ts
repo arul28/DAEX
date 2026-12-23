@@ -358,6 +358,10 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // older brain omits them and the phone shows the last screenshot instead.
   "workTools.readBrowserTabFrame",
   "workTools.sendBrowserTabInput",
+  // The same tab as live video, and live input on its socket. Optional: an
+  // older brain omits them and the viewers keep reading picture by picture.
+  "workTools.browserStreamTicket",
+  "workTools.browserControlGrant",
   // The lane's dev servers, and opening one in a background desktop tab to
   // watch from the phone. Optional: an older brain omits them and the phone
   // hides its Dev servers list.
@@ -431,6 +435,10 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "appControl.reload",
   "appControl.resizeWindow",
   "appControl.logs",
+  // The app as live video, and live input on its socket. Optional: an older
+  // brain omits them and the viewers keep the JPEG subscription.
+  "appControl.streamTicket",
+  "appControl.controlGrant",
   // Apple device environment. Optional in both directions: an older brain
   // simply omits them and the phone's Simulator card says the Mac needs an
   // update, rather than a version mismatch flipping the phone to "limited".

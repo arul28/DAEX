@@ -4,7 +4,7 @@
  */
 
 import type { AppControlDispatchKeyArgs, AppControlScreencastFrame } from "../../../../desktop/src/shared/types/appControl";
-import { keyEventsForAgentInput } from "../../../../desktop/src/shared/agentObservation";
+import { surfaceKeyEvents } from "../../../../desktop/src/shared/surfaceKeys";
 import {
   SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS,
   SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS,
@@ -150,27 +150,6 @@ export function parseInputEvent(value: unknown, view: FrameView, options: { poin
   }
 }
 
-/** `Meta+Shift+k` for the shared key-event builder, modifiers in a fixed order. */
-function keyCombo(event: Extract<SyncAppControlInputEvent, { kind: "key" }>): string {
-  const key = event.key === "Space" ? "space" : event.key;
-  const modifiers = SYNC_APP_CONTROL_INPUT_MODIFIERS.filter((modifier) => event.modifiers?.includes(modifier));
-  return [...modifiers, key].join("+");
-}
-
-/**
- * On a Mac host, edit shortcuts work through the app's Edit menu, which a CDP
- * key event does not reach. Chromium runs the editing command when it rides
- * with the keyDown, the way a real ⌘C does.
- */
-const MAC_EDIT_COMMANDS: Readonly<Record<string, string>> = {
-  "Meta+a": "selectAll",
-  "Meta+c": "copy",
-  "Meta+x": "cut",
-  "Meta+v": "paste",
-  "Meta+z": "undo",
-  "Meta+Shift+z": "redo",
-};
-
 /** The source methods one input can reach, read from the source before any await. */
 type InputHandlers =
   & Required<Pick<AppControlSyncSource, "click" | "scroll" | "typeText" | "dispatchKey">>
@@ -210,10 +189,8 @@ export async function dispatchInputEvent(
       await typeText({ ...target, text: event.text });
       break;
     case "key": {
-      const combo = keyCombo(event);
-      const { down, up } = keyEventsForAgentInput(combo);
-      const command = process.platform === "darwin" ? MAC_EDIT_COMMANDS[combo] : undefined;
-      await dispatchKey({ ...down, ...(command ? { commands: [command] } : {}), ...target } as AppControlDispatchKeyArgs);
+      const { down, up } = surfaceKeyEvents(event.key, event.modifiers, process.platform);
+      await dispatchKey({ ...down, ...target } as AppControlDispatchKeyArgs);
       await dispatchKey({ ...up, ...target } as AppControlDispatchKeyArgs);
       break;
     }
