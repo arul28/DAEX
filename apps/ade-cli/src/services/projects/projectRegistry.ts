@@ -227,9 +227,21 @@ function ensureProjectAdeDir(rootPath: string): void {
  */
 const REGISTRY_READ_CACHE_MS = 5_000;
 
-/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
 /** Written once `importStrandedSiblingList` has run in a home. */
 const SIBLING_IMPORT_MARKER = "sibling-projects-imported.json";
+
+/** The ids of the projects the import left for the next start; null when none ran. A marker of an older build left none. */
+function projectsWaitingForSiblingImport(marker: string): string[] | null {
+  if (!fs.existsSync(marker)) return null;
+  try {
+    const { waiting } = JSON.parse(fs.readFileSync(marker, "utf8")) as { waiting?: unknown };
+    return Array.isArray(waiting) ? waiting.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A machine home's name and the other name of the same home (`importStrandedSiblingList`). */
 const SIBLING_HOME_NAMES = new Map<string, string>([
   [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME],
   [LEGACY_ADE_DIR_NAME, ADE_DIR_NAME],
@@ -530,8 +542,10 @@ export class ProjectRegistry {
    * other. Records come over whole (name, account links, CTO) with their
    * database records, and no project folder is touched, so one whose data is
    * gone opens to the missing-data screen, not an empty project. A marker in
-   * this home makes it once: a project removed afterwards stays removed. The
-   * other list is only read. Returns how many projects came over.
+   * this home makes it once: a project removed afterwards stays removed. It
+   * names the projects whose settings could not be copied: they wait, out of
+   * the list, for the next start. The other list is only read. Returns how
+   * many projects came over.
    */
   importStrandedSiblingList(): number {
     const sibling = SIBLING_HOME_NAMES.get(path.basename(this.layout.adeDir).toLowerCase());
@@ -539,7 +553,8 @@ export class ProjectRegistry {
     const siblingDir = path.join(path.dirname(this.layout.adeDir), sibling);
     if (!isRealDirectory(this.layout.adeDir) || !isRealDirectory(siblingDir)) return 0;
     const marker = path.join(this.layout.adeDir, SIBLING_IMPORT_MARKER);
-    if (fs.existsSync(marker)) return 0;
+    const waiting = projectsWaitingForSiblingImport(marker);
+    if (waiting?.length === 0) return 0;
     let parsed: { version?: unknown; projects?: unknown };
     try {
       parsed = JSON.parse(fs.readFileSync(path.join(siblingDir, "projects.json"), "utf8")) as typeof parsed;
@@ -556,10 +571,24 @@ export class ProjectRegistry {
         catalogVisibility: stored?.catalogVisibility === "recent" || parsed.version === 1 ? "recent" : "system",
         registrationSource: isProjectRegistrationSource(stored?.registrationSource) ? stored.registrationSource : "runtime-auto",
       }, this.layout.adeDir);
-      return record ? [record] : [];
+      return record && (!waiting || waiting.includes(record.projectId)) ? [record] : [];
+    });
+    // The settings first: once a project is in the list, it opens without them.
+    const listed = new Set(this.read().projects.flatMap((known) => [known.rootPath, known.projectId]));
+    const failed: string[] = [];
+    const ready = candidates.filter((record) => {
+      if (listed.has(record.rootPath) || listed.has(record.projectId)) return false;
+      try {
+        copyProjectHomeFrom(siblingDir, record.rootPath, this.layout.adeDir);
+        return true;
+      } catch (error) {
+        failed.push(record.projectId);
+        forwardLogToSentry("warn", "project_registry.sibling_settings_not_copied", { code: (error as NodeJS.ErrnoException).code ?? null, error });
+        return false;
+      }
     });
     const imported = this.mutate("import_sibling_list", { from: siblingDir, candidates: candidates.length }, (file) => {
-      const fresh = candidates.filter((record) =>
+      const fresh = ready.filter((record) =>
         !file.projects.some((known) => known.rootPath === record.rootPath || known.projectId === record.projectId));
       return { file: fresh.length > 0 ? { ...file, projects: [...file.projects, ...fresh] } : null, result: fresh };
     });
@@ -574,9 +603,8 @@ export class ProjectRegistry {
       } catch {
         // No database record there (never opened), or this home has its own.
       }
-      copyProjectHomeFrom(siblingDir, record.rootPath, this.layout.adeDir);
     }
-    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length })}\n`);
+    writeFileAtomic(marker, `${JSON.stringify({ from: siblingDir, importedAt: new Date().toISOString(), projects: imported.length, waiting: failed })}\n`);
     return imported.length;
   }
 

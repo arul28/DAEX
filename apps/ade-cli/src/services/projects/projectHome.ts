@@ -117,10 +117,18 @@ function homeAtPath(machineDir: string, root: string): Home | null {
   return home && (!home.about.root || pathPointer(machineDir, home.about.root) === pointer) ? home : null;
 }
 
-/** The folder of the project at `root`, or null when this computer has none yet. Reads DAEX's home only, and never throws. */
+/**
+ * The folder of the project at `root`, or null when this computer has none
+ * yet, or has only that of another project that was in this place before.
+ * While the project's drive is away, the place alone says it. Makes nothing,
+ * and never throws.
+ */
 export function findProjectHome(root: string, machineDir: string = resolveMachineAdeDir()): string | null {
   try {
-    return (homeAtPath(machineDir, root) ?? homeAtPath(machineDir, realpathIfExists(root)))?.dir ?? null;
+    const home = homeAtPath(machineDir, root) ?? homeAtPath(machineDir, realpathIfExists(root));
+    if (!home) return null;
+    const isHere = !fs.existsSync(root) || isSameFolder(machineDir, root, home) || keysInProject(machineDir, root).includes(home.key);
+    return isHere ? home.dir : null;
   } catch {
     return null;
   }
@@ -162,15 +170,23 @@ function settleAt(machineDir: string, root: string, home: Home, marked = home.ab
   return settled;
 }
 
+/**
+ * Whether the folder at `root` is the one `home` was last opened for: a new
+ * clone can be in the same place. Where one of the two is not known, the key
+ * that DAEX left in the project says it.
+ */
+function isSameFolder(machineDir: string, root: string, home: Home): boolean {
+  const folder = folderIdentity(root);
+  return folder && home.about.folder
+    ? home.about.folder === folder
+    : !home.about.marked || keysInProject(machineDir, root).includes(home.key);
+}
+
 /** The home of this very folder: at its path, or by its identity when it was renamed. */
 function homeOfFolder(machineDir: string, root: string): Home | null {
-  const folder = folderIdentity(root);
   const here = homeAtPath(machineDir, root);
-  // A new clone can be in the same place. Where one of the two is not known, the key that DAEX left in the project says it.
-  const isSame = here && (folder && here.about.folder
-    ? here.about.folder === folder
-    : !here.about.marked || keysInProject(machineDir, root).includes(here.key));
-  if (here && isSame) return settleAt(machineDir, root, here);
+  if (here && isSameFolder(machineDir, root, here)) return settleAt(machineDir, root, here);
+  const folder = folderIdentity(root);
   if (!folder) return null;
   for (const key of ifThere(() => fs.readdirSync(homesDir(machineDir))) ?? []) {
     let home: Home | null = null;
@@ -238,11 +254,16 @@ function settingsFromProjectFolder(root: string, logger: Logger | null): Map<str
   return files;
 }
 
+/** Everything in a project's folder here but `project.json`. */
+function copySettings(from: string, to: string): void {
+  fs.cpSync(from, to, { recursive: true, filter: (source) => path.relative(from, source) !== ABOUT_FILE });
+}
+
 function createHome(machineDir: string, root: string, files: ReadonlyMap<string, Buffer>, copyOf: Home | null, logger: Logger | null): Home {
   const key = randomBytes(16).toString("hex");
   const dir = path.join(homesDir(machineDir), key);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (copyOf) fs.cpSync(copyOf.dir, dir, { recursive: true, filter: (source) => path.relative(copyOf.dir, source) !== ABOUT_FILE });
+  if (copyOf) copySettings(copyOf.dir, dir);
   for (const [name, content] of files) {
     fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true, mode: 0o700 });
     writeFileAtomic(path.join(dir, name), content, { mode: 0o600 });
@@ -304,10 +325,13 @@ export function relocateProjectHome(oldRoots: readonly string[], newRoot: string
   if (home) settleAt(machineDir, newRoot, home);
 }
 
-/** Brings the folder of the project at `root` over from another DAEX home (`importStrandedSiblingList`). */
+/** Brings the folder of the project at `root` over from another DAEX home (`importStrandedSiblingList`). After an error, a second call starts again. */
 export function copyProjectHomeFrom(otherMachineDir: string, root: string, machineDir: string): void {
   const home = homeAtPath(otherMachineDir, root);
   if (!home || homeAtPath(machineDir, root)) return;
-  fs.cpSync(home.dir, path.join(homesDir(machineDir), home.key), { recursive: true });
+  const dir = path.join(homesDir(machineDir), home.key);
+  copySettings(home.dir, dir);
+  // Last, as in `createHome`: a copy that stopped halfway is no project's folder.
+  saveAbout({ ...home, dir }, home.about);
   fs.copyFileSync(pathPointer(otherMachineDir, root), pathPointer(machineDir, root));
 }

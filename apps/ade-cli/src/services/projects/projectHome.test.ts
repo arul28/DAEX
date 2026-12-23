@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
-import { openProjectHome, relocateProjectHome } from "./projectHome";
+import { findProjectHome, openProjectHome, relocateProjectHome } from "./projectHome";
 
 // Upgrade and safety contract: settings an older DAEX kept in a project come
 // over once, and a file that came with a repository never becomes a setting.
@@ -100,6 +100,8 @@ describe("a project's settings in DAEX's home", () => {
     fs.renameSync(root, away);
     fs.mkdirSync(root);
     git(root, "init", "-q");
+    // Also not before it is opened, as for the icon in the project list.
+    expect(findProjectHome(root, machineDir)).toBeNull();
     expect(settings(open())).toBeNull();
     // The first one still finds its own.
     const first = open(away, false);
@@ -164,6 +166,7 @@ describe("a project's settings in DAEX's home", () => {
     const home = open();
     fs.renameSync(root, path.join(scratch, "unplugged"));
     expect(() => open()).toThrow();
+    expect(findProjectHome(root, machineDir)).toBe(home);
     fs.renameSync(path.join(scratch, "unplugged"), root);
     expect(open()).toBe(home);
 

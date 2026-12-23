@@ -434,9 +434,10 @@ Renderer components are under `renderer/components/`.
 - **A stranded list comes back once.** When `~/.ade` and `~/.daex` are both
   real folders (a move that failed on Windows), the brain at start copies the
   other name's `projects.json` records this list lacks, whole, with their
-  database records, and touches no project folder
+  settings and database records, and touches no project folder
   (`importStrandedSiblingList`). `sibling-projects-imported.json` in the home
-  makes it once, so a project removed later stays removed.
+  makes it once, so a project removed later stays removed. A project whose
+  settings could not be copied waits there for the next start.
 - **One machine home.** When `~/.ade` and `~/.daex` are both real folders,
   every resolver (an explicit `ADE_HOME=~/.ade` included, and the Windows
   installer, Alpha wrapper and SSH bootstrap) uses `~/.ade` when only it holds

@@ -9,6 +9,7 @@ import {
   isDisallowedProjectRoot,
   recordLocalProjectDatabaseIdentity,
 } from "./projectRegistry";
+import { findProjectHome, openProjectHome } from "./projectHome";
 import { createTestDirectoryLink, removeTestTree } from "../../test/filesystem";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
@@ -72,9 +73,19 @@ describe("ProjectRegistry", () => {
     legacy.setDisplayName(record.projectId, "My App");
     fs.mkdirSync(path.join(legacyHome, "project-data"), { recursive: true });
     fs.writeFileSync(path.join(legacyHome, "project-data", `${record.projectId}.json`), '{"dev":"1","ino":"2"}');
+    const settings = path.join(openProjectHome(record.rootPath, { known: true, machineDir: legacyHome }), "local.yaml");
     const current = new ProjectRegistry({ adeDir: currentHome, projectsPath: path.join(currentHome, "projects.json") } as any);
 
+    // Its settings cannot be copied now: it waits for the next start, and comes with them.
+    const inTheWay = path.join(currentHome, "project-data", path.basename(path.dirname(settings)));
+    fs.writeFileSync(settings, "version: 1\n");
+    fs.mkdirSync(path.dirname(inTheWay), { recursive: true });
+    fs.writeFileSync(inTheWay, "");
+    expect(current.importStrandedSiblingList()).toBe(0);
+    expect(current.findByRootPath(added)).toBeNull();
+    fs.rmSync(inTheWay);
     expect(current.importStrandedSiblingList()).toBe(1);
+    expect(fs.readFileSync(path.join(findProjectHome(record.rootPath, currentHome)!, "local.yaml"), "utf8")).toBe("version: 1\n");
     expect(current.findByRootPath(added)).toMatchObject({ displayName: "My App", catalogVisibility: "recent", registrationSource: "cli-explicit" });
     expect(fs.existsSync(path.join(currentHome, "project-data", `${record.projectId}.json`))).toBe(true);
     // Removed on purpose afterwards: the stale list never brings it back.
