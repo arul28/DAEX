@@ -13,6 +13,7 @@ import { createCtoOpenWork } from "./ctoOpenWork";
 export type { CtoLinkedWorkResolver, CtoOpenWorkResult } from "./ctoOpenWork";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { clipText, nowIso, redactSecrets, writeTextAtomic } from "../shared/utils";
+import { repositoryTracks } from "../projects/trackedDataFiles";
 import { resolveAdeHomeForOwnership } from "../chat/chatRuntimeOwnership";
 import type { CtoStoryRecord } from "./ctoStory";
 import { createCtoLearningService } from "./ctoLearningService";
@@ -844,7 +845,8 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
       for (const entry of entries) {
         const isLegacy = LEGACY_ENTRIES.includes(entry) || entry.startsWith("context-store.json")
           || (hasV1 && entry === "MEMORY.md");
-        if (!isLegacy) continue;
+        // A file the repository tracks stays where the repository has it.
+        if (!isLegacy || repositoryTracks(path.dirname(args.adeDir), path.join(ctoDir, entry))) continue;
         try {
           moveAside(path.join(ctoDir, entry), legacyDir);
         } catch (error) {

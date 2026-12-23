@@ -27,6 +27,8 @@ import { createLogIntegrityService, type LogIntegrityService } from "./logIntegr
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
+import { gitWouldShow, repositoryTracks } from "./trackedDataFiles";
+import { gitCommonDirOf } from "../../../../../ade-cli/src/services/projects/projectRoots";
 
 type RepairOptions = {
   logger?: Logger | null;
@@ -228,8 +230,7 @@ function scrubAdeExcludeRule(projectRoot: string): AdeSyncAction | null {
  * Appends to the checkout's `.git/info/exclude` each rule `missing` returns
  * for its current lines. False when there is no git dir or nothing to add.
  */
-function appendExcludeLines(projectRoot: string, missing: (lines: string[]) => string[]): boolean {
-  const excludePath = resolveGitInfoExcludePath(projectRoot);
+function appendExcludeLines(projectRoot: string, missing: (lines: string[]) => string[], excludePath = resolveGitInfoExcludePath(projectRoot)): boolean {
   if (!excludePath) return false;
   const raw = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
   const additions = missing(raw.split(/\r?\n/));
@@ -265,7 +266,33 @@ function ensureLegacyLinkExcludeRule(projectRoot: string): AdeSyncAction | null 
     : null;
 }
 
-function scrubAdeRootGitignoreRule(projectRoot: string): AdeSyncAction | null {
+/**
+ * The data folder's ignore rules, kept in the repository's local exclude file:
+ * for a project that shares files under the folder but whose `.gitignore`
+ * there is missing or is not the one this build writes. An open never changes
+ * that file, so git still needs these rules to leave DAEX's runtime state out.
+ * Spelled as a glob for the same reason as `LEGACY_LINK_EXCLUDE_RULE`. The
+ * folder's own `.gitignore` wins over them.
+ */
+function ensureDataFolderExcludeRules(projectRoot: string, adeDir: string): AdeSyncAction | null {
+  const folder = `/[.]${path.basename(adeDir).slice(1)}/`;
+  const rules = buildAdeGitignore().split("\n")
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => (line === "*" ? `${folder}**` : `!${folder}${line.slice(1)}`));
+  // The common git dir: git reads no exclude file from a linked worktree's own.
+  const commonDir = gitCommonDirOf(projectRoot);
+  const added = appendExcludeLines(
+    projectRoot,
+    (lines) => (rules.every((rule) => lines.includes(rule)) ? [] : rules),
+    commonDir ? path.join(commonDir, "info", "exclude") : null,
+  );
+  return added
+    ? { kind: "reconcile", relativePath: ".git/info/exclude", detail: `Ignored local-only ${BRAND.NAME} runtime state.` }
+    : null;
+}
+
+/** The root file is the person's: only the step that shares the folder (`sharing`) changes a tracked one. */
+function scrubAdeRootGitignoreRule(projectRoot: string, sharing: boolean): AdeSyncAction | null {
   const gitignorePath = path.join(projectRoot, ".gitignore");
   if (!fs.existsSync(gitignorePath)) return null;
   const raw = fs.readFileSync(gitignorePath, "utf8");
@@ -276,9 +303,17 @@ function scrubAdeRootGitignoreRule(projectRoot: string): AdeSyncAction | null {
     nextLines.pop();
   }
   const next = `${nextLines.join("\n")}\n`;
-  if (next === raw) return null;
+  if (next === raw || (!sharing && repositoryTracks(projectRoot, gitignorePath))) return null;
   fs.writeFileSync(gitignorePath, next, "utf8");
   return { kind: "rewrite", relativePath: ".gitignore", detail: `Removed stale root ${ADE_DIR_NAME} ignore rule.` };
+}
+
+function readTextOrNull(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 function ensureDir(dirPath: string, relativePath: string, actions: AdeSyncAction[]): void {
@@ -309,21 +344,27 @@ function ensureFileIfMissing(filePath: string, body: string, relativePath: strin
   actions.push({ kind: "create_file", relativePath });
 }
 
-function moveIfExists(sourcePath: string, destinationPath: string, relativePath: string, actions: AdeSyncAction[]): void {
-  if (!fs.existsSync(sourcePath) || sourcePath === destinationPath) return;
+function moveUntracked(sourcePath: string, destinationPath: string, relativePath: string, actions: AdeSyncAction[]): void {
+  if (sourcePath === destinationPath) return;
   fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
   fs.rmSync(destinationPath, { recursive: true, force: true });
   fs.renameSync(sourcePath, destinationPath);
   actions.push({ kind: "move", relativePath, detail: `${path.basename(sourcePath)} -> ${path.relative(path.dirname(destinationPath), destinationPath)}` });
 }
 
-function deleteIfExists(targetPath: string, relativePath: string, actions: AdeSyncAction[]): void {
-  if (!fs.existsSync(targetPath)) return;
+function deleteUntracked(targetPath: string, relativePath: string, actions: AdeSyncAction[]): void {
   fs.rmSync(targetPath, { recursive: true, force: true });
   actions.push({ kind: "delete", relativePath });
 }
 
 function repairLegacyPaths(paths: AdeLayoutPaths, actions: AdeSyncAction[]): void {
+  const tracked = (target: string): boolean => repositoryTracks(paths.projectRoot, target);
+  const moveIfExists: typeof moveUntracked = (source, destination, relativePath, into) => {
+    if (fs.existsSync(source) && !tracked(source) && !tracked(destination)) moveUntracked(source, destination, relativePath, into);
+  };
+  const deleteIfExists: typeof deleteUntracked = (target, relativePath, into) => {
+    if (fs.existsSync(target) && !tracked(target)) deleteUntracked(target, relativePath, into);
+  };
   moveIfExists(path.join(paths.adeDir, "logs"), paths.logsDir, "transcripts/logs", actions);
   moveIfExists(path.join(paths.adeDir, "chat-transcripts"), paths.chatTranscriptsDir, "transcripts/chat", actions);
   moveIfExists(path.join(paths.adeDir, "chat-sessions"), paths.chatSessionsDir, "cache/chat-sessions", actions);
@@ -441,7 +482,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
   if (shouldRepairSharedScaffold) {
     const scrubAction = scrubAdeExcludeRule(projectRoot);
     if (scrubAction) actions.push(scrubAction);
-    const scrubRootGitignoreAction = scrubAdeRootGitignoreRule(projectRoot);
+    const scrubRootGitignoreAction = scrubAdeRootGitignoreRule(projectRoot, mode === "shared");
     if (scrubRootGitignoreAction) actions.push(scrubRootGitignoreAction);
     const linkExcludeAction = ensureLegacyLinkExcludeRule(projectRoot);
     if (linkExcludeAction) actions.push(linkExcludeAction);
@@ -458,11 +499,27 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
   }
 
   if (shouldRepairSharedScaffold) {
-    ensureFile(path.join(paths.adeDir, ".gitignore"), buildAdeGitignore(), ".gitignore", actions);
+    // Opening a project changes nothing git shows: a `.gitignore` the
+    // repository tracks stays as it is, and a missing one is not made.
+    const gitignorePath = path.join(paths.adeDir, ".gitignore");
+    const existing = readTextOrNull(gitignorePath);
+    if (existing?.replace(/\r\n/g, "\n") !== buildAdeGitignore()) {
+      if ((existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath)) {
+        const excludeAction = ensureDataFolderExcludeRules(projectRoot, paths.adeDir);
+        if (excludeAction) actions.push(excludeAction);
+      } else {
+        ensureFile(gitignorePath, buildAdeGitignore(), ".gitignore", actions);
+      }
+    }
+  }
+  if (mode === "shared") {
     // No `ade.yaml`. The committed shared config is retired: projectConfigService
-    // no longer reads it, carries any legacy file over into local config once,
-    // and deletes it. Recreating it here would resurrect a deleted file.
-    ensureFileIfMissing(path.join(paths.ctoDir, "identity.yaml"), defaultCtoIdentityYaml(), "cto/identity.yaml", actions);
+    // carries any legacy file over into local config once and never reads it
+    // again.
+    const identityPath = path.join(paths.ctoDir, "identity.yaml");
+    if (!fs.existsSync(identityPath) && !gitWouldShow(projectRoot, identityPath)) {
+      ensureFileIfMissing(identityPath, defaultCtoIdentityYaml(), "cto/identity.yaml", actions);
+    }
     for (const relativePath of TRACKED_PLACEHOLDER_PATHS) {
       ensureFileIfMissing(path.join(paths.adeDir, relativePath), "", relativePath, actions);
     }

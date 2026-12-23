@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
+import { buildAdeGitignore } from "../../../../desktop/src/shared/adeLayout";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
 import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, runLaneBackups } from "./cloudLaneBackup";
 import { symlinksSupported } from "../../test/symlinks";
@@ -411,6 +413,49 @@ describe("lane backups", () => {
     const withBackup = await runLaneBackups({ api: server.api, instanceId: "box", machineKey: "key-old", logger, lanes: async () => ({ complete: true, lanes: [], missing: [LANE] }), mayGoOn: () => true });
     expect(withBackup).toMatchObject({ state: "current", unchanged: 1 });
     expect(server.rows.size).toBe(1);
+  }, TEST_TIMEOUT_MS);
+
+  it("work under a tracked .ade folder comes back exactly, also beside the changes older builds made there; DAEX's live state stays home", async () => {
+    const { source } = seedOrigin();
+    write(source, ".ade/.gitignore", "# ADE ignores local runtime state by default.\n*\n!.gitignore\n!ade.yaml\n!cto/\n!cto/identity.yaml\n!skills/\n!skills/**\n");
+    write(source, ".ade/ade.yaml", "version: 1\n");
+    write(source, ".ade/cto/identity.yaml", "name: CTO\n");
+    write(source, ".ade/skills/review/SKILL.md", "v1\n");
+    write(source, ".ade/skills/old/SKILL.md", "old\n");
+    git(source, "add", "-A");
+    git(source, "commit", "-q", "-m", "share .ade");
+    git(source, "push", "-q", "origin", BRANCH);
+    const target = path.join(root, "target");
+    fs.cpSync(source, target, { recursive: true });
+    // What an older build did by opening the project.
+    write(source, ".ade/.gitignore", buildAdeGitignore());
+    fs.rmSync(path.join(source, ".ade/ade.yaml"));
+    fs.rmSync(path.join(source, ".ade/cto"), { recursive: true });
+    const server = fakeServer();
+    expect(await save(server, source)).toMatchObject({ state: "current", saved: 1, failed: 0 });
+    // The person's own: an edit, a delete, a new shared skill and a file staged past the ignore rules.
+    write(source, ".ade/skills/review/SKILL.md", "v2, mine\n");
+    fs.rmSync(path.join(source, ".ade/skills/old"), { recursive: true });
+    write(source, ".ade/skills/new/SKILL.md", "new\n");
+    write(source, ".ade/context/notes.md", "kept on purpose\n");
+    git(source, "add", "-f", ".ade/context/notes.md");
+    const expected = treeOf(source);
+    // Live state, one file of it staged by a careless `git add -f`.
+    write(source, ".ade/ade.db", "live database\n");
+    write(source, ".ade/secrets/key.bin", "secret\n");
+    write(source, ".ade/worktrees/lane-1/file.txt", "another lane\n");
+    git(source, "add", "-f", ".ade/ade.db");
+
+    expect(await save(server, source)).toMatchObject({ state: "current", saved: 1, failed: 0 });
+    // The new computer's build opens the project before the lane's work is put back.
+    initializeOrRepairAdeProject(target);
+    const opened = treeOf(target);
+    expect(git(target, "status", "--porcelain")).toBe("");
+    const outcome = await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger });
+
+    expect(outcome).toBe("applied");
+    expect(Object.keys(opened).filter((file) => file.includes("ade.db"))).toEqual([]);
+    expect(treeOf(target)).toEqual(expected);
   }, TEST_TIMEOUT_MS);
 
   it("a lane too large to save keeps the report from being current without hashing oversized untracked files", async () => {

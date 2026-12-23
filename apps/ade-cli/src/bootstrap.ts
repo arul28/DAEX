@@ -68,6 +68,7 @@ import {
   createAdeProjectService,
   initializeOrRepairAdeProject,
 } from "../../desktop/src/main/services/projects/adeProjectService";
+import { primeTrackedDataFiles, removeUntrackedData } from "../../desktop/src/main/services/projects/trackedDataFiles";
 import { createConfigReloadService } from "../../desktop/src/main/services/projects/configReloadService";
 import { createOperationService } from "../../desktop/src/main/services/history/operationService";
 import { createLaneService, type LaneDeleteTeardownDeps } from "../../desktop/src/main/services/lanes/laneService";
@@ -1314,6 +1315,8 @@ export async function createAdeRuntime(args: {
     && !pathsEqual(machineRuntimeLayout.secretsDir, projectSecretsDir);
   const [baseRef] = await Promise.all([
     detectDefaultBaseRef(projectRoot),
+    // For the project repair below, which leaves alone what the repository tracks.
+    primeTrackedDataFiles(projectRoot),
     process.platform === "win32"
       ? readExistingOsBoundKeyMaterialAsync(projectSecretsDir).catch(() => null)
       : null,
@@ -4875,8 +4878,9 @@ export async function createAdeRuntime(args: {
             }
             // Close the SQLite archive handle before removing `.ade/cto/` (required on Windows).
             ctoMemoryService.close();
-            await fs.promises
-              .rm(path.join(paths.adeDir, "cto"), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+            // A file the repository tracks there stays: it is the team's, and
+            // its delete would be an unsaved change on every computer.
+            await removeUntrackedData(projectRoot, path.join(paths.adeDir, "cto"))
               .catch((error: unknown) => {
                 complete = false;
                 logger.warn("bots.project_cto_purge_dir_failed", { error: error instanceof Error ? error.message : String(error) });

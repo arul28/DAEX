@@ -89,6 +89,7 @@ import {
   sanitizeCarryOverKey,
 } from "./projectConfigCarryOver";
 import { initializeOrRepairAdeProject } from "../projects/adeProjectService";
+import { repositoryTracks } from "../projects/trackedDataFiles";
 import { writeFileAtomic as durableWriteFileAtomic } from "../state/durableFile";
 import { codedError, encodeCodedErrorMessage } from "../../../shared/codedError";
 import { markExpected } from "../../../shared/expectedError";
@@ -3398,16 +3399,22 @@ export function createProjectConfigService({
    * One-time migration off the committed file.
    *
    * If a legacy `.ade/ade.yaml` is still on disk, its non-executable keys move
-   * into `local.yaml` (local always wins on conflict — it is the scope the user
-   * actually edited), its executable keys are dropped, and the file is removed
-   * from the working tree. Deleting the file is what makes this idempotent.
+   * into `local.yaml` (local always wins on conflict: it is the scope the user
+   * actually edited) and its executable keys are dropped. An untracked file is
+   * then deleted. One the repository tracks stays: deleting it would leave an
+   * unsaved change in the person's checkout that they never made. A note of
+   * its content keeps that import from running twice.
    */
   const carryOverLegacySharedConfig = (): void => {
     if (!fs.existsSync(sharedPath)) return;
 
+    const importedMarkPath = path.join(adeDir, "ade-yaml-imported");
+    let contentHash: string;
     let legacy: ProjectConfigFile;
     let local: ProjectConfigFile;
     try {
+      contentHash = hashContent(fs.readFileSync(sharedPath, "utf8"));
+      if (readLocalTextFromDisk(importedMarkPath).trim() === contentHash) return;
       legacy = readConfigFile(sharedPath).config;
       local = readConfigFile(localPath).config;
     } catch (error) {
@@ -3449,9 +3456,10 @@ export function createProjectConfigService({
       writeFileAtomicSync(localPath, toCanonicalYaml(merged));
     }
 
+    const kept = repositoryTracks(projectRoot, sharedPath);
     let removed = false;
     let removeError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; !kept && attempt < 3; attempt += 1) {
       try {
         fs.rmSync(sharedPath, { force: true });
         removed = true;
@@ -3464,7 +3472,14 @@ export function createProjectConfigService({
         if (code !== "EBUSY" && code !== "EPERM") break;
       }
     }
-    if (!removed) {
+    if (kept) {
+      try {
+        writeFileAtomicSync(importedMarkPath, `${contentHash}\n`);
+      } catch (error) {
+        // The next read imports again; local config still wins.
+        logger.warn("projectConfig.carryOver.markFailed", { importedMarkPath, error: error instanceof Error ? error.message : String(error) });
+      }
+    } else if (!removed) {
       logger.warn("projectConfig.carryOver.removeFailed", {
         sharedPath,
         error: removeError instanceof Error ? removeError.message : String(removeError ?? ""),

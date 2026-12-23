@@ -1,0 +1,129 @@
+/**
+ * Which of DAEX's own files a project's repository tracks: the root
+ * `.gitignore` and everything under `.daex/` and `.ade/`.
+ *
+ * Opening a project must not change a file the repository tracks. Such a
+ * change shows in the person's git status with no reason, counts as unsaved
+ * work (a cloud computer's backup, its delete), and a commit-all puts it in
+ * the team's history. So every write or delete DAEX does on its own asks here
+ * first (`repositoryTracks`), and leaves a tracked file as the repository has
+ * it. A change the person asks for (an icon, the CTO's name) is not asked.
+ *
+ * The answer is kept until the repository's index changes. A project's open
+ * reads it off the main thread first (`primeTrackedDataFiles`), so the
+ * synchronous callers find it ready.
+ */
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { runGit } from "../git/git";
+import { GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
+import { pathKey } from "../shared/pathCompare";
+import { resolveGitMetadataDirectory } from "./worktreeParent";
+
+const LIST_ARGS = [
+  "-c", "core.quotepath=off",
+  "ls-files", "-z", "--",
+  ".gitignore",
+  ...ADE_DIR_NAMES.map((name) => `:(icase)${name}`),
+];
+const LIST_TIMEOUT_MS = 5_000;
+
+const NONE: ReadonlySet<string> = new Set();
+const known = new Map<string, { index: string; files: ReadonlySet<string> }>();
+
+/** The index file's identity; null when there is no repository or no index yet, so nothing is tracked. */
+function indexIdentity(projectRoot: string): string | null {
+  const gitDir = resolveGitMetadataDirectory(projectRoot);
+  if (!gitDir) return null;
+  try {
+    const stat = fs.statSync(path.join(gitDir, "index"));
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Compared without case, so a file a case-insensitive disk opens under another spelling still counts. */
+const parseList = (stdout: string): ReadonlySet<string> =>
+  new Set(stdout.split("\0").filter(Boolean).map((file) => file.toLowerCase()));
+
+/** Reads the answer off the main thread, so the synchronous callers of this open start no process. */
+export async function primeTrackedDataFiles(projectRoot: string): Promise<void> {
+  const index = indexIdentity(projectRoot);
+  if (index === null || known.get(pathKey(projectRoot))?.index === index) return;
+  const listed = await runGit(LIST_ARGS, { cwd: projectRoot, timeoutMs: LIST_TIMEOUT_MS }).catch(() => null);
+  if (listed?.exitCode === 0 && !listed.timedOut) known.set(pathKey(projectRoot), { index, files: parseList(listed.stdout) });
+}
+
+/** The tracked files, relative to the project; null when git could not say. */
+function trackedDataFiles(projectRoot: string): ReadonlySet<string> | null {
+  const index = indexIdentity(projectRoot);
+  if (index === null) return NONE;
+  const cached = known.get(pathKey(projectRoot));
+  if (cached?.index === index) return cached.files;
+  const listed = spawnSync("git", LIST_ARGS, {
+    cwd: projectRoot,
+    encoding: "utf8",
+    env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV },
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: LIST_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  if (listed.error || listed.status !== 0) return null;
+  const files = parseList(listed.stdout);
+  known.set(pathKey(projectRoot), { index, files });
+  return files;
+}
+
+/**
+ * Whether the repository tracks `target`, or anything inside it when it is a
+ * folder. True also when git could not say: the file is then left alone.
+ */
+export function repositoryTracks(projectRoot: string, target: string): boolean {
+  const files = trackedDataFiles(projectRoot);
+  if (files === null) return true;
+  if (files.size === 0) return false;
+  const relative = path.relative(projectRoot, target).replace(/\\/g, "/").toLowerCase();
+  if (files.has(relative)) return true;
+  const inside = `${relative}/`;
+  for (const file of files) if (file.startsWith(inside)) return true;
+  return false;
+}
+
+/**
+ * Whether git would show `target` when DAEX writes it: the repository tracks
+ * it, or the data folder's own `.gitignore` takes it back in by name (older
+ * builds wrote `!cto/identity.yaml` there).
+ */
+export function gitWouldShow(projectRoot: string, target: string): boolean {
+  if (repositoryTracks(projectRoot, target)) return true;
+  const [folder, ...inside] = path.relative(projectRoot, target).split(path.sep);
+  try {
+    const rule = `!${inside.join("/")}`;
+    return fs.readFileSync(path.join(projectRoot, folder!, ".gitignore"), "utf8").split(/\r?\n/).some((line) => line.trim() === rule);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes the folder `dir`, except the files the repository tracks in it.
+ * Throws, with nothing deleted, when git could not say which those are.
+ */
+export async function removeUntrackedData(projectRoot: string, dir: string): Promise<void> {
+  await primeTrackedDataFiles(projectRoot);
+  if (trackedDataFiles(projectRoot) === null) throw new Error("git could not list the files the repository tracks");
+  const remove = async (target: string, isFolder: boolean): Promise<void> => {
+    if (!repositoryTracks(projectRoot, target)) {
+      await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+      return;
+    }
+    if (!isFolder) return;
+    for (const entry of await fs.promises.readdir(target, { withFileTypes: true }).catch(() => [])) {
+      await remove(path.join(target, entry.name), entry.isDirectory());
+    }
+  };
+  await remove(dir, true);
+}

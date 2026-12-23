@@ -10,7 +10,9 @@ import { runGit, runGitOrThrow } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
-import { ADE_DIR_NAMES, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { isVolatileAdeRuntimePath, volatileAdeRuntimePaths } from "../../../shared/adeLayout";
+import { isAdeScaffoldFile } from "../git/worktreeState";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -65,8 +67,8 @@ function removeTempDir(dir: string): void {
   }
 }
 
-async function gitOut(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
-  return (await runGitOrThrow(args, { cwd, timeoutMs: GIT_TIMEOUT_MS, ...(env ? { env } : {}) })).trim();
+async function gitOut(cwd: string, args: string[], env?: NodeJS.ProcessEnv, stdin?: string): Promise<string> {
+  return (await runGitOrThrow(args, { cwd, timeoutMs: GIT_TIMEOUT_MS, ...(env ? { env } : {}), ...(stdin !== undefined ? { stdin } : {}) })).trim();
 }
 
 /**
@@ -210,6 +212,35 @@ async function isAncestor(cwd: string, ancestor: string, descendant: string): Pr
   return null;
 }
 
+const DATA_FOLDER_PATHSPECS = ADE_DIR_NAMES.map((name) => `:(icase)${name}`);
+const LIVE_DATA_PATHSPECS = (() => {
+  const { dirs, files } = volatileAdeRuntimePaths("watcher");
+  return [...dirs, ...files.map((file) => `${file}*`)].map((entry) => `:(icase)${entry}`);
+})();
+
+/** DAEX's live state (databases, sockets, secrets, caches, lanes): never the person's work, and never safe to write over on another computer. */
+const isLiveDataPath = (file: string): boolean =>
+  isVolatileAdeRuntimePath(file.toLowerCase(), "files") || isVolatileAdeRuntimePath(file.toLowerCase(), "watcher");
+
+/**
+ * The person's changes under `.daex/` and `.ade/` that are not staged: every
+ * changed or deleted file the repository tracks, and every new file git does
+ * not ignore (a shared skill, say). Left out: DAEX's live state, and the files
+ * DAEX itself wrote there when it opened the project.
+ */
+async function unstagedDataFolderChanges(topLevel: string): Promise<string[]> {
+  const list = async (args: string[]): Promise<string[]> =>
+    (await gitOut(topLevel, [...args, "-z", "--", ...DATA_FOLDER_PATHSPECS])).split("\0").filter(Boolean);
+  const [changed, untracked] = await Promise.all([
+    list(["diff", "--name-only", "--no-renames"]),
+    list(["ls-files", "--others", "--exclude-standard"]),
+  ]);
+  const own = await Promise.all(untracked.map((file) => isAdeScaffoldFile(topLevel, file)));
+  // A nested repository is listed as a folder (`name/`); git add leaves its files out too.
+  const added = untracked.filter((file, index) => !own[index] && !file.endsWith("/"));
+  return [...new Set([...changed, ...added])].filter((file) => !isLiveDataPath(file));
+}
+
 /**
  * The tree the working tree would commit as, untracked files included and
  * ignored files excluded. Built in a private copy of the index so the user's
@@ -226,7 +257,8 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
     if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
     else await gitOut(topLevel, ["read-tree", "HEAD"], env);
     // A personal `core.safecrlf` must not refuse a file ADE only snapshots.
-    // Never stage or pack DAEX's own `.ade/` / `.daex/` state from a primary checkout.
+    // The data folders are added apart: a primary checkout holds DAEX's live
+    // state there, which stays as HEAD has it.
     await gitOut(
       topLevel,
       [
@@ -242,7 +274,12 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string }):
       ],
       env,
     );
-    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...ADE_DIR_NAMES.map((name) => `:(icase)${name}`)], env);
+    const changes = await unstagedDataFolderChanges(topLevel);
+    if (changes.length) {
+      // `--remove` takes a file that is gone out of the tree.
+      await gitOut(topLevel, ["-c", "core.safecrlf=false", "update-index", "--add", "--remove", "-z", "--stdin"], env, `${changes.join("\0")}\0`);
+    }
+    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
     return await gitOut(topLevel, ["write-tree"], env);
   } finally {
     removeTempDir(tempDir);
@@ -261,7 +298,7 @@ export async function precheckUntrackedSize(cwd: string): Promise<void> {
   if (listed.stdoutTruncated) throw new Error(HANDOFF_GIT_BUNDLE_TOO_LARGE_MESSAGE);
   let total = 0;
   for (const relative of listed.stdout.split("\0")) {
-    if (!relative || isUnderAdeDirRelative(relative)) continue;
+    if (!relative || isLiveDataPath(relative)) continue;
     try {
       total += fs.lstatSync(path.join(cwd, relative)).size;
     } catch {

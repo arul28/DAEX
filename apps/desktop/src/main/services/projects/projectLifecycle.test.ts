@@ -13,6 +13,9 @@ import { inspectRecentProject, toRecentProjectSummary, toShallowRecentProjectSum
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createProjectConfigService } from "../config/projectConfigService";
+import { createCtoMemoryService } from "../cto/ctoMemoryService";
+import { createCtoStateService } from "../cto/ctoStateService";
+import { removeUntrackedData } from "./trackedDataFiles";
 import { expectedErrorKind } from "../../../shared/expectedError";
 
 const { parseLastCommitLine, parseAheadBehind } = __internal;
@@ -230,19 +233,48 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"]).trim()).toBe("");
   });
 
-  it("repairs shared scaffold automatically when a clone already has ADE config", () => {
+  it("opening a repository that tracks files in .ade changes nothing git shows, and still hides DAEX's own state", async () => {
     const root = makeTempDir("ade-project-shared-open-");
     git(root, ["init"]);
-    const layout = resolveAdeLayout(root);
-    fs.mkdirSync(layout.adeDir, { recursive: true });
-    fs.writeFileSync(layout.sharedConfigPath, "version: 1\ntestSuites: []\n", "utf8");
+    git(root, ["config", "user.email", "t@t"]);
+    git(root, ["config", "user.name", "t"]);
+    const tracked: Record<string, string> = {
+      ".gitignore": "node_modules/\n.ade/\n",
+      // The first public build's list, which names the state it hides, so newer state is not in it.
+      ".ade/.gitignore": "# Machine-local ADE state\nlocal.yaml\nade.db\nade.db-*\ncache/\nsecrets/\n",
+      ".ade/ade.yaml": "version: 1\nui:\n  linearBatchLaunchDefaultPrompt: Legacy prompt\n",
+      ".ade/cto/identity.yaml": "name: CTO\nupdatedAt: 2020-01-01T00:00:00.000Z\n",
+      ".ade/cto/sessions.jsonl": "{}\n",
+      ".ade/README.txt": "ours\n",
+    };
+    for (const [file, text] of Object.entries(tracked)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text, "utf8");
+    }
+    git(root, ["add", "-f", "."]);
+    git(root, ["commit", "-q", "-m", "share .ade"]);
+    // Without the root rule, only the folder's own rules and the local exclude file hide anything.
+    git(root, ["rm", "-q", "--cached", ".gitignore"]);
+    fs.rmSync(path.join(root, ".gitignore"));
+    git(root, ["commit", "-q", "-m", "no root rule"]);
+    const { adeDir, ctoDir } = resolveAdeLayout(root);
 
-    const result = initializeOrRepairAdeProject(root);
+    for (let open = 0; open < 2; open += 1) {
+      initializeOrRepairAdeProject(root);
+      const db = await openFreshKvDb(path.join(adeDir, "ade.db"), createLogger());
+      const config = createProjectConfigService({ projectRoot: root, adeDir, projectId: "p1", db: makeProjectConfigDb(), logger: createLogger() });
+      expect(config.get().local.ui?.linearBatchLaunchDefaultPrompt).toBe("Legacy prompt");
+      createCtoMemoryService({ adeDir, userNotesDir: makeTempDir("ade-cto-user-") });
+      createCtoStateService({ db, projectId: "p1", adeDir });
+      db.close();
+      fs.writeFileSync(path.join(ctoDir, "archive.db"), "state\n");
+      expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
+    }
 
-    expect(result.cleanup.actions.some((action) => action.relativePath === ".gitignore")).toBe(true);
-    expect(fs.readFileSync(path.join(layout.adeDir, ".gitignore"), "utf8")).toBe(buildAdeGitignore());
-    expect(fs.readFileSync(layout.sharedConfigPath, "utf8")).toContain("version: 1");
-    expect(fs.existsSync(path.join(layout.ctoDir, "identity.yaml"))).toBe(true);
+    // The account deleted this project's CTO: its data goes, the repository's files stay.
+    await removeUntrackedData(root, ctoDir);
+    expect(fs.readdirSync(ctoDir).sort()).toEqual(["identity.yaml", "sessions.jsonl"]);
+    expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
   });
 
   it("promotes local-only ADE state to shared scaffold and removes local excludes", () => {

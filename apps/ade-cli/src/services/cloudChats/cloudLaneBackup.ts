@@ -27,8 +27,10 @@
  *   work: a dirty lane, a lane past the backup, or a branch that went another
  *   way is left as it is, and the backup stays for the person.
  *
- * Ignored files (`.env` when it is ignored, build folders, local databases)
- * stay out, as a push leaves them out; `cloudIgnoredFiles.ts` warns about the
+ * Changes to files the repository tracks under `.ade/` and `.daex/`, and new
+ * shared files there, are the person's work and go in like any other; only
+ * DAEX's live state (`isVolatileAdeRuntimePath`) stays out. Ignored files
+ * (`.env` when it is ignored, build folders, local databases) stay out, as a push leaves them out; `cloudIgnoredFiles.ts` warns about the
  * precious ones. Untracked files that git does not ignore are the person's
  * work, so they go in, sealed with the account's key on the server. Git LFS
  * files and submodule changes can't travel in a bundle: such a lane fails its
@@ -182,13 +184,6 @@ async function refuseWorkOutsideTheFiles(cwd: string, workingTree: string, tipTr
     // `write-tree` fails on a conflict; that lane's files are saved as they are.
     const index = await runGit(["write-tree"], { cwd, timeoutMs: 30_000, env: READ_ENV });
     if (index.exitCode === 0 && index.stdout.trim() && index.stdout.trim() !== tipTree) throw new LaneBackupRefused(CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "failed");
-  }
-  const adeTrackedDiff = await runGit(["diff", "--quiet", "HEAD", "--", ":(icase).ade", ":(icase).daex"], { cwd, timeoutMs: 30_000, env: READ_ENV });
-  if (adeTrackedDiff.exitCode !== 0) {
-    throw new LaneBackupRefused(
-      "This lane has unsaved edits to tracked .ade or .daex files that backups exclude. Commit or revert them before saving.",
-      "failed",
-    );
   }
   if (!fs.existsSync(path.join(cwd, ".gitmodules"))) return;
   const status = await git(cwd, ["status", "--porcelain=v2", "--ignore-submodules=none"]);

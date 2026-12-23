@@ -57,7 +57,7 @@ function legacyFolderIsLink(checkoutPath: string): boolean {
 }
 
 /** Whether a file is exactly what DAEX writes under its data folder (path and content). */
-async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout: string): Promise<boolean> {
+export async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout: string): Promise<boolean> {
   const underAde = relativeToCheckout.replace(new RegExp(String.raw`^${ADE_DIR_NAME_PATTERN}/`), "");
   const expected = adeScaffoldFileContents().get(underAde);
   if (expected === undefined) return false;
@@ -69,18 +69,37 @@ async function isAdeScaffoldFile(checkoutPath: string, relativeToCheckout: strin
   }
 }
 
+/** A tracked file older builds deleted when they opened a project: the retired `ade.yaml`, and a deleted CTO's folder. */
+const OLD_BUILD_DELETE_LINE = new RegExp(String.raw`^ D "?${ADE_DIR_NAME_PATTERN}/(?:ade\.yaml|cto/.+?)"?$`);
+/** The tracked `.gitignore` older builds rewrote at that same open. */
+const OLD_BUILD_REWRITE_LINE = new RegExp(String.raw`^ M (${ADE_DIR_NAME_PATTERN}/\.gitignore)$`);
+
+/**
+ * Whether a status line is a change an older build made to a tracked file
+ * just by opening the project. Nothing is lost with it: the last commit has
+ * the deleted file, and the new text is DAEX's own. A staged change is the
+ * person's, and so is any other text.
+ */
+async function isOldBuildOpenChange(checkoutPath: string, line: string): Promise<boolean> {
+  const rewritten = OLD_BUILD_REWRITE_LINE.exec(line)?.[1];
+  return rewritten ? await isAdeScaffoldFile(checkoutPath, rewritten) : OLD_BUILD_DELETE_LINE.test(line);
+}
+
 /**
  * The changed files of a checkout, from `git status --porcelain=v1`, leaving
  * out the files DAEX itself writes under its data folder when it opens a
- * project, and the `.ade` link the folder move leaves.
+ * project, what older builds changed there (`isOldBuildOpenChange`), and the
+ * `.ade` link the folder move leaves.
  * Status collapses an untracked folder into one line (`?? .ade/`), so the
  * untracked files under `.ade/` are listed again one by one, and each counts
- * unless it is exactly a file of ADE's scaffold. Tracked changes always count.
+ * unless it is exactly a file of ADE's scaffold. Any other tracked change counts.
  * Null when git fails.
  */
 export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, statusStdout: string, timeoutMs: number): Promise<number | null> {
   const linkIsOurs = legacyFolderIsLink(checkoutPath);
-  const lines = nonEmptyLines(statusStdout).filter((line) => !(linkIsOurs && UNTRACKED_LEGACY_LINK_LINE.test(line)));
+  const listed = nonEmptyLines(statusStdout).filter((line) => !(linkIsOurs && UNTRACKED_LEGACY_LINK_LINE.test(line)));
+  const oldBuild = await Promise.all(listed.map((line) => isOldBuildOpenChange(checkoutPath, line)));
+  const lines = listed.filter((_, index) => !oldBuild[index]);
   const others = lines.filter((line) => !UNTRACKED_ADE_LINE.test(line));
   if (others.length === lines.length) return lines.length;
   const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "--", ...ADE_DIR_NAMES], { cwd: checkoutPath, timeoutMs });
