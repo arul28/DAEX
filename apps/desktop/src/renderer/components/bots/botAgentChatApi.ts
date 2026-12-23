@@ -25,7 +25,7 @@ import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
 import { boundChatRefusal, boundChatRefusals, type PartialAgentChatApi } from "../chat/boundAgentChatApi";
 import { createEventCursor, personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
-import { assertSendTaken } from "../chat/chatQueueFull";
+import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { savedChatHistoryPage, savedChatSnapshot } from "../../state/cloudSavedChats";
 import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, subscribeBots } from "../../state/botsStore";
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
@@ -128,8 +128,9 @@ function createBotEventDrain(
     reading = true;
     lastReadAt = Date.now();
     try {
-      const { events } = cursor.take(await streamEvents(cursor.at()));
-      if (events.length) lastActiveAt = Date.now();
+      const { events, missed } = cursor.take(await streamEvents(cursor.at()));
+      // After a restart of its home the next read brings the new count's events.
+      if (events.length || missed) lastActiveAt = Date.now();
       for (const entry of events) {
         const envelope = personalEnvelopeFromPayload((entry.payload ?? {}) as Record<string, unknown>);
         if (!envelope) continue;

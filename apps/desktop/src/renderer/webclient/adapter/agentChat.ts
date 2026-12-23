@@ -66,7 +66,7 @@ import { noteChatHistorySettled, noteChatHistoryStarted } from "./infra/bootPrio
 import { chatEventDedupKey } from "./infra/chatEventDedup";
 import { chatSessionFromRemoteSummary } from "./infra/chatSessionShape";
 import { whenReconnected } from "./infra/reconnect";
-import { assertSendTaken } from "../../components/chat/chatQueueFull";
+import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 

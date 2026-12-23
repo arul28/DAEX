@@ -198,6 +198,8 @@ type RestSaveState = {
   git: Record<string, string>;
   /** Project key → hash of the `@` menu saved (its time left out). */
   mentions?: Record<string, string>;
+  /** Project key → the last model list its agents gave. It stands in for one that is late, also after a restart. */
+  mentionModels?: Record<string, CloudMentionSnapshotModels>;
   /** Chat or CLI id → the activity mark its capsule was made at. */
   capsules: Record<string, string>;
   /** The event-wake topics the server holds for this computer, sorted; null before the first write. */
@@ -898,8 +900,6 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   const { logger, instanceId } = deps;
   const statePath = path.join(deps.adeHome, "cloud", STATE_FILE);
   let queue: Promise<unknown> = Promise.resolve();
-  /** The model list each project's `@` menu was last saved with: it stands in for one that is late. */
-  const lastMentionModels = new Map<string, CloudMentionSnapshotModels>();
   const setCoverageProblem = (runtimes: readonly AdeRuntime[], message: string | null) => {
     for (const runtime of runtimes) {
       try {
@@ -929,6 +929,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           proofs: parsed.proofs ?? {},
           proofScans: parsed.proofScans ?? {},
           mentions: parsed.mentions ?? {},
+          mentionModels: parsed.mentionModels ?? {},
         };
       }
     } catch {
@@ -1189,9 +1190,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               return null;
             }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
           ]);
-          if (modelsNow) lastMentionModels.set(key, modelsNow);
+          if (modelsNow) (state.mentionModels ??= {})[key] = modelsNow;
           // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
-          const models = modelsNow ?? lastMentionModels.get(key) ?? null;
+          const models = modelsNow ?? state.mentionModels?.[key] ?? null;
           // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
           if (!read || (!read.complete && state.mentions?.[key] != null)) return;

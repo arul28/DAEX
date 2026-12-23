@@ -10,7 +10,7 @@ import type {
 } from "../../../shared/types";
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
-import { assertSendTaken } from "../chat/chatQueueFull";
+import { assertSendTaken } from "../../../shared/chatQueueFull";
 import { boundChatRefusal, boundChatRefusals, sessionFromSummary, type PartialAgentChatApi } from "../chat/boundAgentChatApi";
 
 /**

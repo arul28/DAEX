@@ -1312,7 +1312,7 @@ modes per provider are in
   also has **Send during turn**: the worker's `steer` calls droid-sdk 0.11
   `addUserMessage({ queuePlacement: "end_of_turn" })`, which Droid's daemon
   folds into the running loop; a refusal stages the message instead, and so
-  does a message with files (that call takes words only). Droid's
+  does a message with files or attached chips (that call takes words only). Droid's
   `/compact` (`compact()`) and file rewind (`getRewindInfo` / `rewind`, keyed by
   the turn prompt's Droid id in `rewindPointIds`) both move the chat to the new
   session Droid returns (`adoptDroidReplacementSession`), and Stop's background

@@ -295,6 +295,12 @@ export async function cancelAdeCloudQueuedMessage(machineKey: string, chatId: st
   publish(key, { ...current, messages: current.messages.filter((message) => message.messageId !== messageId) });
 }
 
+/** Takes back a message the queue holds, by its id alone. False: it stays there, or the computer has it by now. */
+export async function takeBackAdeCloudQueuedMessage(messageId: string): Promise<boolean> {
+  const held = [...states.values()].flatMap((state) => state.messages).find((message) => message.messageId === messageId);
+  return held ? cancelAdeCloudQueuedMessage(held.machineKey, held.chatId, messageId).then(() => true, () => false) : false;
+}
+
 /**
  * The person put a failed message's text back in the composer, or dismissed
  * it: its row goes away in this browser for good.

@@ -19,6 +19,11 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 
 /** The waits before each read for a delivered message without a row. The last one repeats until a read works. */
 const DELIVERED_ROW_REREAD_MS = [1_000, 3_000, 8_000, 20_000] as const;
+/** The row of a message sent this long ago is no longer on its way: one read that worked is enough. */
+const ROW_LATE_MS = 60_000;
+
+/** A message the chat's computer took, and that the transcript does not show yet. */
+export type SentWithoutRow = { id: string; sentAtMs: number };
 
 /** Rows only an agent at work writes. Notices, statuses and the person's own messages are not proof. */
 const AGENT_WORK_EVENT_TYPES: ReadonlySet<AgentChatEventEnvelope["event"]["type"]> = new Set([
@@ -77,8 +82,8 @@ export function useChatFeedCatchUp(args: {
   connectionMark: string;
   /** The account queue's messages that the transcript does not show yet. */
   queued: readonly CloudChatQueuedMessage[];
-  /** Messages this window sent that the chat's computer took, and that the transcript does not show yet. */
-  sentIds: readonly string[];
+  /** The ones this window sent. */
+  sent: readonly SentWithoutRow[];
   /** The chat runs here: there is no connection to wait for. */
   onThisComputer: boolean;
   events: readonly AgentChatEventEnvelope[];
@@ -87,18 +92,18 @@ export function useChatFeedCatchUp(args: {
    * none is lost. False: it did not read (it failed, or the view shows an older part).
    */
   readHistory: (sessionId: string) => Promise<boolean>;
-  /** The reads ran out, and the chat's history holds no row for these `sentIds`. */
+  /** The reads ran out, and the part of the history the chat loads holds no row for these `sent` ones. */
   onNoRow: (sessionId: string, sentIds: ReadonlySet<string>) => void;
 }): {
   onFeedResync: () => void;
   /** The queued messages the agent still has to start on: none once it worked, or once the reads for them ran out. */
   waiting: readonly CloudChatQueuedMessage[];
 } {
-  const { sessionId, visible, connectionMark, queued, sentIds, onThisComputer, events, readHistory, onNoRow } = args;
+  const { sessionId, visible, connectionMark, queued, sent, onThisComputer, events, readHistory, onNoRow } = args;
   const [gaveUpOn, setGaveUpOn] = useState<ReadonlySet<string>>(() => new Set());
 
-  const latest = useRef({ sessionId, visible, sentIds, readHistory, onNoRow });
-  latest.current = { sessionId, visible, sentIds, readHistory, onNoRow };
+  const latest = useRef({ sessionId, visible, sent, readHistory, onNoRow });
+  latest.current = { sessionId, visible, sent, readHistory, onNoRow };
   const onFeedResync = useCallback(() => {
     const { sessionId: chatId, visible: shown, readHistory: read } = latest.current;
     if (chatId && shown) void read(chatId);
@@ -106,7 +111,7 @@ export function useChatFeedCatchUp(args: {
 
   const arrivedIds = [
     ...queued.flatMap((message) => (message.state === "delivered" ? [message.messageId] : [])),
-    ...sentIds,
+    ...sent.map((message) => message.id),
   ].filter((id) => !gaveUpOn.has(id)).join("\0");
   const reachable = onThisComputer || connectionMark !== "";
   useEffect(() => {
@@ -119,14 +124,19 @@ export function useChatFeedCatchUp(args: {
           // The row came: `arrivedIds` changed, and this effect ended.
           if (stopped) return;
           const last = DELIVERED_ROW_REREAD_MS.length - 1;
-          if (!didRead || attempt < last) {
+          const mine = latest.current.sent;
+          const late = Date.now() - ROW_LATE_MS;
+          const over = arrivedIds.split("\0").filter((id) => (
+            didRead && (attempt >= last || mine.some((message) => message.id === id && message.sentAtMs < late))
+          ));
+          // Goes on for the others. When some are over, `arrivedIds` changes and the reads start again for the rest.
+          if (over.length === 0) {
             readAfterWait(Math.min(attempt + 1, last));
             return;
           }
-          const ids = new Set(arrivedIds.split("\0"));
-          setGaveUpOn((before) => new Set([...before, ...ids]));
-          const sent = latest.current.sentIds.filter((id) => ids.has(id));
-          if (sent.length) latest.current.onNoRow(sessionId, new Set(sent));
+          setGaveUpOn((before) => new Set([...before, ...over]));
+          const noRow = mine.flatMap((message) => (over.includes(message.id) ? [message.id] : []));
+          if (noRow.length) latest.current.onNoRow(sessionId, new Set(noRow));
         });
       }, DELIVERED_ROW_REREAD_MS[attempt]);
     };

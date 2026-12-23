@@ -384,8 +384,9 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
   as a repeat of an earlier send only when that one was in doubt at Enter.
 - **A row that does not come.** When a message has arrived and the chat does not
   show it, the pane reads the chat's newest part again, up to four times
-  (`useChatFeedCatchUp.ts`). A read that failed does not count as the last. It also reads once each time the live feed says it
-  may have missed something.
+  (`useChatFeedCatchUp.ts`). A read that failed does not count as the last, and
+  for a message sent over a minute ago one that worked is enough. It also reads
+  once each time the live feed says it may have missed something.
 - A send that lost its answer holds the words up to two minutes (ten for
   another machine) while it checks the chat.
 

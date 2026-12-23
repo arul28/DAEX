@@ -14,6 +14,7 @@ import {
   waitingSteerOfSend,
   type OutgoingMessage,
 } from "./outgoingMessages";
+import type { SentWithoutRow } from "./useChatFeedCatchUp";
 
 const NO_ENVELOPES: readonly AgentChatEventEnvelope[] = [];
 const envelopeByMessage = new WeakMap<OutgoingMessage, AgentChatEventEnvelope>();
@@ -30,7 +31,7 @@ export function useOutgoingMessages(sessionId: string | null, events: readonly A
   /** A message to this chat is still going out; the next one waits behind it. */
   goingOut: boolean;
   /** Not in the transcript yet, and answered by the chat's computer: their rows are on the way. */
-  sentIds: readonly string[];
+  sent: readonly SentWithoutRow[];
   /** The ones whose row is in the transcript. */
   shown: readonly OutgoingMessage[];
   /** The ones the list above the box shows, oldest first. */
@@ -51,7 +52,9 @@ export function useOutgoingMessages(sessionId: string | null, events: readonly A
 
   return useMemo(() => ({
     goingOut,
-    sentIds: open.flatMap((message) => (message.state === "sent" ? [message.clientSendId] : [])),
+    sent: open.flatMap((message) => (
+      message.state === "sent" ? [{ id: message.clientSendId, sentAtMs: Date.parse(message.timestamp) }] : []
+    )),
     shown: open === messages ? [] : messages.filter((message) => !open.includes(message)),
     queued: open.filter((message) => message.place === "queue" && !message.takenBackBy),
     bubblesFor,
@@ -66,19 +69,13 @@ export function useShownOutgoingMessages(
   /** Takes a queued message back from the chat's computer. */
   cancelQueuedSteer: (sessionId: string, steerId: string) => unknown,
 ): void {
-  // A chat that opens reads its history, and that holds every message its
-  // computer took, perhaps above the part the chat loads. So none waits here.
-  useEffect(() => {
-    if (!sessionId) return;
-    dropOutgoingMessages(sessionId, new Set(outgoingMessagesOf(sessionId)
-      .flatMap((message) => (message.state === "sent" && !message.takenBackBy ? [message.clientSendId] : []))));
-  }, [sessionId]);
   useEffect(() => {
     if (!sessionId) return;
     for (const message of shown) {
-      // Taken back before its row came, and its call may never answer. The entry
+      // Dropped before its row came, and its call may never answer. The entry
       // stays until then: a send that still runs reads there that it is taken back.
-      if (!message.takenBackBy || message.steerId) continue;
+      // One that Stop took back is its send's to end: that one has the words.
+      if (message.takenBackBy !== "cancel" || message.steerId) continue;
       const steerId = waitingSteerOfSend(events, message.clientSendId);
       if (!steerId) continue;
       patchOutgoingMessage(sessionId, message.clientSendId, { steerId });

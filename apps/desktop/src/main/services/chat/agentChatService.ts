@@ -7584,7 +7584,7 @@ type ManagedChatSession = {
    * as dropped rather than sent. Consumed by `dispatchSteer`.
    */
   cancelledInFlightSteerIds?: Set<string>;
-  /** How often a Stop cleared this chat's queue. A message still on its way in then is on no queue: its steer reads this (`refuseAfterStop`). */
+  /** How often a Stop someone asked for cleared this chat's queue. A message still on its way in then is on no queue: its steer reads this (`refuseAfterStop`). */
   queueClears?: number;
   /**
    * Set while a Compact first turn runs (`holding`). The messages queued
@@ -85009,15 +85009,17 @@ export function createAgentChatService(args: {
 
   const queueClearsOf = (sessionId: string): number => managedSessions.get(sessionId)?.queueClears ?? 0;
 
+  type SteerCallOptions = {
+    allowPendingInput?: boolean;
+    releasingHeldSteer?: boolean;
+    onAcceptedDispatch?: () => void;
+    /** `queueClearsOf` when the message came in, for a caller that waited first. */
+    queueClearsAtStart?: number;
+  };
+
   const steerWithOptions = async (
     steerArgs: AgentChatSteerArgs,
-    options?: {
-      allowPendingInput?: boolean;
-      releasingHeldSteer?: boolean;
-      onAcceptedDispatch?: () => void;
-      /** `queueClearsOf` when the message came in, for a caller that waited first. */
-      queueClearsAtStart?: number;
-    },
+    options?: SteerCallOptions,
   ): Promise<AgentChatSteerResult> => {
     // As a send (`sendMessage`): a repeat of a steer the chat already took
     // answers with the first one's result, and the steer's first row names it.
@@ -85062,13 +85064,7 @@ export function createAgentChatService(args: {
 
   const steerOnce = async (
     steerArgs: AgentChatSteerArgs,
-    options?: {
-      allowPendingInput?: boolean;
-      releasingHeldSteer?: boolean;
-      onAcceptedDispatch?: () => void;
-      /** `queueClearsOf` when the message came in, for a caller that waited first. */
-      queueClearsAtStart?: number;
-    },
+    options?: SteerCallOptions,
   ): Promise<AgentChatSteerResult> => {
     // A steer feeds a turn too: refused before the thread comments are taken.
     const refusedTurn = turnStartRefusal?.() ?? null;
@@ -85550,13 +85546,7 @@ export function createAgentChatService(args: {
 
   const steerWithOptionsWithoutReview = async (
     steerArgs: AgentChatSteerArgs,
-    options?: {
-      allowPendingInput?: boolean;
-      releasingHeldSteer?: boolean;
-      onAcceptedDispatch?: () => void;
-      /** `queueClearsOf` when the message came in, for a caller that waited first. */
-      queueClearsAtStart?: number;
-    },
+    options?: SteerCallOptions,
   ): Promise<AgentChatSteerResult> => {
     // Single owner of steer-side @-mention expansion: every steer entry point
     // (public steer(), steerUserMessage, messageSession, and the daemon action
@@ -85567,8 +85557,10 @@ export function createAgentChatService(args: {
     const queueClearsAtStart = options?.queueClearsAtStart ?? queueClearsOf(steerArgs.sessionId);
     // A Stop cleared the queue since this message came in. It is on no queue to clear, and it would start the
     // chat again, so it goes back to whoever sent it. `row`: the message the running turn refused meanwhile.
-    const refuseAfterStop = (row?: SteerUserRowFields | null): void => {
-      if (queueClearsOf(steerArgs.sessionId) === queueClearsAtStart || (!row && steerArgs.sentByUser !== true)) return;
+    const stoppedSince = (): boolean => queueClearsOf(steerArgs.sessionId) !== queueClearsAtStart;
+    // `ended`: the agent's process went away under the message, so nothing is left to give it to.
+    const refuseAfterStop = (row?: SteerUserRowFields | null, ended = false): void => {
+      if (!ended && (!stoppedSince() || (!row && steerArgs.sentByUser !== true))) return;
       const chat = managedSessions.get(steerArgs.sessionId);
       if (row && chat) failAcceptedSteerRow(chat, row, undefined);
       throw new AdeExpectedError("The chat was stopped before it got this message.", "user");
@@ -85815,6 +85807,11 @@ export function createAgentChatService(args: {
           settleOpenCodeInboxRow(managed, runtime, row, earlyOutcome);
           return { steerId, queued: false };
         }
+        // A Stop while OpenCode took it in found no row to cancel. One it can't cancel any more is delivered.
+        if (stoppedSince() && await runtime.handle.client.session.inbox
+          .cancel({ sessionID: runtime.handle.sessionId, inboxID: row.inboxId }).then(() => true, () => false)) {
+          refuseAfterStop(row);
+        }
         runtime.pendingSteers.push(row);
         persistChatState(managed);
         return { steerId, queued: delivery === "queue" };
@@ -85905,9 +85902,10 @@ export function createAgentChatService(args: {
         });
         if (!preparedSteer) return { steerId, queued: false };
         const { promptText, images } = await buildPiWorkerPrompt(
-          preparedSteer.submittedText,
+          [buildChatContextAttachmentPrompt(preparedSteer.contextAttachments), preparedSteer.submittedText].filter(Boolean).join("\n\n"),
           preparedSteer.resolvedAttachments,
         );
+        refuseAfterStop();
         // Pi's row carries the visible text in `text`, under any review comments.
         const piSteer = {
           steerId,
@@ -86054,11 +86052,7 @@ export function createAgentChatService(args: {
           // fresh pooled worker that nothing will ever release, because the
           // managed session is already out of the registry. On Windows that
           // leaked db handle also blocks the runtime directory cleanup.
-          if (managed.closed) {
-            if (refusedRow) failAcceptedSteerRow(managed, refusedRow, undefined);
-            return { steerId, queued: false };
-          }
-          refuseAfterStop(refusedRow);
+          refuseAfterStop(refusedRow, managed.closed);
           if (managed.runtime !== rt) {
             const current = managed.runtime;
             // A recycle re-sends carried steers on the rotated agent, so a BUSY
@@ -86329,6 +86323,7 @@ export function createAgentChatService(args: {
         const contextPrompt = buildChatContextAttachmentPrompt(preparedSteer.contextAttachments);
         const promptText = [contextPrompt, preparedSteer.submittedText, notes.join("\n")].filter(Boolean).join("\n\n");
         assertUsageLimitReleased(managed, options?.releasingHeldSteer);
+        refuseAfterStop();
         const sent = await runtime.sdk.send(sessionId, promptText, sdkAttachments, deliveryMode === "inline" ? "immediate" : "enqueue");
         // A queued message waits on Copilot's queue; its id finds it there.
         const sentMessageId = (sent as { result?: unknown } | null)?.result;
@@ -86387,16 +86382,17 @@ export function createAgentChatService(args: {
         }
         // Send during turn: Droid's daemon folds a message added while it
         // streams into the running loop (`addUserMessage`, droid-sdk 0.11).
-        // Text only: one with files waits for the turn's end, as does one
-        // Droid refused or one whose turn just ended.
-        const carriesFiles = preparedSteer.resolvedAttachments.length > 0;
+        // Text only: one with files or chips waits for the turn's end, as does
+        // one Droid refused or one whose turn just ended.
+        const inlineRefusal = cursorInlineSteerRefusalFor(preparedSteer);
+        const carriesFiles = inlineRefusal.kind === "attachments";
         let refusedRow: SteerUserRowFields | null = null;
         if (dispatchMode === "inline" && !carriesFiles) {
           const droidSteer = {
             steerId,
             ...visibleRowWithReview(preparedSteer.submittedText, preparedSteer.visibleText),
             attachments: [],
-            contextAttachments: preparedSteer.contextAttachments,
+            contextAttachments: [],
             ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
           };
           emitSteerUserRow(managed, droidSteer, "accepted", rt.activeTurnId ?? undefined);
@@ -86416,12 +86412,7 @@ export function createAgentChatService(args: {
             persistChatState(managed);
             return { steerId, queued: false };
           }
-          refuseAfterStop(droidSteer);
-          // This runtime ended meanwhile: nothing would start it.
-          if (managed.closed || managed.runtime !== rt) {
-            failAcceptedSteerRow(managed, droidSteer, undefined);
-            return { steerId, queued: false };
-          }
+          refuseAfterStop(droidSteer, managed.closed || managed.runtime !== rt);
           // The row moves on to "queued" below, under the same steer id.
           takeAcceptedSteerRow(managed, steerId);
           refusedRow = droidSteer;
@@ -86437,7 +86428,7 @@ export function createAgentChatService(args: {
           });
           return { steerId, queued: false, reason: "queue_full" };
         }
-        if (dispatchMode === "inline" && carriesFiles) emitInlineSteerFallbackNotice(managed, rt, cursorInlineSteerRefusalFor(preparedSteer));
+        if (dispatchMode === "inline" && carriesFiles) emitInlineSteerFallbackNotice(managed, rt, inlineRefusal);
         rt.pendingSteers.push({
           steerId,
           uuid: randomUUID(),
@@ -86686,6 +86677,7 @@ export function createAgentChatService(args: {
         supportsAudioInput: codexServerSupportsLocalAudio(runtime.serverVersion)
           && codexModelSupportsAudioInput(managed.session),
       }));
+      refuseAfterStop();
 
       let deliveredTurnId = runtime.activeTurnId;
       // "Send after turn" (and a send with no mode, which stages) goes on
@@ -89517,9 +89509,18 @@ export function createAgentChatService(args: {
     const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
     assertChatRuntimeOwnedHere(args.sessionId, "interrupt");
     visited.add(args.sessionId);
+    const stopped = managedSessions.get(args.sessionId);
+    // The messages on their way in now are the ones this Stop takes back. DAEX's own stops (turn recovery, a
+    // redirect) take none.
+    const takeBackIncoming = (): void => {
+      if (stopped && internalOptions.cancelAutoResume && !internalOptions.keepProviderQueue && stopModeClearsQueue(mode)) {
+        stopped.queueClears = (stopped.queueClears ?? 0) + 1;
+      }
+    };
+    // Before the first await, so a message sent after the Stop is not one of them.
+    if (args.expectedTurnId === undefined) takeBackIncoming();
     // Stop also cancels a keychain retry that is waiting to run.
-    const waitingOnKeychain = managedSessions.get(args.sessionId);
-    if (waitingOnKeychain) settlePendingClaudeKeychainRetry(waitingOnKeychain);
+    if (stopped) settlePendingClaudeKeychainRetry(stopped);
     // Never throws; the sweep is a local scheduler write.
     if (internalOptions.cancelAutoResume) {
       await autoResume.cancelForSession(args.sessionId, "stopped");
@@ -89530,6 +89531,7 @@ export function createAgentChatService(args: {
     if (args.expectedTurnId !== undefined) {
       const named = managedSessions.get(args.sessionId);
       if (named) assertExpectedTurn(named, args.expectedTurnId);
+      takeBackIncoming();
     }
     const result = await interruptProviderTurn(
       { sessionId: args.sessionId, mode: stopModeProviderMode(mode) },
@@ -89580,10 +89582,6 @@ export function createAgentChatService(args: {
       cancelledQueuedCount: 0,
     };
     abortActiveBashControllers(managed, "Session interrupt requested.");
-    // Before the first await: the turn can end, and refuse a message, while the stop is out.
-    const keepsQueue = managed.runtime != null && "preserveQueuedSteersOnInterrupt" in managed.runtime
-      && managed.runtime.preserveQueuedSteersOnInterrupt === true;
-    if (stopModeClearsQueue(mode) && !keepsQueue) managed.queueClears = (managed.queueClears ?? 0) + 1;
     // A turn shown while its process still starts ends now; every mode stops the turn.
     stopTurnShownBeforeRuntime(managed);
 

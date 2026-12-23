@@ -1590,6 +1590,7 @@ import type { DatabaseCopiesBridge } from "../shared/types/startupRecovery";
 import type { ProductSurveyBridge } from "../shared/types/productSurveys";
 import { HOME_WIDGETS_IPC, type HomeClipboardState, type HomeNowPlayingCommand, type HomeNowPlayingState, type HomeWidgetsBridge } from "../shared/types/homeWidgets";
 import { BRAND } from "../shared/brand";
+import { assertSendTaken } from "../shared/chatQueueFull";
 import type { PromoOffer } from "../shared/promoReward";
 
 // Renderer errors reach Sentry through main over this bridge, so the
@@ -10429,16 +10430,9 @@ const adeBridge = {
       agentChatSummaryCache.clear();
       // `clientSendId`: a send retried after the machine slept mid-call is recognized there, not run twice.
       const stamped = { ...args, inputOrigin: await sessionInputOriginFor(pin), clientSendId: args.clientSendId ?? randomClientId() };
-      if (pin) {
-        await callPinnedRuntimeAction<void>(pin, "chat", "sendMessage", { args: stamped });
-      } else {
-        const runtime = await callProjectRuntimeActionIfBound<void>(
-          "chat",
-          "sendMessage",
-          { args: stamped },
-        );
-        if (!runtime.handled) await ipcRenderer.invoke(IPC.agentChatSend, args);
-      }
+      assertSendTaken(await callPinnedOrBoundRuntimeActionOr<unknown>(pin, "chat", "sendMessage", { args: stamped }, () =>
+        ipcRenderer.invoke(IPC.agentChatSend, args),
+      ));
       agentChatSummaryCache.clear();
     },
     // Text for a running agent CLI from the Work input box, on the CLI's own
