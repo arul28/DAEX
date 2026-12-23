@@ -20,7 +20,9 @@ export const DEVICES_HELP = `${ADE_BANNER}
 
   The list reads only: it starts and copies nothing. Each row says what the
   device is, its state (off, on, in use by a chat) and what it needs first
-  ("Android SDK missing there", "repository missing there: --clone").
+  (such as a missing Android SDK or repository).
+  For a missing GitHub or DAEX private repo, add --clone to the build command.
+  Use --clone-dir <path> to pick a parent on that computer instead of its default Projects folder.
   A machine that did not answer is a row saying so. A machine that cannot run
   a kind is not listed for it (iPhone simulators run on a Mac).
 

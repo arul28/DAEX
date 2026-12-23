@@ -12,6 +12,8 @@ import { useAccountMachineConnects } from "../remoteTargets/useAccountMachineCon
 import { useAppStore } from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
+import { CopyDestinationRow } from "./CopyDestinationRow";
+import { ProjectFolderPicker } from "./ProjectFolderPicker";
 import { useAddToAccount } from "./useAddToAccount";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import "./projectFlow.css";
@@ -216,6 +218,7 @@ export function AddProjectForm({
   const { states: connectStates, connect: connectKey } = useAccountMachineConnects();
   /** Add waits for chosen machines to connect. */
   const [connectingForAdd, setConnectingForAdd] = useState(false);
+  const [signedOutFolderPickerOpen, setSignedOutFolderPickerOpen] = useState(false);
   const thisMachineKey = useThisMachineKey(!webMode);
   const accountMachines = useAccountMachines(true).machines;
   const cloudIndex = useAdeCloudLaneComputers();
@@ -407,17 +410,23 @@ export function AddProjectForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onlineTargetsKey]);
 
+  // Door 2 ("From GitHub"): never show machine checklists on Add Project.
+  // Signed-in adds directly to the account; signed-out Desktop shows one local folder.
+  const showMachineChecklist = opensCopy;
+  const signedOutLocalClone = !opensCopy && !opensProjectTab && !webMode;
+  const localMachine = machines.find((machine) => machine.isLocal) ?? null;
+  const localMachineFolder = localMachine ? (folderOf(localMachine) ?? "") : "";
+
   // A ticked row that is not connected (awake per the account, or still
   // connecting) is connected before its clone starts.
-  const cloneableTicked = machines.filter((machine) => {
-    if (!isTicked(machine)) return false;
-    const kind = rowState(machine).kind;
-    return kind === "available" || kind === "connecting";
-  });
+  const cloneableTicked = showMachineChecklist
+    ? machines.filter((machine) => {
+        if (!isTicked(machine)) return false;
+        const kind = rowState(machine).kind;
+        return kind === "available" || kind === "connecting";
+      })
+    : [];
   const tickedNames = cloneableTicked.map(machineLabel);
-  const localNeedsFolder = cloneableTicked.some((machine) => machine.isLocal && !folderOf(machine));
-
-  /** A copy that is there now, on a connected computer. */
   const openNowTarget = (() => {
     for (const machine of machines) {
       if (!machine.online) continue;
@@ -431,6 +440,12 @@ export function AddProjectForm({
     return null;
   })();
 
+  const localNeedsFolder = showMachineChecklist
+    ? cloneableTicked.some((machine) => machine.isLocal && !folderOf(machine))
+    : signedOutLocalClone
+      ? (!localMachineFolder.trim() && openNowTarget == null)
+      : false;
+
   // The wait ends when its clone fails: the row shows why, and its folder
   // can change before Retry. The ready callback still opens a retried copy.
   const waitingOnMachine = waitingOnId ? machines.find((machine) => machine.machineId === waitingOnId) ?? null : null;
@@ -440,9 +455,15 @@ export function AddProjectForm({
     && folderName.length > 0
     && !localNeedsFolder
     && !busy
-    && (opensProjectTab || cloneableTicked.length > 0 || openNowTarget != null);
+    && (opensProjectTab
+      || (signedOutLocalClone && (localMachine != null || openNowTarget != null))
+      || cloneableTicked.length > 0
+      || openNowTarget != null);
   // With nothing to clone and a copy already there, Add only opens it.
-  const opensOnly = !opensProjectTab && cloneableTicked.length === 0 && openNowTarget != null;
+  const opensOnly = !opensProjectTab
+    && !signedOutLocalClone
+    && cloneableTicked.length === 0
+    && openNowTarget != null;
 
   /** `notice` is said once the copy opens: the form closes with it, so the person keeps it. */
   const openTarget = async (target: CopyOpenTarget, notice?: () => void) => {
@@ -510,6 +531,34 @@ export function AddProjectForm({
   const handleAdd = async () => {
     if (!repoKey || !canAdd) return;
     setOpenError(null);
+    if (!showMachineChecklist && !signedOutLocalClone) {
+      setSubmitted(true);
+      const added = await addToAccount(repoUrl, { openTab: true });
+      if (added === "added" || added === "closed" || !mountedRef.current) return;
+      setSubmitted(false);
+      return;
+    }
+    if (signedOutLocalClone) {
+      if (openNowTarget) {
+        setSubmitted(true);
+        await openTarget(openNowTarget);
+        return;
+      }
+      if (!localMachine) return;
+      const parentDir = localMachineFolder.trim() || null;
+      startCopyJob({
+        repoKey,
+        url: repoUrl,
+        name: folderName,
+        parentDir,
+        displayName: folderName,
+        machine: { machineId: localMachine.machineId, name: localMachine.name, targetId: localMachine.targetId },
+      });
+      noteWhenReady(copyJobKey(repoKey, localMachine.machineId), machineLabel(localMachine), folderName);
+      setSubmitted(true);
+      openCopyFallback([localMachine], null);
+      return;
+    }
     // The folders as chosen now, by the row the person ticked.
     let chosen = cloneableTicked.map((machine) => ({ machine, parentDir: folderOf(machine) ?? null }));
     // A copy that is there now: on a connected computer, or found on one this add connected.
@@ -618,17 +667,47 @@ export function AddProjectForm({
   useEffect(() => {
     onBusyChange?.(addPending);
   }, [addPending, onBusyChange]);
-  let addLabel = opensCopy ? "Add copy" : "Add project";
-  if (connectingForAdd) addLabel = "Connecting…";
-  else if (addingToAccount) addLabel = "Adding…";
-  else if (waiting) addLabel = "Cloning…";
+  let addLabel = opensCopy ? "Add copy" : !showMachineChecklist ? "Open project" : "Add project";
+  if (connectingForAdd) addLabel = "Connecting...";
+  else if (addingToAccount) addLabel = "Opening...";
+  else if (waiting) addLabel = "Cloning...";
   else if (opensOnly) addLabel = "Open";
 
   return (
     <div className="ade-project-form">
       <RepoField value={urlInput} onChange={setUrlInput} valid={urlValid} />
 
-      {machines.length === 0 ? (
+      {!showMachineChecklist && !signedOutLocalClone ? (
+        <p style={{ margin: 0, fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
+          Available on your devices. Files download when you start work.
+        </p>
+      ) : signedOutLocalClone ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <CopyDestinationRow
+            prefix="Folder"
+            path={localMachineFolder ? (folderName ? joinMachinePath(localMachineFolder, folderName) : localMachineFolder) : "~/Projects"}
+            loading={localMachine != null && !localMachineFolder && openNowTarget == null}
+            disabled={busy}
+            onChange={() => {
+              if (localMachine) setSignedOutFolderPickerOpen(true);
+            }}
+          />
+          {localMachine ? (
+            <ProjectFolderPicker
+              open={signedOutFolderPickerOpen}
+              onOpenChange={setSignedOutFolderPickerOpen}
+              machineName={localMachine.name}
+              targetId={null}
+              initialPath={localMachineFolder || "~"}
+              childFolderName={folderName || null}
+              onSelect={(selectedPath) => {
+                setFolder(localMachine, selectedPath);
+                setSignedOutFolderPickerOpen(false);
+              }}
+            />
+          ) : null}
+        </div>
+      ) : machines.length === 0 ? (
         // No computer connected (or none at all): the project goes on the
         // account, and ADE Cloud makes its copy at the first chat.
         <p style={{ margin: 0, fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>

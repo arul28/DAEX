@@ -5,10 +5,7 @@ import { BRAND } from "../../../../shared/brand";
 import { compareTextInsensitive } from "../../../../shared/formatting";
 import {
   buildRepositoryCopies,
-  computerCountLabel,
-  copyComputers,
   repositoryTabFromAccountProject,
-  type CopyComputers,
   type MachineAddress,
   type RepositoryCopy,
 } from "../../../../shared/repositoryTab";
@@ -50,7 +47,6 @@ type ProjectEntry = {
   name: string;
   repository: string;
   copies: RepositoryCopy[];
-  computers: CopyComputers;
   /** Lowercase text the search looks in. */
   text: string;
 };
@@ -241,14 +237,6 @@ function ProjectRow({
   sources: RepositoryCopySources;
   webMode: boolean;
 }) {
-  const { computers, copies } = entry;
-  // A computer can hold more than one copy (and DAEX Cloud lane computers are listed but not counted), so say both.
-  const where = copies.length > computers.count
-    ? `${copies.length} copies on ${computerCountLabel(computers.count)}`
-    : `On ${computerCountLabel(computers.count)}`;
-  const summary = computers.count === 0
-    ? "No copy on any computer"
-    : `${where}${computers.reachableCount < computers.count ? `, ${computers.reachableCount} online` : ""}`;
   return (
     <div className="ade-projects-row" data-open={open ? "true" : undefined}>
       <button type="button" className="ade-projects-row-head" aria-expanded={open} onClick={onToggle}>
@@ -257,7 +245,6 @@ function ProjectRow({
           <span className="ade-projects-row-name">{entry.name}</span>
           <span className="ade-projects-row-repo">{entry.repository}</span>
         </span>
-        <span className="ade-projects-row-count">{summary}</span>
       </button>
       {open ? (
         <div className="ade-projects-copies">
@@ -289,11 +276,13 @@ export function ProjectsSettingsPage() {
   const entries = useMemo((): ProjectEntry[] => (projects ?? []).map((project) => {
     const copies = buildRepositoryCopies(repositoryTabFromAccountProject(project), { ...sources, accountCopies: project.copies });
     const name = names.byScope.get(project.repoKey) ?? project.name;
-    const repository = `${project.owner}/${project.name}`;
+    const repository = project.storageKind === "daex" ? "Synced privately"
+      : project.storageKind === "local" ? "Local folder"
+        : `${project.owner}/${project.name}`;
     const text = [name, repository, ...copies.flatMap((copy) => [copy.rootPath, welcomeDisplayPath(copy.rootPath), copy.machineName])]
       .join("\n")
       .toLowerCase();
-    return { project, name, repository, copies, computers: copyComputers(copies), text };
+    return { project, name, repository, copies, text };
   }).sort((left, right) => compareTextInsensitive(left.name, right.name)), [names, projects, sources]);
 
   const words = searchWords(query);
@@ -312,8 +301,8 @@ export function ProjectsSettingsPage() {
       anchor="projects-list"
       title="On your account"
       hint={projects
-        ? `${projects.length} ${projects.length === 1 ? "project" : "projects"} on your account. Open one to see its copies on each computer.`
-        : "The projects on your account, and their copies on each computer."}
+        ? `${projects.length} ${projects.length === 1 ? "project" : "projects"} on your account. Open one to see its folders.`
+        : "The projects on your account, and their folders."}
     >
       {list.state === "signed_out" ? (
         <p className="ade-modern-muted">Sign in to see the projects on your account.</p>

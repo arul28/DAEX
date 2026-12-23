@@ -14,7 +14,7 @@ private enum RemoteProjectAddScreen: Equatable {
   case clone
   case gitHub
   case parentPicker(ProjectParentPickerTarget)
-  case putCopies
+  case openChoices
   case success
 }
 
@@ -64,21 +64,19 @@ private struct ProjectAddOutcome: Equatable {
   var accountNotice: String?
 }
 
-private enum ProjectCopyJobState: Equatable {
-  case waiting
-  case copying
-  case done(MobileProjectSummary, phoneKey: String)
-  case failed(String)
-}
-
 struct RemoteProjectAddSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.duoLayout) private var duoLayout
+  @Namespace private var doorNamespace
 
   @State private var screen: RemoteProjectAddScreen = .chooser
+  @State private var doorSelectionTrigger = 0
   /// The computer the flow works on (a phone key; nil = the primary).
   @State private var targetPhoneKey: String?
   @State private var targetName: String?
@@ -91,15 +89,25 @@ struct RemoteProjectAddSheet: View {
   @State private var cloneTab: ProjectCloneTab = .url
   @State private var browsePath = ""
   @State private var actionError: String?
+  /// The account wants GitHub or a card first: Connect GitHub shows with `actionError`.
+  @State private var needsVerification = false
+  /// GitHub refused to let the create step make the repository.
+  @State private var gitHubApproval: ProjectGitHubApproval?
+  /// GitHub already has the shown owner and name: offer to use it if it is empty.
+  @State private var offersExistingRepository = false
   @State private var isSubmitting = false
   @State private var outcome: ProjectAddOutcome?
-  @State private var copyChoices = Set<String>()
-  @State private var copyJobs: [String: ProjectCopyJobState] = [:]
+  @State private var publishOwner = ""
+  /// nil follows the project name; a typed value stays until it is cleared.
+  @State private var customRepository: String?
+  @State private var publishDescription = ""
+  @State private var repositoryPrivate = true
   /// From GitHub reads the account's GitHub sign-in on this phone, with no
   /// computer chosen.
   @State private var gitHubDirect = false
   /// Create's "Publish to GitHub" switch.
-  @State private var publishOnCreate = true
+  @State private var publishOnCreate = false
+  @State private var publishEdited = false
   @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
 
   private var governsAccount: Bool { accountProjects.governsHub }
@@ -111,92 +119,93 @@ struct RemoteProjectAddSheet: View {
     case .chooser: return "Add a project"
     case .chooseComputer: return "Choose a computer"
     case .open: return "From a computer"
-    case .create: return "Create a new project"
+    case .create: return "New project"
     case .clone: return "Clone from GitHub"
     case .gitHub: return "From GitHub"
-    case .parentPicker: return "Choose parent directory"
-    case .putCopies: return copyHolderNames.isEmpty ? "Put a copy on a computer?" : "Put a copy on more?"
+    case .parentPicker: return "Choose a folder"
+    case .openChoices: return "Open project"
     // The card says what was added.
     case .success: return ""
     }
   }
 
+  private var repositoryName: String {
+    ProjectRepositoryName.effective(custom: customRepository, projectName: createName)
+  }
+
+  private var repositoryOwner: String { publishOwner.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  /// Where an earlier try at the shown owner and repository stopped.
+  private var unfinishedRepository: AccountProjectStore.UnfinishedRepository? {
+    accountProjects.unfinishedRepository(owner: repositoryOwner, name: repositoryName)
+  }
+
+  /// GitHub may already have the shown repository: check before a new create.
+  private var mustCheckRepository: Bool {
+    screen == .create && governsAccount && publishOnCreate && unfinishedRepository == .unconfirmed
+  }
+
+  /// A create in progress keeps its name and its sheet until the answer.
+  private var isCreating: Bool { isSubmitting && screen == .create }
+
+  private var canCreateProject: Bool {
+    guard ProjectName.isValid(createName) else { return false }
+    if governsAccount {
+      if publishOnCreate {
+        return accountGitHub.state.isConnected
+          && GitHubOwnerName.isValid(repositoryOwner)
+          && ProjectRepositoryName.isValid(repositoryName)
+          && !mustCheckRepository
+      }
+      return true
+    }
+    return !createParentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var canCloneProject: Bool {
+    let trimmedUrl = cloneUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedName = cloneName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasHost: Bool
+    if trimmedUrl.lowercased().hasPrefix("git@github.com:") {
+      hasHost = true
+    } else if let host = URL(string: trimmedUrl)?.host?.lowercased() {
+      hasHost = host == "github.com" || host.hasSuffix(".github.com")
+    } else {
+      hasHost = false
+    }
+    return hasHost && !trimmedName.isEmpty && !cloneParentDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private var usesOwnScrollContainer: Bool {
+    switch screen {
+    case .open, .parentPicker: return true
+    default: return false
+    }
+  }
+
   var body: some View {
     NavigationStack {
-      ZStack {
-        ADEColor.pageBackground.ignoresSafeArea()
-        ScrollView {
-          VStack(spacing: 16) {
-            switch screen {
-            case .chooser:
-              projectChooser
-            case .chooseComputer(let flow):
-              computerChooser(for: flow)
-            case .open:
+      Group {
+        if usesOwnScrollContainer {
+          VStack(spacing: 0) {
+            if screen == .open {
               targetLine
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+            }
+            if screen == .open {
               RemoteProjectDirectoryBrowser(
                 mode: .open,
                 machineKey: callKey,
                 path: $browsePath,
                 isSubmitting: isSubmitting,
-                onCancel: { screen = .chooser },
+                onCancel: { screen = .openChoices },
                 onChoose: { rootPath in
                   guard !isSubmitting else { return }
                   Task { await openProject(rootPath: rootPath) }
                 }
               )
-            case .create:
-              targetLine
-              RemoteProjectCreateForm(
-                name: $createName,
-                parentDir: $createParentDir,
-                publish: governsAccount ? $publishOnCreate : nil,
-                publishUnavailable: canPublishOnTarget
-                  ? nil
-                  : "Update \(Brand.name) on \(targetName ?? syncService.focusedMachineDisplayName) to publish from your phone. It stays on that computer only.",
-                computerName: targetName ?? syncService.focusedMachineDisplayName,
-                isSubmitting: isSubmitting,
-                onChooseParent: { screen = .parentPicker(.create) },
-                onCancel: { screen = .chooser },
-                onCreate: { Task { await createProject() } }
-              )
-            case .clone:
-              targetLine
-              RemoteProjectCloneForm(
-                machineKey: callKey,
-                tab: $cloneTab,
-                url: $cloneUrl,
-                name: $cloneName,
-                parentDir: $cloneParentDir,
-                isSubmitting: isSubmitting,
-                onChooseParent: { screen = .parentPicker(.clone) },
-                onCancel: { screen = .chooser },
-                onClone: { Task { await cloneProject() } }
-              )
-            case .gitHub where gitHubDirect:
-              ProjectAccountGitHubRepoPicker(
-                isSubmitting: isSubmitting,
-                onPick: { repo in Task { await addGitHubRepo(repo) } },
-                onCloneURL: targets.isEmpty ? nil : {
-                  gitHubDirect = false
-                  cloneTab = .url
-                  begin(.clone)
-                }
-              )
-            case .gitHub:
-              targetLine
-              ProjectGitHubRepoPicker(
-                machineKey: callKey,
-                computerName: targetName ?? syncService.focusedMachineDisplayName,
-                isSubmitting: isSubmitting,
-                onPick: { repo in Task { await addGitHubRepo(repo) } },
-                onAccountConnected: governsAccount ? { gitHubDirect = true } : nil,
-                onCloneURL: {
-                  cloneTab = .url
-                  screen = .clone
-                }
-              )
-            case .parentPicker(let target):
+            } else if case .parentPicker(let target) = screen {
               RemoteProjectDirectoryBrowser(
                 mode: .parent,
                 machineKey: callKey,
@@ -213,32 +222,142 @@ struct RemoteProjectAddSheet: View {
                   }
                 }
               )
-            case .putCopies:
-              if let outcome { putCopiesStep(outcome) }
-            case .success:
-              if let outcome {
-                RemoteProjectSuccessView(
-                  title: successTitle(outcome),
-                  detail: successDetail(outcome),
-                  notice: outcome.accountNotice,
-                  canOpen: openTarget(outcome) != nil,
-                  onStay: { dismiss() },
-                  onOpen: { open(outcome) }
-                )
-              }
             }
-
             if let actionError {
               InlineProjectNotice(message: actionError, tone: .danger)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
             }
           }
-          .padding(20)
-          .frame(maxWidth: 560)
-          .frame(maxWidth: .infinity)
+        } else {
+          ScrollView {
+            VStack(spacing: 16) {
+              switch screen {
+              case .chooser:
+                projectChooser
+              case .openChoices:
+                openChoices
+              case .chooseComputer(let flow):
+                computerChooser(for: flow)
+              case .create:
+                if !governsAccount { targetLine }
+                RemoteProjectCreateForm(
+                  name: $createName,
+                  parentDir: $createParentDir,
+                  publish: governsAccount ? Binding(get: { publishOnCreate }, set: { publishOnCreate = $0; publishEdited = true }) : nil,
+                  connected: accountGitHub.state.isConnected,
+                  owner: $publishOwner,
+                  customRepository: $customRepository,
+                  repositoryDescription: $publishDescription,
+                  isPrivate: $repositoryPrivate,
+                  createdRepositoryVisibility: matchingCreatedRepositoryVisibility,
+                  onConnect: { Task { await accountGitHub.connect() } },
+                  isSubmitting: isSubmitting,
+                  onChooseParent: { screen = .parentPicker(.create) }
+                )
+              case .clone:
+                targetLine
+                RemoteProjectCloneForm(
+                  machineKey: callKey,
+                  tab: $cloneTab,
+                  url: $cloneUrl,
+                  name: $cloneName,
+                  parentDir: $cloneParentDir,
+                  onChooseParent: { screen = .parentPicker(.clone) }
+                )
+              case .gitHub where gitHubDirect:
+                ProjectAccountGitHubRepoPicker(
+                  isSubmitting: isSubmitting,
+                  onPick: { repo in Task { await addGitHubRepo(repo) } },
+                  onCloneURL: targets.isEmpty ? nil : {
+                    gitHubDirect = false
+                    cloneTab = .url
+                    begin(.clone)
+                  }
+                )
+              case .gitHub:
+                targetLine
+                ProjectGitHubRepoPicker(
+                  machineKey: callKey,
+                  computerName: targetName ?? syncService.focusedMachineDisplayName,
+                  isSubmitting: isSubmitting,
+                  onPick: { repo in Task { await addGitHubRepo(repo) } },
+                  onAccountConnected: governsAccount ? { gitHubDirect = true } : nil,
+                  onCloneURL: {
+                    cloneTab = .url
+                    screen = .clone
+                  }
+                )
+              case .success:
+                if let outcome {
+                  RemoteProjectSuccessView(
+                    title: successTitle(outcome),
+                    detail: successDetail(outcome),
+                    notice: outcome.accountNotice,
+                    canOpen: outcome.folder != nil || outcome.accountProject != nil,
+                    onStay: { dismiss() },
+                    onOpen: { open(outcome) }
+                  )
+                }
+              case .open, .parentPicker:
+                EmptyView()
+              }
+
+              if screen == .create, publishOnCreate, let gitHubApproval {
+                ProjectGitHubApprovalCard(
+                  approval: gitHubApproval,
+                  owner: repositoryOwner,
+                  retryTitle: "Create and publish",
+                  offersNewRepository: true,
+                  isPrivate: repositoryPrivate,
+                  onUseExisting: canCreateProject && !isSubmitting
+                    ? { Task { await createProject(existingEmptyRepo: true) } } : nil
+                )
+              }
+              if let actionError {
+                InlineProjectNotice(message: actionError, tone: .danger)
+                if screen == .create, publishOnCreate, offersExistingRepository, gitHubApproval == nil, !mustCheckRepository {
+                  Button("Use existing empty repository") {
+                    Task { await createProject(existingEmptyRepo: true) }
+                  }
+                  .buttonStyle(ADEKitButtonStyle(wide: true))
+                  .disabled(!canCreateProject || isSubmitting)
+                  .accessibilityIdentifier("Project.Create.UseExistingRepository")
+                }
+              } else if mustCheckRepository {
+                InlineProjectNotice(
+                  message: "GitHub did not confirm \(repositoryOwner)/\(repositoryName). It may exist. Check for it before you create it again.",
+                  tone: .muted
+                )
+              }
+              if mustCheckRepository {
+                Button("Check for the repository and finish adding it") {
+                  Task { await createProject(checkingGitHub: true) }
+                }
+                .buttonStyle(ADEKitButtonStyle(wide: true, adaptive: true))
+                .disabled(isSubmitting)
+                .accessibilityIdentifier("Project.Create.CheckRepository")
+              } else if screen == .create, needsVerification, !accountGitHub.state.isConnected {
+                GitHubAuthRecoveryControls(connectAccessibilityIdentifier: "Project.Create.ConnectGitHub")
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+            }
+            .padding(20)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+          }
+          .scrollEdgeEffectStyle(.soft, for: .top)
+          .safeAreaInset(edge: .bottom) {
+            pinnedBottomAction
+          }
         }
       }
+      .adeAtmosphericBackground(.sheet)
       .navigationTitle(title)
       .navigationBarTitleDisplayMode(.inline)
+      // No bar fill: on the iPhone Duo its edge stops short at the side rail.
+      .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+      .modifier(KeepsSheetHeader())
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
           if canGoBack {
@@ -253,83 +372,163 @@ struct RemoteProjectAddSheet: View {
           Button("Close") {
             dismiss()
           }
+          .disabled(isCreating)
         }
       }
     }
+    .sensoryFeedback(.selection, trigger: doorSelectionTrigger)
     .presentationDetents([.large])
     .presentationDragIndicator(.visible)
+    .interactiveDismissDisabled(isCreating)
     .task(id: targetPhoneKey ?? "primary") {
       await loadDefaultParent()
     }
     .task { await account.loadMachines() }
     .task { await accountGitHub.refreshStatus() }
+    // An error is about the names it was shown for.
+    .onChange(of: "\(createName)\n\(repositoryOwner)/\(repositoryName)") { _, _ in
+      guard screen == .create else { return }
+      actionError = nil
+      needsVerification = false
+      // The approval's own link carries the name.
+      gitHubApproval = nil
+      offersExistingRepository = false
+    }
+    // The approval names one owner.
+    .onChange(of: publishOwner) { _, _ in gitHubApproval = nil }
+    .onChange(of: accountGitHub.state.login, initial: true) { _, login in
+      if !publishEdited || login == nil { publishOnCreate = login != nil }
+      publishOwner = login ?? ""
+      if login != nil, needsVerification {
+        actionError = nil
+        needsVerification = false
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var pinnedBottomAction: some View {
+    switch screen {
+    case .create:
+      ProjectPinnedCTABar {
+        Button {
+          Task { await createProject() }
+        } label: {
+          if isSubmitting {
+            ProgressView()
+              .tint(.white)
+          } else {
+            Text(governsAccount && publishOnCreate ? "Create and publish" : "Create project")
+          }
+        }
+        .buttonStyle(ProjectPinnedPrimaryButtonStyle())
+        .disabled(!canCreateProject || isSubmitting)
+      }
+    case .clone:
+      ProjectPinnedCTABar {
+        Button {
+          Task { await cloneProject() }
+        } label: {
+          if isSubmitting {
+            ProgressView()
+              .tint(.white)
+          } else {
+            Text("Clone repository")
+          }
+        }
+        .buttonStyle(ProjectPinnedPrimaryButtonStyle())
+        .disabled(!canCloneProject || isSubmitting)
+      }
+    default:
+      EmptyView()
+    }
   }
 
   // MARK: Chooser
 
   private var projectChooser: some View {
-    let hasComputer = !targets.isEmpty
-    // With no computer, From GitHub is the way in (the first chat starts a
-    // computer on ADE Cloud); the cards that need one do not show.
-    let computerCards = hasComputer || !canAddFromAccountGitHub
-    return VStack(spacing: 12) {
-      if computerCards {
-      RemoteProjectChoiceCard(
-        icon: .system("desktopcomputer"),
-        title: "From a computer",
-        subtitle: hasComputer ? "a folder that is already on a computer" : "Connect a computer to choose a folder.",
-        enabled: hasComputer
-      ) {
-        begin(.open)
+    let stackVertically = dynamicTypeSize.isAccessibilitySize
+    let sideBySide = !stackVertically && (horizontalSizeClass == .regular || duoLayout.isWide)
+    let foldGap: CGFloat = {
+      if case .sideBySide(let rect) = duoLayout.fold {
+        return max(16, rect.width + 16)
       }
+      return 14
+    }()
 
-      RemoteProjectChoiceCard(
-        icon: .system("sparkles"),
-        title: "Create",
-        subtitle: hasComputer ? "a new repository" : "Create needs a computer or \(Brand.cloudName).",
-        enabled: hasComputer
-      ) {
-        begin(.create)
-      }
-      }
-
-      RemoteProjectChoiceCard(
-        icon: .asset("ProviderGitHub"),
-        title: "From GitHub",
-        subtitle: hasComputer || canAddFromAccountGitHub
-          ? "a repository you have on GitHub"
-          : governsAccount && accountGitHub.state == .unknown
-            ? "Checking GitHub…"
-            : accountGitHub.state == .signedOut
-              ? "Sign in to \(Brand.name) to list your repositories."
-              : "Connect a computer to list your GitHub repositories.",
-        enabled: hasComputer || canAddFromAccountGitHub
-      ) {
-        if accountGitHub.state.isConnected && governsAccount || !hasComputer {
-          // The account's GitHub sign-in lists them here; no computer needed.
-          actionError = nil
-          gitHubDirect = true
-          screen = .gitHub
-          // No computer and no GitHub yet: Connect GitHub starts at once, so
-          // the list is one step away instead of behind another card.
-          if !hasComputer, accountGitHub.state == .notConnected, !accountGitHub.connecting {
-            Task { await accountGitHub.connect() }
-          }
-        } else {
-          gitHubDirect = false
-          begin(.gitHub)
+    return Group {
+      if sideBySide {
+        HStack(alignment: .top, spacing: foldGap) {
+          newProjectDoorCard
+            .frame(maxWidth: .infinity)
+          openProjectDoorCard
+            .frame(maxWidth: .infinity)
+        }
+      } else {
+        VStack(spacing: 14) {
+          newProjectDoorCard
+          openProjectDoorCard
         }
       }
     }
   }
 
-  /// From GitHub works with no computer when the account adds projects and
-  /// can sign in to GitHub (connected, or the connect card on the next screen).
-  private var canAddFromAccountGitHub: Bool {
-    guard governsAccount else { return false }
-    switch accountGitHub.state {
-    case .connected, .notConnected, .needsReauth, .unavailable: return true
-    case .unknown, .signedOut, .unsupported: return false
+  private var newProjectDoorCard: some View {
+    RemoteProjectDoorCard(
+      icon: .system("plus"),
+      title: "New project",
+      subtitle: "Start with a name. Publish to GitHub anytime.",
+      enabled: governsAccount || !targets.isEmpty
+    ) {
+      doorSelectionTrigger += 1
+      if governsAccount { screen = .create } else { begin(.create) }
+    }
+    .modifier(DoorTransitionSourceModifier(id: "door-new", namespace: doorNamespace))
+  }
+
+  private var openProjectDoorCard: some View {
+    RemoteProjectDoorCard(
+      icon: .system("folder"),
+      title: "Open project",
+      subtitle: "From GitHub, a computer, or a URL.",
+      enabled: true
+    ) {
+      doorSelectionTrigger += 1
+      screen = .openChoices
+    }
+    .modifier(DoorTransitionSourceModifier(id: "door-open", namespace: doorNamespace))
+  }
+
+  private var openChoices: some View {
+    VStack(spacing: 12) {
+      RemoteProjectChoiceCard(
+        icon: .asset("ProviderGitHub"),
+        title: "From GitHub",
+        subtitle: "Choose a repository or enter its address.",
+        enabled: governsAccount || !targets.isEmpty
+      ) {
+        doorSelectionTrigger += 1
+        if governsAccount { gitHubDirect = true; screen = .gitHub } else { begin(.gitHub) }
+      }
+      RemoteProjectChoiceCard(
+        icon: .system("folder"),
+        title: "From a computer",
+        subtitle: targets.isEmpty ? "Connect a computer to browse its folders." : "Choose a folder on a computer.",
+        enabled: !targets.isEmpty
+      ) {
+        doorSelectionTrigger += 1
+        begin(.open)
+      }
+      RemoteProjectChoiceCard(
+        icon: .system("link"),
+        title: "Clone from a URL",
+        subtitle: targets.isEmpty ? "Connect a computer to clone a repository." : "Paste a GitHub address and pick a folder.",
+        enabled: !targets.isEmpty
+      ) {
+        doorSelectionTrigger += 1
+        cloneTab = .url
+        begin(.clone)
+      }
     }
   }
 
@@ -369,7 +568,7 @@ struct RemoteProjectAddSheet: View {
       }
       if targets.contains(where: { !$0.isLive }) {
         Text("\(Brand.name) connects a computer that is not connected when you pick it.")
-          .font(.system(size: 12))
+          .font(.footnote)
           .foregroundStyle(ADEColor.textMuted)
           .padding(.horizontal, 4)
       }
@@ -413,9 +612,9 @@ struct RemoteProjectAddSheet: View {
     if targets.count > 1, let targetName {
       HStack(spacing: 6) {
         Image(systemName: "desktopcomputer")
-          .font(.system(size: 11, weight: .semibold))
+          .font(.caption.weight(.semibold))
         Text("On \(targetName)")
-          .font(.system(size: 12.5, weight: .medium))
+          .font(.footnote.weight(.medium))
         Spacer()
       }
       .foregroundStyle(ADEColor.textSecondary)
@@ -426,18 +625,20 @@ struct RemoteProjectAddSheet: View {
     // A running step or connect finishes on the computer it started on.
     guard !isSubmitting, connectingTargetId == nil else { return false }
     switch screen {
-    case .chooser, .putCopies, .success: return false
+    case .chooser, .success: return false
     default: return true
     }
   }
 
   private func goBack() {
     actionError = nil
+    gitHubApproval = nil
+    offersExistingRepository = false
     switch screen {
-    case .chooser, .putCopies, .success:
+    case .chooser, .success:
       break
-    case .chooseComputer, .open, .create, .clone, .gitHub:
-      screen = .chooser
+    case .openChoices, .create: screen = .chooser
+    case .chooseComputer, .open, .clone, .gitHub: screen = .openChoices
     case .parentPicker(let target):
       screen = target == .create ? .create : .clone
     }
@@ -461,30 +662,109 @@ struct RemoteProjectAddSheet: View {
     }
   }
 
-  /// Whether the chosen computer's ADE can publish a folder for the phone.
-  private var canPublishOnTarget: Bool {
-    syncService.machineAllowsPhoneAction("github.publishCurrentProject", onMachine: callKey)
+  private var matchingCreatedRepositoryVisibility: Bool? {
+    guard case .created(let created) = unfinishedRepository else { return nil }
+    return created.isPrivate
   }
 
-  private func createProject() async {
-    // Read once: the step runs on this computer, with this choice.
-    let machineKey = callKey
-    let computerName = targetName ?? syncService.focusedMachineDisplayName
-    let publish = governsAccount && publishOnCreate && canPublishOnTarget
-    let name = createName.trimmingCharacters(in: .whitespacesAndNewlines)
-    await runFolderStep(retry: .create) {
-      var folder = try await syncService.createMachineProject(name: createName, parentDir: createParentDir, onMachine: machineKey)
-      guard publish else { return (folder, nil) }
-      // The folder exists now; a failed publish keeps it and says so, so a
-      // retry never tries to create it again.
-      do {
-        let published = try await syncService.publishMachineProject(folder, name: name, onMachine: machineKey)
-        folder.repoOwner = published.owner
-        folder.repoName = published.name
-        return (folder, nil)
-      } catch {
-        return (folder, "\(folder.displayName) is on \(computerName), but publishing it to GitHub did not finish: \(SyncUserFacingError.message(for: error)) Publish it with \(Brand.name) on that computer.")
+  /// The GitHub repository for the new project: the one an earlier try made,
+  /// the one a check finds (`checking`), or a new one. A create whose answer
+  /// was lost is never sent again before a check. `existingEmptyRepo`: the
+  /// empty one the person made on GitHub, never a new one.
+  private func projectRepository(
+    owner: String, name: String, checking: Bool, existingEmptyRepo: Bool
+  ) async throws -> GitHubDirectClient.CreatedProjectRepository {
+    let account = accountProjects.activeUserId
+    let unfinished = accountProjects.unfinishedRepository(owner: owner, name: name)
+    if case .created(let created) = unfinished { return created }
+    if checking {
+      guard let found = try await GitHubDirectClient.shared.findProjectRepository(owner: owner, name: name) else {
+        accountProjects.setUnfinishedRepository(.notFound, owner: owner, name: name, account: account)
+        throw AccountProjectsClient.ChangeError(
+          status: nil, message: "GitHub does not show \(owner)/\(name). Tap Create and publish to make it."
+        )
       }
+      accountProjects.setUnfinishedRepository(.created(found), owner: owner, name: name, account: account)
+      return found
+    }
+    guard unfinished != .unconfirmed else {
+      throw AccountProjectsClient.ChangeError(status: nil, message: "Check GitHub for \(owner)/\(name) first.")
+    }
+    if existingEmptyRepo {
+      let used = try await GitHubDirectClient.shared.useExistingEmptyRepository(
+        owner: owner, name: name, isPrivate: repositoryPrivate
+      )
+      accountProjects.setUnfinishedRepository(.created(used), owner: owner, name: name, account: account)
+      return used
+    }
+    do {
+      let created = try await GitHubDirectClient.shared.createProjectRepository(
+        owner: owner,
+        name: name,
+        description: publishDescription,
+        isPrivate: repositoryPrivate
+      )
+      accountProjects.setUnfinishedRepository(.created(created), owner: owner, name: name, account: account)
+      return created
+    } catch let error as AccountProjectsClient.ChangeError
+      where error.code == GitHubDirectClient.unconfirmedCreateCode
+        // The name is taken after a check that did not find it: GitHub had it all along.
+        || (unfinished == .notFound && error.status == 422) {
+      accountProjects.setUnfinishedRepository(.unconfirmed, owner: owner, name: name, account: account)
+      throw error
+    }
+  }
+
+  /// Makes the project. `checkingGitHub`: look for the repository an
+  /// unconfirmed create may have made, and never create another.
+  private func createProject(checkingGitHub: Bool = false, existingEmptyRepo: Bool = false) async {
+    guard !isSubmitting else { return }
+    let name = createName.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !governsAccount {
+      await runFolderStep(retry: .create) {
+        (try await syncService.createMachineProject(name: name, parentDir: createParentDir, onMachine: callKey), nil)
+      }
+      return
+    }
+    isSubmitting = true
+    actionError = nil
+    gitHubApproval = nil
+    offersExistingRepository = false
+    needsVerification = false
+    defer { isSubmitting = false }
+    do {
+      let project: AccountProject
+      if publishOnCreate {
+        let owner = repositoryOwner
+        let repository = repositoryName
+        let account = accountProjects.activeUserId
+        let created = try await projectRepository(
+          owner: owner, name: repository, checking: checkingGitHub, existingEmptyRepo: existingEmptyRepo
+        )
+        guard created.isPrivate == repositoryPrivate else {
+          let actualLabel = created.isPrivate ? "private" : "public"
+          actionError = "\(created.identity.owner)/\(created.identity.name) was already created on GitHub as \(actualLabel). Keep \(actualLabel) to finish adding it, change visibility on GitHub first, or choose a new name."
+          return
+        }
+        project = try await accountProjects.add(created.identity).project
+        accountProjects.setUnfinishedRepository(nil, owner: owner, name: repository, account: account)
+      } else {
+        project = try await accountProjects.createHostedOnce(name: name)
+      }
+      actionError = nil
+      finish(ProjectAddOutcome(kind: .added, name: project.name, accountProject: project))
+    } catch {
+      if (error as? AccountProjectsClient.ChangeError)?.code == "verification_required" {
+        needsVerification = true
+        // Connecting GitHub must not turn this private project into a published one.
+        publishEdited = true
+      }
+      // The approval has its own card; its message holds a bare address.
+      gitHubApproval = ProjectGitHubApproval(error)
+      let change = error as? AccountProjectsClient.ChangeError
+      // 422: GitHub has a repository with this name.
+      offersExistingRepository = publishOnCreate && (existingEmptyRepo || change?.status == 422)
+      actionError = gitHubApproval == nil ? changeMessage(error) : existingEmptyRepo ? change?.message : nil
     }
   }
 
@@ -561,170 +841,11 @@ struct RemoteProjectAddSheet: View {
 
   private func finish(_ result: ProjectAddOutcome) {
     outcome = result
-    copyJobs = [:]
-    copyChoices = []
-    screen = result.accountProject != nil && !copyCandidates(for: result).isEmpty ? .putCopies : .success
+    screen = .success
   }
 
   private func changeMessage(_ error: Error) -> String {
     (error as? AccountProjectsClient.ChangeError)?.message ?? SyncUserFacingError.message(for: error)
-  }
-
-  // MARK: Put copies
-
-  /// Online computers with no copy of the project (and not the one the flow
-  /// just used).
-  private func copyCandidates(for result: ProjectAddOutcome) -> [ProjectAddTarget] {
-    guard let project = result.accountProject else { return [] }
-    let account = AccountService.shared
-    let held = Set(project.copies.map(\.machineKey))
-    let usedAccountKey = result.folderPhoneKey.flatMap { account.machine(forFleetKey: $0)?.machineKey }
-    return targets.filter { target in
-      // A computer this step copied to stays, with its result, until the
-      // user leaves the step (its roster soon lists the new folder).
-      if copyJobs[copyKey(target)] != nil { return true }
-      guard let key = target.accountMachineKey, !held.contains(key), key != usedAccountKey else { return false }
-      if let phoneKey = target.phoneKey, syncService.liveRosterHasFolder(of: project, phoneKey: phoneKey) { return false }
-      return true
-    }
-  }
-
-  private func putCopiesStep(_ result: ProjectAddOutcome) -> some View {
-    let candidates = copyCandidates(for: result)
-    let running = copyJobs.values.contains { $0 == .copying || $0 == .waiting }
-    let started = !copyJobs.isEmpty
-    return VStack(alignment: .leading, spacing: 16) {
-      Text(copiesLead(result))
-        .font(.system(size: 14))
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize(horizontal: false, vertical: true)
-      ADESettingsRows {
-        ForEach(candidates) { target in
-          Button {
-            guard !started else { return }
-            if copyChoices.contains(copyKey(target)) { copyChoices.remove(copyKey(target)) } else { copyChoices.insert(copyKey(target)) }
-          } label: {
-            HubCopyRow(
-              name: target.name,
-              reach: copyReach(target),
-              detail: copyDetail(target),
-              detailIsPath: copyDetailIsPath(target),
-              symbol: target.symbol
-            ) {
-              copyTrailing(target)
-            }
-          }
-          .buttonStyle(.plain)
-          // Not `.disabled`: a row that is copying or done keeps full contrast.
-          .allowsHitTesting(!started)
-        }
-      }
-      HStack(spacing: 10) {
-        Button(started ? "Done" : "Not now") {
-          screen = .success
-        }
-        .buttonStyle(ProjectSecondaryButtonStyle())
-        .disabled(running)
-        if !started {
-          Button("Put copies") {
-            startCopies(result, candidates: candidates.filter { copyChoices.contains(copyKey($0)) })
-          }
-          .buttonStyle(ProjectPrimaryButtonStyle())
-          .disabled(copyChoices.isEmpty)
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-  }
-
-  /// The computers that hold the outcome's project, the flow's own first.
-  private var copyHolderNames: [String] {
-    guard let result = outcome else { return [] }
-    var names = result.accountProject.map { accountProjectCopyMachines($0, machines: AccountService.shared.machines).compactMap { $0.machine?.displayName } } ?? []
-    if let computer = result.computerName, result.folder != nil, !names.contains(computer) { names.insert(computer, at: 0) }
-    return names
-  }
-
-  private func copiesLead(_ result: ProjectAddOutcome) -> String {
-    let names = copyHolderNames
-    if names.isEmpty {
-      return "\(result.name) is on your \(Brand.name) account. Put a copy on a computer to start work there. \(Brand.name) copies it from GitHub into the computer's projects folder."
-    }
-    let place: String
-    switch names.count {
-    case 1: place = names[0]
-    case 2: place = "\(names[0]) and \(names[1])"
-    default: place = "\(names[0]) and \(names.count - 1) more computers"
-    }
-    return "\(result.name) is on \(place). Put a copy on more computers? \(Brand.name) copies it from GitHub into each computer's projects folder."
-  }
-
-  private func copyReach(_ target: ProjectAddTarget) -> HubCopyReach {
-    switch copyJobs[copyKey(target)] {
-    case .copying: return .copying
-    case .waiting: return target.isLive ? .live : .online
-    default: return target.isLive ? .live : .online
-    }
-  }
-
-  private func copyDetail(_ target: ProjectAddTarget) -> String? {
-    switch copyJobs[copyKey(target)] {
-    case .waiting: return "Waiting"
-    case .done(let folder, _): return folder.rootPath ?? "Copied"
-    case .failed(let message): return message
-    default: return nil
-    }
-  }
-
-  private func copyDetailIsPath(_ target: ProjectAddTarget) -> Bool {
-    if case .done(let folder, _) = copyJobs[copyKey(target)] { return folder.rootPath != nil }
-    return false
-  }
-
-  @ViewBuilder
-  private func copyTrailing(_ target: ProjectAddTarget) -> some View {
-    switch copyJobs[copyKey(target)] {
-    case .copying:
-      ProgressView().controlSize(.small)
-    case .done:
-      Image(systemName: "checkmark.circle.fill").foregroundStyle(ADEColor.success)
-    case .failed:
-      Image(systemName: "exclamationmark.circle.fill").foregroundStyle(ADEColor.danger)
-    case .waiting:
-      Image(systemName: "clock").foregroundStyle(ADEColor.textMuted)
-    case nil:
-      Image(systemName: copyChoices.contains(copyKey(target)) ? "checkmark.square.fill" : "square")
-        .font(.system(size: 18))
-        .foregroundStyle(copyChoices.contains(copyKey(target)) ? ADEColor.accent : ADEColor.textMuted)
-    }
-  }
-
-  /// The key of a computer in the copy step: its account machine key, which
-  /// stays the same when `putAccountProjectCopy` pairs it (its row id then
-  /// becomes the phone key).
-  private func copyKey(_ target: ProjectAddTarget) -> String {
-    target.accountMachineKey ?? target.id
-  }
-
-  /// One computer at a time, so two clones never race for the same link.
-  private func startCopies(_ result: ProjectAddOutcome, candidates: [ProjectAddTarget]) {
-    guard let project = result.accountProject, !candidates.isEmpty else { return }
-    for target in candidates { copyJobs[copyKey(target)] = .waiting }
-    Task { @MainActor in
-      for target in candidates {
-        copyJobs[copyKey(target)] = .copying
-        guard let accountMachineKey = target.accountMachineKey else {
-          copyJobs[copyKey(target)] = .failed("\(Brand.name) does not know this computer on your account.")
-          continue
-        }
-        switch await syncService.putAccountProjectCopy(project, onAccountMachine: accountMachineKey) {
-        case .failure(let failure):
-          copyJobs[copyKey(target)] = .failed(failure.message)
-        case .success(let copy):
-          copyJobs[copyKey(target)] = .done(copy.folder, phoneKey: copy.phoneKey)
-        }
-      }
-    }
   }
 
   // MARK: Success
@@ -745,27 +866,18 @@ struct RemoteProjectAddSheet: View {
     case .computerOnly:
       return result.folder?.rootPath
     case .added, .copy:
-      if result.folder == nil, openTarget(result) == nil {
-        if !syncService.accountHasOwnComputer(account.machines) {
-          return "It is on your \(Brand.name) account. Send its first chat from the project and \(Brand.cloudName) starts a computer for it."
-        }
-        return "It is on your \(Brand.name) account with no copy yet. Put a copy on a computer to start work."
-      }
+      if result.folder == nil { return "Choose a computer when you start work." }
       return result.folder?.rootPath
     }
   }
 
-  /// The folder Open goes to: the flow's folder, else the first copy made.
-  private func openTarget(_ result: ProjectAddOutcome) -> (folder: MobileProjectSummary, phoneKey: String?)? {
-    if let folder = result.folder { return (folder, result.folderPhoneKey) }
-    for value in copyJobs.values {
-      if case .done(let folder, let key) = value { return (folder, key) }
-    }
-    return nil
-  }
-
   private func open(_ result: ProjectAddOutcome) {
-    guard let target = openTarget(result) else { return }
+    guard let folder = result.folder else {
+      if let project = result.accountProject { syncService.openAccountProjectScope(project.id) }
+      dismiss()
+      return
+    }
+    let target = (folder: folder, phoneKey: result.folderPhoneKey)
     if let key = syncService.machineCallKey(target.phoneKey) {
       Task { await syncService.openProject(target.folder, onMachine: key) }
     } else {
@@ -775,11 +887,26 @@ struct RemoteProjectAddSheet: View {
   }
 }
 
+private struct DoorTransitionSourceModifier: ViewModifier {
+  let id: String
+  let namespace: Namespace.ID
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 18, *) {
+      content.matchedTransitionSource(id: id, in: namespace)
+    } else {
+      content
+    }
+  }
+}
+
 struct RemoteProjectSuccessView: View {
   let title: String
   let detail: String?
   let notice: String?
   let canOpen: Bool
+  var openTitle = "Open"
   let onStay: () -> Void
   let onOpen: () -> Void
 
@@ -795,7 +922,7 @@ struct RemoteProjectSuccessView: View {
           .multilineTextAlignment(.center)
         if let detail, !detail.isEmpty {
           Text(detail)
-            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .system(size: 13.5))
+            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .subheadline)
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(3)
             .multilineTextAlignment(.center)
@@ -808,17 +935,33 @@ struct RemoteProjectSuccessView: View {
         Button("Done", action: onStay)
           .buttonStyle(ProjectSecondaryButtonStyle())
         if canOpen {
-          Button("Open", action: onOpen)
+          Button(openTitle, action: onOpen)
             .buttonStyle(ProjectPrimaryButtonStyle())
         }
       }
     }
     .padding(24)
     .frame(maxWidth: .infinity)
-    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     .overlay(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
+      RoundedRectangle(cornerRadius: 16, style: .continuous)
         .stroke(ADEColor.success.opacity(0.38), lineWidth: 1)
     )
+  }
+}
+
+/// Keeps the title and Close in place. Without it, the iPhone Duo hides the bar
+/// for the keyboard and does not show it again when the keyboard closes.
+struct KeepsSheetHeader: ViewModifier {
+  func body(content: Content) -> some View {
+    #if compiler(>=6.4)
+    if #available(iOS 27.0, *) {
+      content.toolbarMinimizationBehavior(.never, for: .navigationBar)
+    } else {
+      content
+    }
+    #else
+    content
+    #endif
   }
 }

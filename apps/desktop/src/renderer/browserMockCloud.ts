@@ -32,6 +32,7 @@
  * Every account answers in credits (one balance the iPhone draws from too);
  * `&mockPhone=on` gives a Free account the ADE Cloud iPhone; and
  * `&mockPhoneProvider=auto|nomac|revyl` makes the account a tester with that pick.
+ * `&mockFreeGithubGate=open` starts free computers without GitHub.
  * `&mockMac=1` offers the DAEX Cloud Mac (`catalog.mac`) and adds a Mac lane in
  * each state (waiting, starting, on, stopping, stopped, a failed start, a lost
  * drive); `&mockMac=offer` offers it with no Mac lane yet; `&mockMac=broke` offers it at zero credits.
@@ -969,6 +970,8 @@ export function applyBrowserMockCloud(ade: any): void {
       // Storage off: the preview shows Plus without the confirmation.
     }
   }
+  const freeGithubGate = param("mockFreeGithubGate");
+  if (freeGithubGate === "on" || freeGithubGate === "open") state = { ...state, freeGithubGate };
   const without: CloudLaneWithoutComputer[] = fix.without.map((lane, index) => ({
     laneId: `lane-without-${index}`,
     laneName: lane.name,

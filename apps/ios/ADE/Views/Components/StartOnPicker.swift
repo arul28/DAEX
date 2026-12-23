@@ -124,7 +124,7 @@ func startOnCandidateList(
     }
     candidates.append(candidate)
   }
-  for machine in machines where !withCopy.contains(machine.machineKey) && isAccountComputer(machine) {
+  for machine in machines where project.supportsCrossMachineCopy && !withCopy.contains(machine.machineKey) && isAccountComputer(machine) {
     let key = phoneKey(machine)
     let live = key.map(isLive) ?? false
     guard live || awake(machine) else { continue }
@@ -335,17 +335,255 @@ extension SyncService {
     }
   }
 
-  /// Copies an account project onto a connected computer that has no copy:
-  /// a clone from GitHub into that computer's default project folder, sent
-  /// over that computer's own link.
+  func planProjectCopy(_ project: AccountProject, key: String, parent: String? = nil) async throws -> PhoneCopyPlan {
+    guard project.supportsCrossMachineCopy else {
+      throw PhoneCopyFailure("Publish or sync this project from its original computer first.")
+    }
+    var args: [String: Any] = ["source": ["accountProjectId": project.id], "reason": "copy"]
+    if let parent { args["parentOverride"] = parent }
+    do {
+      let raw = try await sendMachineCommand(action: "projects.planCopy", args: args, onMachine: key)
+      return try decode(raw, as: PhoneCopyPlan.self)
+    } catch where syncChatLaunchErrorIsUnsupportedCommand(error)
+        || error.localizedDescription.localizedCaseInsensitiveContains("unknown_action")
+        || error.localizedDescription.localizedCaseInsensitiveContains("unknown action")
+        || error.localizedDescription.localizedCaseInsensitiveContains("unknown command") {
+      // Older hosts reject in the ack, before the typed command result arrives.
+      guard project.isGitHub, project.host == "github.com",
+            [project.owner, project.name].allSatisfy({ part in
+              part != "." && part != ".." && part.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+            }) else {
+        throw PhoneCopyFailure("Update \(Brand.name) on this computer before copying this project.")
+      }
+      let folder: String
+      if let parent { folder = parent }
+      else { folder = try await machineProjectDefaultParentDir(onMachine: key) }
+      let separator = folder.contains("\\") ? "\\" : "/"
+      let path = folder + (folder.hasSuffix(separator) ? "" : separator) + project.name
+      var plan = PhoneCopyPlan(planId: "", placement: "clone", displayPath: path,
+                               foundMatchPath: nil, matches: nil, expiresAt: nil, reason: nil)
+      plan.legacy = ("https://github.com/\(project.owner)/\(project.name).git", project.name, folder, key)
+      return plan
+    }
+  }
+
+  func ensureProjectCopy(_ plan: PhoneCopyPlan, key: String, chosenMatch: String? = nil) async throws -> MobileProjectSummary {
+    if let legacy = plan.legacy {
+      guard key == legacy.machine else { throw PhoneCopyFailure("Select the computer again.") }
+      return try await cloneMachineProject(url: legacy.url, name: legacy.name, parentDir: legacy.parent, onMachine: key)
+    }
+    let validChoice = plan.placement == "choose" && !(chosenMatch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    guard plan.allowed || validChoice else { throw PhoneCopyFailure(plan.reason ?? "Choose a folder.") }
+    var args: [String: Any] = ["planId": plan.planId, "requestId": UUID().uuidString]
+    if let chosenMatch, !chosenMatch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      args["chosenMatch"] = chosenMatch
+    }
+    let raw = try await sendMachineCommand(action: "projects.ensureCopy", args: args, onMachine: key)
+    var job = try decode(raw, as: PhoneCopyJob.self)
+    while ["checking", "copying", "setting_up"].contains(job.stage) {
+      try await Task.sleep(for: .seconds(1))
+      let status = try await sendMachineCommand(action: "projects.copyStatus", args: ["jobId": job.jobId], onMachine: key)
+      job = try decode(status, as: PhoneCopyJob.self)
+    }
+    guard job.stage == "ready", let path = job.result?.rootPath else {
+      throw PhoneCopyFailure(job.reason ?? "Copy stopped.", isRefusal: false)
+    }
+    return try await openMachineProject(rootPath: path, onMachine: key)
+  }
+
   func copyAccountProject(_ project: AccountProject, ontoMachine machineKey: String) async throws -> MobileProjectSummary {
-    let parent = try await machineProjectDefaultParentDir(onMachine: machineKey)
-    return try await cloneMachineProject(
-      url: accountProjectCloneURL(project),
-      name: "",
-      parentDir: parent,
-      onMachine: machineKey
-    )
+    let plan = try await planProjectCopy(project, key: machineKey)
+    return try await ensureProjectCopy(plan, key: machineKey)
+  }
+}
+
+struct PhoneCopyFailure: LocalizedError {
+  let errorDescription: String?
+  /// True when the copy never started: the person has something to do first.
+  let isRefusal: Bool
+  init(_ message: String, isRefusal: Bool = true) {
+    errorDescription = message
+    self.isRefusal = isRefusal
+  }
+}
+
+struct PhoneCopyPlan: Decodable {
+  // Never accept a clone destination supplied in a host's plan response.
+  private enum CodingKeys: String, CodingKey {
+    case planId, placement, displayPath, foundMatchPath, matches, expiresAt, reason
+  }
+  var legacy: (url: String, name: String, parent: String, machine: String)? = nil
+  let planId: String
+  let placement: String
+  let displayPath: String
+  let foundMatchPath: String?
+  let matches: [String]?
+  let expiresAt: Double?
+  let reason: String?
+  var allowed: Bool { ["registered", "found", "clone"].contains(placement) }
+  /// The folder the copy uses: the person's pick, while the plan offers it.
+  func destination(chosen: String?) -> String {
+    chosen.flatMap { offers($0) ? $0 : nil } ?? displayPath
+  }
+  func offers(_ match: String) -> Bool { placement == "choose" && matches?.contains(match) == true }
+  var isExpired: Bool {
+    guard let expiresAt else { return false }
+    return Date().timeIntervalSince1970 * 1000 >= expiresAt
+  }
+}
+
+private struct PhoneCopyJob: Decodable {
+  struct Checkout: Decodable { let rootPath: String }
+  let jobId: String
+  let stage: String
+  let reason: String?
+  let result: Checkout?
+}
+
+struct PhoneCopySheet: View {
+  let project: AccountProject
+  let machineKey: String
+  let name: String
+  let onReady: (MobileProjectSummary, String) -> Void
+  var onCancel: (() -> Void)? = nil
+  @Environment(\.dismiss) private var dismiss
+  @State private var key: String?
+  @State private var plan: PhoneCopyPlan?
+  /// The folder the person picked to copy into; every new plan keeps it.
+  @State private var chosenParent: String?
+  @State private var chosenMatch: String?
+  @State private var path = "~"
+  @State private var browsing = false
+  @State private var working = false
+  @State private var problem: String?
+  /// A new plan points at another folder than the one the person confirmed.
+  @State private var destinationChanged = false
+  private var sync: SyncService { SyncMenuSafePublisher.shared.service }
+
+  var body: some View {
+    NavigationStack {
+      Group {
+        if browsing {
+          RemoteProjectDirectoryBrowser(mode: .parent, machineKey: key, path: $path, isSubmitting: working,
+            onCancel: { browsing = false }, onChoose: { folder in
+              browsing = false
+              chosenParent = folder
+              chosenMatch = nil
+              Task { await preview() }
+            })
+        } else {
+          ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+              Text(name).font(.headline)
+              if let plan {
+                ADESettingsRows {
+                  ADESettingsRow(
+                    title: plan.placement == "found" || chosenMatch != nil ? "Found in" : "Copies to",
+                    hint: chosenMatch ?? plan.displayPath
+                  ) {
+                    Button("Change") { browsing = true }.disabled(working)
+                  }
+                }
+                if plan.placement == "choose", let matches = plan.matches, !matches.isEmpty {
+                  ADESettingsSection("Choose an existing folder") {
+                    ADESettingsRows {
+                      ForEach(matches, id: \.self) { match in
+                        Button {
+                          chosenMatch = match
+                        } label: {
+                          ADESettingsRow(title: match) {
+                            if chosenMatch == match {
+                              Image(systemName: "checkmark")
+                                .foregroundStyle(ADEColor.accent)
+                            }
+                          }
+                        }
+                        .buttonStyle(ADEKitRowButtonStyle())
+                        .disabled(working)
+                      }
+                    }
+                  }
+                }
+                if let reason = plan.reason { Text(reason).foregroundStyle(.secondary) }
+                if destinationChanged {
+                  Text("The folder changed since you opened this. Check it, then continue.")
+                    .foregroundStyle(.secondary)
+                }
+                let canSubmit = (plan.allowed || (plan.placement == "choose" && chosenMatch != nil)) && !working
+                Button(working ? "Copying project..." : (plan.placement == "found" || chosenMatch != nil) ? "Use this folder" : "Add copy") {
+                  Task { await submit(plan) }
+                }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(!canSubmit)
+              } else if problem == nil { ProgressView("Checking folder...") }
+              if let problem {
+                Text(problem).foregroundStyle(.secondary)
+                Button("Check again") { Task { await preview() } }
+                  .buttonStyle(ADEKitButtonStyle(prominent: false))
+              }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+          }
+        }
+      }
+      .adeScreenBackground()
+      .navigationTitle(project.name)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        Button("Cancel") {
+          onCancel?()
+          dismiss()
+        }.disabled(working)
+      }
+      .interactiveDismissDisabled(working)
+      .task { await preview() }
+    }
+  }
+
+  /// Copies with `shown`, the plan on screen. An old plan is read again
+  /// first, and a new destination waits for another tap.
+  private func submit(_ shown: PhoneCopyPlan) async {
+    guard !working else { return }
+    working = true
+    defer { working = false }
+    var current = shown
+    if shown.isExpired {
+      let confirmed = shown.destination(chosen: chosenMatch)
+      await preview()
+      guard let plan else { return }
+      guard plan.placement == shown.placement, plan.destination(chosen: chosenMatch) == confirmed else {
+        destinationChanged = true
+        return
+      }
+      current = plan
+    }
+    guard let key else { return }
+    do {
+      let folder = try await sync.ensureProjectCopy(current, key: key, chosenMatch: chosenMatch)
+      dismiss()
+      onReady(folder, key)
+    } catch {
+      problem = error.localizedDescription
+      CrashReporting.captureProjectFailure(error, area: "project-copy.start")
+    }
+  }
+
+  private func preview() async {
+    problem = nil
+    plan = nil
+    destinationChanged = false
+    switch await sync.connectForStartOn(accountMachineKey: machineKey) {
+    case .failure(let failure): problem = failure.message
+    case .success(let connected):
+      key = connected
+      do {
+        let next = try await sync.planProjectCopy(project, key: connected, parent: chosenParent)
+        if let chosenMatch, !next.offers(chosenMatch) { self.chosenMatch = nil }
+        plan = next
+      } catch {
+        problem = error.localizedDescription
+        CrashReporting.captureProjectFailure(error, area: "project-copy.plan")
+      }
+    }
   }
 }
 
@@ -480,7 +718,9 @@ let accountProjectSetMainAction = "projects.setMainCheckout"
 
 /// The HTTPS clone address of an account project.
 func accountProjectCloneURL(_ project: AccountProject) -> String {
-  "https://\(project.host)/\(project.owner)/\(project.name).git"
+  if project.storageKind == "local" { return "" }
+  if project.storageKind == "daex" { return "https://" + String(project.repoKey.dropFirst(5)) + ".git" }
+  return "https://\(project.host)/\(project.owner)/\(project.name).git"
 }
 
 /// Hosts a sheet with a Start-on list: it reads the account's computers once
@@ -498,9 +738,9 @@ struct StartOnAccountHost<Content: View>: View {
 
 // MARK: - The list
 
-/// The Start-on list: one copy row per computer, the chosen one checked.
-/// A row that is not live connects when picked; an offline row cannot be
-/// picked, and offers Wake when the computer is only asleep.
+/// The Start-on list: one computer row per machine, the chosen one checked.
+/// Online rows show device symbol, name, status dot, and checkmark; offline
+/// rows are dimmed with a clear reason and offer Wake when asleep.
 struct StartOnSection: View {
   let candidates: [StartOnCandidate]
   let selectedId: String?
@@ -513,7 +753,7 @@ struct StartOnSection: View {
     ADESettingsSection("Start on") {
       if candidates.allSatisfy({ $0.kind == .offline }) {
         Text("No computer can start this. Wake one or connect another computer.")
-          .font(.system(size: 13))
+          .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 4)
@@ -524,37 +764,81 @@ struct StartOnSection: View {
         }
       }
     }
+    .sensoryFeedback(.selection, trigger: selectedId)
   }
 
   @ViewBuilder
   private func row(_ candidate: StartOnCandidate) -> some View {
     let busy = busyIds.contains(candidate.id)
     let selected = selectedId == candidate.id
-    let content = HubCopyRow(
-      name: candidate.name,
-      reach: reach(candidate, busy: busy),
-      detail: detail(candidate),
-      symbol: candidate.symbol
-    ) {
-      if busy {
-        ProgressView().controlSize(.small)
-      } else if candidate.kind == .offline {
-        if candidate.canWake {
-          Button("Wake") { onWake(candidate) }
-            .buttonStyle(ADEKitButtonStyle())
-            .accessibilityLabel("Wake \(candidate.name)")
+    let isOffline = candidate.kind == .offline
+    let rowReach = reach(candidate, busy: busy)
+    let rowDetail = detail(candidate)
+
+    let content = HStack(spacing: 12) {
+      HStack(spacing: 12) {
+        ADESettingsIconTile(
+          symbol: candidate.symbol,
+          tint: selected && !isOffline ? .accent : .slate,
+          size: 30
+        )
+        VStack(alignment: .leading, spacing: 3) {
+          Text(candidate.name)
+            .font(.subheadline.weight(selected && !isOffline ? .semibold : .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          HStack(spacing: 6) {
+            ADEKitDot(tone: rowReach.tone, size: 6)
+            Text(statusText(for: rowReach))
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+          }
+          if let rowDetail, !rowDetail.isEmpty {
+            Text(rowDetail)
+              .font(.caption)
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(2)
+              .fixedSize(horizontal: false, vertical: true)
+          }
         }
-      } else if selected {
-        Image(systemName: "checkmark")
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(ADEColor.accent)
+        .layoutPriority(1)
       }
+      .opacity(isOffline ? 0.56 : 1)
+
+      Spacer(minLength: 8)
+
+      Group {
+        if busy {
+          ProgressView().controlSize(.small)
+        } else if isOffline {
+          if candidate.canWake {
+            Button("Wake") { onWake(candidate) }
+              .buttonStyle(ADEKitButtonStyle())
+              .accessibilityLabel("Wake \(candidate.name)")
+          }
+        } else if selected {
+          Image(systemName: "checkmark")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.accent)
+            .accessibilityHidden(true)
+        }
+      }
+      .fixedSize()
+      .layoutPriority(2)
     }
-    if candidate.kind == .offline {
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+    .contentShape(Rectangle())
+
+    if isOffline {
       content
+        .accessibilityElement(children: candidate.canWake ? .contain : .combine)
     } else {
       Button { onPick(candidate) } label: { content }
         .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
   }
@@ -564,6 +848,16 @@ struct StartOnSection: View {
     switch candidate.kind {
     case .offline: return .offline(lastSeen: candidate.lastSeen)
     case .copy, .cloneFirst: return candidate.isLive ? .live : .online
+    }
+  }
+
+  private func statusText(for reach: HubCopyReach) -> String {
+    switch reach {
+    case .live: return "Connected"
+    case .online: return "Online"
+    case .connecting: return "Connecting..."
+    case .copying: return "Copying..."
+    case .offline(let lastSeen): return lastSeen.map { "Offline, last seen \($0)" } ?? "Offline"
     }
   }
 
@@ -578,8 +872,11 @@ struct StartOnSection: View {
   private func detail(_ candidate: StartOnCandidate) -> String? {
     switch candidate.kind {
     case .copy: return candidate.isMain && mainMarkTellsApart ? "Main copy" : nil
-    case .cloneFirst: return "Copies the project first"
-    case .offline: return nil
+    case .cloneFirst: return "Copies project before starting"
+    case .offline:
+      return candidate.canWake
+        ? "Computer is asleep. Wake to connect."
+        : "Open \(Brand.name) on this computer to start work."
     }
   }
 }

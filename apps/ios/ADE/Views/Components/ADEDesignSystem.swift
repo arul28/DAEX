@@ -761,47 +761,31 @@ struct ADELandingMist: View {
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
-    if scheme == .dark {
-      let midnight = Color(uiColor: hex(0x090714))
-      GeometryReader { proxy in
-        let size = proxy.size
-        // The horizon is about 72% down the photograph. Leave sky above
-        // it so the brightest clouds sit below the sign-in button.
-        Image("LandingMistDark")
-          .resizable()
-          .scaledToFill()
-          .frame(width: size.width, height: size.height * 0.82, alignment: .bottom)
-          .clipped()
-          .overlay {
-            LinearGradient(
-              stops: [
-                .init(color: midnight, location: 0),
-                .init(color: midnight.opacity(0.72), location: 0.32),
-                .init(color: midnight.opacity(0.28), location: 0.59),
-                .init(color: midnight.opacity(0), location: 0.73),
-              ],
-              startPoint: .top, endPoint: .bottom
-            )
-          }
-          .frame(width: size.width, height: size.height, alignment: .bottom)
-          .background(midnight)
-      }
-    } else {
-      LinearGradient(
-        stops: [
-          .init(color: Color(uiColor: hex(0xe3eff5)), location: 0),
-          .init(color: Color(uiColor: hex(0xfafbf7)), location: 0.46),
-          .init(color: Color(uiColor: hex(0xfff0db)), location: 0.76),
-          .init(color: Color(uiColor: hex(0xe1ede7)), location: 1),
-        ],
-        startPoint: .top, endPoint: .bottom
-      )
-      .overlay {
-        EllipticalGradient(
-          colors: [.white.opacity(0.85), .white.opacity(0)],
-          center: UnitPoint(x: 0.38, y: 0.78), endRadiusFraction: 0.48
-        )
-      }
+    let dark = scheme == .dark
+    // Each photograph's own top colour, so its top edge does not show.
+    let sky = Color(uiColor: hex(dark ? 0x090714 : 0xf3f7fa))
+    GeometryReader { proxy in
+      let size = proxy.size
+      // The horizon is about 72% down both photographs. Leave sky above
+      // it so the brightest clouds sit below the sign-in button.
+      Image(dark ? "LandingMistDark" : "LandingMistLight")
+        .resizable()
+        .scaledToFill()
+        .frame(width: size.width, height: size.height * 0.82, alignment: .bottom)
+        .clipped()
+        .overlay {
+          LinearGradient(
+            stops: [
+              .init(color: sky, location: 0),
+              .init(color: sky.opacity(0.72), location: 0.32),
+              .init(color: sky.opacity(0.28), location: 0.59),
+              .init(color: sky.opacity(0), location: 0.73),
+            ],
+            startPoint: .top, endPoint: .bottom
+          )
+        }
+        .frame(width: size.width, height: size.height, alignment: .bottom)
+        .background(sky)
     }
   }
 }
@@ -828,13 +812,14 @@ private struct ADEHeroAtmosphere: View {
       } else {
         light.opacity(0.82)
       }
-      starlight
+      // Stars belong to the night sky: on the morning one they look like dust.
+      if dark { starlight }
     }
     .clipped()
   }
 
   private var starlight: some View {
-    let ink = scheme == .dark ? Color.white.opacity(0.25) : ADEColor.accentText.opacity(0.12)
+    let ink = Color.white.opacity(0.25)
     return Canvas { context, size in
       // Golden ratio and √2 steps keep the sky deterministic. One path, one fill.
       var stars = Path()

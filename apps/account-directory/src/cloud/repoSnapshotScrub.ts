@@ -30,6 +30,8 @@ export const SNAPSHOT_GATE_WAIT_SECONDS = 12;
 export const SNAPSHOT_GATE_OK_MARKER = "scrub: gate ok: ~/.ade holds only brain.snapshot-hold, no brain running";
 
 export type ScrubCommandOptions = {
+  /** Canonical credential-free clone URL from the snapshot job. */
+  expectedOrigin?: string;
   /** Override home directory (tests only; production always uses `/home/node`). */
   homeDir?: string;
   /** Override entrypoint path checked for `brain.snapshot-hold` support (tests only). */
@@ -240,7 +242,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     '  [ -n "$DEF" ] && [ "$DEF" != "HEAD" ] || DEF=main',
     '  LEAN=$(g config --local --get daex.leanPrimary 2>/dev/null || true)',
     '  if [ "$LEAN" = "true" ]; then',
-    "    g clean -ffdxq -e node_modules 2>/dev/null || true",
+    "    g clean -ffdxq -e /node_modules 2>/dev/null || true",
     '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
     '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
     "      # Only advance to origin/$DEF if every kept top-level/.daex blob is already present locally (never lazy-fetch).",
@@ -254,11 +256,11 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "    # Keep top-level files and .daex/ on disk; mark everything deeper skip-worktree.",
     "    g ls-files -z | tr '\\0' '\\n' | awk 'index($0, \"/\") > 0 && $0 !~ /^\\.(daex|ade)\\//' | tr '\\n' '\\0' | g update-index -z --skip-worktree --stdin || { say \"ABORT: skip-worktree failed in $R\"; exit 6; }",
     '    g checkout-index --all --force || { say "ABORT: checkout-index failed in $R"; exit 6; }',
-    "    g clean -ffdxq -e node_modules 2>/dev/null || true",
+    "    g clean -ffdxq -e /node_modules 2>/dev/null || true",
     "    g config --local daex.leanPrimary true",
     "  else",
     '    g reset -q --hard || { say "ABORT: git reset failed in $R"; exit 6; }',
-    "    g clean -ffdxq -e node_modules",
+    "    g clean -ffdxq -e /node_modules",
     '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
     '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
     '      MISSING=$(g ls-tree -r "$TARGET" | awk \'$2 == "blob" { print $3 }\' | g cat-file --batch-check="%(objectname) %(objecttype)" 2>/dev/null | grep -c " missing$" || true)',
@@ -271,7 +273,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "    else",
     '      g checkout -q "$DEF" 2>/dev/null || true',
     "    fi",
-    "    g clean -ffdxq -e node_modules",
+    "    g clean -ffdxq -e /node_modules",
     "  fi",
     '  for b in $(g for-each-ref --format=\'%(refname:short)\' refs/heads 2>/dev/null || true); do',
     '    [ "$b" = "$DEF" ] || g branch -q -D "$b" 2>/dev/null || true',
@@ -371,6 +373,26 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     '  say "GATE FAILED: ade=[$left] brain=[$procs] leak=[$leak]"',
     "  exit 3",
     "fi",
+    // Only mint provenance after every leak check. Never follow a checkout's
+    // symlink or overwrite tracked content, even on a disposable fork.
+    `EXPECTED=${shellQuote(options.expectedOrigin ?? "")}`,
+    'for R in "$@"; do',
+    '  [ ! -L "$R" ] && [ ! -L "$R/.git" ] && [ ! -L "$R/.git/config" ] && [ ! -L "$R/.git/info" ] && [ ! -L "$R/.git/info/exclude" ] && [ ! -L "$R/.daex" ] || exit 6',
+    '  SHA=$(g rev-parse --verify HEAD) || exit 6',
+    '  printf "%s" "$SHA" | grep -Eq "^[0-9a-f]{40}$" || exit 6',
+    "  ORIGIN=$(g remote get-url origin | tr '[:upper:]' '[:lower:]' | sed -E 's#/$##;s#[.]git$##')",
+    '  ORIGIN="$ORIGIN.git"',
+    '  printf "%s" "$ORIGIN" | grep -Eq "^https://(github[.]com|git(-dev)?[.]ade-app[.]dev)/[a-z0-9_.-]+/[a-z0-9_.-]+[.]git$" || exit 6',
+    '  [ -z "$EXPECTED" ] || [ "$ORIGIN" = "$EXPECTED" ] || exit 6',
+    '  g config --local --replace-all remote.origin.url "$ORIGIN" || exit 6',
+    '  MARKER=.daex/snapshot-provenance.json',
+    '  [ ! -L "$R/$MARKER" ] && [ ! -e "$R/$MARKER" ] && [ -z "$(g ls-files -- "$MARKER")" ] || exit 6',
+    '  mkdir -p "$R/.daex" "$R/.git/info" || exit 6',
+    '  printf "\\n/%s\\n" "$MARKER" >> "$R/.git/info/exclude" || exit 6',
+    '  (set -C; printf \'{"commitSha":"%s","originUrl":"%s"}\\n\' "$SHA" "$ORIGIN" > "$R/$MARKER") || exit 6',
+    '  g check-ignore -q -- "$MARKER" || exit 6',
+    ...(skipSystem ? [] : ['  chown node:node "$R/.daex" "$R/$MARKER" "$R/.git/config" "$R/.git/info" "$R/.git/info/exclude" || exit 6']),
+    "done",
     'say "meta sha=$META_SHA lockfile=$META_LOCK branch=$META_BRANCH lean=$META_LEAN"',
     `say "gate ok: ~/.ade holds only ${SNAPSHOT_HOLD_MARKER}, no brain running"`,
     'say "done"',

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import {
   ArrowsClockwise,
   Eye,
@@ -9,17 +9,13 @@ import {
 } from "@phosphor-icons/react";
 import {
   isAccountNoCopyLocation,
-  welcomeProjectMachineName,
   type RecentProjectLocation,
 } from "../app/projectTabGrouping";
 import {
   type WebMachineStatus,
 } from "../../webclient/workspace/webWorkspaceModel";
 import { WorktreeBadge } from "./WorktreeBadge";
-import { computerCountLabel, computerReachLabel, type CopyComputers } from "../../../shared/repositoryTab";
-import { AnchoredMenu } from "../ui/AnchoredMenu";
-import { Z_LAYERS } from "../ui/zLayers";
-import { subscribeProjectIcon } from "../../lib/projectIconCache";
+import { getProjectIconFromCache, subscribeProjectIcon } from "../../lib/projectIconCache";
 import { deriveIconAccentColor } from "../../lib/iconAccent";
 import { MiddleTruncatedPath, welcomeDisplayPath, welcomeRelativeTime } from "./projectPathText";
 import type {
@@ -104,17 +100,15 @@ function RecentProjectIcon({
   onResolved?: (hasArtwork: boolean) => void;
 }) {
   const [icon, setIcon] = useState<ProjectIcon | null>(null);
-  const [iconVersion, setIconVersion] = useState(0);
 
-  // A new icon chosen from a project menu shows here at once.
-  useEffect(
-    () => subscribeProjectIcon(rootPath, () => setIconVersion((version) => version + 1)),
-    [rootPath],
-  );
 
   useEffect(() => {
     let cancelled = false;
-    setIcon(null);
+    setIcon(getProjectIconFromCache(rootPath) ?? null);
+    const stop = subscribeProjectIcon(rootPath, () => {
+      cancelled = true;
+      setIcon(getProjectIconFromCache(rootPath) ?? null);
+    });
     window.ade.project
       .resolveIcon(rootPath)
       .then((nextIcon) => {
@@ -125,8 +119,9 @@ function RecentProjectIcon({
       });
     return () => {
       cancelled = true;
+      stop();
     };
-  }, [rootPath, iconVersion]);
+  }, [rootPath]);
 
   useEffect(() => {
     onResolved?.(Boolean(icon?.dataUrl));
@@ -149,161 +144,11 @@ export type WebRowChrome = {
 };
 
 // ---------------------------------------------------------------------------
-// Machines
-// ---------------------------------------------------------------------------
-
-type DotState = "online" | "busy" | "available" | "offline";
-
-function locationDotState(
-  location: RecentProjectLocation,
-  isPrimary: boolean,
-  web: WebRowChrome | null,
-): DotState {
-  if (location.summary.exists === false) return "offline";
-  if (location.summary.kind !== "remote") return "online";
-  if (web && isPrimary) {
-    if (web.status === "live") return "online";
-    if (web.status === "connecting") return "busy";
-    if (web.status === "available") return "available";
-    return "offline";
-  }
-  if (location.connectionState === "connected") return "online";
-  if (location.connectionState === "connecting") return "busy";
-  return "offline";
-}
-
-const DOT_LABEL: Record<DotState, string> = {
-  online: "online",
-  busy: "connecting",
-  available: "available",
-  offline: "offline",
-};
-
-function machineLocationKey(location: RecentProjectLocation): string {
-  return `${location.machineId}:${location.recentKey ?? location.summary.rootPath}`;
-}
-
-/**
- * The machines that have this project, as one quiet chip: a monitor glyph and
- * "3 machines", with a dot that is green while any of them is online. Nothing
- * when the project lives only on this machine — the common case says nothing.
- * The chip opens a small list of every machine and its state. It is a list,
- * not a switch: opening the row opens the project, with every machine's work.
- */
-function ProjectMachineStack({
-  locations,
-  primary,
-  web,
-  computers,
-  onShowCopies,
-  namedByGroup = false,
-}: {
-  locations: readonly RecentProjectLocation[];
-  primary: RecentProjectLocation;
-  web: WebRowChrome | null;
-  /** The shared count (`copyComputers`) of an account project; the chip shows it. */
-  computers?: CopyComputers | null;
-  /** An account project: the chip opens its copies menu (the top bar's), not this list. */
-  onShowCopies?: (anchor: { x: number; y: number }) => void;
-  /** The row sits under an "Only on <computer>" heading: one location needs no chip. */
-  namedByGroup?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const chipRef = useRef<HTMLButtonElement | null>(null);
-  if (locations.length === 0) return null;
-  // An account project shows its computers whenever it has a copy anywhere,
-  // one computer included: the chip is the way to its copies.
-  // Only reachable computers count: an offline own computer is hidden, as in every tab.
-  if (computers) {
-    if (computers.reachableCount === 0) return null;
-  } else if (locations.length === 1 && (namedByGroup || locations[0]!.summary.kind !== "remote" || isAccountNoCopyLocation(locations[0]!.summary))) {
-    return null;
-  }
-  const ordered = [
-    ...locations.filter((location) => location.summary.kind !== "remote"),
-    ...locations.filter((location) => location.summary.kind === "remote"),
-  ];
-  const entries = ordered.flatMap((location) => {
-    const name = welcomeProjectMachineName(location);
-    const dot = locationDotState(location, location === primary, web);
-    // An offline computer is hidden; a missing folder on a reachable one still shows.
-    if (dot === "offline" && location.summary.exists !== false) return [];
-    return [{ location, name, dot }];
-  });
-  if (!computers && entries.length === 0) return null;
-  const online = entries.filter((entry) => entry.dot === "online").length;
-  const summary = entries.map((entry) => `${entry.name} · ${DOT_LABEL[entry.dot]}`).join("\n");
-  // Reachable computers only: an offline own computer is hidden.
-  const count = computers?.reachableCount ?? entries.length;
-  const reachable = computers ? computers.reachable : online > 0;
-  return (
-    <div className="ade-welcome-machines" data-ade-project-machines="true">
-      <button
-        ref={chipRef}
-        type="button"
-        className="ade-welcome-machines-chip"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-label={computerReachLabel({ count, reachableCount: computers ? computers.reachableCount : online })}
-        title={summary}
-        onClick={(event) => {
-          // The row behind opens the project; the chip only shows its copies.
-          event.stopPropagation();
-          if (onShowCopies) {
-            const rect = event.currentTarget.getBoundingClientRect();
-            onShowCopies({ x: rect.left, y: rect.bottom + 4 });
-            return;
-          }
-          setOpen((value) => !value);
-        }}
-      >
-        <span className="kit-dot" data-state={reachable ? "ok" : undefined} aria-hidden />
-        {`On ${computerCountLabel(count)}`}
-      </button>
-      {/* Portalled so the recents list's scroll area cannot clip it; closes on
-          an outside press or Escape. */}
-      <AnchoredMenu
-        open={open}
-        anchorRef={chipRef}
-        onClose={() => setOpen(false)}
-        placement="bottom-end"
-        offset={6}
-        zIndex={Z_LAYERS.popover}
-        className="ade-welcome-machines-menu"
-        role="menu"
-        aria-label="Computers with a copy"
-      >
-        {entries.map(({ location, name, dot }) => {
-          const missing = location.summary.exists === false;
-          return (
-            <button
-              key={machineLocationKey(location)}
-              type="button"
-              role="menuitem"
-              className="ade-welcome-machines-item"
-              // A list, not a choice: reachable by keyboard, inert when pressed.
-              // The press stops here: React carries it through the portal to
-              // the row, which would open the project.
-              aria-disabled="true"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <span className="kit-dot" data-state={dot === "online" ? "ok" : dot === "busy" ? "warn" : undefined} aria-hidden />
-              <span className="ade-welcome-machines-name">{name}</span>
-              <span className="ade-welcome-machines-state">{missing ? "folder missing" : DOT_LABEL[dot]}</span>
-            </button>
-          );
-        })}
-      </AnchoredMenu>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Row
 // ---------------------------------------------------------------------------
 
-// A single recents row: project icon, name and path on the left (the open
-// button), machines and time on the right. Offline remote rows are dimmed
+// A single recents row: project icon, name and identity line on the left (the
+// open button), time and actions on the right. Offline remote rows are dimmed
 // with a Reconnect affordance; an in-flight connect replaces the path line.
 export function RecentProjectRow({
   rp,
@@ -316,18 +161,15 @@ export function RecentProjectRow({
   onForget,
   onMerge,
   onContextMenu,
-  primary,
   locations,
   lastActiveAt,
   web = null,
   removeLabel,
   restores = false,
   repository = null,
-  computers = null,
+  onlyOn = null,
   iconDataUrl = null,
   local = true,
-  onShowCopies,
-  namedByGroup = false,
 }: {
   rp: RecentProjectSummary;
   connectionState: RemoteRuntimeConnectionState | null;
@@ -343,22 +185,17 @@ export function RecentProjectRow({
   removeLabel?: string;
   /** A row hidden from this list: the button shows it again instead of removing it. */
   restores?: boolean;
-  /** `owner/name` of an account project: the subtitle. A local folder shows its path. */
+  /** `owner/name`, or "Synced privately": the subtitle. A local folder shows where it is. */
   repository?: string | null;
-  /** The shared computer count of an account project. */
-  computers?: CopyComputers | null;
+  /** The other computer that alone has this folder. */
+  onlyOn?: string | null;
   /** The project's icon from any source; kept while its computer is offline. */
   iconDataUrl?: string | null;
   /** A folder that is no account project (recents behavior: Reconnect, path). */
   local?: boolean;
-  /** An account project: its computers chip opens the copies menu. */
-  onShowCopies?: (anchor: { x: number; y: number }) => void;
-  /** Under an "Only on <computer>" heading, which already names the computer. */
-  namedByGroup?: boolean;
   onMerge?: () => void;
   /** Opens the project's right-click menu. */
   onContextMenu?: (event: ReactMouseEvent) => void;
-  primary: RecentProjectLocation;
   locations: readonly RecentProjectLocation[];
   lastActiveAt: string | null;
   /** Present only on the hosted client, where every row is a machine's repo. */
@@ -379,7 +216,7 @@ export function RecentProjectRow({
   const offline = !local
     ? false
     : web ? web.status === "offline" : isRemote && !noCopy && connectionState !== "connected";
-  const projectIconDataUrl = iconDataUrl ?? locations
+  const projectIconDataUrl = !local ? iconDataUrl : iconDataUrl ?? locations
     .map((location) => location.summary.remote?.iconDataUrl ?? null)
     .find((dataUrl): dataUrl is string => Boolean(dataUrl)) ?? null;
   const localIconRootPath = locations.find(
@@ -389,7 +226,6 @@ export function RecentProjectRow({
   // Pin / forget / merge are desktop-recents operations; the hosted client's
   // list is the machines' own catalogs, which it does not own.
   const showRowActions = !connecting && !web;
-  const displayPath = welcomeDisplayPath(rp.rootPath);
   const relative = welcomeRelativeTime(lastActiveAt);
   const busyLine = web?.connectStage ?? (connecting && !web ? "Reconnecting…" : null);
 
@@ -402,8 +238,8 @@ export function RecentProjectRow({
       data-dim={!busy && offline ? "true" : undefined}
       data-busy={busy ? "true" : undefined}
       data-has-actions={showRowActions ? "true" : undefined}
-      // The time and machine column is part of the row's hit area; its own
-      // buttons (machine avatars, row actions) stop propagation.
+      // The time column is part of the row's hit area; its own buttons (row
+      // actions) stop propagation.
       onClick={(event) => {
         if (busy) return;
         if ((event.target as HTMLElement).closest("button")) return;
@@ -464,22 +300,18 @@ export function RecentProjectRow({
           ) : (
             <span className="ade-welcome-row-sub">
               {repository
-                ? <span className="ade-welcome-row-repo" title={noCopy ? "No copy on any computer yet" : repository}>{repository}</span>
-                : noCopy ? "No copy on any computer yet" : <MiddleTruncatedPath path={displayPath} title={rp.rootPath} />}
+                ? <span className="ade-welcome-row-repo" title={repository}>{repository}</span>
+                : onlyOn
+                  ? <span className="ade-welcome-row-repo" title={rp.rootPath || undefined}>{`Only on ${onlyOn}`}</span>
+                  : rp.rootPath
+                    ? <MiddleTruncatedPath path={welcomeDisplayPath(rp.rootPath)} title={rp.rootPath} />
+                    : "Local folder"}
             </span>
           )}
         </span>
       </button>
 
       <div className="ade-welcome-row-aside">
-        <ProjectMachineStack
-          locations={locations}
-          primary={primary}
-          web={web}
-          computers={computers}
-          onShowCopies={onShowCopies}
-          namedByGroup={namedByGroup}
-        />
         <div className="ade-welcome-row-top">
           {isOpen ? (
             <span className="ade-welcome-row-open">

@@ -22,6 +22,7 @@ import {
   pickLiveCheckout,
   type RegisteredCheckoutRank,
 } from "../../../shared/crossMachineHandoff";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import type {
   OpenProjectBinding,
@@ -307,9 +308,10 @@ export function originUrlForBinding(
 ): string | null {
   if (!binding) return null;
   const stamped = typeof binding.gitOriginUrl === "string" ? binding.gitOriginUrl.trim() : "";
-  if (stamped) return stamped;
-  if (binding.kind === "local") return originByLocalRoot.get(binding.rootPath) ?? null;
-  return originByRemoteKey.get(binding.key) ?? null;
+  const remembered = (binding.kind === "local" ? originByLocalRoot.get(binding.rootPath) : originByRemoteKey.get(binding.key)) ?? null;
+  // A binding made before Publish to GitHub still carries the DAEX address the project left.
+  if (stamped && remembered && isDaexHostedRemote(stamped) && !isDaexHostedRemote(remembered)) return remembered;
+  return stamped || remembered;
 }
 
 /** Test seam — origin memory is module state. */

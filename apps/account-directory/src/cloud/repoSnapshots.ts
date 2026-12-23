@@ -1,3 +1,5 @@
+import { GIT_ORIGIN } from "../artifacts/contract";
+import { hostedRepoGuard } from "./repositoryAddresses";
 import { sha256Hex } from "../sinkUtils";
 import type { CloudWaitUntil } from "./analytics";
 import {
@@ -11,7 +13,7 @@ import {
   type CloudRepoSnapshotStatus,
   type CloudUpdateChannel,
 } from "./contract";
-import { badRequest, fail, githubOriginOf, json, readJson, shortString, UNREADABLE_REQUEST_MESSAGE } from "./http";
+import { launchOriginOf, badRequest, fail, json, readJson, shortString, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import {
   JOB_RECORD_TTL_MS,
   requestJobCancel,
@@ -220,8 +222,9 @@ export async function resolveLaunchSnapshot(
   if (!args.activeTemplateVersion) return null;
   if (args.enabled === false) return null;
   if (args.enabled === undefined && !await repoSnapshotsEnabled(env)) return null;
-  const repoKey = githubOriginOf(args.repoOrigin);
+  const repoKey = launchOriginOf(args.repoOrigin);
   if (!repoKey) return null;
+  const guard = hostedRepoGuard(env, args.userId, repoKey);
   const setupFingerprint = args.setupKey.trim().slice(0, 120);
   const regionFilter = args.region?.trim() || null;
 
@@ -229,10 +232,10 @@ export async function resolveLaunchSnapshot(
     select * from cloud_repo_snapshots
     where user_id = ? and repo_key = ? and setup_fingerprint = ? and instance_type = ?
       and (? is null or region = ?)
-      and status in ('ready', 'saving')
+      and status in ('ready', 'saving') and ${guard.sql}
     order by case when status = 'ready' then 0 else 1 end, last_used_at desc
     limit 5
-  `).bind(args.userId, repoKey, setupFingerprint, args.instanceType, regionFilter, regionFilter).all<RepoSnapshotRow>()).results ?? [];
+  `).bind(args.userId, repoKey, setupFingerprint, args.instanceType, regionFilter, regionFilter, ...guard.binds).all<RepoSnapshotRow>()).results ?? [];
 
   for (const row of rows) {
     if (row.channel !== args.channel) continue;
@@ -260,11 +263,11 @@ export function touchSnapshotUsedStatement(env: CloudEnv, userId: string, snapsh
 }
 
 /** Marks a snapshot missing on provider fallback (e.g. deleted externally) so next cold launch rebuilds it. */
-export async function markSnapshotMissing(env: CloudEnv, snapshotId: string, now: number): Promise<void> {
+export async function markSnapshotMissing(env: CloudEnv, userId: string, snapshotId: string, now: number): Promise<void> {
   await env.DB.prepare(`
     update cloud_repo_snapshots set status = 'failed', error = 'Snapshot template missing on provider.', updated_at = ?
-    where id = ? and status in ('ready', 'saving')
-  `).bind(now, snapshotId).run();
+    where id = ? and user_id = ? and status in ('ready', 'saving')
+  `).bind(now, snapshotId, userId).run();
 }
 
 /**
@@ -382,7 +385,7 @@ export async function enqueueRepoSnapshotBuild(
   deps?: EnqueueSnapshotDeps,
 ): Promise<CloudRepoSnapshotRefreshResult> {
   if (!await repoSnapshotsEnabled(env)) return { queued: false, reason: "disabled" };
-  const repoKey = githubOriginOf(args.repoOrigin);
+  const repoKey = launchOriginOf(args.repoOrigin);
   if (!repoKey) return { queued: false, reason: "invalid_repo" };
   if (!parseAdeTemplateBuild(args.baseTemplateVersion)) return { queued: false, reason: "unsupported_base_template" };
 
@@ -432,35 +435,30 @@ export async function enqueueRepoSnapshotBuild(
   let snapshotId: string;
   let snapshotName: string;
   const hadPriorReady = existing?.status === "ready";
+  const guard = hostedRepoGuard(env, userId, repoKey);
 
   if (existing) {
     snapshotId = existing.id;
     snapshotName = existing.snapshot_name;
-    if (hadPriorReady) {
-      // Keep status='ready' and existing base_template_version/channel/disk_gb intact while refreshing
-      // so concurrent launches stay warm and a failed refresh leaves rev N's metadata uncorrupted!
-      await env.DB.prepare(`
-        update cloud_repo_snapshots
-        set build_job_id = ?, error = null, updated_at = ?
-        where id = ? and user_id = ?
-      `).bind(jobId, now, snapshotId, userId).run();
-    } else {
-      await env.DB.prepare(`
-        update cloud_repo_snapshots
-        set status = 'building', build_job_id = ?, base_template_version = ?, channel = ?, disk_gb = ?, error = null, updated_at = ?
-        where id = ? and user_id = ?
-      `).bind(jobId, baseTemplateVersion, channel, diskGb, now, snapshotId, userId).run();
-    }
+    // A refresh preserves the last ready revision. A concurrent publish or eviction wins the claim.
+    const claim = await env.DB.prepare(`
+      update cloud_repo_snapshots
+      set build_job_id = ?, error = null, updated_at = ?
+          ${hadPriorReady ? "" : ", status = 'building', base_template_version = ?, channel = ?, disk_gb = ?"}
+      where id = ? and user_id = ? and status = ? and build_job_id is null and ${guard.sql}
+    `).bind(jobId, now, ...(hadPriorReady ? [] : [baseTemplateVersion, channel, diskGb]),
+      snapshotId, userId, existing.status, ...guard.binds).run();
+    if (!claim.meta.changes) return { queued: false, reason: "claim_lost" };
   } else {
     snapshotId = crypto.randomUUID();
     snapshotName = await generateOpaqueSnapshotName(env, userId, repoKey, setupFingerprint, instanceType, effectiveRegion, channel);
     try {
-      await env.DB.prepare(`
+      const inserted = await env.DB.prepare(`
         insert into cloud_repo_snapshots (
           id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
           snapshot_name, revision, base_template_version, disk_gb, status, build_job_id,
           last_used_at, created_at, updated_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ?)
+        ) select ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'building', ?, ?, ?, ? where ${guard.sql}
       `).bind(
         snapshotId,
         userId,
@@ -476,7 +474,9 @@ export async function enqueueRepoSnapshotBuild(
         now,
         now,
         now,
+        ...guard.binds,
       ).run();
+      if (!inserted.meta.changes) return { queued: false, reason: "invalid_repo" };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (!/unique|constraint/i.test(msg)) {
@@ -558,6 +558,12 @@ export async function enqueueRepoSnapshotForComputer(
   const computer = await ownedComputer(env, args.userId, args.instanceId);
   if (!computer) return { queued: false, reason: "computer_not_found" };
   if (isMacRow(computer)) return { queued: false, reason: "mac_unsupported" };
+  // A pre-publish checkout cannot populate a warm image for the new remote (or vice versa).
+  const source = launchOriginOf(computer.lane_project_origin);
+  const target = launchOriginOf(args.repoOrigin);
+  if (source !== target && (GIT_ORIGIN.test(source ?? "") || GIT_ORIGIN.test(target ?? ""))) {
+    return { queued: false, reason: "invalid_repo" };
+  }
   const targets = await readUpdateTargets(env);
   const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
   const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
@@ -688,11 +694,11 @@ export async function sweepRepoSnapshots(
           update cloud_repo_snapshots
           set status = 'ready', revision = coalesce(?, revision), snapshot_id = coalesce(?, snapshot_id),
               size_bytes = coalesce(?, size_bytes), build_job_id = null, updated_at = ?
-          where id = ? and user_id = ?
+          where id = ? and user_id = ? and status = 'saving'
         `).bind(tpl.revision, tpl.snapshotId, tpl.sizeBytes, now, row.id, row.user_id).run();
         reconciled += 1;
       } else if (!tpl || tpl.status === "failed" || tpl.status === "error" || now - row.updated_at > SNAPSHOT_SAVING_MAX_MS) {
-        await env.DB.prepare("update cloud_repo_snapshots set status = 'failed', build_job_id = null, error = 'Snapshot failed to finalize.', updated_at = ? where id = ? and user_id = ?")
+        await env.DB.prepare("update cloud_repo_snapshots set status = 'failed', build_job_id = null, error = 'Snapshot failed to finalize.', updated_at = ? where id = ? and user_id = ? and status = 'saving'")
           .bind(now, row.id, row.user_id).run();
         reconciled += 1;
       }
@@ -785,8 +791,8 @@ export async function routeRepoSnapshots(
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
     const instanceId = shortString(body.instanceId, 80);
-    const repoOrigin = githubOriginOf(body.repoOrigin);
-    if (!instanceId || !repoOrigin) return badRequest("instanceId and a valid GitHub repoOrigin are required.");
+    const repoOrigin = launchOriginOf(body.repoOrigin);
+    if (!instanceId || !repoOrigin) return badRequest("instanceId and a valid DAEX or GitHub repoOrigin are required.");
     const setupKey = shortString(body.setupKey, 120) ?? "";
     const commitsBehind = typeof body.commitsBehind === "number" && Number.isFinite(body.commitsBehind) ? body.commitsBehind : 0;
     const lockfileChanged = body.lockfileChanged === true;

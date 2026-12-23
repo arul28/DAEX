@@ -1062,6 +1062,7 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
       addressCandidates: [{ host: "192.168.1.24", kind: "lan" as const }],
     };
     const projectCatalogProvider = {
+      copyCommand: vi.fn(),
       listProjects: vi.fn(async () => ({ projects: [project] })),
       prepareProjectConnection: vi.fn(async () => ({
         ok: true,
@@ -1166,6 +1167,12 @@ describe.skipIf(!isCrsqliteAvailable())("syncHostService", () => {
       };
     };
     expect(helloPayload.projects).toEqual([project]);
+    for (const action of ["projects.planCopy", "projects.executeCopy", "projects.ensureCopy", "projects.copyStatus"]) {
+      const { ack, result } = await sendCommand(client.ws, client.queue, { commandId: action, action, args: {} });
+      expect(ack.payload).toMatchObject({ accepted: false });
+      expect(result.payload).toMatchObject({ ok: false, error: { code: "forbidden_command" } });
+    }
+    expect(projectCatalogProvider.copyCommand).not.toHaveBeenCalled();
     expect(helloPayload.features.projectCatalog?.enabled).toBe(true);
     expect(helloPayload.features.projectActions?.enabled).toBe(true);
 

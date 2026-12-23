@@ -432,6 +432,13 @@ func syncDatabaseRevisionFlushDelay(
   max(0, min(debounce, firstPendingAt + maxWait - now))
 }
 
+/// The project a model list is read in when it is not the open one: the Hub's
+/// composer picks a project without opening it.
+struct SyncCatalogProject: Equatable {
+  let id: String
+  let rootPath: String?
+}
+
 func isSyncRequestTimeoutError(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE" && nsError.code == 23
@@ -6809,16 +6816,22 @@ final class SyncService: ObservableObject {
   /// The tabs' project when no computer's copy is open: the account project
   /// as a summary with no folder. Its owner and name match every machine's
   /// copy, ADE Cloud lanes included. Nil once the project left the account.
+  var projectSupportsPullRequests: Bool {
+    if let account = activeAccountProjectForCloud { return account.isGitHub }
+    guard !restingProjectIsNotOnGitHub, let project = activeProject else { return false }
+    return project.repoOwner?.isEmpty == false && project.repoName?.isEmpty == false
+  }
+
   var activeAccountProjectSummary: MobileProjectSummary? {
     guard activeProjectId == nil else { return nil }
     if let id = activeAccountProjectId,
        let project = AccountProjectStore.shared.liveProjects.first(where: { $0.id == id }) {
       var summary = MobileProjectSummary(
         id: "account:\(project.id)",
-        displayName: project.name,
+        displayName: project.shownName,
         rootPath: nil,
-        repoOwner: project.owner,
-        repoName: project.name,
+        repoOwner: project.isGitHub ? project.owner : nil,
+        repoName: project.isGitHub ? project.name : nil,
         defaultBaseRef: project.defaultBranch,
         laneCount: 0,
         isAvailable: true,
@@ -6870,19 +6883,25 @@ final class SyncService: ObservableObject {
       activeAccountProjectId = nil
       UserDefaults.standard.removeObject(forKey: Self.activeAccountProjectIdKey)
     }
+    // Only a repository known to be on GitHub keeps its owner and name: the
+    // pair is sent to GitHub, and a project DAEX hosts has a private address.
+    // With no origin, GitHub's own repository id says it.
+    let repo = nonEmptyTrimmed(origin) == nil && project.githubRepoId != nil
+      ? GitHubDirectRepoRef(owner: project.repoOwner, name: project.repoName)
+      : gitHubRepo(fromOrigin: origin)
     var summary = MobileProjectSummary(
       id: "resting-cloud:\(project.id)",
       displayName: project.displayName,
       rootPath: nil,
-      repoOwner: project.repoOwner,
-      repoName: project.repoName,
+      repoOwner: repo?.owner,
+      repoName: repo?.name,
       defaultBaseRef: project.defaultBaseRef,
       laneCount: 0,
       isAvailable: true,
       isCached: true
     )
     summary.accountProjectId = project.accountProjectId
-    summary.githubRepoId = project.githubRepoId
+    summary.githubRepoId = repo == nil ? nil : project.githubRepoId
     activeRestingCloudProjectSummary = summary
     activeRestingCloudProjectOrigin = origin.flatMap { nonEmptyTrimmed($0)?.lowercased() }
     projectHubPresented = false
@@ -7773,6 +7792,10 @@ final class SyncService: ObservableObject {
   /// from the next catalog. Callers send the same icon to each other machine
   /// the project is on through `MachineConnection.setProjectIcon`.
   func setProjectIcon(_ project: MobileProjectSummary, png: Data) async throws {
+    if let row = accountProject(forCheckout: project, onMachine: focusedMachineKey) {
+      try await AccountProjectStore.shared.setIcon(projectId: row.id, png: png)
+      return
+    }
     guard supportsProjectIcon, canSendLiveRequests() else {
       throw NSError(domain: "ADE", code: 15, userInfo: [
         NSLocalizedDescriptionKey: "This machine can’t change project icons. Update \(Brand.name) on it.",
@@ -7797,6 +7820,7 @@ final class SyncService: ObservableObject {
     // The host re-sends its catalog on success; ask the roster too, so the
     // project card picks the icon up without waiting.
     requestRosterSnapshot()
+    Task { await AccountProjectStore.shared.refresh(startingNow: true) }
   }
 
   /// Removes a folder's entry from the focused machine (`project_forget_request`,
@@ -8546,10 +8570,13 @@ final class SyncService: ObservableObject {
     )
   }
 
-  /// Publishes a folder on a computer to a new GitHub repository with that
-  /// computer's GitHub sign-in (`github.publishCurrentProject`, project
-  /// scope). The repository is private.
+  /// Hosted projects can publish their synced refs without waking a computer.
+  /// Local folders still use the computer's GitHub sign-in.
   func publishMachineProject(_ folder: MobileProjectSummary, name: String, onMachine machineKey: String? = nil) async throws -> MobilePublishProjectResult {
+    if let id = folder.accountProjectId,
+       AccountProjectStore.shared.liveProjects.contains(where: { $0.id == id && $0.storageKind == "daex" }) {
+      return try await AccountProjectStore.shared.publishDirect(projectId: id, name: name, isPrivate: true)
+    }
     let raw = try await sendMachineCommand(
       action: "github.publishCurrentProject",
       args: ["name": name, "isPrivate": true],
@@ -9151,6 +9178,8 @@ final class SyncService: ObservableObject {
     projectSwitchInFlightRootPath = nil
     projectSwitchTimingStartedAt = nil
     projectSwitchTimingLastPhaseAt = nil
+    // An older open's failure is not this one's.
+    projectOpenFailure = nil
     // A project the person picks is theirs to ask for again.
     hostedProjectReasserts.removeAll()
     projectSelectionGeneration &+= 1
@@ -20802,13 +20831,13 @@ final class SyncService: ObservableObject {
   }
 
   @MainActor
-  func cachedChatModelCatalog() -> AgentChatModelCatalog? {
+  func cachedChatModelCatalog(project: SyncCatalogProject? = nil) -> AgentChatModelCatalog? {
     // Scope the fallback lookup to the current host/project. `chatModelsCacheKey`
     // mixes host + project root into every key it writes, so returning the newest
     // entry from *any* cache row could leak a different host's catalog into the
     // active session. Match the key prefix instead and only consider entries that
     // belong to the same host/project scope.
-    let scopePrefix = chatModelsCacheKey(provider: "")
+    let scopePrefix = chatModelsCacheKey(provider: "", project: project)
     let scopedEntries = chatModelCatalogCache
       .filter { key, _ in
         // Strip the provider component from the stored key and compare scopes.
@@ -20839,14 +20868,16 @@ final class SyncService: ObservableObject {
   func getChatModelCatalog(
     mode: String = "refresh-stale",
     refreshProvider: String? = nil,
-    cursorSource: String? = nil
+    cursorSource: String? = nil,
+    project: SyncCatalogProject? = nil
   ) async throws -> AgentChatModelCatalog {
     let normalizedCursorSource = cursorSource?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
     let cursorSourceKeySuffix = normalizedCursorSource.map { ":\($0)" } ?? ""
     let cacheKey = chatModelsCacheKey(
-      provider: "catalog:\(mode):\(refreshProvider ?? "")\(cursorSourceKeySuffix)"
+      provider: "catalog:\(mode):\(refreshProvider ?? "")\(cursorSourceKeySuffix)",
+      project: project
     )
     let now = Date()
 
@@ -20861,7 +20892,7 @@ final class SyncService: ObservableObject {
          now.timeIntervalSince(cached.fetchedAt) < chatModelsCacheTTL {
         return cached.catalog
       }
-      if let cached = cachedChatModelCatalog() {
+      if let cached = cachedChatModelCatalog(project: project) {
         return cached
       }
     }
@@ -20884,7 +20915,9 @@ final class SyncService: ObservableObject {
         args: args,
         disconnectOnTimeout: false,
         timeoutMessage: "Model catalog is still loading from the machine.",
-        timeoutNanoseconds: SyncRequestTimeout.modelCatalogTimeoutNanoseconds
+        timeoutNanoseconds: SyncRequestTimeout.modelCatalogTimeoutNanoseconds,
+        targetProjectId: project?.id,
+        targetProjectRootPath: project?.rootPath
       )
       return try self.decode(response, as: AgentChatModelCatalog.self)
     }
@@ -20897,7 +20930,8 @@ final class SyncService: ObservableObject {
       WorkModelMentionDirectory.shared.record(catalog: catalog)
       if mode == "force", let refreshProvider {
         let refreshStaleKey = chatModelsCacheKey(
-          provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)"
+          provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)",
+          project: project
         )
         chatModelCatalogCache[refreshStaleKey] = ChatModelCatalogCacheEntry(catalog: catalog, fetchedAt: now)
       }
@@ -20920,14 +20954,14 @@ final class SyncService: ObservableObject {
       if let cached = chatModelCatalogCache[cacheKey] {
         return cached.catalog
       }
-      if let cached = cachedChatModelCatalog() {
+      if let cached = cachedChatModelCatalog(project: project) {
         return cached
       }
       throw error
     }
   }
 
-  private func chatModelsCacheKey(provider: String) -> String {
+  private func chatModelsCacheKey(provider: String, project: SyncCatalogProject? = nil) -> String {
     let profile = activeHostProfile
     let hostKey = profile?.hostIdentity
       ?? profile?.lastHostDeviceId
@@ -20938,7 +20972,7 @@ final class SyncService: ObservableObject {
     return [
       provider.isEmpty ? "default" : provider,
       hostKey,
-      activeProjectRootPath ?? activeProjectId ?? "no-project",
+      project.map { $0.rootPath ?? $0.id } ?? activeProjectRootPath ?? activeProjectId ?? "no-project",
     ].joined(separator: "\u{1f}")
   }
 
@@ -25593,6 +25627,8 @@ final class SyncService: ObservableObject {
 
   private func commandIsRuntimeScoped(_ action: String) -> Bool {
     if action == projectHostDiagnoseAction || action == projectHostRecoverAction { return true }
+    // A copy belongs to the computer, so the open project never limits it.
+    if ["projects.planCopy", "projects.ensureCopy", "projects.copyStatus"].contains(action) { return true }
     return commandDescriptor(for: action)?.scope?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "runtime"
   }
 
@@ -29730,6 +29766,8 @@ final class SyncService: ObservableObject {
       resolve(requestId: requestId, result: .success(payload))
     case "relay_reauthorize_result":
       resolve(requestId: requestId, result: .success(payload))
+    case "account_projects_changed":
+      Task { await AccountProjectStore.shared.refresh() }
     case "project_catalog":
       let catalog = try await decodeHydrationPayloadOffMain(
         payload,
@@ -30029,7 +30067,9 @@ final class SyncService: ObservableObject {
     case "command_ack":
       if let dict = payload as? [String: Any], let accepted = dict["accepted"] as? Bool, !accepted {
         let message = dict["message"] as? String ?? "Remote command rejected."
-        resolve(requestId: requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
+        var details = [NSLocalizedDescriptionKey: message]
+        details["ADEErrorCode"] = dict["code"] as? String ?? (dict["error"] as? [String: Any])?["code"] as? String
+        resolve(requestId: requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: details)))
       }
     case "command_result", "file_response", "terminal_snapshot", "terminal_history", "chat_history", "chat_history_page",
          "chat_tool_result":
@@ -37427,7 +37467,9 @@ extension SyncService {
     if let resolvedAccountId {
       openAccountProjectScope(resolvedAccountId)
     } else {
-      openRestingCloudProjectScope(project)
+      let origin = machineFleet?.listedMachines.first { $0.machineKey == machineKey }?
+        .projects.first { $0.projectId == project.id }?.repoOriginUrl
+      openRestingCloudProjectScope(project, origin: origin)
     }
 
     // Run the background focus switch and desktop handoff inside
@@ -37459,13 +37501,15 @@ extension SyncService {
             self.setActiveProjectId(previousProjectId, rootPath: previousRootPath)
           }
           self.projectHubPresented = true
-          self.projectOpenFailure = SyncProjectOpenFailure(
-            project: project,
-            message: self.lastError ?? "Could not reach the computer hosting this project.",
-            machineKey: machineKey,
-            accountProjectId: resolvedAccountId
-          )
         }
+        // In an account project the tabs stay open: New Chat reads this and
+        // keeps the computer the person asked for, with a retry.
+        self.projectOpenFailure = SyncProjectOpenFailure(
+          project: project,
+          message: self.lastError ?? "Could not reach the computer hosting this project.",
+          machineKey: machineKey,
+          accountProjectId: resolvedAccountId
+        )
         return
       }
       let root = normalizedProjectRoot(project.rootPath)
