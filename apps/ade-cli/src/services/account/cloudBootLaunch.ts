@@ -476,7 +476,7 @@ export function takeCloudLaunch(adeDir: string, logger: Logger, env: NodeJS.Proc
 const doneStage = (id: string, detail: string | null = null): CloudLaunchStage => ({ id, status: "done", detail });
 
 /** The copy step's end. `old`: the folder came from a saved copy, and the newest code could not be put in it. */
-const clonedStage = (repository: string, old: boolean): CloudLaunchStage => old
+const clonedStage = (repository: string | null, old: boolean): CloudLaunchStage => old
   ? { id: "clone", status: "warning", detail: repository, error: `${BRAND.NAME} couldn't get the newest code for this copy of the repository. It may be missing recent changes.` }
   : doneStage("clone", repository);
 

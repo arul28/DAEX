@@ -3217,6 +3217,7 @@ export class RemoteConnectionService {
   ): Promise<void> {
     if (this.maintainingTargetIds.has(target.id)) return;
     this.maintainingTargetIds.add(target.id);
+    const connectClicks = this.connectClicks(target.id);
     try {
       if (!shouldAutoconnectTarget(target)) return;
       if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) return;
@@ -3295,6 +3296,8 @@ export class RemoteConnectionService {
         } catch (error) {
           if (await this.asleepAfterFailure(target.id, error)) return;
           if (!isImplicitConnectionFailure(error)) return;
+          // The person connected it again meanwhile: the ping was on the old link.
+          if (this.connectClicks(target.id) !== connectClicks) return;
           this.pool.disconnect(target.id);
           // Without the 30 s maintenance (a dev app, after a wake) the
           // redials for a dropped link bring it back instead of one dial.

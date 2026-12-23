@@ -51,7 +51,7 @@ type SessionFeedDeps = {
   /** The pin a union slot is read through, or null when the scope no longer reads that slot. */
   bindingForSlot: (slotId: string) => OpenProjectBinding | null;
   /** The machine's normal read (its session page, its lanes when due). */
-  readSlot: (slotId: string, generation: number) => void;
+  readSlot: (slotId: string, generation: number) => Promise<void> | void;
   coalesceMs: number;
 };
 
@@ -457,8 +457,16 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       unnamedChangeBySlotId.set(slotId, { readAtMs: Date.now(), timer: null });
       requestSlotRead(slotId);
     };
-    if (last && waitMs > 0) last.timer = setTimeout(read, waitMs);
-    else read();
+    if (!last || waitMs <= 0) {
+      read();
+      return;
+    }
+    // Slow link, and the last read is still out: the wait starts again, or one list would follow the other.
+    const readOrWait = () => {
+      if (deps.callInFlight(slotId)) last.timer = setTimeout(readOrWait, UNNAMED_CHANGE_READ_GAP_MS);
+      else read();
+    };
+    last.timer = setTimeout(readOrWait, waitMs);
   }
 
   /** Reads one machine's sessions (and its lanes, when its cadence says so) after an event there. */
@@ -518,7 +526,11 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
         requestSlotRead(machineId);
         continue;
       }
-      deps.readSlot(machineId, generation);
+      void Promise.resolve(deps.readSlot(machineId, generation)).then(() => {
+        // A refresh that started meanwhile left this machine out (its read was
+        // out) and made that read's answer void: read once more.
+        if (deps.generation() !== generation) requestSlotRead(machineId);
+      });
     }
     // Session changes held back behind a read that was out: once more after it.
     if (sessionChangesByMachineId.size > 0) scheduleEventReads();
