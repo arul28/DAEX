@@ -1076,7 +1076,8 @@ what was sent (`shared/questionOptions.ts`, `toolLogos.json`; iOS
   is code in its colors; box lines and `+--` are a sketch with its columns kept;
   the rest is Markdown (most agents send that), told from a sketch by its
   headings, lists and tables. **View** opens it up close, where its words can be
-  read out and, on desktop, selected.
+  read out and, on desktop, selected. A preview keeps its own keys: Enter on a
+  link there never sends, Escape only leaves it, and the numbers still pick.
 - **A page is inert:** no script, no network (a policy ahead of the agent's own
   markup), no link to follow. Desktop: a sandboxed frame without
   `allow-scripts`. iPhone: a web view with page scripts off that refuses every

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { ArrowsOutSimple, CaretDown, CaretLeft, CaretRight, CaretUp, Check, Eye, Paperclip, Robot } from "@phosphor-icons/react";
 import { waitingOnYouDescription, type PendingInputOption, type PendingInputQuestion, type PendingInputRequest } from "../../../shared/types";
 import {
@@ -148,6 +148,25 @@ function useIsNarrow(card: HTMLElement | null): boolean {
   return narrow;
 }
 
+/**
+ * What is picked on the cards still open, so leaving a card's page and coming
+ * back keeps it (the Scouts page closes behind you). Words in the shared editor
+ * are the prompt box's own draft. In memory only, never a secret, and only the
+ * last few.
+ */
+const OPEN_ANSWERS_KEPT = 20;
+const openAnswers = new Map<string, AskQuestionDraftState>();
+
+function openAnswersKey(request: PendingInputRequest): string {
+  return JSON.stringify([request.source, request.itemId, request.requestId, request.questions.map((entry) => entry.question)]);
+}
+
+function keepOpenAnswers(key: string, state: AskQuestionDraftState): void {
+  openAnswers.delete(key);
+  openAnswers.set(key, state);
+  if (openAnswers.size > OPEN_ANSWERS_KEPT) openAnswers.delete(openAnswers.keys().next().value!);
+}
+
 /** One answer: its picture when it has one, the real thing it names, its words, and the key that picks it. */
 function AnswerOption({
   index,
@@ -227,9 +246,11 @@ function AnswerOption({
 }
 
 /** Beside a folded list: the one choice being looked at, in a place that keeps its size. */
-function ViewedOption({ option, paneRef, onLookCloser }: {
+function ViewedOption({ option, paneRef, onKeyDown, onLookCloser }: {
   option: PendingInputOption;
   paneRef: Ref<HTMLElement>;
+  /** Every key pressed in the preview, or in a menu one of its links opened. */
+  onKeyDown: (event: KeyboardEvent) => void;
   onLookCloser: () => void;
 }) {
   const label = optionFace(option).label;
@@ -244,7 +265,7 @@ function ViewedOption({ option, paneRef, onLookCloser }: {
           <ArrowsOutSimple size={13} weight="bold" aria-hidden />
         </button>
       </header>
-      <div key={option.value} className="ade-pq-view-body">
+      <div key={option.value} className="ade-pq-view-body" onKeyDown={onKeyDown}>
         <OptionPictureView option={option} large />
       </div>
     </section>
@@ -330,16 +351,25 @@ export function AskQuestionComposer({
   const scoutName = useChatPaneScope()?.scoutName;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   const asker = usePromptCardAsker(askerFamily);
+  const openKey = openAnswersKey(request);
+  const [leftOpen] = useState(() => openAnswers.get(openKey));
   const initialHydrated = useMemo(
-    () => hydrateAskQuestionDraft(request, restoredDraft),
-    [request, restoredDraft],
+    () => hydrateAskQuestionDraft(request, restoredDraft ?? (leftOpen && { askQuestionState: leftOpen })),
+    [leftOpen, request, restoredDraft],
   );
   const [page, setPage] = useState(() => initialHydrated.initialPage);
   const [picksById, setPicks] = useState<Record<string, string[]>>(() => initialHydrated.picksById);
   const [notesById, setNotes] = useState<Record<string, string>>(() => initialHydrated.notesById);
+  useEffect(() => {
+    if (page === 0 && Object.keys(picksById).length === 0 && !openAnswers.has(openKey)) return;
+    const secret = new Set(questions.filter((entry) => entry.isSecret).map((entry) => entry.id));
+    const open = <T,>(byId: Record<string, T>) => Object.fromEntries(Object.entries(byId).filter(([id]) => !secret.has(id)));
+    keepOpenAnswers(openKey, { picksById: open(picksById), notesById: open(notesById), page });
+  }, [notesById, openKey, page, picksById, questions]);
   const [closerValue, setCloserValue] = useState<string | null>(null);
   const [viewedValue, setViewedValue] = useState<string | null>(null);
   const viewRef = useRef<HTMLElement | null>(null);
+  const previewKeyRef = useRef<Event | null>(null);
   const [folded, setFolded] = useState(false);
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
 
@@ -547,6 +577,15 @@ export function AskQuestionComposer({
       || tagName === "textarea"
       || target?.isContentEditable === true
       || Boolean(target?.closest?.("[contenteditable='true']"));
+    // The preview's links, tables and link menus keep their own keys: Enter there
+    // opens a file, it never sends, and Escape only leaves. The numbers still pick.
+    if (previewKeyRef.current === event.nativeEvent && !/^[1-9]$/.test(event.key)) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.currentTarget.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       // The first Escape in an answer field only leaves the field, focusing
@@ -579,10 +618,10 @@ export function AskQuestionComposer({
     // sends two `chat.respondToInput` for one itemId (Codex answers the second
     // with "That request is no longer active"; OpenCode throws).
     if (event.key === "Enter" && !event.shiftKey && !inField) {
-      // A focused button or link keeps its own Enter: "Not now" must never send.
-      // On an answer, or on the tab already open, Enter moves on.
-      const control = target?.closest("button, a, summary");
-      if (control && !control.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
+      // A focused button keeps its own Enter: "Not now" must never send. On an
+      // answer, or on the tab already open, Enter moves on.
+      const button = target?.closest("button");
+      if (button && !button.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
       event.preventDefault();
       if (canAdvance) advance();
     }
@@ -718,7 +757,7 @@ export function AskQuestionComposer({
   const answers = viewed ? (
     <div className="ade-pq-split">
       {list}
-      <ViewedOption option={viewed} paneRef={viewRef} onLookCloser={() => setCloserValue(viewed.value)} />
+      <ViewedOption option={viewed} paneRef={viewRef} onKeyDown={(event) => { previewKeyRef.current = event.nativeEvent; }} onLookCloser={() => setCloserValue(viewed.value)} />
     </div>
   ) : list;
 
