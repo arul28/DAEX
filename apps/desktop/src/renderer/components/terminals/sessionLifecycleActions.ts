@@ -26,7 +26,7 @@ import {
   cloudMachineKeyAtRest,
   sendWithCloudWakeMark,
 } from "../../state/cloudSavedChatsSync";
-import { PartialSavedChatsSettleError, editSavedCloudSessions, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
+import { PartialSavedChatsSettleError, editSavedCloudSessions, savedDeleteFamily, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import type { CloudSessionEdit } from "../../../shared/cloudSavedChats";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
@@ -157,6 +157,8 @@ export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding, p
   const machineKey = cloudMachineKeyAtRest(pin);
   if (!machineKey) return null;
   await editSavedCloudSessions(machineKey, [sessionId], { deleted: true, ...(permanent ? { permanent } : {}) }, pin);
+  // Rows kept from an opened link or an older page would list again once the computer is back.
+  for (const id of savedDeleteFamily(sessionId)) cancelCrossMachineOptimisticChatSession(pin, id);
   requestCloudSavedChatsRead();
   return {
     recoverable: !permanent,
@@ -656,6 +658,8 @@ export async function restartAgentSession(
       result = await call(false);
     } catch (error) {
       if (!isTurnInFlightError(error)) throw error;
+      // Awake by now: the question, and a "no" to it, stand without the waking toast.
+      dismissToast(toastId);
       const confirmed = await confirmDialog({
         title: "Stop the turn and restart?",
         message: "The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.",

@@ -30,6 +30,12 @@ const DELETE_WAIT_MS = 60_000;
 
 registerAccountOwnedCache("cloud: saved session deletes", () => deletesWaiting.clear());
 
+/** The ids that went with the delete of this row: its own, its session's when that differs, and its subagents'. */
+export function savedDeleteFamily(rowId: string): string[] {
+  const root = savedTerminalAddress(rowId)?.sessionId ?? rowId;
+  return [...new Set([rowId, root, ...[...deletesWaiting].flatMap(([id, waiting]) => (waiting.deletedWith === root ? [id] : []))])];
+}
+
 /** A woken computer's own session list, without what was deleted here while it slept. */
 export function withoutDeletesWaiting(targetId: string, sessions: TerminalSessionSummary[], fullList: boolean): TerminalSessionSummary[] {
   if (deletesWaiting.size === 0) return sessions;
