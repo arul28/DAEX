@@ -1143,7 +1143,10 @@ decides for every restart kind.
   for every provider (`chatProcessRows.ts`); a chat at rest then says what it
   lost and tells the agent with its next turn. Nothing here closes a helper
   chat on another machine (its own machine reports its end) or the helpers of a
-  Cursor Cloud run (they close when Cursor says the run ended).
+  Cursor Cloud or Devin Cloud chat (the provider says when they end). When
+  DAEX was away for that, a Cursor Cloud helper takes Cursor's result only if
+  every call of its name ended the same way (`cloudTaskOutcome`): the record
+  names no ids. Otherwise it just ended with its run.
 - Entry points all go through `runRestartRecoveryIfPending`: the stale-run sweep
   (5 s after start, then every minute), load/startup for `detached` rows, and a
   turn start.
@@ -2093,6 +2096,8 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
   subagent of any turn, a chat this one started, or one only Antigravity's own
   log shows) are watched again; anything else posts
   one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**.
+  A helper that parks does not clear the card; one that ends does, and the
+  card then says that background work ended.
   With a record of the provider's own retry (`turn_health.providerRetry`) the
   card says so instead. After Keep waiting, the next card counts the whole
   silence. It

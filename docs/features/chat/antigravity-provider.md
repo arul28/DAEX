@@ -435,7 +435,8 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
     `antigravitySwarmWorkerState` is the one rule, for the cards, the counts,
     keep-awake and the Team panel: a log that ends in `swarm_wait` or a closing
     reply waits; one that ends mid-work works only when its newest step is from
-    this process and under 30 min old. While the chat's agent runs, the Team
+    this process and under 30 min old (3 hours inside a tool, which can be a long
+    command). While the chat's agent runs, the Team
     panel asks it (`swarmWorkerState`), which also leaves out the time the
     computer slept. The roster only says who is on the swarm
     and who was taken off (and `wake_mode` while a worker has no log yet).

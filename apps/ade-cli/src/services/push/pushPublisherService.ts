@@ -1014,16 +1014,17 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
   const applyHelperEvent = (
     run: AgentRunState,
     event: Extract<AgentChatEventEnvelope["event"], { type: "subagent_started" | "subagent_progress" | "subagent_result" }>,
+    /** Nothing was known of this chat before: it is at rest, or its turn would have spoken first. */
+    firstWord = false,
   ): void => {
     const working = event.type === "subagent_started" || (event.type === "subagent_progress" && !isSubagentStandbyProgress(event));
     if (!working) {
       for (const id of [event.taskId, event.agentId]) if (id) applyBackgroundTaskUpdate(run, id, "completed");
-    } else if (isRestingRun(run) || (run.deferredTerminalPhase && run.phase === "running")) {
+    } else if (firstWord || isRestingRun(run) || (run.deferredTerminalPhase && run.phase === "running")) {
+      if (firstWord) setRunPhase(run, "completed");
       applyBackgroundTaskUpdate(run, event.taskId, "running");
     } else if (run.phase === "starting") {
-      // The first word of this chat is a helper's: the chat itself is at rest.
-      setRunPhase(run, "completed");
-      applyBackgroundTaskUpdate(run, event.taskId, "running");
+      setRunPhase(run, "running");
     }
   };
 
@@ -2478,7 +2479,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       }
       case "subagent_started":
       case "subagent_progress": {
-        applyHelperEvent(run, event);
+        applyHelperEvent(run, event, wasNew);
         break;
       }
       case "scheduled_work_update": {
