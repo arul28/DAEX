@@ -8177,7 +8177,10 @@ async function runTool(args: {
     // chat service's own wait for a drive that does not answer. Nothing is sent
     // yet, so a drive that never answers refuses the call and loses nothing.
     if ((stampedChatAction || stampedOpeningMessageAction) && asOptionalTrimmedString(session.identity.chatSessionId)) {
-      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
+      const target = stampedChatAction ? asOptionalTrimmedString(safeObject(toolArgs.args).sessionId) : null;
+      // In the target chat's own line, so a Stop there takes it back too.
+      if (target && runtime.agentChatService?.waitForStorage) await runtime.agentChatService.waitForStorage(target);
+      else await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
     }
     // Stripped here, at the source, because the chat scoping below rebuilds
     // its arguments from these raw ones.

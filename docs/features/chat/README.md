@@ -858,11 +858,19 @@ fails at once (see
   (`projects.add` with `requireRegistered`).
 - **Queued messages stay queued**, and scheduled wakes and waits go back to
   their scheduler until the drive answers. No idle agent is stopped meanwhile.
-- **Stop works at once**, for a running turn and for the queue.
+- **Stop works at once**, and reads nothing from the drive first. A loaded chat
+  stops its turn; a tracked CLI gets its cancel key, and its queued texts are
+  cleared before anything is typed when the drive answers. The Stop's mode also
+  decides about waiting messages: a clearing Stop gives all of them back (its
+  child chats too), a keeping Stop gives back only the first one, and only when
+  no turn runs. A Stop for a turn that is over takes none. A message sent after
+  the Stop is not touched.
 - **A turn's `done` goes to clients at once.** Its side effects (the parent's
   report, the row's verdict, the fallback chain) and the chat's saved state are
   owed, and run once, in order, when the drive answers. A restart before that
   drops them, and normal recovery closes the turn.
+  A Stop that comes before the owed work runs also counts: the chat does not
+  move to a fallback model, and the parent's report stays quiet.
 - **One failed turn, one `done`.** `chatTurnEndTrace` ties an error to the turn
   its dispatch opened, so an error thrown while a turn's end was written
   finishes that end and never adds a second failed turn.

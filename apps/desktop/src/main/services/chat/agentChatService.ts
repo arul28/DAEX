@@ -7613,6 +7613,8 @@ type ManagedChatSession = {
   cancelledInFlightSteerIds?: Set<string>;
   /** How often a Stop someone asked for cleared this chat's queue. A message still on its way in then is on no queue: its steer reads this (`refuseAfterStop`). */
   queueClears?: number;
+  /** Counts every Stop someone asked for, whatever it did with the queue. */
+  requestedStops?: number;
   /**
    * Set while a Compact first turn runs (`holding`). The messages queued
    * behind it were sent by the user to go out after it, so a failure keeps
@@ -17578,7 +17580,9 @@ export function createAgentChatService(args: {
     const retriedForDrive = (failed: boolean, error?: unknown): boolean => drive.end({
       failed,
       error,
-      retry: reason.endsWith(AUTO_SAVE_AFTER_WAIT) ? null : () => triggerDaexAutoSaveForLane(laneId, `${reason}${AUTO_SAVE_AFTER_WAIT}`),
+      retry: reason.endsWith(AUTO_SAVE_AFTER_WAIT) ? null : () => {
+        if (!serviceDisposed) triggerDaexAutoSaveForLane(laneId, `${reason}${AUTO_SAVE_AFTER_WAIT}`);
+      },
     });
     void Promise.resolve().then(async () => {
       const worktreePath = laneService.getLaneWorktreePath?.(laneId);
@@ -18790,6 +18794,8 @@ export function createAgentChatService(args: {
     root: projectRoot,
     onError: (error) => logger.warn("agent_chat.storage_owed_work_failed", { error: getErrorMessage(error) }),
   });
+  /** CLIs whose queued texts a Stop cleared while the drive did not answer: none is typed before they are gone. */
+  const cliQueueClearsOwed = new Set<string>();
   const chatsOwedPersist = new Set<ManagedChatSession>();
   /** Runs after a turn's `done`: a throw here would fail a turn that has ended. */
   const saveHeadShaEnd = (managed: ManagedChatSession, sha: string): void => {
@@ -32469,6 +32475,8 @@ export function createAgentChatService(args: {
     optimisticTurnStart?: boolean;
     /** A `done` that is already in the transcript: only its side effects are due (`endTurnWithoutDrive`). */
     alreadyWritten?: boolean;
+    /** With it: whether the child's report stays quiet, decided when the turn ended and not when the drive answered. */
+    quietReport?: boolean;
   };
 
   /**
@@ -32689,7 +32697,14 @@ export function createAgentChatService(args: {
       // transcript, which must not contain this message yet. A delivery
       // update may carry either id, so both are passed.
       const ids = { messageId: decoratedEvent.messageId ?? null, steerId: decoratedEvent.steerId ?? null };
-      storageOwed.run(() => crossMachineHandoff?.onUserMessage(managed.session.id, ids));
+      crossMachineHandoff?.onUserMessage(managed.session.id, ids, storageOwed.isOwing()
+        ? {
+          run: storageOwed.run,
+          alreadyShown: (eventHistoryBySession.get(managed.session.id) ?? []).some(({ event: shown }) =>
+            shown.type === "user_message"
+            && ((ids.messageId !== null && shown.messageId === ids.messageId) || (ids.steerId !== null && shown.steerId === ids.steerId))),
+        }
+        : undefined);
     }
     if (decoratedEvent.type === "user_message") {
       // The turn's `trigger`: a person's message (a steer too: the person now
@@ -34482,7 +34497,7 @@ export function createAgentChatService(args: {
       // continues on the next model).
       maybeMoveChainOnFailedTurn(managed, normalizedEvent);
       if (normalizedEvent.waitedOnPerson !== true) {
-        reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
+        reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId, { quietReport: options.quietReport });
       }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
       // Also for a turn that waited on the person: its lines are not
@@ -34677,6 +34692,10 @@ export function createAgentChatService(args: {
     // The side effects read why this turn failed, and a later message can fail
     // before they run.
     const failure = turnFailureOf(managed);
+    const stops = managed.requestedStops;
+    const parentId = managed.session.orchestrationParentSessionId?.trim() ?? "";
+    const parentClears = queueClearsOf(parentId);
+    const stoppedByParent = event.status === "interrupted" && isStoppedByParent(managed);
     turnEnds.beginDone(managed.session.id, event.turnId);
     commitChatEventWithCanonical(managed, event, options);
     Object.assign(managed, NO_TURN_FAILURE);
@@ -34685,8 +34704,14 @@ export function createAgentChatService(args: {
       if (managed.deleted) return;
       const later = turnFailureOf(managed);
       Object.assign(managed, failure);
+      // Stopped since: the failed turn is not continued on the next model, and no resume is armed for it.
+      if (managed.requestedStops !== stops) Object.assign(managed, { turnFallbackFailure: null, turnUsageLimitByText: false });
       try {
-        emitChatEvent(managed, event, { alreadyWritten: true });
+        emitChatEvent(managed, event, {
+          alreadyWritten: true,
+          // A Stop takes back what is on its way to the parent, this report too.
+          quietReport: stoppedByParent || queueClearsOf(parentId) !== parentClears,
+        });
       } finally {
         Object.assign(managed, later);
         // The save owed by the turn's end ran before these side effects.
@@ -45967,7 +45992,8 @@ export function createAgentChatService(args: {
 
       // Adopt the SDK-generated session title (once) when the turn settles and
       // the chat still carries the provider-default name. Fire-and-forget.
-      if (runtimeStillCurrent) maybeAdoptClaudeSdkSessionTitle(managed, runtime);
+      // It reads the row: a throw here would cancel the queue of a turn that ended well.
+      if (runtimeStillCurrent) storageOwed.run(() => maybeAdoptClaudeSdkSessionTitle(managed, runtime));
 
       const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
       if (endSha) {
@@ -62454,10 +62480,10 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     runtime: CodexRuntime | ClaudeRuntime | OpenCodeRuntime | CursorRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime,
     options?: { targetSteerId?: string; onDispatched?: () => void },
-  ): Promise<boolean> => withDirectiveDispatch(
+  ): Promise<boolean> => turnEnds.run({ sessionId: managed.session.id, turn: null }, () => withDirectiveDispatch(
     managed,
     () => deliverNextQueuedSteerInner(managed, runtime, options),
-  );
+  ));
 
   const deliverNextQueuedSteerInner = async (
     managed: ManagedChatSession,
@@ -62476,10 +62502,10 @@ export function createAgentChatService(args: {
         if (managed.closed || managed.runtime !== runtime || runtimeMidTurn(managed) || managed.session.status === "active") return;
         // A message that waited for the drive goes behind this one, not beside it.
         const turnStart = claimPendingTurnStartHandle(managed.session.id);
-        void turnEnds.run({ sessionId: managed.session.id, turn: null }, () => deliverNextQueuedSteer(managed, runtime, {
+        void deliverNextQueuedSteer(managed, runtime, {
           ...options,
           onDispatched: turnStart.release,
-        })).catch((error) => {
+        }).catch((error) => {
           logger.warn("agent_chat.queued_message_after_drive_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
           emitManagedSendFailure(managed, error);
         }).finally(turnStart.release);
@@ -64568,6 +64594,15 @@ export function createAgentChatService(args: {
   // The `ade chat` commands a tracked agent CLI answers: each public chat
   // action below routes a CLI row here before `ensureManagedSession`, which
   // refuses anything that is not a chat (`agentCliSessionActions.ts`).
+  const cancelQueuedCliSends = async (sessionId: string): Promise<number> => {
+    if (!chatWaits) return 0;
+    let cancelled = 0;
+    for (const waiter of await queuedAgentCliSendWaits(sessionId)) {
+      if ((await chatWaits.cancel({ waiterId: waiter.id })).cancelled) cancelled += 1;
+    }
+    return cancelled;
+  };
+
   const agentCliActions = createAgentCliSessionActions({
     logger,
     sessionService,
@@ -64577,13 +64612,14 @@ export function createAgentChatService(args: {
     deliverWakeToSession: (wakeArgs) => deliverWakeToSession(wakeArgs),
     armQueuedSend: ({ sessionId, text, metadata }) => armQueuedAgentCliSend({ sessionId, text, metadata }),
     hasQueuedSends: hasQueuedAgentCliSends,
-    cancelQueuedSends: async (sessionId) => {
-      if (!chatWaits) return 0;
-      let cancelled = 0;
-      for (const waiter of await queuedAgentCliSendWaits(sessionId)) {
-        if ((await chatWaits.cancel({ waiterId: waiter.id })).cancelled) cancelled += 1;
-      }
-      return cancelled;
+    cancelQueuedSends: cancelQueuedCliSends,
+    cancelQueuedSendsWhenDriveAnswers: (sessionId) => {
+      cliQueueClearsOwed.add(sessionId);
+      storageOwed.run(() => {
+        void cancelQueuedCliSends(sessionId)
+          .catch((error) => logger.warn("agent_chat.cli_queue_clear_failed", { sessionId, error: getErrorMessage(error) }))
+          .finally(() => cliQueueClearsOwed.delete(sessionId));
+      });
     },
     notifyParentOfCliChildSpawn: (terminalSessionId, options) => {
       notifyParentOfCliChildSpawn(terminalSessionId, options);
@@ -66288,6 +66324,9 @@ export function createAgentChatService(args: {
     return { summary, ...(failureKind ? { failureKind } : {}) };
   };
 
+  const isStoppedByParent = (child: ManagedChatSession): boolean =>
+    child.stoppedByParentStopAt !== undefined && Date.now() - child.stoppedByParentStopAt < STOPPED_BY_PARENT_QUIET_MS;
+
   const reportChildSpawnEnded = (
     childSessionId: string,
     status: "completed" | "interrupted" | "failed",
@@ -66299,6 +66338,8 @@ export function createAgentChatService(args: {
        * an unsettled chain move must not hold it again.
        */
       chainMoveSettled?: boolean;
+      /** Whether the report stays quiet, decided earlier (`CommitChatEventOptions`). */
+      quietReport?: boolean;
     },
   ): void => {
     const child = managedSessions.get(childSessionId);
@@ -66463,9 +66504,7 @@ export function createAgentChatService(args: {
     // parent would restart the work the user just stopped. The mark lasts its
     // whole window, not one report: Claude closes an interrupted turn and then
     // its idle reader's turn, and each reports.
-    const stoppedByParent = resultStatus === "stopped"
-      && child.stoppedByParentStopAt !== undefined
-      && Date.now() - child.stoppedByParentStopAt < STOPPED_BY_PARENT_QUIET_MS;
+    const stoppedByParent = options?.quietReport ?? (resultStatus === "stopped" && isStoppedByParent(child));
     const quiet = child.quietReport;
     const quietProgress = quiet?.turnId === resolvedTurnId && quiet.parentId === parentSessionId
       && source === "done" && resultStatus === "completed" && spawnKind === "subagent"
@@ -75662,7 +75701,8 @@ export function createAgentChatService(args: {
     }
     const failing: TracedTurn | null = opened?.done ? null : opened;
     // A turn that completed keeps its id for itself: what failed after it is a new row.
-    const turnId = failing?.turnId ?? (opened ? null : requestedTurnId) ?? randomUUID();
+    const requestedIsFree = requestedTurnId && !turnEnds.hasEnded(managed.session.id, requestedTurnId);
+    const turnId = failing?.turnId ?? (!opened && requestedIsFree ? requestedTurnId : null) ?? randomUUID();
 
     // If the failure is "turn already active", the original turn is still running.
     // Do NOT clear activeTurnId or runtime state — that would corrupt the in-flight
@@ -84412,6 +84452,8 @@ export function createAgentChatService(args: {
      * caller sent before it sets this one.
      */
     author?: AdeMessageAuthor | null;
+    /** The time at which a message that waits for the drive gives up (`createSessionAndSend`, whose own wait came first). */
+    holdUntil?: number;
     awaitDispatch?: boolean;
     awaitBackendDispatch?: boolean;
     onBackendDispatched?: () => void;
@@ -84541,6 +84583,7 @@ export function createAgentChatService(args: {
     args: AgentChatSendArgs,
     options?: {
       author?: AdeMessageAuthor | null;
+      holdUntil?: number;
       awaitDispatch?: boolean;
       awaitBackendDispatch?: boolean;
       onBackendDispatched?: () => void;
@@ -87795,6 +87838,7 @@ export function createAgentChatService(args: {
     sessionId: args.sessionId,
     clientSendId: heldSendId(args),
     roots: storageRootsOf(args.sessionId),
+    until: options?.holdUntil,
     send: async (held) => {
       if (held) assertServiceOpen(args.sessionId);
       const sendOptions = held ? { ...options, routeActiveToSteer: true } : options;
@@ -87844,6 +87888,17 @@ export function createAgentChatService(args: {
       return await now();
     },
     unsent: (reason) => Promise.reject(unsentError(args.sessionId, reason, args.metadata)),
+  });
+
+  /**
+   * The wait of a message whose sender is checked first, against the project's
+   * database (`adeRpcServer.ts`): in the chat's line, so a Stop reaches it.
+   */
+  const waitForStorage = (sessionId: string): Promise<void> => heldSends.run({
+    sessionId,
+    roots: storageRootsOf(sessionId),
+    send: async () => undefined,
+    unsent: (reason) => Promise.reject(unsentError(sessionId, reason, undefined)),
   });
 
   /**
@@ -90057,23 +90112,42 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatInterruptResult> =>
     interruptTree(args, { ...internalOptions, cancelAutoResume: true }, new Set());
 
-  /** The public Stop: a tracked agent CLI gets its provider's cancel key (`agentCliSessionActions.ts`). */
+  /**
+   * The messages that wait for the drive and that a Stop takes back: all of
+   * them, or with a mode that keeps the queue only the first one of an idle
+   * chat, which is the turn that the person sees.
+   */
+  const takeBackWaiting = (sessionId: string, mode: AgentChatStopMode, turnRuns: boolean): number => {
+    if (stopModeClearsQueue(mode)) return heldSends.stop(sessionId);
+    return turnRuns ? 0 : heldSends.stop(sessionId, "first");
+  };
+
+  /**
+   * The public Stop. What it stops is known without the drive: a loaded chat,
+   * or a tracked agent CLI that runs here and gets its provider's cancel key
+   * (`agentCliSessionActions.ts`). Anything else has nothing running.
+   */
   const stopRequestedOrCliInterrupt = async (
     args: AgentChatInterruptArgs,
     internalOptions: { requireClaudeProviderInterrupt?: boolean; keepProviderQueue?: boolean } = {},
   ): Promise<AgentChatInterruptResult> => {
-    const unsent = heldSends.stop(args?.sessionId);
+    if (managedSessions.has(args?.sessionId)) return await stopRequested(args, internalOptions);
+    const mode = parseAgentChatStopMode(args?.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
     if (storageOwed.isMarked()) {
-      const managed = managedSessions.get(args.sessionId);
-      // A chat with an agent stops now, its queue too: the lookup below reads the drive, and only for a CLI.
-      if (managed && (managed.runtime || managed.session.status === "active" || managed.turnAcceptedAt || hasTurnStartInFlight(args.sessionId))) return await stopRequested(args, internalOptions);
-      // No agent: the waiting messages are all there is to stop.
-      if (unsent > 0) {
-        return { mode: parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE), cancelledQueuedCount: unsent };
+      if (ptyService?.hasLivePty?.(args.sessionId)) {
+        // Before the first await, so a message sent after the Stop is not one of them.
+        const taken = takeBackWaiting(args.sessionId, mode, true);
+        const { stoppedTurn } = await agentCliActions.interruptWithoutDrive(args.sessionId, mode);
+        return { mode, cancelledQueuedCount: stopModeClearsQueue(mode) ? taken : takeBackWaiting(args.sessionId, mode, stoppedTurn) };
       }
+      // No turn runs, so a Stop that names one takes nothing.
+      const taken = args.expectedTurnId == null ? takeBackWaiting(args.sessionId, mode, false) : 0;
+      if (taken > 0) return { mode, cancelledQueuedCount: taken };
     }
     const cli = agentCliActions.target(args?.sessionId, "stop");
-    return cli ? await agentCliActions.interrupt(cli, args) : await stopRequested(args, internalOptions);
+    if (!cli) return await stopRequested(args, internalOptions);
+    takeBackWaiting(cli.id, mode, true);
+    return await agentCliActions.interrupt(cli, args);
   };
 
   /** `interrupt`, carrying the chats already stopped so a cycle cannot loop. */
@@ -90089,12 +90163,13 @@ export function createAgentChatService(args: {
     // The messages on their way in now are the ones this Stop takes back. DAEX's own stops (turn recovery, a
     // redirect) take none.
     const takeBackIncoming = (): void => {
-      if (stopped && internalOptions.cancelAutoResume && !internalOptions.keepProviderQueue && stopModeClearsQueue(mode)) {
-        stopped.queueClears = (stopped.queueClears ?? 0) + 1;
-      }
+      if (!internalOptions.cancelAutoResume || internalOptions.keepProviderQueue) return;
+      takeBackWaiting(args.sessionId, mode, Boolean(stopped
+        && (runtimeMidTurn(stopped) || stopped.session.status === "active" || hasTurnStartInFlight(args.sessionId))));
+      if (!stopped) return;
+      stopped.requestedStops = (stopped.requestedStops ?? 0) + 1;
+      if (stopModeClearsQueue(mode)) stopped.queueClears = (stopped.queueClears ?? 0) + 1;
     };
-    // Those that wait for the drive are not sent either, in a child chat too.
-    if (internalOptions.cancelAutoResume) heldSends.stop(args.sessionId);
     // Before the first await, so a message sent after the Stop is not one of them.
     if (args.expectedTurnId === undefined) takeBackIncoming();
     // Stop also cancels a keychain retry that is waiting to run.
@@ -90162,6 +90237,9 @@ export function createAgentChatService(args: {
     abortActiveBashControllers(managed, "Session interrupt requested.");
     // A turn shown while its process still starts ends now; every mode stops the turn.
     stopTurnShownBeforeRuntime(managed);
+    // Nothing runs, and an agent is not started only to find that: its start reads the silent drive.
+    if (storageOwed.isMarked() && !managed.runtime && !managed.claudeBackgroundJobShort
+      && managed.session.status !== "active" && !hasTurnStartInFlight(sessionId)) return result;
 
     // OpenCode runtime interrupt. `session.execution.interrupted` ends the turn;
     // queued follow-ups stay in OpenCode's inbox only for `stop_only`.
@@ -90173,7 +90251,7 @@ export function createAgentChatService(args: {
         stopOpenCodeChildren(managed, runtime);
         await runtime.backgroundShells.stopAll({ stopSource: "user", summary: "Stopped by user" });
       }
-      if (!runtime.activeTurn && runtime.interrupted) return result;
+      if (!runtime.activeTurn && runtime.interrupted && !(stopModeClearsQueue(mode) && runtime.pendingSteers.length)) return result;
       runtime.interrupted = true;
       if (stopModeClearsQueue(mode)) {
         cancelOpenCodeInboxRows(managed, runtime, "interrupted");
@@ -90582,6 +90660,11 @@ export function createAgentChatService(args: {
       if (!runtime.activeTurnId) {
         if (runtime.awaitingTurnStart || runtime.turnStartReserved) runtime.stopRequestedDuringTurnStart = true;
         settleCardsIfClearing();
+        // DAEX's own rows, whose turn ended while the drive did not answer.
+        if (stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue && runtime.pendingSteers.length) {
+          result.cancelledQueuedCount += runtime.pendingSteers.length;
+          cancelQueuedSteers(managed, runtime, "interrupted");
+        }
         await clearCodexQueueIfAsked();
         await interruptActiveCodexSubagentTurns(managed, runtime);
         await stopCodexBackgroundIfAsked();
@@ -90679,7 +90762,18 @@ export function createAgentChatService(args: {
 
     const runtime = ensureClaudeSessionRuntime(managed);
     // Idempotency guard: skip if already interrupted (e.g. rapid cancel clicks)
-    if (runtime.interrupted) return result;
+    if (runtime.interrupted) {
+      // The stopped turn kept its queue, and this Stop clears it before it runs.
+      if (stopModeClearsQueue(mode) && !internalOptions.keepProviderQueue && runtime.pendingSteers.length) {
+        const rows = [...runtime.pendingSteers];
+        cancelQueuedSteers(managed, runtime, "interrupted");
+        result.cancelledQueuedCount = rows.length;
+        const recovery = createCancelledQueueRecovery(managed, rows, mode);
+        if (recovery) Object.assign(result, { recoveryId: recovery.recoveryId, recoveryExpiresAt: recovery.expiresAt });
+        persistChatState(managed);
+      }
+      return result;
+    }
     if (!runtime.busy && !runtime.activeTurnId) {
       terminalizeUnsettledClaudeParentTurn(managed, "idle_interrupt");
     }
@@ -93381,7 +93475,7 @@ export function createAgentChatService(args: {
     // A tracked agent CLI takes its wake typed at its prompt (see
     // `deliverWakeToSession`); a chat takes it as a message.
     messageSession: async (args) => {
-      if (storageOwed.isMarked() || await deliverWakeToSession(args) === "deferred") throw new ChatWakeDeferredError(args.sessionId);
+      if (storageOwed.isMarked() || cliQueueClearsOwed.has(args.sessionId) || await deliverWakeToSession(args) === "deferred") throw new ChatWakeDeferredError(args.sessionId);
     },
     canReceiveWake: (sessionId) => {
       const row = sessionService.get(sessionId);
@@ -93389,7 +93483,7 @@ export function createAgentChatService(args: {
       if (isChatToolType(row.toolType)) return true;
       return row.tracked && isTrackedAgentCliToolType(row.toolType) && !row.archivedAt;
     },
-    wakeDeferred: (sessionId) => agentCliTypingDeferred(sessionId),
+    wakeDeferred: (sessionId) => cliQueueClearsOwed.has(sessionId) || agentCliTypingDeferred(sessionId),
     isAgentCliSession: (sessionId) => isTrackedAgentCliSession(sessionId),
     ownedByAnotherBrain: chatOwnedByAnotherBrain,
     getMovedAwayTarget: (sessionId) => getCrossMachineMoveLock(sessionId, "chat_wait"),
@@ -110634,6 +110728,7 @@ ${schedule.prompt}`
     // (`withLaneShareMoveFirstSend`), after the caller's author is removed.
     sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) =>
       sendWhenDriveAnswers(withHostMessageAuthor(sendArgs, options?.author), options)) as typeof sendMessage,
+    waitForStorage,
     getClaudePluginUi,
     actOnClaudePluginUi: claudePluginUi.act,
     getCopilotShellAuthPrompts,

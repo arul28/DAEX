@@ -57,7 +57,8 @@ export function createChatTurnEndTrace() {
       try {
         return await dispatches.run(trace, work);
       } catch (error) {
-        if (typeof error === "object" && error !== null) failedDispatches.set(error, trace);
+        // The innermost dispatch failed: a queued message sent at a turn's end, not that turn.
+        if (typeof error === "object" && error !== null && !failedDispatches.has(error)) failedDispatches.set(error, trace);
         throw error;
       }
     },
@@ -70,6 +71,10 @@ export function createChatTurnEndTrace() {
     openTurn(sessionId: string, turnId: string | null): TracedTurn | null {
       const turn = find(sessionId, turnId);
       return turn && !turn.done ? turn : null;
+    },
+    /** Whether the transcript already has this turn's end. */
+    hasEnded(sessionId: string, turnId: string): boolean {
+      return Boolean((turns.get(sessionId) ?? []).find((turn) => turn.turnId === turnId)?.done);
     },
     /** A turn's end starts: from here its side effects belong to this one attempt. */
     beginDone(sessionId: string, turnId: string | null | undefined): void {

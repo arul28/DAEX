@@ -1533,6 +1533,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       } = message;
       // A new chat is written before its message: both wait for a drive that
       // does not answer, for less than the desktop's 60 s for this call.
+      const until = Date.now() + 45_000;
       await whenStorageAnswers(runtime.projectRoot, { timeoutMs: 45_000 });
       const session = await agentChatService.createSession(create as never);
       const sessionId = session.id;
@@ -1549,7 +1550,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ...withoutHostOnlyChatMetadata(record),
           sessionId,
           text: readSendText(record),
-        } as never);
+        } as never, { holdUntil: until });
       } catch (sendError) {
         await agentChatService.deleteSession({ sessionId }).catch((cleanupError: unknown) => {
           runtime.logger.warn("agent_chat.create_and_send_cleanup_failed", {

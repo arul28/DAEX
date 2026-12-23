@@ -6,6 +6,7 @@ import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
 import { readProcChildren, readPtyForeground, type ProcChildren } from "./procForeground";
 import { agentCliInterruptKeys, isAgentCliInterruptWrite } from "./agentCliKeys";
+import { unansweringRootOf } from "../state/unansweringRoots";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -12854,12 +12855,17 @@ export function createPtyService({
      */
     async interruptAgentCli(sessionId: string): Promise<AgentCliInterruptResult> {
       const normalizedSessionId = sessionId.trim();
-      const session = normalizedSessionId ? sessionService.get(normalizedSessionId) : null;
+      const live = liveEntryBySessionId(normalizedSessionId);
+      // The row is on the project's drive. While that does not answer, the terminal that runs here says what it is.
+      const withoutRow = live !== null && unansweringRootOf(projectRoot) !== null;
+      if (withoutRow && (!live[1].tracked || !isTrackedAgentCliToolType(live[1].toolTypeHint))) {
+        throw ptySendPreDeliveryError(`Terminal session '${normalizedSessionId}' is not an agent CLI session.`);
+      }
+      const session = normalizedSessionId && !withoutRow ? sessionService.get(normalizedSessionId) : null;
       assertAgentCliSessionAction(normalizedSessionId, session, "interrupted");
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw new Error(`Terminal session '${normalizedSessionId}' runs under another live ${BRAND.NAME} runtime; stop it from there.`);
       }
-      const live = liveEntryBySessionId(normalizedSessionId);
       const provider = session?.resumeMetadata?.provider ?? providerFromTool(session?.toolType ?? live?.[1].toolTypeHint);
       if (!live || !provider) return { live: Boolean(live), interrupted: false, key: null };
       const [, entry] = live;
@@ -12870,10 +12876,15 @@ export function createPtyService({
       for (const [index, key] of keys.entries()) {
         if (index > 0) await delay(AGENT_CLI_REPEAT_CANCEL_KEY_DELAY_MS);
         if (entry.disposed) break;
+        // The key first: the note can write the row, and a drive that does not answer must not cost the Stop.
+        entry.pty.write(key);
         // The same note a person's Esc gets, so a CLI with no interrupt
         // signal of its own (Claude) ends its turn after the short quiet.
-        noteCliTurnInput(entry, key, false);
-        entry.pty.write(key);
+        try {
+          noteCliTurnInput(entry, key, false);
+        } catch (error) {
+          logger.warn("pty.agent_cli_interrupt_note_failed", { sessionId: normalizedSessionId, error: error instanceof Error ? error.message : String(error) });
+        }
       }
       logger.info("pty.agent_cli_interrupted", { sessionId: normalizedSessionId, provider, key: label });
       return { live: true, interrupted: true, key: label };
