@@ -15,6 +15,7 @@ import type {
   AgentChatHandoffResult,
   AgentChatStartSideChatResult,
   AgentChatEndSideChatResult,
+  AgentChatEventEnvelope,
   AgentChatInterruptResult,
   AgentChatLaunchCliResult,
   AgentChatMarkCrossMachineHandoffArgs,
@@ -89,6 +90,9 @@ const WEB_CHAT_INITIAL_HISTORY_MAX_BYTES = 128 * 1024;
 const WEB_CHAT_HISTORY_PAGE_BYTES = 512 * 1024;
 const WEB_CHAT_PROJECT_SUBSCRIPTION_LIMIT = 8;
 
+/** An opened chat: the first row of its small snapshot, and the last row that its history read brought. */
+type ChatOpening = { snapshotStart: number | null; historyEnd: number | null };
+
 export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"agentChat"> {
   const { client, commands, events, terminalRegistry } = infra;
   const chatSubscriptions = new Map<string, () => void>();
@@ -96,7 +100,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
   const deliveredEventSet = new Set<string>();
   let visibleSessionId: string | null = null;
   // Follows that asked for a small first snapshot, named by their unsubscribe function.
-  const smallFollows = new WeakSet<() => void>();
+  const smallFollows = new WeakMap<() => void, ChatOpening>();
 
   function emitChatEvent(payload: SyncChatEventPayload): void {
     const key = chatEventDedupKey(payload);
@@ -139,6 +143,7 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       chatSubscriptions.delete(oldest[0]);
       oldest[1]();
     }
+    const opening: ChatOpening | null = first.firstMaxBytes ? { snapshotStart: null, historyEnd: null } : null;
     const unsubscribe = client.subscribeChat(
       sessionId,
       { maxBytes: WEB_CHAT_INITIAL_SNAPSHOT_MAX_BYTES, ...first },
@@ -149,18 +154,36 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
         // renderer's history merge preserves chronological transcript order.
         snapshot: (snapshot) => {
           snapshot.events.forEach((payload) => emitChatEvent(payload));
+          if (!opening || opening.snapshotStart != null || snapshot.resumed || !snapshot.truncated) return;
+          const firstRow = snapshot.events.find((row) => typeof row.sequence === "number");
+          opening.snapshotStart = firstRow
+            ? firstRow.sequenceStart ?? firstRow.sequence!
+            : typeof snapshot.maxSequence === "number" ? snapshot.maxSequence + 1 : null;
+          fillOpeningGap(sessionId, opening);
         },
       }
     );
     chatSubscriptions.set(sessionId, unsubscribe);
-    if (first.firstMaxBytes) smallFollows.add(unsubscribe);
+    if (opening) smallFollows.set(unsubscribe, opening);
   }
 
   /**
-   * Follow a chat, then read its history. The follow goes out first, so no row
-   * falls between the two. Its snapshot is small, because the read brings the
-   * same rows. A read that brings none asks for the full snapshot, also when an
-   * earlier read opened the chat: that one can have filled only a cache.
+   * The computer answers the follow and the history read at the same time. When
+   * the read ends first and many rows come before the follow starts, the small
+   * snapshot does not reach back to the read's last row: ask for the full one.
+   */
+  function fillOpeningGap(sessionId: string, opening: ChatOpening): void {
+    const { snapshotStart, historyEnd } = opening;
+    if (snapshotStart == null || historyEnd == null || snapshotStart <= historyEnd + 1) return;
+    const follow = chatSubscriptions.get(sessionId);
+    if (follow && smallFollows.get(follow) === opening) followChat(sessionId, { fromStart: true });
+  }
+
+  /**
+   * Follow a chat, then read its history. The follow goes out first, and its
+   * snapshot is small, because the read brings the same rows. A read that
+   * brings none asks for the full snapshot, also when an earlier read opened
+   * the chat: that one can have filled only a cache.
    */
   async function followAndRead<T>(sessionId: string, read: () => Promise<T>, historyOf: (result: T) => unknown): Promise<T> {
     ensureChatSubscription(sessionId, { visible: true, historyFollows: true });
@@ -170,6 +193,12 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       const result = await read();
       const history = asRecord(historyOf(result));
       gotHistory = Array.isArray(history.events) && history.unavailable !== true;
+      const opening = follow && smallFollows.get(follow);
+      if (gotHistory && opening) {
+        const lastRow = (history.events as AgentChatEventEnvelope[]).findLast((row) => typeof row.sequence === "number");
+        opening.historyEnd = lastRow?.sequence ?? null;
+        fillOpeningGap(sessionId, opening);
+      }
       return result;
     } finally {
       if (!gotHistory && follow && smallFollows.has(follow) && chatSubscriptions.get(sessionId) === follow) {

@@ -834,7 +834,7 @@ describe("createAdeWebAdapter", () => {
     adapter.dispose();
   });
 
-  it("follows an opened chat before its history read, and asks for the full snapshot only when that read fails", async () => {
+  it("follows an opened chat before its history read, and asks for the full snapshot only when that read fails or leaves a gap", async () => {
     fake.descriptors = descriptors(["chat.getSummary", "chat.openBundle", "chat.getChatEventHistory"]);
     fake.commandResults.set("chat.getSummary", { sessionId: "chat-1" });
     let release!: (value: unknown) => void;
@@ -845,8 +845,15 @@ describe("createAdeWebAdapter", () => {
 
     const opened = adapter.ade.agentChat.openBundle!({ sessionId: "chat-1" } as never, TEST_PIN);
     expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-1", opts: small }]);
-    release({ history: { sessionId: "chat-1", events: [], truncated: false } });
+    const row = (sessionId: string, sequence: number) => ({
+      sessionId, sequence, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "text", text: `row ${sequence}` },
+    });
+    const snapshot = (sessionId: string, first: number) => fake.chatHandlers.get(sessionId)!.snapshot!({
+      sessionId, capturedAt: "2026-01-01T00:00:01.000Z", truncated: true, events: [row(sessionId, first)],
+    } as never);
+    release({ history: { sessionId: "chat-1", events: [row("chat-1", 10)], truncated: false } });
     await opened;
+    snapshot("chat-1", 11);
     await adapter.ade.agentChat.getSummary({ sessionId: "chat-1" }, TEST_PIN);
     expect(fake.chatSubscribeCalls).toHaveLength(1);
 
@@ -861,6 +868,19 @@ describe("createAdeWebAdapter", () => {
       { sessionId: "chat-2", opts: full },
       { sessionId: "chat-1", opts: full },
     ]);
+
+    // Rows 11 to 13 came after the read ended and before the follow started. Either answer can be the last one.
+    fake.commandErrors.clear();
+    for (const [sessionId, snapshotFirst] of [["chat-3", true], ["chat-4", false]] as const) {
+      fake.chatSubscribeCalls.length = 0;
+      fake.commandResults.set("chat.openBundle", new Promise((resolve) => { release = resolve; }));
+      const opening = adapter.ade.agentChat.openBundle!({ sessionId } as never, TEST_PIN);
+      if (snapshotFirst) snapshot(sessionId, 14);
+      release({ history: { sessionId, events: [row(sessionId, 10)], truncated: false } });
+      await opening;
+      if (!snapshotFirst) snapshot(sessionId, 14);
+      expect(fake.chatSubscribeCalls).toEqual([{ sessionId, opts: small }, { sessionId, opts: full }]);
+    }
     adapter.dispose();
   });
 

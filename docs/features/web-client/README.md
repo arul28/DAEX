@@ -323,10 +323,11 @@ Project reads are live round-trips to the binding's machine.
 - **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most
   eight chat streams. The host holds live events while it captures a
   `chat_subscribe` snapshot, so none arrive early or get lost.
-- **Opening a chat** follows it first and reads its history second, so no row
-  falls between them. The snapshot of that first follow is 16 KiB, because the
-  read brings the same rows. A read that fails gets the full 128 KiB snapshot,
-  and so does a reconnect that cannot resume.
+- **Opening a chat** follows it first and reads its history second. The
+  snapshot of that first follow is 16 KiB, because the read brings the same
+  rows. The computer answers both at the same time, so the page compares them:
+  a snapshot that starts after the read's last row gets the full 128 KiB one.
+  So does a read that fails, and a reconnect that cannot resume.
 - **Terminals**: recovery by byte offset; a full snapshot replaces the buffer.
 - **Activity** reads the push relay directly (`adapter/attention.ts`), fenced to
   the snapshot owner.
