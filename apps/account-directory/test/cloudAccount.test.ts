@@ -6680,8 +6680,8 @@ describe("ADE Cloud without a computer", () => {
     // Signed out of DAEX, it could not read one: kept for its sign-in, with no wake. Nor by the command of a row that still says it runs, nor of one on its way to sleep.
     const goes = (status: string, live: string, claimedAt: number | null) => (harness.net.instances.get(INSTANCE)!.status = live, harness.exec("update cloud_computers set status = ?, idle_claimed_at = ? where instance_id = ?", status, claimedAt, INSTANCE));
     harness.insert("cloud_computer_sign_ins", { instance_id: INSTANCE, user_id: OWNER, signed_out_at: NOW, created_at: NOW, updated_at: NOW });
-    for (const [messageId, commands, ...at] of [["m0", 0, "sleeping", "sleeping", null], ["m0b", 0, "running", "sleeping", null], ["m0c", 1, "running", "running", clock]] as const)
-      goes(...at), expect([await send(messageId), providerCalls(harness, /exec/).length]).toEqual([[201, 0], commands]);
+    for (const [messageId, commands, status, live, claimedAt] of [["m0", 0, "sleeping", "sleeping", null], ["m0b", 0, "running", "sleeping", null], ["m0c", 1, "running", "running", clock]] as const)
+      goes(status, live, claimedAt), expect([await send(messageId), providerCalls(harness, /exec/).length]).toEqual([[201, 0], commands]);
     goes("sleeping", "sleeping", null), harness.exec("delete from cloud_computer_sign_ins");
     expect(await send("m1")).toEqual([201, 1]);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.100" })).status).toBe(200);
