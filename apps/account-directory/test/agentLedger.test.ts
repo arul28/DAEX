@@ -326,6 +326,17 @@ describe("agent feedback ledger Worker routes", () => {
     );
     expect(await nextDay.json()).toMatchObject({ accepted: 1, ignored: 0 });
 
+    // Newest first counts the same, and a late note from a quieter day still goes in.
+    await handleOwnerLedger(env, { action: "set_account", userId: "user_backwards", enabled: true }, NOW);
+    const backwards = overflowBatch.map((entry, i) => ({ ...entry, firstSeenAt: NOW - i * 1000 }));
+    const late = { ...overflowBatch[0]!, key: "late", firstSeenAt: NOW - 2 * AGENT_LEDGER_SESSION_WINDOW_MS };
+    const outOfOrder = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/entries", "user_backwards", { method: "POST", body: { entries: [...backwards, late] } }),
+      env,
+      NOW,
+    );
+    expect(await outOfOrder.json()).toMatchObject({ accepted: AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY + 1, ignored: 3 });
+
     // Account mismatch guard on POST and DELETE prevents cross-account writes/deletes
     const mismatchPost = await handleAccountLedgerRequest(
       await authedRequest("/account/ledger/entries", userId, {

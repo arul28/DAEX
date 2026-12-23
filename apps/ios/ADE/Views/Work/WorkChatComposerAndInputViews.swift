@@ -1472,7 +1472,8 @@ struct WorkStructuredQuestionCard: View {
           onDecline: {
             _ = await onDecline()
           },
-          onOpenLimits: openCloudLimits
+          onOpenLimits: openCloudLimits,
+          maxCardHeight: maxCardHeight
         )
       } else if let planCard = question.applePlanCard {
         WorkApplePlanCard(
@@ -2615,9 +2616,23 @@ struct WorkCloudLaneApprovalCard: View {
   let onPick: @MainActor (String) async -> Void
   let onDecline: @MainActor () async -> Void
   let onOpenLimits: () -> Void
+  /// The room the card has, as on `WorkStructuredQuestionCard`. 0 until measured.
+  var maxCardHeight: CGFloat = 0
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  /// Everything under the picture: the same with or without it.
+  @State private var wordsHeight: CGFloat = 200
+
+  private static let gap: CGFloat = 12
+
+  /// The picture shows only when the question, the price and the buttons all
+  /// fit with it: a short screen or an open keyboard drops it.
+  private var showsScene: Bool {
+    guard !dynamicTypeSize.isAccessibilitySize else { return false }
+    let budget = maxCardHeight > 0 ? maxCardHeight : 320
+    return wordsHeight + Self.gap + WorkPromptCard.padding * 2 + WorkPromptCard.sceneHeight <= budget
+  }
 
   private func decline() {
     ADEHaptics.light()
@@ -2647,15 +2662,26 @@ struct WorkCloudLaneApprovalCard: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      if dynamicTypeSize.isAccessibilitySize {
-        WorkPromptAsker(line: askerLine, provider: resolvedProvider)
-      } else {
+    VStack(alignment: .leading, spacing: Self.gap) {
+      if showsScene {
         WorkPromptScene(asker: askerLine, provider: resolvedProvider, busy: busy, onClose: decline) {
           WorkCloudComputerArt(os: card.os, price: .read(card.specsLine))
         }
+      } else {
+        WorkPromptAsker(line: askerLine, provider: resolvedProvider)
       }
 
+      words
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { wordsHeight = $0 }
+    }
+    .workPromptCard()
+    .workPromptCardLimit(maxCardHeight)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("\(askerLine). \(card.question)")
+  }
+
+  private var words: some View {
+    VStack(alignment: .leading, spacing: Self.gap) {
       VStack(alignment: .leading, spacing: 4) {
         Text(card.question)
           .font(.headline)
@@ -2766,8 +2792,5 @@ struct WorkCloudLaneApprovalCard: View {
         .buttonStyle(.plain)
       }
     }
-    .workPromptCard()
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(askerLine). \(card.question)")
   }
 }

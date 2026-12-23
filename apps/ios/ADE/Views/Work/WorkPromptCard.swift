@@ -41,6 +41,28 @@ extension View {
   }
 }
 
+/// Keeps a card inside its share of the page: one that is taller scrolls. One
+/// that fits is left alone, shadow included.
+private struct WorkPromptCardLimit: ViewModifier {
+  let maxHeight: CGFloat
+  @State private var height: CGFloat?
+
+  func body(content: Content) -> some View {
+    let fits = maxHeight <= 0 || (height ?? 0) <= maxHeight
+    ScrollView {
+      content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+    }
+    .scrollDisabled(fits)
+    .scrollClipDisabled(fits)
+    .frame(height: fits ? height : maxHeight)
+  }
+}
+
+extension View {
+  /// 0: no limit yet.
+  func workPromptCardLimit(_ maxHeight: CGFloat) -> some View { modifier(WorkPromptCardLimit(maxHeight: maxHeight)) }
+}
+
 /// Who asks: a scout by its face and name, anyone else by the provider's logo.
 struct WorkPromptAsker: View {
   let line: String
@@ -520,7 +542,8 @@ private struct WorkPointerShape: Shape {
 
 #if DEBUG
 /// `-adePreviewScreen duo-cloud-cards-<cloud|ask|multi|agent>`: the cards on
-/// one page, in a scout's chat (`agent`: another agent's). Names are made up.
+/// one page, in a scout's chat (`agent`: another agent's). `cloud-short` and
+/// `cloud-tiny`: with a keyboard up, and on a phone on its side. Names are made up.
 struct WorkPromptCardsFixture: View {
   let set: String
 
@@ -546,7 +569,7 @@ struct WorkPromptCardsFixture: View {
 
   private var cards: [WorkPendingQuestionModel] {
     switch set {
-    case "cloud":
+    case "cloud", "cloud-short", "cloud-tiny":
       return [
         cloud("linux", "Start a lane on \(Brand.cloudName)?", "Small computer (2 CPU, 4 GB). Small computers never use your credits.",
               "If this repository's setup needs more than 4 GB, \(Brand.name) uses Medium (it uses 1 credit an hour) instead.", "Start it"),
@@ -591,7 +614,7 @@ struct WorkPromptCardsFixture: View {
           WorkStructuredQuestionCard(
             question: card, busy: false,
             onSelectOption: { _, _ in true }, onSubmitAll: { _, _ in true }, onDecline: { true },
-            fallbackProvider: set == "agent" ? "codex" : "claude", maxCardHeight: 470, onOpenCloudLimits: {}
+            fallbackProvider: set == "agent" ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenCloudLimits: {}
           )
         }
       }

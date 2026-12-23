@@ -344,7 +344,8 @@ async function handleReportEntries(
   const deferredKeys = deferredEntries.map((entry) => ({ sessionId: entry.sessionId, key: entry.key }));
 
   // Enforce opt-in access, server-issued `clear_generation` (clock-skew safe),
-  // and the per-session cap on new keys a day atomically inside SQL, and guard conflict
+  // and the per-session cap on new keys a day atomically inside SQL (no 24 hours
+  // may hold more than the cap, in whatever order the notes arrive), and guard conflict
   // updates by `excluded.updated_at >= agent_feedback_ledger.updated_at` so
   // delayed out-of-order retries never overwrite newer state.
   const statements: D1PreparedStatement[] = toProcess.map((entry) =>
@@ -371,6 +372,15 @@ async function handleReportEntries(
           select count(*) from agent_feedback_ledger
           where user_id = ? and session_id = ? and first_seen_at > ? and first_seen_at <= ?
         ) < ?
+        and not exists (
+          select 1 from agent_feedback_ledger later
+          where later.user_id = ? and later.session_id = ? and later.first_seen_at > ? and later.first_seen_at < ?
+            and (
+              select count(*) from agent_feedback_ledger prior
+              where prior.user_id = later.user_id and prior.session_id = later.session_id
+                and prior.first_seen_at > later.first_seen_at - ? and prior.first_seen_at <= later.first_seen_at
+            ) >= ?
+        )
       )
       on conflict (user_id, session_id, entry_key) do update set
         machine_key = coalesce(excluded.machine_key, agent_feedback_ledger.machine_key),
@@ -436,6 +446,12 @@ async function handleReportEntries(
       entry.sessionId,
       entry.firstSeenAt - AGENT_LEDGER_SESSION_WINDOW_MS,
       entry.firstSeenAt,
+      AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY,
+      userId,
+      entry.sessionId,
+      entry.firstSeenAt,
+      entry.firstSeenAt + AGENT_LEDGER_SESSION_WINDOW_MS,
+      AGENT_LEDGER_SESSION_WINDOW_MS,
       AGENT_LEDGER_MAX_NEW_PER_SESSION_DAY,
     ),
   );

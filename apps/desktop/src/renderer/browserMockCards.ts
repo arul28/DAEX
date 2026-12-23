@@ -69,6 +69,14 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
     ] },
     { id: "second", header: "Notes", question: "Anything to say in the release notes?" },
   ] },
+  "question-crowded": {
+    request: { subagent: { name: "release-notes-writer-for-the-launch" } },
+    metadata: { mcpElicitation: true, serverName: "acme-warehouse-reporting" },
+    questions: [
+      { id: "first", header: "Release order", question: "Which one ships first?", options: [option("New checkout", "checkout"), option("Dark mode", "dark")] },
+      { id: "second", header: "Notes", question: "Anything to say in the release notes?" },
+    ],
+  },
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
