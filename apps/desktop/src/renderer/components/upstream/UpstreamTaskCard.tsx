@@ -12,7 +12,7 @@ import { ProviderLogo } from "../shared/ProviderLogos";
 import { PrBadge, WorkBadge } from "../terminals/LanePrBadge";
 import { SessionStatusLabel } from "../terminals/SessionStatusLabel";
 import { cn } from "../ui/cn";
-import { IssueTitleText } from "../issues/issueViewerParts";
+import { IssueTitleText } from "../issues/IssueTitleText";
 import { UpstreamProjectAvatar } from "./upstreamParts";
 import { UPSTREAM_TASK_STATE_TEXT, upstreamTaskChatMoves, upstreamTaskNote, type UpstreamTaskView } from "./upstreamTaskState";
 

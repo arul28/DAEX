@@ -12,7 +12,7 @@ import { PrStateGlyph } from "../terminals/LanePrBadge";
 import { WelcomeCardHead } from "../projects/ProjectWelcomeSidePanels";
 import ContributionSkyline, { ContributionSkylineToggle, type ContributionDay } from "../ui/ContributionSkyline";
 import { Dialog } from "../ui/dialog";
-import { IssueTitleText } from "../issues/issueViewerParts";
+import { IssueTitleText } from "../issues/IssueTitleText";
 import { UpstreamHero } from "./UpstreamHero";
 import { UpstreamCard, UpstreamProjectAvatar } from "./upstreamParts";
 import { UpstreamTaskRow } from "./UpstreamTaskRow";

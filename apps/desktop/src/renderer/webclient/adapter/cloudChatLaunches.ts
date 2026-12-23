@@ -115,6 +115,8 @@ type WaitingMessage = {
   staged: AgentChatFileRef[] | null;
   /** The tries that failed since the person last sent something. */
   tries: number;
+  /** The server was asked to keep it and gave no answer: it can have it, and would send it too. */
+  maybeOnServer?: boolean;
 };
 
 type HeldLaunch = {
@@ -181,6 +183,8 @@ const originOf = (pin: OpenProjectBinding | null | undefined): string | null => 
 /** It still goes on, or a Retry can make it go on. */
 const isUnfinished = ({ state }: Pick<CloudLaunchRecord, "state">): boolean => state === "failed" || state === "running" || CLOUD_LAUNCH_IN_PROGRESS.has(state);
 const isServerWaiting = (message: CloudLaunchMessage): boolean => message.state === "queued" || message.state === "sending";
+/** Row 1 is the message the launch started with. A delivered one is in the thread; "Cancelled." is one the person took back. */
+const isServerShown = (message: CloudLaunchMessage): boolean => message.seq > 1 && message.state !== "delivered" && message.error !== "Cancelled.";
 /** Words only, which the server can keep. The composer names what it shows also when that is the text itself. */
 const isPlainMessage = (message: Pick<ChatLaunchQueueMessageArgs, "text" | "displayText" | "attachments" | "contextAttachments">): boolean => (
   Boolean(message.text.trim())
@@ -552,8 +556,9 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     record.clonedAt ??= Date.now();
     if (Date.now() - record.clonedAt > SERVER_LAUNCH_BIND_WAIT_MS && server.state !== "joined") {
       noteChatOpened(record, "timed_out");
-      if (!record.launch || server.sessionId) complete(record);
-      else fail(record, new LaunchFailure(`The new computer started the lane, but ${BRAND.NAME} can't find it there. Retry to look again.`));
+      if (server.sessionId || server.state === "done") complete(record);
+      // One it only found can be on a computer this tab isn't connected to: the server's record goes on being the card.
+      else if (record.launch) fail(record, new LaunchFailure(`The new computer started the lane, but ${BRAND.NAME} can't find it there. Retry to look again.`));
     }
     return true;
   };
@@ -743,8 +748,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     try {
       const { messages } = await cloud().launchMessages(record.snapshot.launchId);
       if (!isCurrent(record, attempt)) return false;
-      // Row 1 is the message the launch started with. A delivered one is in the thread; "Cancelled." is one the person took back.
-      const next = messages.filter((message) => message.seq > 1 && message.state !== "delivered" && message.error !== "Cancelled.");
+      const next = messages.filter(isServerShown);
       if (JSON.stringify(next) === JSON.stringify(record.serverMessages)) return false;
       record.serverMessages = next;
       publish(record);
@@ -773,8 +777,11 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
     record.delivering = true;
     try {
       while (isCurrent(record, attempt) && record.snapshot.phase === "running" && !record.snapshot.cloud.handedOff) {
-        const message = record.waiting[0]?.message;
-        if (!message || !isPlainMessage(message)) return;
+        const entry = record.waiting[0];
+        if (!entry || !isPlainMessage(entry.message)) return;
+        const { message } = entry;
+        // Until it answers. The same id if this is sent again: the server keeps it once.
+        entry.maybeOnServer = true;
         const kept = await cloud().addLaunchMessage(record.snapshot.launchId, { messageId: message.id, text: message.text });
         if (!isCurrent(record, attempt)) return;
         record.waiting.shift();
@@ -807,6 +814,23 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
         const { message } = entry;
         if (entry.tries >= MAX_DELIVERY_TRIES) return;
         try {
+          if (entry.maybeOnServer) {
+            const messages = await cloud().launchMessages(record.snapshot.launchId).then((answer) => answer.messages, (error: unknown) => {
+              // It has no launch any more, so it sends nothing.
+              if (error instanceof CloudApiError && error.status === 404) return [];
+              throw error;
+            });
+            if (!isCurrent(record, attempt)) return;
+            entry.maybeOnServer = false;
+            const kept = messages.find((other) => other.messageId === message.id);
+            if (kept) {
+              record.waiting.shift();
+              if (isServerShown(kept)) keptByServer(record, kept);
+              else publish(record);
+              if (isServerWaiting(kept)) return;
+              continue;
+            }
+          }
           entry.staged ??= await launchFiles.stage(message.attachments ?? [], { sources: entry.sources, pin: record.pin }, binding);
           const brain = await deps.brain.queueMessage({
             launchId: record.snapshot.launchId,
@@ -1078,6 +1102,7 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
       if (record.snapshot.phase === "cancelled") throw new Error("This launch was cancelled.");
       if (record.snapshot.kind === "lane") throw new Error("This lane starts no chat, so it can't take messages.");
       const id = args.clientSendId?.trim() || crypto.randomUUID();
+      let maybeOnServer = false;
       // The server keeps words for a chat that doesn't exist yet, so they are sent with this tab closed too.
       if (isPlainMessage({ ...args, text }) && !record.waiting.length && !record.starting && !record.snapshot.cloud.handedOff && record.snapshot.phase === "running") {
         const { attempt } = record;
@@ -1088,10 +1113,11 @@ export function createCloudChatLaunches(deps: CloudChatLaunchHostDeps): {
         } catch (error) {
           // The chat is there already, or the server didn't answer: the message waits here and goes to the computer.
           if (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.code !== "chat_ready" && error.code !== "launch_closed" && error.status !== 404) throw error;
+          maybeOnServer = !(error instanceof CloudApiError) || error.status >= 500;
         }
       }
       if (record.waiting.length >= MAX_QUEUED_MESSAGES) throw new Error(`At most ${MAX_QUEUED_MESSAGES} messages can wait for the lane.`);
-      record.waiting.push({ message: toQueuedMessage({ ...args, text }, { id, createdAt: nowIso() }), sources: attachmentSources, staged: null, tries: 0 });
+      record.waiting.push({ message: toQueuedMessage({ ...args, text }, { id, createdAt: nowIso() }), sources: attachmentSources, staged: null, tries: 0, maybeOnServer });
       tryWaitingAgain(record);
       publish(record);
       await deliver(record);

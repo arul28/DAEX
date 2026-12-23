@@ -131,7 +131,7 @@ it: the iPhone app does not have it.
 |---|---|
 | A start with no launch behind it | 30 minutes (`CLOUD_UPSTREAM_CLAIM_MS`) |
 | Work with no pull request | One day |
-| An open or draft pull request | Until it is merged or closed, or GitHub's full list of open ones does not have it any more |
+| An open or draft pull request | Until it is merged or closed. One that no list of the project has is asked about by itself |
 | A merged pull request, and the issue is still open | Seven days |
 | A closed pull request | Free at once, also for the same person |
 

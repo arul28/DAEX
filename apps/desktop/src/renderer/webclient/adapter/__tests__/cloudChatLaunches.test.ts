@@ -19,9 +19,10 @@ function serverRecord(over: Partial<CloudLaunchRecord>): CloudLaunchRecord {
   } as unknown as CloudLaunchRecord;
 }
 
-function host(cloud: Partial<CloudApiClient>, brainGet: () => ChatLaunchSnapshot | null) {
+function host(cloud: Partial<CloudApiClient>, brainGet: () => ChatLaunchSnapshot | null, queueMessage = vi.fn()) {
   const brain = {
     get: vi.fn(async () => brainGet()),
+    queueMessage,
     list: vi.fn(async () => []),
     onEvent: vi.fn(() => () => {}),
   };
@@ -71,21 +72,24 @@ describe("cloud launches in a browser tab", () => {
     launches.dispose();
   });
 
-  it("gives the server the messages typed during the setup, so a closed tab doesn't lose them", async () => {
+  it("gives the server the messages typed during the setup, so a closed tab doesn't lose them and no message is sent twice", async () => {
     const addLaunchMessage = vi.fn(async (_launchId: string, message: { messageId: string; text: string }) => (
       { ...message, seq: 2, state: "queued", createdAt: 1, updatedAt: 1 }
     ));
     let accept!: (record: CloudLaunchRecord) => void;
+    let server = serverRecord({ state: "joining" });
+    let brain: ChatLaunchSnapshot | null = null;
+    const toComputer = vi.fn(async (_message: { text: string }) => brain);
     const launches = host({
       startLaunch: () => new Promise<CloudLaunchRecord>((resolve) => { accept = resolve; }),
-      launchStatus: vi.fn(async () => serverRecord({ state: "joining" })),
+      launchStatus: vi.fn(async () => server),
       activeLaunches: async () => ({ launches: [] }),
       addLaunchMessage,
-      launchMessages: vi.fn(async () => ({ messages: [] })),
-    } as unknown as Partial<CloudApiClient>, () => null);
+      launchMessages: vi.fn(async () => ({ messages: ["one", "two", "three"].map((text, index) => ({ messageId: text, text, seq: index + 2, state: "delivered" })) })),
+    } as unknown as Partial<CloudApiClient>, () => brain, toComputer);
     // As the composer sends it: what it shows is the text itself.
     const type = (text: string) => launches.chatLaunch.queueMessage({ launchId: LAUNCH_ID, text, displayText: text, clientSendId: text }, TAB);
-    await launches.chatLaunch.start(START, TAB);
+    const started = await launches.chatLaunch.start(START, TAB);
 
     // The server doesn't have the launch yet: the first message waits for it.
     await type("one");
@@ -97,6 +101,15 @@ describe("cloud launches in a browser tab", () => {
       [LAUNCH_ID, { messageId: "one", text: "one" }],
       [LAUNCH_ID, { messageId: "two", text: "two" }],
     ]);
+
+    // The server keeps this one, and its answer is lost. The computer gets only what the server doesn't send itself.
+    addLaunchMessage.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await type("three");
+    brain = { ...started, cloud: undefined, sequence: 7, laneCreated: true, sessionCreated: true } as unknown as ChatLaunchSnapshot;
+    server = serverRecord({ sessionId: LAUNCH_ID, updatedAt: 2 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await type("four");
+    expect(toComputer.mock.calls.map(([message]) => message.text)).toEqual(["four"]);
     launches.dispose();
   });
 

@@ -3,7 +3,7 @@ import { activityBoardColumn } from "../../../shared/attention/activityBoardColu
 import { ActivityColumnMark } from "../activity/ActivityColumnMark";
 import { ACTIVITY_COLUMN_PRESENTATION } from "../activity/activityPresentation";
 import { PrStateGlyph } from "../terminals/LanePrBadge";
-import { IssueTitleText } from "../issues/issueViewerParts";
+import { IssueTitleText } from "../issues/IssueTitleText";
 import { UPSTREAM_TASK_STATE_TEXT, upstreamTaskChatMoves, upstreamTaskNote, upstreamTaskRoute, type UpstreamTaskView } from "./upstreamTaskState";
 
 /** One of the person's tasks in a card of the start page. A click opens its chat. */

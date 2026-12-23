@@ -150,15 +150,17 @@ it("frees an issue whose pull request ended without anybody looking", async () =
   await owner({ repo: "kite-ui/kite" });
   await take("user_a", 1);
   await published("user_a", 1, { branch: "branch-20", prNumber: 20 });
-  const takenAt = async (at: number) => (await home("user_b", at)).issues.find((issue) => issue.number === 1)?.taken?.by ?? null;
-  expect(await takenAt(NOW + HOUR)).toBe("upstream");
-  // GitHub's full list of open ones has it, then it does not.
-  github["/repos/kite-ui/kite/pulls"] = [pull(20)];
-  sql.exec("delete from cloud_upstream_github");
-  expect(await takenAt(NOW + 48 * HOUR)).toBe("upstream");
-  github["/repos/kite-ui/kite/pulls"] = [];
-  sql.exec("delete from cloud_upstream_github");
-  expect(await takenAt(NOW + 48 * HOUR)).toBeNull();
+  // No list of the project names it, so GitHub is asked about it by itself.
+  const alone = async (extra: object) => {
+    github["/repos/kite-ui/kite/pulls/20"] = pull(20, extra);
+    sql.exec("delete from cloud_upstream_github");
+    return (await home("user_b", NOW + 48 * HOUR)).issues.find((issue) => issue.number === 1)?.taken?.by ?? null;
+  };
+  expect(await alone({})).toBe("upstream");
+  expect((await take("user_b", 2, 1, NOW + 48 * HOUR)).status).toBe(409);
+  expect(await alone({ state: "closed", closed_at: new Date(NOW + 40 * HOUR).toISOString() })).toBeNull();
+  // What the page offers can be started.
+  expect((await take("user_b", 2, 1, NOW + 48 * HOUR)).status).toBe(200);
 });
 
 it("counts a merged pull request after its lane is gone, one from a fork, and a second one after a closed one", async () => {

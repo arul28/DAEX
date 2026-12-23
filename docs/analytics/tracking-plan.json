@@ -1232,6 +1232,19 @@
       ]
     },
     {
+      "name": "ade_upstream_task",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "A task of DAEX Upstream (a person's own AI on an open source issue): started, its pull request is open, merged or closed. One per task and step. Never the project, the issue, the pull request or a name.",
+      "properties": [
+        "client",
+        "step"
+      ]
+    },
+    {
       "name": "ade_free_models_refused",
       "platforms": [
         "server"

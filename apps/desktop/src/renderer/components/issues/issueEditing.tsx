@@ -4,7 +4,7 @@ import { isMacRuntimeTarget } from "../../lib/platform";
 import { showToast } from "../app/toast/toastStore";
 import { cn } from "../ui/cn";
 import { IssueMarkdown } from "./issueMarkdown";
-import { IssueTitleText } from "./issueViewerParts";
+import { IssueTitleText } from "./IssueTitleText";
 import { isImeComposing } from "../../lib/imeComposition";
 
 /**

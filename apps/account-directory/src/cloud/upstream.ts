@@ -14,7 +14,7 @@
  * offered until a project's own rules can allow it.
  */
 
-import type { CloudWaitUntil } from "./analytics";
+import { captureUpstreamTask, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,
   CLOUD_UPSTREAM_CLAIM_MS,
@@ -161,6 +161,12 @@ const saveTask = (env: Pick<CloudEnv, "DB">, row: TaskRow): D1PreparedStatement 
   env.DB.prepare("update cloud_upstream_tasks set branch = ?, pr_number = ?, pr_state = ?, pr_closed_at = ? where user_id = ? and launch_id = ?")
     .bind(row.branch, row.pr_number, row.pr_state, row.pr_closed_at, row.user_id, row.launch_id);
 
+/** Saves what GitHub says about the task's pull request, and counts a new state of it. */
+function savePull(env: CloudEnv, was: TaskRow, next: TaskRow, now: number, waitUntil?: CloudWaitUntil): D1PreparedStatement {
+  if (next.pr_state && next.pr_state !== was.pr_state) captureUpstreamTask(env, waitUntil, next.user_id, next.pr_state === "merged" || next.pr_state === "closed" ? next.pr_state : "pull_open", next.launch_id, now);
+  return saveTask(env, next);
+}
+
 /** Every `/cloud/upstream` route, or null for another path. */
 export async function routeUpstream(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
   if (path !== CLOUD_PATHS.upstream && !path.startsWith(`${CLOUD_PATHS.upstream}/`)) return null;
@@ -192,12 +198,10 @@ async function namedIssue(env: Pick<CloudEnv, "DB">, repo: unknown, number: unkn
   return project ? { repo: project.repo, githubId: project.github_id, number } : fail("not_found", "That project is not part of Upstream.", 404);
 }
 
-/** A project's pull requests that GitHub listed, by number. `everyOpen`: no open one is missing. */
-type Pulls = { byNumber: ReadonlyMap<number, UpstreamPullFacts>; everyOpen: boolean };
-const pullsOf = (latest: UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>, open: UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>): Pulls => ({
-  byNumber: new Map([latest, open].flatMap((answer) => (answer.state === "ok" ? answer.value.items : [])).map((pull) => [pull.number, pull])),
-  everyOpen: open.state === "ok" && !open.value.full,
-});
+/** A project's pull requests that GitHub listed, by number. */
+type Pulls = ReadonlyMap<number, UpstreamPullFacts>;
+const pullsOf = (...lists: UpstreamAnswer<UpstreamPage<UpstreamPullFacts>>[]): Pulls =>
+  new Map(lists.flatMap((answer) => (answer.state === "ok" ? answer.value.items : [])).map((pull) => [pull.number, pull]));
 const isOpen = (state: CloudUpstreamPullState | null): boolean => state !== "merged" && state !== "closed";
 
 /** What GitHub says about the row's pull request. A list from before it was closed says nothing new: it is open again only with a later change. */
@@ -206,26 +210,29 @@ const withPull = (row: TaskRow, pull: UpstreamPullFacts): TaskRow =>
 
 /**
  * Which issues other people hold, by `issueKey`. A pull request that ended
- * since its person last looked is saved (`writes`) and holds no more. Neither
- * does one that GitHub lists no more: it ended too long ago to be named. (The
- * lists are minutes old, so work of the last day holds without them.)
+ * since its person last looked is saved (`writes`) and holds no more. One that
+ * no list of its project has is asked about by itself, and holds until GitHub
+ * answers.
  */
-function heldIssues(env: Pick<CloudEnv, "DB">, rows: readonly TaskRow[], pullsByRepo: ReadonlyMap<string, Pulls>, now: number): { held: Set<string>; writes: D1PreparedStatement[] } {
+async function heldIssues(env: CloudEnv, rows: readonly TaskRow[], pullsByRepo: ReadonlyMap<string, Pulls>, now: number, waitUntil?: CloudWaitUntil, waitMs = 0): Promise<{ held: Set<string>; writes: D1PreparedStatement[] }> {
+  const pulls = (row: TaskRow): Pulls | undefined => pullsByRepo.get(row.repo.toLowerCase());
+  const alone = rows.filter((row) => row.pr_number != null && isOpen(row.pr_state) && pulls(row)?.has(row.pr_number) === false).slice(0, MAX_SINGLE_PULLS);
+  const single = await readGithub(env, alone.map((row) => pullRead(row.repo, row.pr_number!)), now, waitUntil, waitMs);
+  const singles = new Map(alone.map((row, index) => [row, single[index]!]));
   const held = new Set<string>();
   const writes: D1PreparedStatement[] = [];
   for (const row of rows) {
-    const pulls = pullsByRepo.get(row.repo.toLowerCase());
-    const pull = row.pr_number == null ? undefined : pulls?.byNumber.get(row.pr_number);
-    const next = pull ? withPull(row, pull) : row;
-    if (next.pr_state !== row.pr_state) writes.push(saveTask(env, next));
-    const unlisted = row.pr_number != null && !pull && pulls?.everyOpen === true && row.created_at < now - HELD_MS;
-    if ((isOpen(next.pr_state) && !unlisted) || (next.pr_state === "merged" && (next.pr_closed_at ?? 0) > now - MERGED_HOLD_MS)) held.add(issueKey(row.repo, row.issue_number));
+    const answer = singles.get(row);
+    const pull = answer?.state === "ok" ? answer.value : row.pr_number == null ? undefined : pulls(row)?.get(row.pr_number);
+    const next = pull ? withPull(row, pull) : answer?.state === "gone" ? { ...row, pr_state: "closed" as const, pr_closed_at: now } : row;
+    if (next.pr_state !== row.pr_state) writes.push(savePull(env, row, next, now, waitUntil));
+    if (isOpen(next.pr_state) || (next.pr_state === "merged" && (next.pr_closed_at ?? 0) > now - MERGED_HOLD_MS)) held.add(issueKey(row.repo, row.issue_number));
   }
   return { held, writes };
 }
 
 function takenOf(repo: string, issue: UpstreamIssueFacts, pulls: Pulls, held: ReadonlySet<string>): CloudUpstreamTaken | null {
-  const pull = [...pulls.byNumber.values()].find((entry) => isOpen(entry.state) && entry.closes.includes(issue.number));
+  const pull = [...pulls.values()].find((entry) => isOpen(entry.state) && entry.closes.includes(issue.number));
   if (pull) return { by: "pull", number: pull.number, url: pull.url };
   if (issue.assignees[0]) return { by: "person", login: issue.assignees[0].login };
   return held.has(issueKey(repo, issue.number)) ? { by: "upstream" } : null;
@@ -269,8 +276,11 @@ async function upstreamHome(env: CloudEnv, userId: string, now: number, waitUnti
     readAllPages(env, read.map(({ repo, issues }) => ({ first: issues, read: (at) => issuesRead(repo, at) })), now, waitUntil),
     readAllPages(env, read.map(({ repo, open }) => ({ first: open, read: (at) => openPullsRead(repo, at) })), now, waitUntil),
   ]);
-  const pullsByRepo = new Map(read.map(({ repo, latest }, index) => [repo.toLowerCase(), pullsOf(latest, openLists[index]!)] as const));
-  const { held, writes } = heldIssues(env, heldRows.results ?? [], pullsByRepo, now);
+  const pullsByRepo = new Map(read.flatMap(({ repo, latest }, index) => {
+    const lists = [latest, openLists[index]!];
+    return lists.some((list) => list.state === "ok") ? [[repo.toLowerCase(), pullsOf(...lists)] as const] : [];
+  }));
+  const { held, writes } = await heldIssues(env, heldRows.results ?? [], pullsByRepo, now, waitUntil);
   const projects: CloudUpstreamProject[] = [];
   const issues: CloudUpstreamIssue[] = [];
   const waiting: string[] = [];
@@ -355,22 +365,22 @@ async function settleTasks(env: CloudEnv, rows: readonly OwnTaskRow[], pullsByRe
     const lane = lanes.get(row.launch_id);
     const reported: OwnTaskRow = lane ? { ...row, ...withLane(row, lane) } : row;
     if (!reported.branch || reported.pr_number !== row.pr_number) return reported;
-    const mine = [...pulls(row)?.byNumber.values() ?? []].filter((pull) => pull.branch === reported.branch && pull.createdAt > row.created_at);
+    const mine = [...pulls(row)?.values() ?? []].filter((pull) => pull.branch === reported.branch && pull.createdAt > row.created_at);
     return { ...reported, ...nextPull(reported, mine.length ? Math.max(...mine.map((pull) => pull.number)) : null) };
   });
   // Each open one is asked about by itself: the lists of a project are minutes old, and its person waits for the merge.
   // A closed one only changes when somebody opens it again: the lists have it, and an old one is left alone.
   const alone = named.filter((row) => row.pr_number != null && row.pr_state !== "merged"
-    && (row.pr_state !== "closed" || (!pulls(row)?.byNumber.has(row.pr_number) && (row.pr_closed_at ?? 0) > now - CLOSED_WATCH_MS)))
+    && (row.pr_state !== "closed" || (!pulls(row)?.has(row.pr_number) && (row.pr_closed_at ?? 0) > now - CLOSED_WATCH_MS)))
     .sort((a, b) => Number(a.pr_state === "closed") - Number(b.pr_state === "closed")).slice(0, MAX_SINGLE_PULLS);
   const single = await readGithub(env, alone.map((row) => pullRead(row.repo, row.pr_number!)), now, waitUntil, SINGLE_PULLS_WAIT_MS);
   const singles = new Map(alone.map((row, index) => [row.launch_id, single[index]!]));
   const writes: D1PreparedStatement[] = [];
   const settled = named.flatMap((row, index) => {
     const answer = singles.get(row.launch_id);
-    const pull = row.pr_number == null || row.pr_state === "merged" ? undefined : newerPull(answer?.state === "ok" ? answer.value : undefined, pulls(row)?.byNumber.get(row.pr_number));
+    const pull = row.pr_number == null || row.pr_state === "merged" ? undefined : newerPull(answer?.state === "ok" ? answer.value : undefined, pulls(row)?.get(row.pr_number));
     const next = pull ? { ...row, ...withPull(row, pull) } : row;
-    if (changed(rows[index]!, next)) writes.push(saveTask(env, next));
+    if (changed(rows[index]!, next)) writes.push(savePull(env, rows[index]!, next, now, waitUntil));
     return next.pr_number != null || row.going || row.launch === "failed" ? [next] : [];
   });
   return { rows: settled, writes };
@@ -391,7 +401,7 @@ async function readIssue(env: CloudEnv, userId: string, named: NamedIssue, now: 
   if (found.state === "gone" || found.value.pull || !offered(found.value.issue)) return fail("not_found", "That issue is not part of Upstream.", 404);
   if (!found.value.open) return fail("issue_closed", "That issue is closed now. Pick another one.", 409);
   const pulls = pullsOf(latest, open!);
-  const { held, writes } = heldIssues(env, heldRows.results ?? [], new Map([[named.repo.toLowerCase(), pulls]]), now);
+  const { held, writes } = await heldIssues(env, heldRows.results ?? [], new Map([[named.repo.toLowerCase(), pulls]]), now, waitUntil, waitMs);
   const { issue, body, shortened } = found.value;
   return { repo: named.repo, facts: facts.value, issue, body, shortened, taken: takenOf(named.repo, issue, pulls, held), writes };
 }
@@ -452,6 +462,7 @@ async function startTask(env: CloudEnv, userId: string, body: Record<string, unk
     return fail("already_started", own.going ? "You already work on this issue." : "You started this issue a moment ago. Try again in a few seconds.", 409);
   }
   logCloud("cloud.upstream.started", { userId, repo: named.repo, issue: named.number });
+  captureUpstreamTask(env, waitUntil, userId, "started", launchId, now);
   return json(taskOf(row));
 }
 

@@ -8,7 +8,6 @@ import { ANY_ISSUE, IssueFilterSelect, IssueSearchField } from "../issues/IssueF
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
-import { IssueTitleText } from "../issues/issueViewerParts";
 import { UpstreamIssue } from "./UpstreamIssue";
 import { UpstreamBack, UpstreamCard, upstreamTakenText } from "./upstreamParts";
 import { UPSTREAM_ROUTE, UPSTREAM_TASKS_ROUTE, upstreamIssueKey, upstreamIssueRoute, type UpstreamIssueRef } from "../../../shared/upstreamRoutes";
@@ -191,7 +190,7 @@ const IssueRow = memo(function IssueRow({ issue, project, mine, current, onOpen 
     >
       <GitHubIssueRowContent
         icon={<GitHubIssueStateIcon state="open" />}
-        title={<IssueTitleText>{issue.title}</IssueTitleText>}
+        title={issue.title}
         number={issue.number}
         project={project}
         when={new Date(issue.createdAt).toISOString()}
