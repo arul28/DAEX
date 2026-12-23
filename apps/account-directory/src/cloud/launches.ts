@@ -1102,10 +1102,13 @@ async function endRefusedRetry(env: CloudEnv, taken: LaunchRow, reason: string |
 /** One launch at a time works in a project's main folder. */
 const primaryBusy = (): Response => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
 
-/** Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them. */
+/**
+ * Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them.
+ * `skipped`: the launch was stopped on the computer (an app's cancel asks it before this server), and its agent never ran.
+ */
 function agentStartedIn(row: LaunchRow): boolean {
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending");
+  return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending" && stage.status !== "skipped");
 }
 
 /**
@@ -2991,10 +2994,7 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     }
     return json(recordOf(row, deps.now));
   }
-  const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  // `skipped`: the computer stopped the launch first (an app's cancel asks it before this server), and its agent never ran.
-  const agentStarted = stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending" && stage.status !== "skipped");
-  if (row.state === "done" || agentStarted) {
+  if (row.state === "done" || agentStartedIn(row)) {
     return fail("launch_started", "The lane already started. Delete its computer to stop it.", 409);
   }
   // Closed first, so the computer's next write is refused and a create in
@@ -3696,7 +3696,7 @@ export async function failUnjoinedLaunches(
     where l.state = 'failed' and l.continue_chat_id is not null and l.lane_id is not null and l.computer_used_at is null and l.sign_in_used_at is null and c.deleted_at is null
       and not exists (
         select 1 from json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end)
-        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') <> 'pending'
+        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
       )
     limit ?
   `).bind(AGENT_STAGE, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];

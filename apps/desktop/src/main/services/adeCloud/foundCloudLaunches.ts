@@ -1,4 +1,3 @@
-import { sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { createCloudChatLaunchHost, type CloudChatLaunchBridge, type CloudChatLaunchHostDeps } from "../../../shared/cloudChatLaunchHost";
@@ -26,6 +25,8 @@ type FoundCloudLaunchDeps =
     isOwn: (launchId: string) => boolean;
     /** Reaches a machine of the account: in the background it wakes nothing and leaves alone what the person disconnected. */
     connectMachine: MachineConnector["connect"];
+    /** Whether both name one repository of the account, renamed ones too. */
+    sameRepository: CloudChatLaunchHostDeps["sameRepository"];
     /** Deletes this app's copies of the files that waited to go to the launch's computer. */
     dropFiles: (launchId: string) => void;
   };
@@ -147,11 +148,11 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
     },
     projectOn: async (targetId, projectOrigin) => {
       const project = (await deps.listProjects(targetId)).find((entry) =>
-        entry.exists !== false && sameRepositoryHere(normalizeGitRemoteIdentity(entry.gitOriginUrl), projectOrigin));
+        entry.exists !== false && deps.sameRepository(normalizeGitRemoteIdentity(entry.gitOriginUrl), projectOrigin));
       return project ? await deps.resolveBinding(targetId, project.projectId, project.rootPath) : null;
     },
     brain,
-    sameRepository: sameRepositoryHere,
+    sameRepository: deps.sameRepository,
     samePin: (a, b) => a.key === b.key,
     catalog: () => {
       // The words of the first read come from the sizes this build knows.

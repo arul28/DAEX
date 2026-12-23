@@ -1,4 +1,4 @@
-import { currentRepositoryAddressHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { currentRepositoryAddressHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
@@ -194,6 +194,7 @@ export function registerCloudLaneLaunchIpc(args: {
   const found = createFoundCloudLaunches({
     ...transport,
     connectMachine: args.connectMachine,
+    sameRepository: sameRepositoryHere,
     emit: show,
     isOwn: (launchId) => service.owns(launchId) || starting.has(launchId),
     dropFiles: (launchId) => {

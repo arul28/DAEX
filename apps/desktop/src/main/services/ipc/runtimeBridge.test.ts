@@ -74,6 +74,8 @@ vi.mock("electron", () => ({
     isPackaged: true,
     // registerIpc disposes the Mac Desktop Escape hotkey on will-quit.
     once: vi.fn(),
+    on: vi.fn(),
+    removeListener: vi.fn(),
   },
   BrowserWindow: {
     fromWebContents: browserWindowFromWebContents,

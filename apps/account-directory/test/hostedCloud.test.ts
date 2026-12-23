@@ -249,7 +249,7 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
   expect(starts).toHaveLength(0);
 });
 
-it("Cancel after the computer stopped the launch deletes the computer, and keeps one somebody used however often it is sent", async () => {
+it("after the computer stopped the launch, Retry makes a new one, and Cancel keeps only a computer somebody used, however often it is sent", async () => {
   const { exec, rows, project, provider, launch, send } = await setup();
   provider.deletes = true;
   const stopped = async () => {
@@ -265,6 +265,14 @@ it("Cancel after the computer stopped the launch deletes the computer, and keeps
   const unused = await stopped();
   expect(await cancel(unused.launchId)).toMatchObject({ state: "cancelled", keptComputerId: null });
   expect(deletedAt(unused.instanceId)).not.toBeNull();
+
+  const again = await stopped();
+  const retried = await (await send("POST", "/cloud/launches", {
+    launchId: again.launchId, kind: "lane", os: "linux", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
+  })).json() as CloudLaunchRecord;
+  expect(retried.instanceId).toEqual(expect.any(String));
+  expect(retried.instanceId).not.toBe(again.instanceId);
+  expect(deletedAt(again.instanceId)).not.toBeNull();
 
   const used = await stopped();
   expect((await send("POST", `/cloud/instances/${used.instanceId}/use`, {})).status).toBe(200);

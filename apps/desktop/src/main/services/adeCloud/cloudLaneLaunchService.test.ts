@@ -1071,6 +1071,7 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
       isOwn: (launchId) => launchId === OWN,
       connectMachine,
       dropFiles,
+      sameRepository: (a, b) => a === b,
       forgetMachineConnections,
       listProjects: async () => [{ projectId: "p1", rootPath: "/work/app", gitOriginUrl: `https://${ORIGIN}.git` }] as never,
       resolveBinding: async () => BINDING as never,

@@ -4,6 +4,7 @@ import path from "node:path";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
 import {
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
+  cloudLaunchAgentBegan,
   cloudLaunchComputerWords,
   cloudLaunchFailureSentence,
   cloudLaunchOnSignIn,
@@ -465,7 +466,7 @@ export function createCloudLaneComputerStages(
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
         desktopApproval.sync(server, ownerAccountId);
         showServerRecord(record, server, desktopApproval);
-        if (server.state === "failed" && record.snapshot.cloud.instanceId && server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending")) {
+        if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
           // The computer's own launch failed after its agent began: that launch
           // is the one to hold, so Retry reaches the computer's retry instead
           // of a server that leaves a started launch as it is.

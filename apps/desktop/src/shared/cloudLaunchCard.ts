@@ -172,17 +172,19 @@ export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {
   return server.state !== "joined" || server.stages.some((stage) => stage.id === "clone" && stage.status === "done");
 }
 
+const agentStatus = (server: CloudLaunchRecord) => server.stages.find((stage) => stage.id === "agent")?.status ?? "pending";
+
 /**
- * The launch is its computer's from here: the server's Retry leaves it as it is (`agentStartedIn` in launches.ts).
- * `skipped` counts, as it does there: the computer stopped the launch, and it says so when asked.
+ * The agent's step started: the server's Retry leaves such a launch as it is (`agentStartedIn` in launches.ts),
+ * so its computer has the Retry. `skipped` never ran: the launch was stopped on the computer.
  */
 export function cloudLaunchAgentBegan(server: CloudLaunchRecord): boolean {
-  return server.stages.some((stage) => stage.id === "agent" && stage.status !== "pending");
+  return !["pending", "skipped"].includes(agentStatus(server));
 }
 
-/** The lane is there and its setup failed on the computer: the chat can start without it. */
+/** The lane is there and its setup failed on the computer: the chat can start without it, unless it was stopped there. */
 export function cloudLaunchSetupFailed(server: CloudLaunchRecord): boolean {
-  return server.state === "failed" && !cloudLaunchAgentBegan(server)
+  return server.state === "failed" && agentStatus(server) === "pending"
     && server.stages.some((stage) => stage.id === "environment" && stage.status === "failed");
 }
 
