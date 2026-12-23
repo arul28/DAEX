@@ -1890,13 +1890,13 @@ describe("RemoteConnectionService", () => {
     let evicted!: (targetId: string, error: Error) => void;
     const closed = () => new Error("Remote ADE service connection closed.");
     const dials: Array<{ answer: () => void; fail: () => void }> = [];
-    let failRead!: () => void;
+    const failReads: Array<() => void> = [];
     const pool = {
       connect: vi.fn((target: RemoteRuntimeTarget) => new Promise((resolve, reject) => {
         dials.push({ answer: () => resolve(connectResult(target)), fail: () => reject(closed()) });
       })),
       disconnect: vi.fn(),
-      callActionForTarget: vi.fn(() => new Promise((_resolve, reject) => { failRead = () => reject(closed()); })),
+      callActionForTarget: vi.fn(() => new Promise((_resolve, reject) => { failReads.push(() => reject(closed())); })),
       onHostStorageWait: vi.fn(() => () => {}),
       onHostUpdatingChange: vi.fn(() => () => {}),
       onEntryConnected: vi.fn(() => () => {}),
@@ -1922,7 +1922,8 @@ describe("RemoteConnectionService", () => {
       await vi.advanceTimersByTimeAsync(10_000);
       expect(dials).toHaveLength(2);
       expect(state()).toBe("error");
-      const read = service.callAction(computer.id, "project-1", { domain: "lane", action: "list" }).catch(() => "failed");
+      const read = () => service.callAction(computer.id, "project-1", { domain: "lane", action: "list" }).catch(() => "failed");
+      const reads = [read(), read()];
       await vi.advanceTimersByTimeAsync(0);
 
       const clicked = service.connect(computer.id, { explicit: true });
@@ -1933,8 +1934,8 @@ describe("RemoteConnectionService", () => {
       // The account still says asleep: the wake the click started is seconds old.
       asleep = true;
       vi.mocked(pool.disconnect).mockClear();
-      failRead();
-      await read;
+      failReads[0]!();
+      await reads[0];
       await vi.advanceTimersByTimeAsync(0);
       expect(state()).toBe("connecting");
       dials[1]!.fail();
@@ -1944,6 +1945,10 @@ describe("RemoteConnectionService", () => {
 
       dials[2]!.answer();
       await clicked;
+      asleep = false;
+      failReads[1]!();
+      await reads[1];
+      await vi.advanceTimersByTimeAsync(0);
       expect(state()).toBe("connected");
     } finally {
       vi.useRealTimers();

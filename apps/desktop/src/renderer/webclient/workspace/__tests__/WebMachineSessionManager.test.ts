@@ -625,6 +625,8 @@ describe("WebMachineSessionManager", () => {
       await vi.advanceTimersByTimeAsync(60 * 60_000);
       stop();
       expect([...seen]).toEqual(["idle"]);
+      await expect(manager.connectEnvironment("machine-1", { activate: false, background: true }))
+        .rejects.toMatchObject({ reason: "asleep" });
       expect(client.connect).toHaveBeenCalledTimes(5);
 
       // A person's connect during the rest reads as one, and ends the looks.

@@ -82,7 +82,9 @@ type SessionRecord = {
   projects: SyncMobileProjectSummary[];
   lastUsedAt: number;
   parked: boolean;
-  /** The next look at a cloud computer that announced its rest; null when it is not resting. */
+  /** A cloud computer that announced its rest; ends when it answers or a person connects it. */
+  resting: boolean;
+  /** The next look at a resting computer; null when none is left. */
   restTimer: ReturnType<typeof setTimeout> | null;
   /** When this session's last connection ended in this page; null while connected or never connected. */
   disconnectedAt: number | null;
@@ -174,7 +176,7 @@ function connectionState(
   const state = session.client.getStatus().state;
   if (state === "connected") return "live";
   // Asleep until a dial proves otherwise: a look at it is not a reconnect.
-  if (session.restTimer) return "offline";
+  if (session.resting) return "offline";
   if (state === "connecting" || state === "reconnecting" || state === "restoring") {
     return "reconnecting";
   }
@@ -502,7 +504,7 @@ export class WebMachineSessionManager {
     if (options.background !== true) this.acceptUserConnect(targetId);
     // Nobody asked, and nothing says it is awake (`connectAccountMachine` is
     // for a computer the account lists as running): a read does not dial it.
-    else if (this.sessions.get(targetId)?.restTimer) throw new WebMachineConnectSkipped("asleep");
+    else if (this.sessions.get(targetId)?.resting) throw new WebMachineConnectSkipped("asleep");
     return await this.connectAcceptedEnvironment(targetId, options);
   }
 
@@ -811,14 +813,18 @@ export class WebMachineSessionManager {
   private rest(session: SessionRecord): void {
     this.releaseClient(session);
     this.bindRecoveryToActiveSession();
+    this.endRest(session);
+    session.resting = true;
     this.scheduleRestLook(session, 0);
     this.emit();
   }
 
   private scheduleRestLook(session: SessionRecord, look: number): void {
-    this.endRest(session);
     const delayMs = REST_LOOK_DELAYS_MS[look];
-    if (delayMs === undefined) return;
+    if (delayMs === undefined) {
+      session.restTimer = null;
+      return;
+    }
     const timer = setTimeout(() => {
       void this.connectAcceptedEnvironment(session.targetId, { background: true }).then(
         () => this.bindRecoveryToActiveSession(),
@@ -832,8 +838,9 @@ export class WebMachineSessionManager {
   }
 
   private endRest(session: SessionRecord | undefined): void {
-    if (!session?.restTimer) return;
-    clearTimeout(session.restTimer);
+    if (!session) return;
+    session.resting = false;
+    if (session.restTimer) clearTimeout(session.restTimer);
     session.restTimer = null;
   }
 
@@ -884,6 +891,7 @@ export class WebMachineSessionManager {
       projects: [],
       lastUsedAt: Date.now(),
       parked: false,
+      resting: false,
       restTimer: null,
       disconnectedAt: null,
       disposers: [],

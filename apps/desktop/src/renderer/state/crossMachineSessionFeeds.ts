@@ -396,6 +396,8 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       // No listener, no trust: the next tick reads that machine's whole page.
       healthByMachineId.delete(feed.slotId);
       unlistedChatsByMachineId.delete(feed.slotId);
+      clearTimeout(unnamedChangeBySlotId.get(feed.slotId)?.timer ?? undefined);
+      unnamedChangeBySlotId.delete(feed.slotId);
     }
     for (const [key, { slotId, binding }] of wanted) {
       if (feeds.has(key)) continue;
