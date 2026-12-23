@@ -456,10 +456,8 @@ const SCHEDULE_TIME_ERROR_RE = /cron|runAt|delaySeconds|recur/i;
 const SCHEDULE_CHECK_ERROR_RE = /\bcheck (?:gates|must)\b|"check"/;
 
 /**
- * The keys of a `scheduleWork` call: its chat, reason, prompt and check command.
- * The same words at another time are another job (a morning and an evening check),
- * and so are the same words on another check (two PRs), so both must match too,
- * unless that is what the failure was about.
+ * A one-time job and a repeating job can use the same cron. A corrected
+ * retry can change the rejected time or check while keeping the other fields.
  */
 function scheduleObjectives(args: Record<string, unknown>, error: string | null): string[] {
   const chat = str(args.sessionId) ?? "";
@@ -467,12 +465,13 @@ function scheduleObjectives(args: Record<string, unknown>, error: string | null)
   const reason = objectiveText(args.reason);
   const prompt = objectiveText(args.prompt);
   if (!reason && !prompt) return [];
-  const words = `scheduleWork:${JSON.stringify([chat, reason, prompt])}`;
-  const job = `${words}?${str(args.check) ?? ""}`;
-  const timed = `${job}@${time}`;
-  if (error == null) return [words, job, timed];
-  if (SCHEDULE_CHECK_ERROR_RE.test(error)) return [words];
-  return [SCHEDULE_TIME_ERROR_RE.test(error) ? job : timed];
+  const recurring = str(args.cron) != null && args.recurring !== false;
+  const check = str(args.check) ?? "";
+  const key = (when: string | null, gate: string | null) =>
+    `scheduleWork:${JSON.stringify([chat, reason, prompt, recurring, when, gate])}`;
+  if (error == null) return [key(time, check), key(time, null), key(null, check)];
+  if (SCHEDULE_CHECK_ERROR_RE.test(error)) return [key(time, null)];
+  return [key(SCHEDULE_TIME_ERROR_RE.test(error) ? null : time, check)];
 }
 
 /** The PR or issue numbers of a `waitForEvent` call, in order. */
