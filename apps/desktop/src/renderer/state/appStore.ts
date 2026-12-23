@@ -2337,6 +2337,12 @@ export type AppState = {
       showCachedView?: boolean;
       /** Opens the folder as a tab behind Home when Home is in front: a window on Home stays, with its errors. */
       behindHome?: boolean;
+      /**
+       * A move the app makes by itself, with no press behind it. If it fails
+       * while another tab is still in front, that tab stays as it was: no
+       * banner, no recovery screen and no "Trust this folder?".
+       */
+      automatic?: boolean;
     },
   ) => Promise<void>;
   dismissWorktreeOpenPrompt: () => void;
@@ -4246,7 +4252,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
 
   switchProjectToPath: async (
     rootPath: string,
-    opts?: { skipWorktreeGate?: boolean; carryWorkView?: boolean; showCachedView?: boolean; behindHome?: boolean },
+    opts?: { skipWorktreeGate?: boolean; carryWorkView?: boolean; showCachedView?: boolean; behindHome?: boolean; automatic?: boolean },
   ) => {
     const behindHome = opts?.behindHome === true && (get().showWelcome || get().isNewTabOpen);
     // Worktree gate: when opening a path that is NOT already a warm tab, inspect
@@ -4535,6 +4541,12 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       // clears it); the caller still gets the rejection.
       if (frontSwitch !== frontSwitchGeneration) {
         if (get().cachedProjectViewRoot === rootPath) set({ cachedProjectViewRoot: null });
+        throw error;
+      }
+      // A warm tab or a saved view is the folder itself in front, so its
+      // failure shows even for a move nobody pressed.
+      if (opts?.automatic && !isWarmTabSwitch && !showsCachedView) {
+        set({ projectTransition: null, lanesLoading: false, projectTransitionError: null });
         throw error;
       }
       const failure = transitionFailureState("switching", error, rootPath);
