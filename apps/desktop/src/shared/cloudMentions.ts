@@ -88,8 +88,9 @@ export function normalizeCloudMention(mention: { os?: unknown; size?: unknown; i
 /** Serialize one DAEX Cloud mention into its chip/draft token form. */
 export function formatCloudMentionToken(mention: CloudMention): string {
   const normalized = normalizeCloudMention(mention);
-  if (normalized.os === "mac") return "@cloud:mac";
-  if (!normalized.size || normalized.size === "auto") return "@cloud:linux";
+  const ignoredSuffix = normalized.ignoredSize ? `?size=${normalized.ignoredSize}` : "";
+  if (normalized.os === "mac") return `@cloud:mac${ignoredSuffix}`;
+  if (!normalized.size || normalized.size === "auto") return `@cloud:linux${ignoredSuffix}`;
   return `@cloud:linux?size=${normalized.size}`;
 }
 

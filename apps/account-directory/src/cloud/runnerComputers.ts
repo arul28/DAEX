@@ -129,6 +129,12 @@ const TERMINAL_RUNNER_STATUSES: ReadonlySet<string> = new Set([
   "failed", "error", "deleting", "deleted",
 ]);
 
+/** True when a runner computer's status is active (awake/starting, neither resting nor terminal). */
+export function isActiveRunnerStatus(status: string | null | undefined): boolean {
+  const s = status ?? "";
+  return !isRestingStatus(s) && !TERMINAL_RUNNER_STATUSES.has(s);
+}
+
 /**
  * True when `instanceId` is an active (awake/starting, non-resting, non-deleted)
  * borrowed runner owned by `chatId`. Sleeping runners return false so local-chat
@@ -146,7 +152,5 @@ export async function isChatRunnerComputer(
     where r.user_id = ? and r.instance_id = ? and r.chat_id = ? and c.deleted_at is null
     limit 1
   `).bind(userId, instanceId, chatId).first<{ status: string | null }>();
-  if (!row) return false;
-  const status = row.status ?? "";
-  return !isRestingStatus(status) && !TERMINAL_RUNNER_STATUSES.has(status);
+  return row != null && isActiveRunnerStatus(row.status);
 }

@@ -163,13 +163,23 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
     } else if (token.startsWith("--kind=")) {
       kind = token.slice("--kind=".length);
     } else if (token === "--os") {
-      os = args[index + 1] ?? "";
-      index += 1;
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        os = next;
+        index += 1;
+      } else {
+        os = "";
+      }
     } else if (token.startsWith("--os=")) {
       os = token.slice("--os=".length);
     } else if (token === "--size") {
-      size = args[index + 1] ?? "";
-      index += 1;
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        size = next;
+        index += 1;
+      } else {
+        size = "";
+      }
     } else if (token.startsWith("--size=")) {
       size = token.slice("--size=".length);
     } else if (token.startsWith("-")) {
@@ -202,9 +212,15 @@ export function cloudRunnerSpecFor(
   rawOs: string | null | undefined,
   rawSize: string | null | undefined,
 ): CloudRunnerSpecResult {
+  if (rawOs !== null && rawOs !== undefined && !rawOs.trim()) {
+    return { ok: false, error: "--os takes linux or mac." };
+  }
   const osNorm = rawOs?.trim().toLowerCase() || null;
   if (osNorm && osNorm !== "linux" && osNorm !== "mac") {
     return { ok: false, error: "--os takes linux or mac." };
+  }
+  if (rawSize !== null && rawSize !== undefined && !rawSize.trim()) {
+    return { ok: false, error: `--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.` };
   }
   const sizeRaw = rawSize?.trim().toLowerCase().replace(/[\s-]+/g, "") || null;
   let explicitSize: CloudDeviceRunnerSize | null = null;

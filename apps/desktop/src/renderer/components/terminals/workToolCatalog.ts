@@ -336,8 +336,6 @@ export type LeftoverMachine = {
   use: RemoteWorkCopyUse;
   /** "your code", "a simulator", "an emulator", "a screen", "an app". */
   things: string[];
-  /** Live borrowed DAEX Cloud runner id when this leftover lives on a runner (deleted via cloud action, never via Connections). */
-  cloudRunnerInstanceId?: string;
 };
 
 /**
@@ -379,11 +377,7 @@ export function leftoverMachines(
     const looksLikeCloudRunner = use.machineName === ADE_CLOUD_NAME || use.machineName === CLOUD_MAC_NAME || isAdeCloudComputer({ machineKey: use.machineKey });
     if (!liveRunner && looksLikeCloudRunner && cloudIndexKnown) continue;
     const things = ["your code", ...DEVICE_KIND_ORDER.filter((kind) => use[DEVICE_KINDS[kind].flag]).map((kind) => DEVICE_KINDS[kind].thing)];
-    out.push({
-      use,
-      things,
-      ...(liveRunner ? { cloudRunnerInstanceId: liveRunner.instanceId } : {}),
-    });
+    out.push({ use, things });
   }
   return out;
 }

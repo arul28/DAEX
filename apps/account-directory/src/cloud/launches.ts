@@ -1967,9 +1967,14 @@ async function liveRunnerLaunchAnswer(
     }, now), 200);
   }
   const liveRows = (await env.DB.prepare(`
-    select * from cloud_launches
-    where user_id = ? and runner_chat_id = ? and kind = 'runner' and ${LIVE_BOT_LAUNCH_SQL}
-    order by created_at desc limit 5
+    select l.* from cloud_launches l
+    left join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
+    where l.user_id = ? and l.runner_chat_id = ? and l.kind = 'runner' and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
+      and (
+        l.instance_id is null
+        or (c.instance_id is not null and c.deleted_at is null and c.mac_delete_after_save_at is null and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted'))
+      )
+    order by l.created_at desc limit 5
   `).bind(userId, chatSessionId, now).all<LaunchRow>()).results ?? [];
   for (const row of liveRows) {
     const facts = runnerLaunchFactsOf(row);
@@ -2068,10 +2073,15 @@ async function handleRunnerStart(
       insert into cloud_launches (launch_id, user_id, state, kind, size_id, project_origin, request_json, join_salt, join_hash, runner_chat_id, created_at, updated_at, expires_at)
       select ?, ?, 'making', 'runner', ?, ?, ?, ?, ?, ?, ?, ?, ?
       where not exists (
-        select 1 from cloud_launches
-        where user_id = ? and runner_chat_id = ? and kind = 'runner'
-          and ((? = 'mac' and size_id is null) or (? = 'linux' and size_id is not null))
-          and ${LIVE_BOT_LAUNCH_SQL}
+        select 1 from cloud_launches l
+        left join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
+        where l.user_id = ? and l.runner_chat_id = ? and l.kind = 'runner'
+          and ((? = 'mac' and l.size_id is null) or (? = 'linux' and l.size_id is not null))
+          and ${LIVE_BOT_LAUNCH_SQL.replace(/\b(state|expires_at)\b/g, "l.$1")}
+          and (
+            l.instance_id is null
+            or (c.instance_id is not null and c.deleted_at is null and c.mac_delete_after_save_at is null and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted'))
+          )
       )
       on conflict (launch_id) do nothing
     `).bind(
@@ -3606,7 +3616,7 @@ export async function failUnjoinedLaunches(
   // of "making" for a week.
   const unmade = (await env.DB.prepare(`
     select * from cloud_launches l
-    where l.state = 'making' and l.instance_id is null and l.kind in ('chat', 'lane') and l.updated_at <= ?
+    where l.state = 'making' and l.instance_id is null and l.kind in ('chat', 'lane', 'runner') and l.updated_at <= ?
       and not exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.request_id = l.launch_id and c.deleted_at is null)
     limit ?
   `).bind(now - MADE_NOTHING_AFTER_MS, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];

@@ -1048,6 +1048,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "cloud.phone_provider",
   "cloud.update",
   "cloud.set_limits",
+  "cloud.runner_ensure",
+  "cloud.runner_stop",
   "cloud.lane_launch",
   "cloud.lane_launch_cancel",
   "cloud.tier_request",

@@ -1055,10 +1055,17 @@ export async function createMachineRemoteConnection(
     // Loaded only on a --machine call, as the brain's own copy is (`cli.ts`).
     const rules = await import("./services/account/agentMachineBridge");
     const { wake, mayWake } = wakeFor(method, params, rules);
-    // Every budget the brain spends on the call (a start, the connects, a clone, the command), and a margin.
-    const outerMs = rules.machineCallOuterBudgetMs({ timeoutMs: options.timeoutMs, label, mayWake, clone: options.machineClone === true || method === "projects.clone" });
     const asFolder = folderInUse && isFolderCall(method, params);
     const scope = asFolder ? await folderScope() : machineCallScopeFor(method, params, options, localOriginUrl);
+    // Every budget the brain spends on the call (a start, the connects, a clone, the command), and a margin.
+    // A borrowed DAEX Cloud runner auto-clones missing repos on repo-scoped calls, so include the clone budget.
+    const mayAutoClone = scope.kind === "repo" && Boolean(options.cloudRunner);
+    const outerMs = rules.machineCallOuterBudgetMs({
+      timeoutMs: options.timeoutMs,
+      label,
+      mayWake,
+      clone: options.machineClone === true || method === "projects.clone" || mayAutoClone,
+    });
     try {
       const answer = await socketClient.request("machines.call", {
         machine,
@@ -2323,6 +2330,11 @@ export function peekCloudRunnerOs(command: readonly string[]): "linux" | "mac" |
   for (let i = 0; i < command.length; i += 1) {
     const token = command[i]!;
     if (token === "--") break;
+    const flagName = token.split("=")[0]!;
+    if (flagName !== "--os" && flagName !== "--size" && !token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(flagName) || VALUE_CARRIER_FLAGS.has(flagName))) {
+      i += 1;
+      continue;
+    }
     if (token === "--os") {
       const next = command[i + 1]?.trim().toLowerCase();
       if (next === "linux" || next === "mac") return next;
@@ -2338,16 +2350,17 @@ export function peekCloudRunnerOs(command: readonly string[]): "linux" | "mac" |
 /**
  * Pulls `--os <linux|mac>` and `--size <auto|small|medium|large|xlarge>` before `--`
  * for `--machine cloud` runner calls. Leaves subcommand-owned pixel geometry
- * (`--size 600x800` or `window`/`resize` subcommands) untouched in `command`.
+ * (`--size 600x800` or `window`/`resize` subcommands) and operands owned by
+ * value-carrying flags untouched in `command`.
  */
 export function extractCloudRunnerFlags(command: readonly string[]): {
   command: string[];
   os: "linux" | "mac" | null;
-  size: "small" | "medium" | "large" | "xlarge" | null;
+  size: "small" | "medium" | "large" | "xlarge" | "auto" | null;
 } {
   const kept: string[] = [];
   let os: "linux" | "mac" | null = null;
-  let size: "small" | "medium" | "large" | "xlarge" | null = null;
+  let size: "small" | "medium" | "large" | "xlarge" | "auto" | null = null;
   let pastDashes = false;
   const sub = (command[1] ?? "").toLowerCase();
   const subOwnsSize = SUBCOMMANDS_OWNING_SIZE.has(sub);
@@ -2360,6 +2373,12 @@ export function extractCloudRunnerFlags(command: readonly string[]): {
     if (token === "--") {
       pastDashes = true;
       kept.push(token);
+      continue;
+    }
+    const flagName = token.split("=")[0]!;
+    if (flagName !== "--os" && flagName !== "--size" && !token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(flagName) || VALUE_CARRIER_FLAGS.has(flagName))) {
+      kept.push(token);
+      if (i + 1 < command.length) kept.push(command[++i]!);
       continue;
     }
     if (token === "--os" || token.startsWith("--os=")) {
@@ -2382,7 +2401,7 @@ export function extractCloudRunnerFlags(command: readonly string[]): {
       if (compact !== "auto" && !isCloudTierId(compact)) {
         throw new CliUsageError(`--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.`);
       }
-      size = compact === "auto" ? null : compact;
+      size = compact === "auto" ? "auto" : compact;
       continue;
     }
     kept.push(token);
@@ -2406,7 +2425,7 @@ function deviceKindForCloudRunnerPrimary(primary: string): DeviceKind | null {
 export function stripCloudRunnerFlags(parsed: ParsedCli): ParsedCli {
   const extracted = extractCloudRunnerFlags(parsed.command);
   const os = extracted.os ?? parsed.options.cloudRunner?.os;
-  const size = extracted.size ?? parsed.options.cloudRunner?.size ?? null;
+  const size = extracted.size !== null ? extracted.size : (parsed.options.cloudRunner?.size ?? null);
   return {
     ...parsed,
     command: extracted.command,
@@ -2441,7 +2460,7 @@ export async function ensureCloudRunnerTarget(
   const primary = CLI_COMMAND_ALIASES[(parsed.command[0] ?? "").toLowerCase()] ?? (parsed.command[0] ?? "").toLowerCase();
   const extracted = extractCloudRunnerFlags(parsed.command);
   const rawOs = extracted.os ?? parsed.options.cloudRunner?.os ?? (primary === "apple" || primary === "expo" ? "mac" : null);
-  const rawSize = extracted.size ?? parsed.options.cloudRunner?.size ?? null;
+  const rawSize = extracted.size !== null ? extracted.size : (parsed.options.cloudRunner?.size ?? null);
 
   const deviceKind = deviceKindForCloudRunnerPrimary(primary);
   let os: "linux" | "mac";
@@ -2458,10 +2477,10 @@ export async function ensureCloudRunnerTarget(
     }
   } else {
     os = rawOs ?? "linux";
-    if (os === "mac" && rawSize) {
+    if (os === "mac" && rawSize && rawSize !== "auto") {
       throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.`);
     }
-    size = os === "mac" ? null : rawSize;
+    size = os === "mac" || rawSize === "auto" ? null : rawSize;
   }
 
   let projectOrigin: string | null = null;

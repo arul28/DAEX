@@ -1100,7 +1100,7 @@ export type GlobalOptions = {
   /** Verified borrowed DAEX Cloud runner target for this command (set by `ensureCloudRunnerTarget` or `withChatDeviceChoice`). */
   cloudRunner?: {
     os?: "linux" | "mac";
-    size?: "small" | "medium" | "large" | "xlarge" | null;
+    size?: "small" | "medium" | "large" | "xlarge" | "auto" | null;
     instanceId?: string;
     machineKey?: string;
     label?: string;
@@ -29210,7 +29210,7 @@ function versionOutput(): string {
   return `${BRAND.LEGACY_CLI} ${VERSION}\n`;
 }
 
-type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy">>;
+type CliPlanOptions = Pick<GlobalOptions, "socketPath" | "projectRoot"> & Partial<Pick<GlobalOptions, "json" | "machine" | "machineProject" | "machineWorkCopy" | "cloudRunner">>;
 
 /** Only the action's own result determines failure. Nested checks and list rows are data. */
 function businessExitCode(value: unknown): number {
@@ -29683,7 +29683,13 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "search") return buildSearchPlan(args);
   if (primary === "prs" || primary === "pr") return buildPrPlan(args, options.projectRoot ?? null);
   const shellRemote: ShellRemoteTarget | null = options.machine?.trim()
-    ? { machine: options.machine.trim(), project: options.machineProject?.trim() || null }
+    ? {
+      machine: options.machine.trim(),
+      project: options.machineProject?.trim() || null,
+      runnerOs: isCloudRunnerSelector(options.machine)
+        ? (options.cloudRunner?.os ?? peekCloudRunnerOs(args))
+        : null,
+    }
     : null;
   if (primary === "shell" || primary === "pty") return buildShellPlan(args, options.machineWorkCopy != null, shellRemote);
   if (primary === "terminal" || primary === "term") return buildTerminalPlan(args, shellRemote);
@@ -46999,7 +47005,7 @@ function formatTerminalList(value: unknown): string {
 }
 
 /** Where `shell start --machine` ran, for the command that reads it back. */
-type ShellRemoteTarget = { machine: string; project: string | null };
+type ShellRemoteTarget = { machine: string; project: string | null; runnerOs?: "linux" | "mac" | null };
 
 function formatPtyCreate(value: unknown, remote: ShellRemoteTarget | null = null): string {
   const result = isRecord(value) ? value : {};
@@ -47019,7 +47025,8 @@ function formatPtyCreate(value: unknown, remote: ShellRemoteTarget | null = null
 /** Flags that send the next `daex terminal` command to the machine this one ran on. */
 function onMachineFlags(remote: ShellRemoteTarget | null): string {
   if (!remote) return "";
-  return ` --machine ${quoteShellArg(remote.machine)}${remote.project ? ` --machine-project ${quoteShellArg(remote.project)}` : ""}`;
+  const osFlag = remote.runnerOs === "mac" ? " --os mac" : "";
+  return ` --machine ${quoteShellArg(remote.machine)}${osFlag}${remote.project ? ` --machine-project ${quoteShellArg(remote.project)}` : ""}`;
 }
 
 /** `terminal watch`: both ids whole, since the next command takes them. */

@@ -8129,6 +8129,18 @@ function AgentChatComposerImpl({
     }
 
     if (event.currentTarget instanceof HTMLDivElement) {
+      const focusedCloudSegment = document.activeElement instanceof HTMLElement
+        ? document.activeElement.closest<HTMLElement>("[data-cloud-segment]")
+        : null;
+      const focusedCloudChip = focusedCloudSegment?.closest<HTMLElement>("[data-composer-chip='cloud']") ?? null;
+      if (focusedCloudSegment && focusedCloudChip && event.currentTarget.contains(focusedCloudChip)) {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          openCloudChipSegment(focusedCloudChip, focusedCloudSegment.dataset.cloudSegment as CloudChipSegment);
+          return;
+        }
+      }
       const focusedChip = document.activeElement instanceof HTMLElement
         ? document.activeElement.closest<HTMLElement>("[data-smart-link-url], [data-composer-chip='chat-context']")
         : null;
@@ -8436,7 +8448,7 @@ function AgentChatComposerImpl({
         // things in the two places the SAME editor is used. `handleKeyDown`
         // already implements this; delegate rather than restate it.
         const focusedChip = document.activeElement instanceof HTMLElement
-          ? document.activeElement.closest<HTMLElement>("[data-smart-link-url], [data-composer-chip='chat-context']")
+          ? document.activeElement.closest<HTMLElement>("[data-smart-link-url], [data-composer-chip='chat-context'], [data-composer-chip='cloud'] [data-cloud-segment]")
           : null;
         if (focusedChip && event.currentTarget.contains(focusedChip)) {
           handleKeyDown(event);

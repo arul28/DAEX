@@ -382,6 +382,21 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return data.map(readInstance);
     },
 
+    async listCloudMachineKeys(): Promise<Set<string>> {
+      const body = record(await request("GET", `${CLOUD_PATHS.bootstrap}?instances=0`, { coalesce: true }));
+      const machines = record(body?.machines)?.machines;
+      if (!Array.isArray(machines)) {
+        throw new Error(`${BRAND.CLOUD_NAME} sent a machine list ${BRAND.NAME} couldn't read.`);
+      }
+      const keys = new Set<string>();
+      for (const entry of machines) {
+        const row = record(entry);
+        const key = typeof row?.machineKey === "string" ? row.machineKey.trim().toLowerCase() : "";
+        if (key && record(row?.cloud)) keys.add(key);
+      }
+      return keys;
+    },
+
     async getInstance(id: string): Promise<CloudInstance> {
       return readInstance(await request("GET", instancePath(id)));
     },

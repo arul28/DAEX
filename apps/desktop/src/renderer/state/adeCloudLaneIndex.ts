@@ -113,9 +113,13 @@ function parseSavedCloudRunners(raw: unknown): AdeCloudRunnerComputer[] {
     if (!entry || typeof entry !== "object") return [];
     const row = entry as Record<string, unknown>;
     if (typeof row.instanceId !== "string" || !row.instanceId || typeof row.chatId !== "string" || !row.chatId) return [];
-    const state = typeof row.state === "string" && VALID_CLOUD_MACHINE_STATES.has(row.state)
+    // Never restore an awake state (`running`/`starting`) from localStorage before a
+    // live read confirms the runner is still awake; otherwise a local chat could send
+    // text to sponsored-card selection for a runner that already slept or was deleted.
+    const savedState = typeof row.state === "string" && VALID_CLOUD_MACHINE_STATES.has(row.state)
       ? row.state as CloudMachine["state"]
       : "stopped";
+    const state: CloudMachine["state"] = savedState === "running" || savedState === "starting" ? "stopped" : savedState;
     return [{
       instanceId: row.instanceId,
       chatId: row.chatId,
@@ -217,7 +221,7 @@ function noteCloudLaneComputers(
   runners: readonly AdeCloudRunnerComputer[] = state.runners,
 ): void {
   const readAtMs = Date.now();
-  if (state.known && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)) {
+  if (state.known && state.readAtMs !== null && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)) {
     // Same list: fresher, but nothing for a listener to redraw.
     state = { ...state, readAtMs };
     return;
@@ -460,9 +464,12 @@ export function cloudRunnersForChat(
  */
 export function activeCloudRunnerForChat(
   chatId: string | null | undefined,
-  runners: readonly AdeCloudRunnerComputer[] = state.runners,
+  runners?: readonly AdeCloudRunnerComputer[],
 ): AdeCloudRunnerComputer | null {
-  const live = cloudRunnersForChat(chatId, runners);
+  // Require a live read in this window before treating the module's runner list
+  // as active so stale localStorage copies can never trigger ads or send text.
+  if (runners === undefined && state.readAtMs === null) return null;
+  const live = cloudRunnersForChat(chatId, runners ?? state.runners);
   return live.find((runner) => runner.state === "running" || runner.state === "starting") ?? null;
 }
 

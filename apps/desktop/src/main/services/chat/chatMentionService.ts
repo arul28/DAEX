@@ -447,10 +447,11 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     // hostname shape when the cloud list could not be read so personal hosts
     // like `devmachine` or `workserver` are never misclassified.
     const isCloud = rawName === BRAND.CLOUD_NAME
+      || directoryMachine?.cloud != null
       || isCloudMacInstanceId(hostCandidate)
       || (cloudKeys != null
         ? Boolean(machineKey && cloudKeys.has(machineKey.toLowerCase()))
-        : isFallbackCloudInstanceName(hostCandidate));
+        : Boolean(deps.listCloudMachineKeys) && isFallbackCloudInstanceName(hostCandidate));
     const displayName = isCloud ? BRAND.CLOUD_NAME : (rawName || machineKey || "another machine");
     return { machineKey, displayName, isCloud };
   };
@@ -584,12 +585,15 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     // them as individual machines in the `@` mention menu.
     const ownMachines = roster.machines.filter((machine) => {
       if (accountMachineDisplayName(machine) === BRAND.CLOUD_NAME) return false;
+      if (machine.cloud != null) return false;
       const hostCandidate = machine.name?.trim() || "";
       if (isCloudMacInstanceId(hostCandidate)) return false;
       if (cloudKeys != null) {
         return !cloudKeys.has(machine.machineKey.toLowerCase());
       }
-      return !isFallbackCloudInstanceName(hostCandidate);
+      // Only fall back to the instance-name heuristic when a Cloud-key reader was
+      // supplied and failed; otherwise personal hosts like `devmachine` stay visible.
+      return deps.listCloudMachineKeys ? !isFallbackCloudInstanceName(hostCandidate) : true;
     });
     return ownMachines.map((machine) => accountMachineMentionSuggestion(machine, {
       activityItems: roster.activity,

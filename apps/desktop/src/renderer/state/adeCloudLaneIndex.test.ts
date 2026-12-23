@@ -260,8 +260,8 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
   it("tracks multiple borrowed runners per chat, hides deleting runners, excludes sleeping runners from ads, and validates cloud mentions & device specs", async () => {
     vi.resetModules();
     const index = await import("./adeCloudLaneIndex");
-    const { buildCloudMentionDetail, parseCloudMentions } = await import("../../shared/cloudMentions");
-    const { cloudRunnerSpecFor } = await import("../../shared/types/deviceSources");
+    const { buildCloudMentionDetail, formatCloudMentionToken, parseCloudMentions } = await import("../../shared/cloudMentions");
+    const { cloudRunnerSpecFor, devicesSubcommand } = await import("../../shared/types/deviceSources");
 
     const base = {
       type: "box" as const,
@@ -296,6 +296,7 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     expect(xl).toMatchObject({ os: "linux", size: "xlarge" });
     const [bad] = parseCloudMentions("run on @cloud:linux?size=huge now");
     expect(bad).toMatchObject({ os: "linux", size: "auto", ignoredSize: "huge" });
+    expect(formatCloudMentionToken(bad!)).toBe("@cloud:linux?size=huge");
     expect(buildCloudMentionDetail(bad!).hint).toMatch(/Ignored from the chip: size "huge"/);
     expect(buildCloudMentionDetail({ os: "mac", size: null }).hint).not.toContain("android@cloud");
 
@@ -303,6 +304,9 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     expect(cloudRunnerSpecFor("ios", "linux", null)).toMatchObject({ ok: false });
     expect(cloudRunnerSpecFor("android", "linux", "small")).toMatchObject({ ok: false });
     expect(cloudRunnerSpecFor("app", "mac", "medium")).toMatchObject({ ok: false });
+    expect(cloudRunnerSpecFor("app", "", null)).toMatchObject({ ok: false });
+    expect(cloudRunnerSpecFor("app", "linux", "")).toMatchObject({ ok: false });
+    expect(devicesSubcommand(["use", "app@cloud", "--os", "--size", "medium"])).toMatchObject({ os: "", size: "medium" });
     expect(cloudRunnerSpecFor("ios", "mac", null)).toEqual({ ok: true, kind: "runner", os: "mac", size: null });
     expect(cloudRunnerSpecFor("android", null, null)).toEqual({ ok: true, kind: "runner", os: "linux", size: "large" });
   });

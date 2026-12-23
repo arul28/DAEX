@@ -772,6 +772,9 @@ async function useDevice(
   const parsed = parseDeviceId(typed);
   if (!parsed.ok) throw new CliUsageError(parsed.error);
   const { kind, source } = parsed.id;
+  if (source.kind !== "cloud" && (cloudOpts.os != null || cloudOpts.size != null)) {
+    throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
+  }
   const single = thisMachineOnly(options);
   if (source.kind === "cloud") {
     const id = formatDeviceId(parsed.id);
@@ -885,7 +888,7 @@ export async function runDevicesCommand(parsed: ParsedCli): Promise<{ output: st
     const result = await useDevice(options, rest.join(" "), { os, size });
     return { output: print(result.value, result.text), exitCode: 0 };
   }
-  if (os || size) throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
+  if (os != null || size != null) throw new CliUsageError("--os and --size apply only to daex devices use <kind>@cloud.");
   if (sub === "current") {
     const result = await currentDevices(options);
     return { output: print(result.value, result.text), exitCode: 0 };

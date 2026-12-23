@@ -368,8 +368,8 @@ function CloudLaneStatusMenu({
         pin: scope.pin,
         kind: "screen",
         machine: { kind: "cloud", os: "mac" },
-      }).finally(() => {
-        requestWorkTool("mac-desktop");
+      }).then((kept) => {
+        if (kept) requestWorkTool("mac-desktop");
       });
       return;
     }

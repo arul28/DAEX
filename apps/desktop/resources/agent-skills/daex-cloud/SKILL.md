@@ -192,7 +192,7 @@ When a chat runs on the person's local machine (for instance a busy Mac) and nee
 ```bash
 daex devices use app@cloud --size medium          # or screen@cloud, android@cloud, ios@cloud --os mac
 daex app-control launch --command "npm run dev"   # now runs on this chat's DAEX Cloud runner
-daex shell start --machine cloud --size large --wait -- npm test
+daex shell start --machine cloud --wait -- npm test  # reuses this chat's Linux runner (or pass --size large in a chat with no Linux runner yet)
 daex app-control launch --machine cloud --os mac --command "npm run dev"
 daex cloud runner status --text                   # inspect this chat's runner
 daex cloud runner stop --text                     # put it to sleep when done

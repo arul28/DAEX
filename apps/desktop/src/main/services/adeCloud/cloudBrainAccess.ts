@@ -4,7 +4,6 @@
  * with the desktop's own copy of the same rules.
  */
 
-import { CLOUD_RUNNER_METADATA } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeAccountMachine } from "../../../shared/types/account";
@@ -60,23 +59,48 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
      * allowing this chat's own borrowed runner (with automatic `--clone`).
      */
     async checkRemoteWorkTarget(
-      machine: Pick<AdeAccountMachine, "machineKey" | "name">,
+      machine: Pick<AdeAccountMachine, "machineKey" | "name" | "cloud">,
       callerChatSessionId: string | null,
     ): Promise<{ allowAutoClone: boolean }> {
+      const label = machine.name?.trim() || machine.machineKey;
+      const unverifiableError = () => new AdeExpectedError(
+        `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
+        "user",
+      );
+      const privateLaneError = (instanceName?: string | null) => new AdeExpectedError(
+        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a ${BRAND.CLOUD_NAME} lane's own computer. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this chat's own runner), not inside another cloud lane's computer.`,
+        "user",
+      );
       const access = await readCloudAccess(credentials).catch((error: unknown) => {
         credentials.logger?.warn("cloud.remote_work_check_access_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
         return { state: "unreadable" as const };
       });
-      // Confirmed signed-out or no DAEX Cloud access on this account: no cloud lanes to guard.
-      if (access.state === "no_access" || access.state === "signed_out") return { allowAutoClone: false };
+      if (access.state === "signed_out") return { allowAutoClone: false };
+      if (access.state === "no_access") {
+        // `no_access` includes blocked accounts that still retain DAEX Cloud
+        // computers (read-only). Never skip the guard: check directory cloud
+        // truth first, then verify via `/cloud/bootstrap?instances=0` (allowed
+        // for blocked accounts), failing closed if unreadable.
+        if (machine.cloud != null) throw privateLaneError();
+        const direct = server();
+        if (!direct?.listCloudMachineKeys) throw unverifiableError();
+        const cloudKeys = await Promise.race([
+          direct.listCloudMachineKeys().catch((error: unknown) => {
+            credentials.logger?.warn("cloud.remote_work_check_blocked_keys_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return null;
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
+        ]);
+        if (!cloudKeys) throw unverifiableError();
+        if (cloudKeys.has(machine.machineKey.trim().toLowerCase())) throw privateLaneError();
+        return { allowAutoClone: false };
+      }
       if (access.state !== "ready") {
-        const label = machine.name?.trim() || machine.machineKey;
-        throw new AdeExpectedError(
-          `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
-          "user",
-        );
+        throw unverifiableError();
       }
       const cloud = access.provider;
       const instances = await Promise.race([
@@ -89,23 +113,17 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
       ]);
       if (!instances) {
-        const label = machine.name?.trim() || machine.machineKey;
-        throw new AdeExpectedError(
-          `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
-          "user",
-        );
+        throw unverifiableError();
       }
       const instance = cloudInstanceForMachine(instances, machine.machineKey, machine.name);
       if (!instance) return { allowAutoClone: false };
-      const runnerChat = instance.runnerChatId?.trim() || instance.metadata?.[CLOUD_RUNNER_METADATA.chatId]?.trim() || null;
+      // Require the authoritative server-side runner link (`cloud_chat_runners`),
+      // never untrusted provider metadata.
+      const runnerChat = instance.runnerChatId?.trim() || null;
       if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
         return { allowAutoClone: true };
       }
-      const label = machine.name?.trim() || instance.name?.trim() || machine.machineKey;
-      throw new AdeExpectedError(
-        `${label} is a ${BRAND.CLOUD_NAME} lane's own computer. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (this chat's own runner), not inside another cloud lane's computer.`,
-        "user",
-      );
+      throw privateLaneError(instance.name);
     },
   };
 }

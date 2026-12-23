@@ -48,7 +48,7 @@ import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
 
 const LINUX_READY_TIMEOUT_MS = 3 * 60_000;
-// Fits inside `CLOUD_RUNNER_ENSURE_TIMEOUT_MS` (25 min: 5m approval + 12m Mac launch + 6m connect + 2m headroom);
+// Fits inside `CLOUD_RUNNER_ENSURE_TIMEOUT_MS` (30 min: 5m approval + 6m startLaunch POST + 12m Mac launch poll + 6m connect + 1m headroom);
 // if a queued Mac launch still hasn't finished by deadline, we cancel it on the server so
 // it doesn't finish later and bill unattached.
 const MAC_READY_TIMEOUT_MS = 12 * 60_000;
@@ -437,18 +437,22 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         if (now() >= deadline) {
           if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function") {
             let cancelled = false;
+            let keptComputerId: string | null = null;
             try {
-              await api.cancelLaunch(recordNow.launchId);
+              const cancelResult = await api.cancelLaunch(recordNow.launchId);
               cancelled = true;
+              keptComputerId = cancelResult?.keptComputerId ?? null;
             } catch (error: unknown) {
               logger.warn?.("cloud.runner_launch_timeout_cancel_failed", {
                 launchId: recordNow.launchId,
                 error: error instanceof Error ? error.message : String(error),
               });
             }
-            const note = cancelled
-              ? "cancelled the unfinished launch so it won't bill"
-              : `couldn't cancel it automatically — check Settings › ${BRAND.CLOUD_NAME}`;
+            const note = keptComputerId
+              ? `cancelled the launch, but kept computer ${keptComputerId} because it was already in use — stop or delete it in Settings › ${BRAND.CLOUD_NAME}`
+              : cancelled
+                ? "cancelled the unfinished launch so it won't bill"
+                : `couldn't cancel it automatically — check Settings › ${BRAND.CLOUD_NAME}`;
             throw new AdeExpectedError(
               os === "mac"
                 ? `Timed out waiting for a free ${CLOUD_MAC_NAME} runner (${note}). Try again in a moment.`
@@ -531,6 +535,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         requestedSize = rawSize;
       }
 
+      await assertNotPlanMode(approval, `Start a ${BRAND.CLOUD_NAME} runner for this chat`);
       const { map: inFlightEnsure, prefix } = inFlightMap();
       const key = `${prefix}${chatSessionId}\u0000${os}`;
       const existingFlight = inFlightEnsure.get(key);

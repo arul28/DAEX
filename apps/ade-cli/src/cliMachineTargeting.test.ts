@@ -634,8 +634,11 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
   it("preserves subcommand pixel geometry in `apple window --size 600x800` and peeks --os without throwing", () => {
     expect(peekCloudRunnerOs(["apple", "window", "--size", "600x800"])).toBeNull();
     expect(peekCloudRunnerOs(["apple", "launch", "--os", "mac", "--", "--os", "linux"])).toBe("mac");
+    expect(peekCloudRunnerOs(["shell", "start", "--title", "--os=mac", "--", "echo", "ok"])).toBeNull();
     const win = extractCloudRunnerFlags(["apple", "window", "--size", "600x800", "--os", "mac"]);
     expect(win).toEqual({ command: ["apple", "window", "--size", "600x800"], os: "mac", size: null });
+    const titled = extractCloudRunnerFlags(["shell", "start", "--title", "--os=mac", "--size", "auto", "--", "echo", "ok"]);
+    expect(titled).toEqual({ command: ["shell", "start", "--title", "--os=mac", "--", "echo", "ok"], os: null, size: "auto" });
     expect(() => extractCloudRunnerFlags(["app-control", "launch", "--size", "huge"])).toThrow(/--size takes/);
     // Full CLI plan for `daex apple window --size 600x800` must succeed cleanly.
     const parsedWin = extractMachineTargeting(parseCliArgs(["apple", "window", "--size", "600x800"]));

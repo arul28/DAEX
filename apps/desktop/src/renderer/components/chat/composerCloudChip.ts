@@ -194,6 +194,9 @@ export function renderCloudChip(
   const osPart = document.createElement("span");
   if (info.macAvailable || normalized.os === "mac") {
     osPart.dataset.cloudSegment = "os";
+    osPart.tabIndex = 0;
+    osPart.setAttribute("role", "button");
+    osPart.setAttribute("aria-label", `${BRAND.CLOUD_NAME} OS: ${cloudMentionOsLabel(normalized.os)}`);
     osPart.className = activeSegment === "os" ? SEGMENT_ACTIVE_CLASS : SEGMENT_CLASS;
   } else {
     osPart.className = SEGMENT_STATIC_CLASS;
@@ -204,6 +207,9 @@ export function renderCloudChip(
   if (normalized.os === "linux") {
     const sizePart = document.createElement("span");
     sizePart.dataset.cloudSegment = "size";
+    sizePart.tabIndex = 0;
+    sizePart.setAttribute("role", "button");
+    sizePart.setAttribute("aria-label", `${BRAND.CLOUD_NAME} size: ${cloudMentionSizeLabel(normalized.size)}`);
     sizePart.className = activeSegment === "size" ? SEGMENT_ACTIVE_CLASS : SEGMENT_CLASS;
     sizePart.textContent = cloudMentionSizeLabel(normalized.size);
     chip.appendChild(sizePart);
