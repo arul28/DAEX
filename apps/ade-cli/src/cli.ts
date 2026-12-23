@@ -37490,6 +37490,9 @@ async function runServe(
   // is up. "Reconnect this computer" answers with it instead of a bare
   // "not publishing yet" when there is no publisher because nothing hosts sync.
   let latestSyncHostStartFailure: string | null = null;
+  // Set while the loop leaves a process that holds sync alone after stopping
+  // several. It outranks the plain conflict, whose advice is to stop that process.
+  let syncHostTakeoverSuspension: string | null = null;
   // Starts the account publisher when this brain holds the sync-host lease and
   // none is running. Assigned with the publisher wiring below (sync-enabled
   // brains only). Returns true when it started one.
@@ -37729,10 +37732,11 @@ async function runServe(
         }
         if (!accountMachinePublisher) {
           const owner = (await readCompetingSyncHostOwnerFresh?.()) ?? null;
+          const startFailure = syncHostTakeoverSuspension ?? startError ?? latestSyncHostStartFailure;
           const why = owner
             ? `${owner.appName ?? `Another ${BRAND.NAME} app`} (pid ${owner.pid}) is hosting sync on this computer, so this ${BRAND.NAME} can't put it on your account.`
             : `No ${BRAND.NAME} on this computer is hosting sync right now, so it can't be put on your account.${
-              (startError ?? latestSyncHostStartFailure) ? ` ${startError ?? latestSyncHostStartFailure}` : ""
+              startFailure ? ` ${startFailure}` : ""
             }`;
           unavailable = {
             state: "sync_host_not_running",
@@ -40464,11 +40468,17 @@ async function runServe(
         // `launchd.err.log` — never in `brain.jsonl`, so no report section and
         // no telemetry ever saw it.
         logEvent: (event, meta) => {
+          const message = typeof meta.message === "string" ? meta.message : null;
           const takeoverSuspended = event === "sync.host_takeover_suspended";
-          if (event === "sync.host_start_failed" || takeoverSuspended) {
-            latestSyncHostStartFailure = typeof meta.message === "string" ? meta.message : null;
+          if (takeoverSuspended) {
+            syncHostTakeoverSuspension = message;
+          } else if (event === "sync.host_start_failed") {
+            latestSyncHostStartFailure = message;
+            // Another kind of failure: the process that held sync is gone.
+            if (meta.code !== "sync_host_singleton_conflict") syncHostTakeoverSuspension = null;
           } else if (event === "sync.host_started" || event === "sync.host_start_recovered") {
             latestSyncHostStartFailure = null;
+            syncHostTakeoverSuspension = null;
           }
           // Failures stay warnings; progress facts (started, recovered, a
           // stale-owner takeover) are info, so they reach brain.jsonl without

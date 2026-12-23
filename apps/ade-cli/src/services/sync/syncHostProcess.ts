@@ -76,30 +76,35 @@ function launchesServe(words: readonly string[]): boolean {
 }
 
 /**
- * A Mac app executable at the start of a `ps` line, with its bundle as group 1.
- * `ps` prints no quotes, and these names hold spaces (`DAEX Brain`), so it must
- * be read as one path: a space before `/` or an option starts the next word.
+ * The words of a `ps` command line. `ps` prints no quotes, so a space inside a
+ * path looks like the end of a word (`DAEX Brain`, `Application Support/fnm`).
+ * An absolute path that ends in something a brain is launched with is read as
+ * one word, up to a space that starts another path or an option.
  */
-const MAC_APP_EXECUTABLE = new RegExp(
-  String.raw`^((?:\/(?:(?!\s(?:\/|-+\w)).)*\/)?(?:${PRODUCT_NAME_PATTERN}(?: Beta| Alpha)?|Electron)\.app)\/Contents\/`
-    + String.raw`(?:Frameworks\/[^/]+ Helper\.app\/Contents\/)?MacOS\/`
-    + String.raw`(?:${PRODUCT_NAME_PATTERN}(?: Beta| Alpha)?|Electron)(?: Brain| Helper)?(?=\s|$)`,
-  "i",
+const POSIX_WORDS = new RegExp(
+  String.raw`\/(?:(?!\s(?:\/|-+\w)).)*?(?:`
+    + String.raw`\.app\/Contents\/(?:Frameworks\/[^/]+\.app\/Contents\/)?MacOS\/(?:${PRODUCT_NAME_PATTERN}(?: Beta| Alpha)?|Electron)(?: Brain| Helper)?`
+    + String.raw`|\/bin\/(?:node|${ADE_CLI_NAME_SOURCE}(?:-beta|-alpha)?)`
+    + String.raw`|\/ade-cli\/(?:(?:dist\/)?cli\.cjs|src\/cli\.ts)`
+    + String.raw`|\.sock`
+    + String.raw`)(?=\s|$)|\S+`,
+  "gi",
 );
+const MAC_APP_EXECUTABLE = /\.app\/Contents\/MacOS\/[^/]+$/i;
 
 /** The macOS check, on a `ps` command line. */
 export function looksLikeAdeSyncHostProcess(commandLine: string): boolean {
   // A dev test machine is another machine with its own lease; never a conflict.
   if (commandLineIsDevTestMachine(commandLine)) return false;
-  const line = commandLine.trim();
-  const [executable, bundle] = MAC_APP_EXECUTABLE.exec(line) ?? [];
-  if (!executable || !bundle) return launchesServe(line.split(/\s+/));
-  // The script sits in the same bundle; without the bundle's path, which can hold a space, it is one word.
-  const args = line.slice(executable.length).replaceAll(bundle, "").split(/\s+/).filter(Boolean);
-  if (launchesServe([executable, ...args])) return true;
+  const words = commandLine.match(POSIX_WORDS) ?? [];
+  if (launchesServe(words)) return true;
   // The app itself, no script to run: builds before the brain hosted sync in the app.
-  const name = programName(executable);
-  return ADE_PROCESS_NAMES.includes(name) && !name.endsWith(" helper") && args.every((arg) => arg.startsWith("-"));
+  const [program = "", ...args] = words;
+  const name = programName(program);
+  return MAC_APP_EXECUTABLE.test(program)
+    && ADE_PROCESS_NAMES.includes(name)
+    && !name.endsWith(" helper")
+    && args.every((arg) => arg.startsWith("-"));
 }
 
 /**

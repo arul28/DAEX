@@ -391,7 +391,8 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
   /** Whether the takeover limit holds for this owner; says so once each time it is reached. */
   const takeoverLimitReached = (error: SyncHostSingletonConflictError, conflictAttempt: number): boolean => {
     const lastTakeoverAt = takeovers.at(-1)?.at;
-    if (lastTakeoverAt !== undefined && now() - lastTakeoverAt >= STALE_OWNER_TAKEOVER_WINDOW_MS) {
+    // Either direction: a clock set back must not hold the limit for longer.
+    if (lastTakeoverAt !== undefined && Math.abs(now() - lastTakeoverAt) >= STALE_OWNER_TAKEOVER_WINDOW_MS) {
       takeovers = [];
       takeoversSuspended = false;
     }
@@ -400,7 +401,7 @@ export async function runSyncHostStartupLoop(deps: SyncHostStartupLoopDeps): Pro
     takeoversSuspended = true;
     const { owner, reason } = error.conflict;
     const holder = `pid ${owner.pid}${owner.port != null ? `, port ${owner.port}` : ""}`;
-    const message = `${BRAND.NAME} brain stopped the process that holds mobile sync ${takeovers.length} times and it came back (now ${holder}). It is left running; mobile sync starts when it exits.`;
+    const message = `${BRAND.NAME} brain stopped ${takeovers.length} processes that held mobile sync, and another one holds it now (${holder}). That one is left running; mobile sync starts when it exits.`;
     deps.log(message);
     logEvent("sync.host_takeover_suspended", {
       attempt: conflictAttempt,

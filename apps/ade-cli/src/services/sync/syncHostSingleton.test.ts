@@ -624,7 +624,9 @@ describe("macOS sync-host listener scan", () => {
   it.each([
     [true, "/Volumes/My Disk/ADE Alpha.app/Contents/MacOS/DAEX Alpha Brain /Volumes/My Disk/ADE Alpha.app/Contents/Resources/ade-cli/cli.cjs --role cto serve"],
     [true, "/Applications/ADE.app/Contents/Frameworks/ADE Helper.app/Contents/MacOS/ADE Helper /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs serve"],
+    [true, "/Applications/ADE 2.app/Contents/MacOS/DAEX Brain /Applications/ADE 2.app/Contents/Resources/ade-cli/cli.cjs serve"],
     [true, "/Applications/ADE.app/Contents/MacOS/ADE"],
+    [true, "/Users/me/Library/Application Support/fnm/node-versions/v24.1.0/installation/bin/node /Volumes/My Disk/ADE/apps/ade-cli/dist/cli.cjs --socket /Volumes/My Disk/ade.sock serve"],
     [true, "/opt/homebrew/bin/node --max-old-space-size=8192 /Users/me/ADE/apps/ade-cli/dist/cli.cjs --role cto --socket /tmp/ade.sock serve"],
     [true, "/Users/me/.ade/bin/daex --role cto --socket /Users/me/.ade/sock/ade.sock serve"],
     [true, "node /usr/local/bin/ade-alpha serve"],
@@ -634,6 +636,7 @@ describe("macOS sync-host listener scan", () => {
     [false, "node /Users/alice/ADE/.ade/worktrees/foo/node_modules/.bin/serve -l 8810"],
     [false, "node /Users/alice/ADE/.ade/worktrees/foo/node_modules/some-tool/dist/cli.cjs serve"],
     [false, "/usr/bin/make -C /Users/alice/ADE serve"],
+    [false, "/Users/alice/my repo/.ade/worktrees/bar/node_modules/.bin/vite serve apps/ade-cli/dist/cli.cjs"],
     [false, "/Applications/ADE.app/Contents/MacOS/ADE /Users/alice/ADE/.ade/worktrees/foo/node_modules/.bin/vite serve"],
     [false, "/Applications/ADE.app/Contents/MacOS/ADE /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs rpc --stdio"],
   ])("tells a brain from a lane's dev server (%s: %s)", async (isBrain, commandLine) => {
