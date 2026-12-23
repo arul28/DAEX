@@ -1,0 +1,235 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { BRAND } from "../../../shared/brand";
+import type { AgentChatEvent } from "../../../shared/types";
+import {
+  isStorageNotAnsweringFailure,
+  onUnansweringRootsChange,
+  unansweringCause,
+  unansweringRootOf,
+  whenStorageAnswers,
+} from "../state/unansweringRoots";
+
+/**
+ * What a chat does while its project's drive does not answer
+ * (`unansweringRoots`): a new message waits, the end of a turn that needs the
+ * drive is finished later, and a turn that did stop says why in plain words.
+ */
+
+/**
+ * How long a message waits. Shorter than every client's own limit with its
+ * checks (iPhone and CLI 120 s; desktop 30 s and web 65 s, and both then look
+ * for the message for two more minutes): a client hears what became of its
+ * message before it hands the text back, so a person never sends a second copy
+ * of one that still waits here.
+ */
+export const HELD_SEND_LIMIT_MS = 110_000;
+
+/** Why a waiting message was not sent. */
+export type UnsentReason = "timeout" | "stopped";
+
+type HeldLine = {
+  /** Settles once every message before the next one has settled. */
+  tail: Promise<void>;
+  waiting: number;
+  /** Clients were told that a message waits. */
+  announced: boolean;
+  stop: AbortController;
+  /** Waiting messages by client send id: a client's retry joins its first copy. */
+  byId: Map<string, Promise<unknown>>;
+};
+
+export type StorageSendHold = {
+  /**
+   * Runs `send` now when the drive answers and no message of the chat waits.
+   * Else the message waits its turn and then for the drive, before anything of
+   * it is written: `send(true)` runs once, or `unsent` says what becomes of it.
+   */
+  run<T>(args: {
+    sessionId: string;
+    clientSendId?: unknown;
+    /** The folders the send reads. */
+    roots: readonly string[];
+    send: (held: boolean) => Promise<T>;
+    unsent: (reason: UnsentReason) => Promise<T>;
+  }): Promise<T>;
+  /** Stop: no waiting message of the chat is sent any more. Answers how many waited. */
+  stop(sessionId: string): number;
+};
+
+export function createStorageSendHold(options: {
+  /** A message starts to wait, or none waits any more: called before the first one is sent. */
+  onHeldChange?: (sessionId: string, held: boolean) => void;
+  limitMs?: number;
+} = {}): StorageSendHold {
+  const limitMs = options.limitMs ?? HELD_SEND_LIMIT_MS;
+  const lines = new Map<string, HeldLine>();
+  // A public send calls the internal one: the inner call is the same message
+  // and must not wait for itself. `active` ends with the send, so work that it
+  // left behind (a provider's reader) is not taken for it later.
+  const scopes = new AsyncLocalStorage<{ sessionId: string; active: boolean }>();
+
+  const endAnnounce = (sessionId: string, line: HeldLine): void => {
+    if (!line.announced) return;
+    line.announced = false;
+    options.onHeldChange?.(sessionId, false);
+  };
+
+  const waitForDrive = async (roots: readonly string[], deadline: number, signal: AbortSignal): Promise<UnsentReason | null> => {
+    for (;;) {
+      if (signal.aborted) return "stopped";
+      const marked = roots.find((root) => unansweringRootOf(root) !== null);
+      if (marked === undefined) return null;
+      const outcome = await whenStorageAnswers(marked, { timeoutMs: deadline - Date.now(), signal });
+      if (outcome === "timeout") return "timeout";
+    }
+  };
+
+  return {
+    run({ sessionId, clientSendId, roots, send, unsent }) {
+      const scope = scopes.getStore();
+      if (scope?.active && scope.sessionId === sessionId) return send(false);
+      let line = lines.get(sessionId);
+      if (!line && roots.every((root) => unansweringRootOf(root) === null)) return send(false);
+      const id = typeof clientSendId === "string" && clientSendId.trim() ? clientSendId.trim() : null;
+      const first = id ? line?.byId.get(id) : undefined;
+      if (first) return first as ReturnType<typeof send>;
+      if (!line) {
+        line = { tail: Promise.resolve(), waiting: 0, announced: true, stop: new AbortController(), byId: new Map() };
+        lines.set(sessionId, line);
+        options.onHeldChange?.(sessionId, true);
+      }
+      const held = line;
+      const before = held.tail;
+      const deadline = Date.now() + limitMs;
+      const own = { sessionId, active: true };
+      held.waiting += 1;
+      const result = scopes.run(own, async () => {
+        try {
+          await before;
+          const reason = await waitForDrive(roots, deadline, held.stop.signal);
+          endAnnounce(sessionId, held);
+          return await (reason ? unsent(reason) : send(true));
+        } finally {
+          own.active = false;
+          if (id) held.byId.delete(id);
+          held.waiting -= 1;
+          if (held.waiting === 0 && lines.get(sessionId) === held) lines.delete(sessionId);
+        }
+      });
+      if (id) held.byId.set(id, result);
+      held.tail = result.then(() => undefined, () => undefined);
+      return result;
+    },
+    stop(sessionId) {
+      const line = lines.get(sessionId);
+      if (!line) return 0;
+      // A message sent after the Stop starts a line of its own.
+      lines.delete(sessionId);
+      endAnnounce(sessionId, line);
+      line.stop.abort();
+      return line.waiting;
+    },
+  };
+}
+
+export type StorageOwedWork = {
+  /** Whether the drive does not answer now, so work on it has to be owed. */
+  isMarked(): boolean;
+  /** Runs `work` now, or once when the drive answers. Owed work runs in order, before any waiting message. */
+  run(work: () => void): void;
+  dispose(): void;
+};
+
+/** Work that needs the drive and may be late, never lost or done twice: a turn's end, a chat's saved state. */
+export function createStorageOwedWork(options: {
+  root: string;
+  onError: (error: unknown) => void;
+}): StorageOwedWork {
+  const owed: Array<() => void> = [];
+  const isMarked = (): boolean => unansweringRootOf(options.root) !== null;
+  const settle = (): void => {
+    while (owed.length && !isMarked()) {
+      const work = owed.shift()!;
+      try {
+        work();
+      } catch (error) {
+        options.onError(error);
+      }
+    }
+  };
+  const stopListening = onUnansweringRootsChange(settle);
+  return {
+    isMarked,
+    run(work) {
+      if (isMarked() || owed.length) owed.push(work);
+      else work();
+    },
+    dispose() {
+      stopListening();
+      owed.length = 0;
+    },
+  };
+}
+
+/**
+ * Watches the drive while work that reads it runs, to tell a failure that the
+ * drive caused from any other. `end` answers true for the drive's, and then
+ * runs `retry` once the drive answers.
+ */
+export function watchStorageDuring(roots: () => readonly string[]): {
+  end(outcome: { failed: boolean; error?: unknown; retry: (() => void) | null }): boolean;
+} {
+  let marked = false;
+  const look = (): void => {
+    marked ||= roots().some((root) => unansweringRootOf(root) !== null);
+  };
+  look();
+  const stopListening = onUnansweringRootsChange(look);
+  return {
+    end({ failed, error, retry }) {
+      look();
+      stopListening();
+      if (!failed || (!marked && !isStorageNotAnsweringFailure(error))) return false;
+      if (retry) {
+        const stillMarked = roots().find((root) => unansweringRootOf(root) !== null);
+        void Promise.resolve(stillMarked === undefined ? "answered" : whenStorageAnswers(stillMarked))
+          .then((outcome) => { if (outcome !== "timeout") retry(); });
+      }
+      return true;
+    },
+  };
+}
+
+/**
+ * The failure of a turn that the drive stopped, in words a person can act on.
+ * Every provider keeps only the error's text, so the text is what it is known
+ * by. The long text stays behind Details; an older client that knows no
+ * `presentation` shows `message`. Any other error is returned as it is.
+ */
+export function presentStorageFailure(
+  event: Extract<AgentChatEvent, { type: "error" }>,
+  session: { provider: string; model: string },
+): Extract<AgentChatEvent, { type: "error" }> {
+  if (!isStorageNotAnsweringFailure(event.message)) return event;
+  const words = unansweringCause() === "computer"
+    ? {
+      title: "This computer is very busy",
+      body: `${BRAND.NAME} couldn't read this project in time, so this turn stopped. Retry when the computer is less busy.`,
+    }
+    : {
+      title: "The drive didn't answer",
+      body: `${BRAND.NAME} couldn't read this project's drive, so this turn stopped. Retry when the drive answers.`,
+    };
+  const { detail, ...rest } = event;
+  return {
+    ...rest,
+    message: words.body,
+    errorInfo: {
+      category: "busy",
+      code: "storage_read_failed",
+      provider: session.provider,
+      model: session.model,
+      presentation: { ...words, nextAction: "Retry the turn.", technicalDetail: [event.message, detail].filter(Boolean).join("\n") },
+    },
+  };
+}

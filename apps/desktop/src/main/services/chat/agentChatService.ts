@@ -202,6 +202,9 @@ import {
   repairSplicedEnvelopeFileAsync,
 } from "./chatEnvelopeSpliceRepair";
 import { createClientSendLedger, heldSendSentAt, normalizeClientSendId } from "./chatClientSendLedger";
+import { createStorageOwedWork, createStorageSendHold, presentStorageFailure, watchStorageDuring, type UnsentReason } from "./chatStorageWait";
+import { createChatTurnEndTrace, type DispatchTrace, type TracedTurn } from "./chatTurnEndTrace";
+import { isStorageNotAnsweringFailure, StorageNotAnsweringError, unansweringRootOf } from "../state/unansweringRoots";
 import { createQuietTurnHandler, staleTurnError, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
 import {
   INTERRUPTED_TURN_REASK_TEXT,
@@ -8446,6 +8449,8 @@ const DRAFT_WARMUP_ADOPT_WAIT_MS = 20_000;
 const DRAFT_WARMUP_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** How long a retried send is recognized (a wake and reconnect take seconds; this is wide). */
 const CLIENT_SEND_DEDUPE_MS = 10 * 60_000;
+/** Ends the reason of an automatic save that runs again after the drive answered: it runs again once. */
+const AUTO_SAVE_AFTER_WAIT = "_after_wait";
 const SESSION_CLEANUP_INTERVAL_MS = 15 * 1000; // check every 15 seconds
 /** Longest a fresh Codex runtime's first turn waits for its skill list. */
 const CODEX_SKILL_CATALOG_SETTLE_MS = 1_500;
@@ -17546,9 +17551,19 @@ export function createAgentChatService(args: {
     }
   };
   const triggerDaexAutoSaveForLane = (laneId: string, reason: string): void => {
+    let savedPath = projectRoot;
+    // A drive that does not answer is not the person's to fix here: nothing is
+    // said, and the save runs once more when the drive answers.
+    const drive = watchStorageDuring(() => [projectRoot, savedPath]);
+    const retriedForDrive = (failed: boolean, error?: unknown): boolean => drive.end({
+      failed,
+      error,
+      retry: reason.endsWith(AUTO_SAVE_AFTER_WAIT) ? null : () => triggerDaexAutoSaveForLane(laneId, `${reason}${AUTO_SAVE_AFTER_WAIT}`),
+    });
     void Promise.resolve().then(async () => {
       const worktreePath = laneService.getLaneWorktreePath?.(laneId);
-      if (!worktreePath) return;
+      if (!worktreePath) return void retriedForDrive(false);
+      savedPath = worktreePath;
       let branchName: string | null = null;
       try {
         branchName = laneService.getLaneBaseAndBranch?.(laneId)?.branchRef ?? null;
@@ -17560,7 +17575,9 @@ export function createAgentChatService(args: {
       const result = await daexAutoSave.saveLaneSnapshot({
         worktreePath, laneId, machineKey, branchName, defaultBranch: laneService.getDefaultBranch?.() || "main", reason,
       });
-      if (result.status === "failed") {
+      if (retriedForDrive(result.status === "failed" || result.status === "saved_local")) {
+        logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: "drive_not_answering" });
+      } else if (result.status === "failed") {
         logger.warn("agent_chat.auto_save_failed", { laneId, reason, failure: result.reason });
         autoSaveNote(laneId, result.error, "local");
       } else if (result.status === "saved_local") {
@@ -17570,8 +17587,9 @@ export function createAgentChatService(args: {
         if (result.status === "saved" && result.branchPushed) lastAutoSaveNotes.delete(laneId + ":branch");
         if (!result.skippedLargeFiles.length && !result.skippedSecretFiles.length) lastAutoSaveNotes.delete(laneId + ":files");
       }
-    }).catch(() => {
+    }).catch((error) => {
       logger.warn("agent_chat.auto_save_failed", { laneId, reason });
+      if (retriedForDrive(true, error)) return;
       autoSaveNote(laneId, "DAEX could not finish the automatic save. Check this lane's Git status.", "local");
     });
   };
@@ -18731,6 +18749,7 @@ export function createAgentChatService(args: {
     // the chat is over, so a streak counter for it is pure retention.
     autoResume.forgetSession(sessionId);
     turnEndQuestion.forget(sessionId);
+    turnEnds.forget(sessionId);
     nextPromptSuggestion.forget(sessionId);
     clearHeldCtoChildReportTimer(sessionId);
     ctoHeldChildReports.delete(sessionId);
@@ -18746,6 +18765,14 @@ export function createAgentChatService(args: {
     }
   };
   const lastPersistedPointerFingerprints = new Map<string, string>();
+  /** A turn's end and a chat's saved state that wait for the project's drive to answer. */
+  const storageOwed = createStorageOwedWork({
+    root: projectRoot,
+    onError: (error) => logger.warn("agent_chat.storage_owed_work_failed", { error: getErrorMessage(error) }),
+  });
+  const chatsOwedPersist = new Set<ManagedChatSession>();
+  /** What the transcript says about each dispatch's turn, for `emitManagedSendFailure`. */
+  const turnEnds = createChatTurnEndTrace();
   /** Retried user sends, recognized by their client id (`chatClientSendLedger.ts`). */
   const clientSends = createClientSendLedger({
     ttlMs: CLIENT_SEND_DEDUPE_MS,
@@ -27425,6 +27452,18 @@ export function createAgentChatService(args: {
     // re-persisted — otherwise the file recreates after deleteSession removed it.
     // A draft warmup is not a chat yet: `create` persists it when it adopts it.
     if (managed.deleted || managed.draftWarm) return false;
+    // The drive does not answer: the state is saved once it does, and the
+    // caller (often a turn's end) goes on.
+    if (storageOwed.isMarked()) {
+      if (!chatsOwedPersist.has(managed)) {
+        chatsOwedPersist.add(managed);
+        storageOwed.run(() => {
+          chatsOwedPersist.delete(managed);
+          persistChatState(managed);
+        });
+      }
+      return false;
+    }
     announceSessionModelIfChanged(managed);
     announceResumableTurnIfChanged(managed);
     // When runtime has been torn down (null) but NOT intentionally invalidated,
@@ -32403,6 +32442,8 @@ export function createAgentChatService(args: {
   type CommitChatEventOptions = {
     liveEvent?: AgentChatEvent;
     optimisticTurnStart?: boolean;
+    /** A `done` that is already in the transcript: only its side effects are due (`endTurnWithoutDrive`). */
+    alreadyWritten?: boolean;
   };
 
   /**
@@ -32493,7 +32534,9 @@ export function createAgentChatService(args: {
     event: AgentChatEvent,
     options: CommitChatEventOptions = {},
   ): void => {
-    let decoratedEvent = event.type === "error" ? decorateAgentCliError(managed, event) : event;
+    let decoratedEvent = event.type === "error"
+      ? presentStorageFailure(decorateAgentCliError(managed, event), managed.session)
+      : event;
     if (decoratedEvent.type === "done" && managed.session.identityKey === "cto") {
       // Never leave the person with silence when they wrote in this turn: if
       // the turn completed with neither visible words nor a reaction (across
@@ -32670,7 +32713,9 @@ export function createAgentChatService(args: {
           // A Codex card keeps its typed cause beside it, not in `errorInfo`.
           errorInfo: typeof decoratedEvent.errorInfo === "string" ? decoratedEvent.errorInfo : decoratedEvent.codexErrorKind,
         });
-        managed.turnErrorBusyReason = turnBusyReason(managed.turnErrorKind, turnErrorText);
+        managed.turnErrorBusyReason = errorInfo?.code === "storage_read_failed"
+          ? null
+          : turnBusyReason(managed.turnErrorKind, turnErrorText);
         managed.turnFallbackFailure = fallbackTriggerOfFailure(managed.turnErrorKind);
         // A limit only the words say ("quota exceeded", a 429 that names a
         // quota): no structured signal armed it below. A failure the kind
@@ -32782,20 +32827,21 @@ export function createAgentChatService(args: {
       // report that decides whether to hold), so its signals are spent here.
       managed.turnFallbackFailure = null;
       managed.turnUsageLimitByText = false;
-      if (managed.session.identityKey === "cto") {
-        onCtoTurnSettled(managed, storedEvent, {
-          occupancyPct: readTurnOccupancyPct(managed, storedEvent),
+      const settledDone = storedEvent;
+      if (managed.session.identityKey === "cto") storageOwed.run(() => {
+        onCtoTurnSettled(managed, settledDone, {
+          occupancyPct: readTurnOccupancyPct(managed, settledDone),
         });
         // A scout's reply counts for the list, and an ask's turn answers its
         // asker. A turn that only waits on the person replied to nobody yet.
-        if (storedEvent.waitedOnPerson !== true) {
-          noteScoutTurnDone(managed, storedEvent, { personTyped: turnWasPersonTyped });
+        if (settledDone.waitedOnPerson !== true) {
+          noteScoutTurnDone(managed, settledDone, { personTyped: turnWasPersonTyped });
         }
-        if (doneFinishedWork(storedEvent)) {
+        if (doneFinishedWork(settledDone)) {
           managed.ctoFreshThreadUnused = false;
           noteCtoTurnForStory(managed);
         }
-        settleCtoFallbackNotice(managed, storedEvent.status === "completed");
+        settleCtoFallbackNotice(managed, settledDone.status === "completed");
         if (
           managed.ctoReactionFeedback?.pending.length
           && !managed.ctoReactionActionPending
@@ -32804,9 +32850,9 @@ export function createAgentChatService(args: {
           scheduleCtoReactionWake(managed);
         }
         // The person stopped this turn: a hand back does not start it again.
-        if (storedEvent.status === "interrupted") managed.handBackWakeNote = null;
+        if (settledDone.status === "interrupted") managed.handBackWakeNote = null;
         else startHandBackWake(managed);
-      }
+      });
     }
 
     // Session summaries are generated only when the chat is explicitly ended in ADE,
@@ -32835,6 +32881,7 @@ export function createAgentChatService(args: {
 
     writeTranscript(managed, storedEnvelope, { liveBroadcast: true });
     recordChatEventInHistory(storedEnvelope);
+    turnEnds.noteWritten(managed.session.id, storedEvent);
     // The person's own words reached the CTO chat (a scheduled wake, an agent
     // relay or a continuation ADE wrote is not one).
     if (decoratedEvent.type === "user_message" && managed.session.identityKey === "cto"
@@ -33930,6 +33977,13 @@ export function createAgentChatService(args: {
     // A draft warmup has no chat to show an event in, and an event would put
     // an empty chat in every client's list.
     if (managed.draftWarm) return;
+    if (event.type === "done" && !options.alreadyWritten) {
+      if (storageOwed.isMarked()) {
+        endTurnWithoutDrive(managed, event, options);
+        return;
+      }
+      turnEnds.beginDone(managed.session.id, event.turnId);
+    }
     if (event.type === "user_message") delete managed.quietReport;
     // agy's goal markers (`<!-- GOAL_COMPLETE -->`) settle the goal and never
     // show, live or in the saved transcript.
@@ -34553,14 +34607,55 @@ export function createAgentChatService(args: {
       return;
     }
 
-    commitChatEventWithCanonical(managed, normalizedEvent, options);
-    if (normalizedEvent.type === "user_message") rememberChildNote(managed, normalizedEvent);
-    noteLaneBranchTurnBoundary(managed, normalizedEvent);
-    if (normalizedEvent.type === "done") {
-      notifyTurnSettled(managed, normalizedEvent);
+    writeTurnEvent(managed, normalizedEvent, options);
+  };
+
+  /** Writes the event, then what follows from its being written. The last step of `emitChatEvent`. */
+  const writeTurnEvent = (managed: ManagedChatSession, event: AgentChatEvent, options: CommitChatEventOptions = {}): void => {
+    if (!options.alreadyWritten) commitChatEventWithCanonical(managed, event, options);
+    if (event.type === "user_message") rememberChildNote(managed, event);
+    noteLaneBranchTurnBoundary(managed, event);
+    if (event.type === "done") {
+      notifyTurnSettled(managed, event);
       // Read from the history this event is now in.
       if (managed.session.provider === "claude") void warmIdleCompaction.schedule(managed);
     }
+  };
+
+  /**
+   * A turn's end while the project's drive does not answer. Its side effects
+   * (the parent's report, the fallback chain, the row's verdict) read and
+   * write that drive, and one that threw used to cost the turn its `done`: the
+   * chat read as running, and the send path then wrote a second failed turn.
+   * So the `done` goes out now, and its side effects run once, whole, when the
+   * drive answers.
+   */
+  const endTurnWithoutDrive = (
+    managed: ManagedChatSession,
+    event: Extract<AgentChatEvent, { type: "done" }>,
+    options: CommitChatEventOptions,
+  ): void => {
+    flushBufferedCommandOutput(managed);
+    flushBufferedPlanDelta(managed);
+    flushBufferedReasoning(managed);
+    flushBufferedText(managed, "interleave");
+    // The write spends these; the side effects read them.
+    const fallbackFailure = managed.turnFallbackFailure;
+    const usageLimitByText = managed.turnUsageLimitByText;
+    turnEnds.beginDone(managed.session.id, event.turnId);
+    commitChatEventWithCanonical(managed, event, options);
+    logger.info("agent_chat.turn_end_waits_for_drive", { sessionId: managed.session.id, turnId: event.turnId, status: event.status });
+    storageOwed.run(() => {
+      if (managed.deleted) return;
+      managed.turnFallbackFailure = fallbackFailure;
+      managed.turnUsageLimitByText = usageLimitByText;
+      try {
+        emitChatEvent(managed, event, { alreadyWritten: true });
+      } finally {
+        managed.turnFallbackFailure = null;
+        managed.turnUsageLimitByText = false;
+      }
+    });
   };
 
   // Voice conversations on any chat (see codexVoiceSession.ts). Created right
@@ -62337,6 +62432,18 @@ export function createAgentChatService(args: {
     // queued turn, so it carries directives from the new epoch.
     flushPendingDirectiveEpochReset(managed);
     if (managed.closed) return false;
+    // Not taken off the queue while the drive does not answer: a message taken
+    // and then not sent would be lost.
+    if (storageOwed.isMarked()) {
+      storageOwed.run(() => {
+        if (managed.closed || managed.runtime !== runtime || runtimeMidTurn(managed) || managed.session.status === "active") return;
+        void deliverNextQueuedSteer(managed, runtime, options).catch((error) => {
+          logger.warn("agent_chat.queued_message_after_drive_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+          emitManagedSendFailure(managed, error);
+        });
+      });
+      return false;
+    }
     // Never into a limited account: the queue waits on the session for the
     // resume, the user or a switch away from the limit.
     if (usageLimitHoldsQueue(managed)) {
@@ -75496,7 +75603,17 @@ export function createAgentChatService(args: {
     if (managed.closed) return;
 
     const message = error instanceof Error ? error.message : String(error);
-    const turnId = requestedTurnId ?? randomUUID();
+    // The turn this failed dispatch opened, and what the chat already says of
+    // it: an error thrown while a turn's end was written finishes that end. It
+    // never becomes a second failed turn.
+    const opened = turnEnds.turnOfFailure(error, managed.session.id);
+    if (opened?.done && (opened.done !== "completed" || isStorageNotAnsweringFailure(error))) {
+      logger.warn("agent_chat.error_after_turn_end", { sessionId: managed.session.id, turnId: opened.turnId, error: message });
+      return;
+    }
+    const failing: TracedTurn | null = opened?.done ? null : opened;
+    // A turn that completed keeps its id for itself: what failed after it is a new row.
+    const turnId = failing?.turnId ?? (opened ? null : requestedTurnId) ?? randomUUID();
 
     // If the failure is "turn already active", the original turn is still running.
     // Do NOT clear activeTurnId or runtime state — that would corrupt the in-flight
@@ -75570,7 +75687,7 @@ export function createAgentChatService(args: {
     const stderrFields = !resumeFailure && !presentation
       ? processStderrErrorFields(providerDisplayLabel(managed.session.provider, String(managed.session.provider)), message, readAgentStderrTail(error))
       : {};
-    emitChatEvent(managed, {
+    if (!failing?.failureShown) emitChatEvent(managed, {
       type: "error",
       message,
       ...stderrFields,
@@ -75587,20 +75704,23 @@ export function createAgentChatService(args: {
         : {}),
       turnId,
     });
-    emitChatEvent(managed, {
+    if (!failing?.statusEnded) emitChatEvent(managed, {
       type: "status",
       turnStatus: "failed",
       message,
       turnId,
     });
     void emitTurnDiffSummaryIfChanged(managed, turnId);
-    emitChatEvent(managed, {
+    const done: AgentChatEvent = {
       type: "done",
       turnId,
       status: "failed",
       model: managed.session.model,
       ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-    });
+    };
+    // An end that began ran its side effects before it failed: only the write is due.
+    if (failing?.doneBegun) writeTurnEvent(managed, done);
+    else emitChatEvent(managed, done);
 
     persistChatState(managed);
   };
@@ -75907,7 +76027,11 @@ export function createAgentChatService(args: {
   const emitDispatchedSendFailure = (prepared: PreparedSendMessage, error: unknown): void => {
     // The provider path already emitted this turn's error/failed/done set.
     if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error)) return;
-    emitManagedSendFailure(prepared.managed, error, prepared.turnId);
+    try {
+      emitManagedSendFailure(prepared.managed, error, prepared.turnId);
+    } catch (reportError) {
+      logger.warn("agent_chat.send_failure_report_failed", { sessionId: prepared.sessionId, error: getErrorMessage(reportError) });
+    }
   };
 
   const cursorSdkPoolKeyFor = (
@@ -83411,16 +83535,23 @@ export function createAgentChatService(args: {
   const rewindPointIdsOf = (managed: ManagedChatSession): Record<string, string> =>
     managed.rewindPointIds ?? readPersistedState(managed.session.id)?.rewindPointIds ?? {};
 
-  const executePreparedSendMessage = async (prepared: PreparedSendMessage): Promise<void> => withDirectiveDispatch(
-    prepared.managed,
-    () => {
-      assertChatNotMovedAway(prepared.sessionId, movedAwayPathForMessage(prepared.metadata));
-      if (prepared.metadata?.hostContinuation?.reason === "cto_child_report") {
-        recordCtoChildReportFreshTurn(prepared.sessionId);
-      }
-      return executePreparedSendMessageInner(prepared);
-    },
-  );
+  const executePreparedSendMessage = async (prepared: PreparedSendMessage): Promise<void> => {
+    const shownFirst = prepared.optimisticCodexTurnStart || prepared.optimisticCursorTurnStart || prepared.optimisticDroidTurnStart;
+    const trace: DispatchTrace = {
+      sessionId: prepared.sessionId,
+      turn: shownFirst ? turnEnds.openTurn(prepared.sessionId, prepared.turnId ?? null) : null,
+    };
+    return turnEnds.run(trace, () => withDirectiveDispatch(
+      prepared.managed,
+      () => {
+        assertChatNotMovedAway(prepared.sessionId, movedAwayPathForMessage(prepared.metadata));
+        if (prepared.metadata?.hostContinuation?.reason === "cto_child_report") {
+          recordCtoChildReportFreshTurn(prepared.sessionId);
+        }
+        return executePreparedSendMessageInner(prepared);
+      },
+    ));
+  };
 
   const executePreparedSendMessageInner = async (prepared: PreparedSendMessage): Promise<void> => {
     const {
@@ -87425,6 +87556,108 @@ export function createAgentChatService(args: {
     }
   }
 
+  /** The folders a message to this chat reads: its project's and, in a loaded chat, its lane's. */
+  const storageRootsOf = (sessionId: string): string[] => {
+    const worktree = managedSessions.get(sessionId)?.laneWorktreePath;
+    return worktree ? [projectRoot, worktree] : [projectRoot];
+  };
+
+  /** Messages that wait for the drive to answer (`chatStorageWait.ts`). The chat reads as working meanwhile. */
+  const heldSends = createStorageSendHold({
+    onHeldChange: (sessionId, held) => {
+      const managed = managedSessions.get(sessionId);
+      logger.info("agent_chat.send_waits_for_drive", { sessionId, held });
+      if (!managed || managed.deleted || managed.session.status !== "idle") return;
+      if (held) managed.turnAcceptedAt = nowIso();
+      else clearTurnAccepted(managed);
+      emitTransientChatEnvelope(sessionId, { type: "session_meta_updated" });
+    },
+  });
+
+  const unsentError = (sessionId: string, reason: UnsentReason, metadata: AgentChatSendArgs["metadata"]): Error => {
+    if (reason === "stopped") return new AdeExpectedError("Stopped before the message was sent.", "user");
+    const error = new StorageNotAnsweringError(
+      projectRoot,
+      storageRootsOf(sessionId).map(unansweringRootOf).find((root) => root !== null) ?? projectRoot,
+    );
+    return metadata?.scheduledWake || metadata?.hostContinuation ? new ScheduledWakeRetryableRefusalError(error.message) : error;
+  };
+
+  /**
+   * A person's message that waited and was not sent: it stays in the chat,
+   * with one failed turn (the drive did not answer in time, Retry sends it) or
+   * a stopped one. Its client may have stopped listening by now, so an error
+   * alone would lose it. A chat that is not loaded cannot be written: its
+   * client gets the error and keeps the text.
+   */
+  const keepHeldMessage = (args: AgentChatSendArgs, reason: UnsentReason): Promise<void> => clientSends.run(
+    args.sessionId,
+    args.clientSendId,
+    async () => {
+      const managed = managedSessions.get(args.sessionId);
+      const error = unsentError(args.sessionId, reason, args.metadata);
+      if (!managed || managed.deleted || !isPersonAuthoredUserMessage(args.metadata) || args.metadata?.pendingInputAnswer) throw error;
+      const turnId = randomUUID();
+      const midTurn = runtimeMidTurn(managed) || managed.session.status === "active";
+      logger.info("agent_chat.held_send_not_sent", { sessionId: args.sessionId, reason, midTurn, turnId });
+      emitRefusedUserMessage(managed, args, turnId, midTurn ? "failed" : undefined);
+      if (reason === "timeout") {
+        if (midTurn) emitRefusalError(managed, turnId, error.message);
+        else emitRefusedTurnEnd(managed, turnId, error.message);
+      } else if (!midTurn) {
+        emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
+        emitChatEvent(managed, {
+          type: "done",
+          turnId,
+          status: "interrupted",
+          model: managed.session.model,
+          ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+        });
+      }
+    },
+    () => undefined,
+  );
+
+  const assertServiceOpen = (sessionId: string): void => {
+    if (serviceDisposed) throw new Error(`Chat session '${sessionId}' was closed during shutdown.`);
+  };
+
+  /** The public steer. One that waited for the drive may find its turn over: it then starts the next one. */
+  const steerWhenDriveAnswers = (
+    args: AgentChatSteerArgs,
+    now: () => Promise<AgentChatSteerResult>,
+  ): Promise<AgentChatSteerResult> => heldSends.run({
+    sessionId: args.sessionId,
+    roots: storageRootsOf(args.sessionId),
+    send: async (held) => {
+      if (!held) return await now();
+      assertServiceOpen(args.sessionId);
+      const managed = managedSessions.get(args.sessionId);
+      if (!managed || canRouteActiveSendToSteer(managed)) return await now();
+      const { dispatchMode: _forTheOldTurn, ...message } = args;
+      return await sendMessage(message as AgentChatSendArgs, { routeActiveToSteer: true }) ?? { steerId: randomUUID(), queued: false };
+    },
+    unsent: async (reason) => {
+      await keepHeldMessage(args as AgentChatSendArgs, reason);
+      return { steerId: randomUUID(), queued: false };
+    },
+  });
+
+  /** `messageSession`, after the wait for a drive that does not answer. Its callers hear a refusal, so nothing is written for them. */
+  const messageWhenDriveAnswers = (
+    args: AgentChatMessageSessionArgs,
+    now: () => Promise<AgentChatMessageSessionResult>,
+  ): Promise<AgentChatMessageSessionResult> => heldSends.run({
+    sessionId: args.sessionId,
+    clientSendId: args.clientSendId,
+    roots: storageRootsOf(args.sessionId),
+    send: async () => {
+      assertServiceOpen(args.sessionId);
+      return await now();
+    },
+    unsent: (reason) => Promise.reject(unsentError(args.sessionId, reason, args.metadata)),
+  });
+
   /**
    * `messageSession` (the CLI's `ade chat send`, MCP, drafts). A retry that
    * carries the client id of a message already written answers with the first
@@ -87438,7 +87671,7 @@ export function createAgentChatService(args: {
      * `AgentChatSteerArgs.sentByUser`.
      */
     options?: MessageSessionHostOptions,
-  ): Promise<AgentChatMessageSessionResult> => clientSends.run(
+  ): Promise<AgentChatMessageSessionResult> => messageWhenDriveAnswers({ ...args, clientSendId }, () => clientSends.run(
     args.sessionId,
     clientSendId,
     () => messageSessionOnce({ ...args, clientSendId }, options),
@@ -87450,7 +87683,7 @@ export function createAgentChatService(args: {
       awaitingInputBefore: false,
       delivery: "sent",
     }),
-  );
+  ));
 
   const messageSessionOnce = async (
     {
@@ -89611,6 +89844,14 @@ export function createAgentChatService(args: {
     args: AgentChatInterruptArgs,
     internalOptions: { requireClaudeProviderInterrupt?: boolean; keepProviderQueue?: boolean } = {},
   ): Promise<AgentChatInterruptResult> => {
+    const unsent = heldSends.stop(args?.sessionId);
+    if (unsent > 0 && storageOwed.isMarked()) {
+      const managed = managedSessions.get(args.sessionId);
+      // Only waiting messages: the rest of a Stop reads the drive.
+      if (!managed || (!runtimeMidTurn(managed) && managed.session.status !== "active")) {
+        return { mode: parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE), cancelledQueuedCount: unsent };
+      }
+    }
     const cli = agentCliActions.target(args?.sessionId, "stop");
     return cli ? await agentCliActions.interrupt(cli, args) : await stopRequested(args, internalOptions);
   };
@@ -89624,6 +89865,8 @@ export function createAgentChatService(args: {
     const mode = parseAgentChatStopMode(args.mode ?? DEFAULT_AGENT_CHAT_STOP_MODE);
     assertChatRuntimeOwnedHere(args.sessionId, "interrupt");
     visited.add(args.sessionId);
+    // A Stop someone asked for, in a child chat too: what waits there is not sent.
+    if (internalOptions.cancelAutoResume) heldSends.stop(args.sessionId);
     // Stop also cancels a keychain retry that is waiting to run.
     const waitingOnKeychain = managedSessions.get(args.sessionId);
     if (waitingOnKeychain) settlePendingClaudeKeychainRetry(waitingOnKeychain);
@@ -92812,6 +93055,7 @@ export function createAgentChatService(args: {
 
   const deliverEventWait = async (wait: ChatEventWait, recovering: boolean): Promise<"delivered" | "deferred" | "cancelled" | "pending"> => {
     const { sessionId } = wait;
+    if (storageOwed.isMarked()) return "deferred";
     const row = sessionService.get(sessionId);
     if (!row || row.archivedAt || !isSchedulableAgentSession(row)) return "cancelled";
     if (!chatAutoAdoptable(sessionId, readPersistedStateReadOnly(sessionId), { quiet: true })) return "deferred";
@@ -92907,7 +93151,7 @@ export function createAgentChatService(args: {
     // A tracked agent CLI takes its wake typed at its prompt (see
     // `deliverWakeToSession`); a chat takes it as a message.
     messageSession: async (args) => {
-      if (await deliverWakeToSession(args) === "deferred") throw new ChatWakeDeferredError(args.sessionId);
+      if (storageOwed.isMarked() || await deliverWakeToSession(args) === "deferred") throw new ChatWakeDeferredError(args.sessionId);
     },
     canReceiveWake: (sessionId) => {
       const row = sessionService.get(sessionId);
@@ -100976,6 +101220,7 @@ export function createAgentChatService(args: {
     acceptedStartWatches.clear();
     if (crossMachineHandoffSweepTimer) clearTimeout(crossMachineHandoffSweepTimer);
     crossMachineHandoffSweepTimer = null;
+    storageOwed.dispose();
     hostSleepChips.dispose();
     daexAutoSave.stopAllPeriodicAutoSaves();
     activeAutoSaveSessions.clear();
@@ -108643,6 +108888,8 @@ export function createAgentChatService(args: {
         && (firedAt == null || envelope.event.metadata.scheduledWake.firedAt === firedAt));
     },
     fire: async (schedule, context) => {
+      // Its chat cannot be read until the drive answers: the claim goes back.
+      if (storageOwed.isMarked()) return { retry: true };
       if (chatMoveHoldsDeliveryLogged(schedule.sessionId, "scheduled_work")) {
         return { retry: true };
       }
@@ -110140,11 +110387,21 @@ ${schedule.prompt}`
     // sets one (`withHostMessageAuthor`). Internal sends keep what they carry.
     // A lane share move's chat makes its first send a plain prompt
     // (`withLaneShareMoveFirstSend`), after the caller's author is removed.
-    sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) =>
-      withLaneShareMoveFirstSend(
-        withHostMessageAuthor(sendArgs, options?.author),
-        (next) => sendMessage(next, options as SendMessageOptions & { routeActiveToSteer: true }),
-      )) as typeof sendMessage,
+    sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) => heldSends.run<void | AgentChatSteerResult>({
+      sessionId: sendArgs.sessionId,
+      clientSendId: sendArgs.clientSendId,
+      roots: storageRootsOf(sendArgs.sessionId),
+      send: async (held) => {
+        if (held) assertServiceOpen(sendArgs.sessionId);
+        // A message that waited behind another one joins the turn that one started.
+        const sendOptions = held ? { ...options, routeActiveToSteer: true } : options;
+        return await withLaneShareMoveFirstSend(
+          withHostMessageAuthor(sendArgs, options?.author),
+          (next) => sendMessage(next, sendOptions as SendMessageOptions & { routeActiveToSteer: true }),
+        );
+      },
+      unsent: (reason) => keepHeldMessage(withHostMessageAuthor(sendArgs, options?.author), reason),
+    })) as typeof sendMessage,
     getClaudePluginUi,
     actOnClaudePluginUi: claudePluginUi.act,
     getCopilotShellAuthPrompts,
@@ -110155,7 +110412,7 @@ ${schedule.prompt}`
     deleteThreadComment,
     listMentionSuggestions,
     listMentionSnapshotRows,
-    messageSession: (messageArgs: AgentChatMessageSessionArgs, options?: Pick<MessageSessionHostOptions, "trustedSpawnCompletion" | "wakeChain">) => {
+    messageSession: (messageArgs: AgentChatMessageSessionArgs, options?: Pick<MessageSessionHostOptions, "trustedSpawnCompletion" | "wakeChain">) => messageWhenDriveAnswers(messageArgs, async () => {
       noteCliChildSelfReport(messageArgs);
       // A tracked agent CLI takes the text in its terminal (`agentCliSessionActions.ts`).
       return ((cli) => cli
@@ -110163,7 +110420,7 @@ ${schedule.prompt}`
         : withLaneShareMoveFirstSend(withHostMessageAuthor(messageArgs), (next) => messageSession(next, options)))(
         agentCliActions.target(messageArgs?.sessionId, "message"),
       );
-    },
+    }),
     /**
      * For a Work board move on a tracked agent CLI row, which has no chat to
      * message: whether the CLI can take text at its prompt right now, and the
@@ -110282,14 +110539,15 @@ ${schedule.prompt}`
     resetCodexMemory,
     terminateCodexBackgroundTerminal,
     runSessionTurn,
-    steer: (steerArgs: AgentChatSteerArgs) => {
+    steer: (steerArgs: AgentChatSteerArgs) => steerWhenDriveAnswers(steerArgs, async () => {
       const cli = agentCliActions.target(steerArgs?.sessionId, "steer");
       return cli
         ? agentCliActions.steer(cli, withHostMessageAuthor(steerArgs))
         : withLaneShareMoveFirstSend(withHostMessageAuthor(steerArgs), steer);
-    },
+    }),
     steerUserMessage: (steerArgs: AgentChatSteerArgs, options?: { author?: AdeMessageAuthor | null }) =>
-      withLaneShareMoveFirstSend(withHostMessageAuthor(steerArgs, options?.author), steerUserMessage),
+      steerWhenDriveAnswers(steerArgs, async () =>
+        withLaneShareMoveFirstSend(withHostMessageAuthor(steerArgs, options?.author), steerUserMessage)),
     cancelSteer,
     editSteer,
     moveSteer,

@@ -2,7 +2,10 @@ import {
   type AgentChatEventEnvelope,
   createService,
   mockState,
+  tmpRoot,
 } from "./agentChatService.testHarness";
+import { HELD_SEND_LIMIT_MS } from "./chatStorageWait";
+import { setUnansweringRoots, StorageNotAnsweringError } from "../state/unansweringRoots";
 import { TURN_ACCEPTED_START_TIMEOUT_MS } from "./agentChatService";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +14,7 @@ type ChatService = ReturnType<typeof createService>["service"];
 
 afterEach(() => {
   installProviderLoginGate(null);
+  setUnansweringRoots([]);
 });
 
 /**
@@ -202,5 +206,98 @@ describe("a cold send whose provider is still starting", () => {
     expect(ofTurn("error")).toEqual([expect.objectContaining({ turnId, message: "OpenCode session setup failed." })]);
     expect(ofTurn("done")).toEqual([expect.objectContaining({ turnId, status: "failed" })]);
     expect((await service.getSessionSummary(session.id))?.status).toBe("idle");
+  });
+});
+
+// Mac Studio, 2026-12-22: a drive that stalled for a second ended agents, lost
+// messages, and gave one failed turn two cards.
+describe("a project drive that does not answer", () => {
+  const openCodeChat = async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    // The database is on the drive, so each read of it fails at once.
+    const { get } = harness.sessionService;
+    const readRow = vi.mocked(get).getMockImplementation()!;
+    vi.mocked(get).mockImplementation((id: string) => {
+      if (marked) throw new StorageNotAnsweringError(tmpRoot, tmpRoot);
+      return readRow(id);
+    });
+    let marked = false;
+    const setDrive = (answers: boolean) => {
+      marked = !answers;
+      setUnansweringRoots(answers ? [] : [tmpRoot]);
+    };
+    const session = await harness.service.createSession({
+      laneId: "lane-1",
+      provider: "opencode",
+      model: "",
+      modelId: "opencode/anthropic/claude-sonnet-5",
+    });
+    const written = <T extends AgentChatEventEnvelope["event"]["type"]>(type: T) => events
+      .flatMap(({ event }) => event.type === type ? [event as Extract<AgentChatEventEnvelope["event"], { type: T }>] : []);
+    return { ...harness, sessionId: session.id, setDrive, written };
+  };
+
+  it("holds messages in order, sends each once, and sends none after a Stop or the limit", async () => {
+    const { service, sessionId, setDrive, written } = await openCodeChat();
+    const texts = () => written("user_message").map((event) => event.text);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      setDrive(false);
+      const stopped = service.sendMessage({ sessionId, text: "stopped", clientSendId: "c" });
+      await service.interrupt({ sessionId });
+      await stopped;
+      const late = service.sendMessage({ sessionId, text: "late", clientSendId: "d" });
+      await vi.advanceTimersByTimeAsync(HELD_SEND_LIMIT_MS);
+      await late;
+      // Both stay in the chat, for the client that no longer listens and for Retry.
+      expect(texts()).toEqual(["stopped", "late"]);
+      expect(written("done").map((event) => event.status)).toEqual(["interrupted", "failed"]);
+      expect(written("error")).toEqual([expect.objectContaining({
+        errorInfo: expect.objectContaining({ category: "busy", code: "storage_read_failed" }),
+      })]);
+      setDrive(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(written("status").filter((event) => event.turnStatus === "started")).toEqual([]);
+      expect(mockState.openCodePromptCalls).toEqual([]);
+
+      setDrive(false);
+      const first = service.sendMessage({ sessionId, text: "first", clientSendId: "a" });
+      const second = service.sendMessage({ sessionId, text: "second", clientSendId: "b" });
+      // A client that gave up on the answer asks again with the same id.
+      const again = service.sendMessage({ sessionId, text: "first", clientSendId: "a" });
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(texts()).toEqual(["stopped", "late"]);
+      setDrive(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([first, second, again]);
+      expect([...new Set(texts().slice(2))]).toEqual(["first", "second"]);
+      expect(written("user_message").filter((event) => event.clientSendId === "a")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends a stopped turn with one failure and one done, live, and runs what the end does once when it answers", async () => {
+    const { service, sessionService, sessionId, setDrive, written } = await openCodeChat();
+    let failSetup!: (error: Error) => void;
+    mockState.openCodeSessionCreateBarrier = new Promise<void>((_resolve, reject) => {
+      failSetup = reject;
+    });
+    // The start can also stop on its own read of the drive, before the barrier.
+    mockState.openCodeSessionCreateBarrier.catch(() => undefined);
+    await service.sendMessage({ sessionId, text: "Start the work." });
+    const turnId = written("status")[0]?.turnId;
+    setDrive(false);
+    failSetup(new StorageNotAnsweringError(tmpRoot, tmpRoot));
+    // Before the drive answers: a client never shows a turn that runs for ever.
+    await vi.waitFor(() => expect(written("done")).toHaveLength(1));
+    expect(sessionService.markLastTurnFailed).not.toHaveBeenCalled();
+    setDrive(true);
+    await vi.waitFor(() => expect(sessionService.markLastTurnFailed).toHaveBeenCalledTimes(1));
+    expect(written("error")).toEqual([expect.objectContaining({ turnId })]);
+    expect(written("status").filter((event) => event.turnStatus === "failed")).toHaveLength(1);
+    expect(written("done")).toEqual([expect.objectContaining({ turnId, status: "failed" })]);
+    expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
 });

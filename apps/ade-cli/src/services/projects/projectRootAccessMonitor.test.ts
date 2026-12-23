@@ -2,11 +2,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openReadOnlyDatabase } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import {
   onProjectRootStorageWaitChange,
+  PROJECT_ROOT_PROBE_INTERVAL_MS,
+  PROJECT_ROOT_PROBE_TIMEOUT_MS,
   readProjectRootStorageWait,
   reportProjectRootNotAnswering,
 } from "./projectRootAccessMonitor";
@@ -21,7 +23,32 @@ function nextChange(): Promise<void> {
   });
 }
 
+/**
+ * A drive that can stall on each platform, which no machine running this has.
+ * On Windows, a letter holding neither the system, the home folder nor
+ * ADE_HOME: the monitor never marks those as a whole.
+ */
+function stallCapableDrive(): { drive: string; id: string } {
+  const id = `ade-drive-wait-${process.pid}-${Date.now()}`;
+  const usedLetters = new Set(
+    [process.env.SystemDrive ?? "C:", os.homedir(), process.env.ADE_HOME ?? ""]
+      .map((value) => value.charAt(0).toUpperCase()),
+  );
+  const freeLetter = [..."QRSTUVWXYZ"].find((letter) => !usedLetters.has(letter)) ?? "Z";
+  const drive = process.platform === "darwin"
+    ? `/Volumes/${id}`
+    : process.platform === "win32"
+      ? `${freeLetter}:\\`
+      : `/mnt/${id}`;
+  return { drive, id };
+}
+
 describe("projectRootAccessMonitor", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   // A named pipe blocks `open()` until a writer arrives: the same wait a macOS
   // permission prompt or a hung drive puts on a file.
   it.skipIf(process.platform === "win32")(
@@ -71,20 +98,7 @@ describe("projectRootAccessMonitor", () => {
   // restarted brain marked only the project the last one died on, froze on the
   // other, and was killed: seven hours of restarts. The whole drive is marked.
   it("marks the whole drive, so a sibling project on it fails fast too, until the drive answers", async () => {
-    const id = `ade-drive-wait-${process.pid}-${Date.now()}`;
-    // A drive that can stall on each platform, which no machine running this
-    // has. On Windows, a letter holding neither the system, the home folder
-    // nor ADE_HOME: the monitor never marks those as a whole.
-    const usedLetters = new Set(
-      [process.env.SystemDrive ?? "C:", os.homedir(), process.env.ADE_HOME ?? ""]
-        .map((value) => value.charAt(0).toUpperCase()),
-    );
-    const freeLetter = [..."QRSTUVWXYZ"].find((letter) => !usedLetters.has(letter)) ?? "Z";
-    const drive = process.platform === "darwin"
-      ? `/Volumes/${id}`
-      : process.platform === "win32"
-        ? `${freeLetter}:\\`
-        : `/mnt/${id}`;
+    const { drive, id } = stallCapableDrive();
     const hungProject = path.join(drive, id, "hung-project");
     const siblingProject = path.join(drive, id, "sibling-project");
     // The drive does not exist, so the probe's open fails at once and clears
@@ -109,5 +123,54 @@ describe("projectRootAccessMonitor", () => {
     await cleared;
     expect(unansweringRootOf(path.join(siblingProject, ".git", "config"))).toBeNull();
     expect(readProjectRootStorageWait()).toBeNull();
+  });
+
+  // Mac Studio, 2026-12-22: 28 of 32 marks came from a deadline that fired up
+  // to 44 s late on a busy brain, and each one ended healthy agents.
+  it("marks a drive that hangs, and not one whose answer waited behind a busy process", async () => {
+    vi.useFakeTimers();
+    // A monitor of its own: the shared one may already run on a real interval.
+    vi.resetModules();
+    const { unwatchProjectRoot, watchProjectRoot } = await import("./projectRootAccessMonitor");
+    const { unansweringRootOf } = await import("../../../../desktop/src/main/services/state/unansweringRoots");
+    const { drive, id } = stallCapableDrive();
+    const project = path.join(drive, id, "project");
+    let answer!: () => void;
+    const listing = () => new Promise<fs.Dir>((resolve) => {
+      answer = () => resolve({ read: async () => null, close: async () => undefined } as unknown as fs.Dir);
+    });
+    vi.spyOn(fs.promises, "opendir").mockImplementation(listing);
+    vi.spyOn(fs.promises, "readdir").mockResolvedValue([] as never);
+    watchProjectRoot(project);
+    try {
+      // The process was stuck past the deadline, and hears the answer after it.
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_INTERVAL_MS);
+      vi.setSystemTime(Date.now() + 44_000);
+      vi.advanceTimersByTime(PROJECT_ROOT_PROBE_TIMEOUT_MS);
+      expect(unansweringRootOf(project)).toBeNull();
+      answer();
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_TIMEOUT_MS);
+      expect(unansweringRootOf(project)).toBeNull();
+
+      // The next listing never answers: marked at its deadline.
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_INTERVAL_MS + PROJECT_ROOT_PROBE_TIMEOUT_MS);
+      expect(unansweringRootOf(project)).not.toBeNull();
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unansweringRootOf(project)).toBeNull();
+
+      // A process that stays busy does not put off the mark without an end.
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_INTERVAL_MS);
+      for (let late = 0; late < 5; late += 1) {
+        vi.setSystemTime(Date.now() + 10_000);
+        await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_TIMEOUT_MS);
+      }
+      expect(unansweringRootOf(project)).not.toBeNull();
+    } finally {
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+      unwatchProjectRoot(project);
+      await vi.advanceTimersByTimeAsync(PROJECT_ROOT_PROBE_INTERVAL_MS);
+    }
   });
 });

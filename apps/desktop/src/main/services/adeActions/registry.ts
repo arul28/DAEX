@@ -7,6 +7,7 @@ import {
   type SettingValuesDeps,
 } from "../settings/settingValuesService";
 import { CLOUD_DEFAULT_TIER_SETTING_KEY } from "../../../shared/cloudTiers";
+import { whenStorageAnswers } from "../state/unansweringRoots";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
 import type { ProviderMachineSettingsUpdate } from "../../../shared/providerMachineSettings";
 import { markFeatureFound } from "../onboarding/featureFound";
@@ -1527,6 +1528,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         runtime: _followsProvider,
         ...messageFields
       } = message;
+      // A new chat is written before its message: both wait for a drive that
+      // does not answer, for less than the desktop's 60 s for this call.
+      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: 45_000 });
       const session = await agentChatService.createSession(create as never);
       const sessionId = session.id;
       try {

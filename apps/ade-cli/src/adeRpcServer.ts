@@ -149,6 +149,8 @@ import { BOTS_SCOPE_PROJECT_ID, chatSeatOwnerId } from "./services/bots/botsScop
 import { guardScoutPress } from "./services/bots/purchaseQuestions";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
+import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatStorageWait";
+import { whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
 import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../../desktop/src/shared/crossMachineHandoff";
 import { runGit } from "../../desktop/src/main/services/git/git";
@@ -8208,6 +8210,12 @@ async function runTool(args: {
       if (isRecord(first) && "repairClippedMessages" in first) {
         externalSessionsAccessDenied("run_ade_action:external-sessions.import");
       }
+    }
+    // The checks on an agent's message read the project's database, before the
+    // chat service's own wait for a drive that does not answer. Nothing is sent
+    // yet, so a drive that never answers refuses the call and loses nothing.
+    if (domain === "chat" && THREAD_COMMENT_SEND_ACTIONS.has(action) && asOptionalTrimmedString(session.identity.chatSessionId)) {
+      await whenStorageAnswers(runtime.projectRoot, { timeoutMs: HELD_SEND_LIMIT_MS });
     }
     const callerIsCto = callerHasRoleAtLeast(callerCtx.role, "cto");
     let scopedObjectArgs = rawObjectArgs;
