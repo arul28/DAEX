@@ -39247,7 +39247,7 @@ async function runServe(
   const sendCloudChatMessage = async (
     projectId: string,
     sessionId: string,
-    message: { text: string; clientSendId: string; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
+    message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: Array<{ path: string; type: "image" | "file" }>; compactFirst?: boolean },
   ) => {
     const chat = (await cloudChatRuntime(projectId)).agentChatService;
     if (!chat) throw new Error(`This ${BRAND.NAME} runtime has no chats.`);
@@ -39255,6 +39255,7 @@ async function runServe(
       sessionId,
       text: message.text,
       clientSendId: message.clientSendId,
+      ...(message.clientSubmittedAtMs !== undefined ? { clientSubmittedAtMs: message.clientSubmittedAtMs } : {}),
       ...(message.attachments?.length ? { attachments: message.attachments } : {}),
       ...(message.compactFirst !== undefined ? { compactFirst: message.compactFirst } : {}),
     });

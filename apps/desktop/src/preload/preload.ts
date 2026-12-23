@@ -2699,11 +2699,16 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
     },
     // ADE Cloud as a machine and resting cloud targets have no live link: their event pumps park.
     isDisconnected: (targetId) => (isAdeCloudTargetId(targetId) ? Promise.resolve(true) : gate.isDisconnected(targetId)),
+    // The resting list comes from the window's rows, which follow a new link a
+    // moment later: an open link decides over it.
     isOffline: (targetId) => (
-      isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null || restingCloudTargets.has(targetId)
+      isAdeCloudTargetId(targetId)
+        || savedChatsMachineKey(targetId) != null
+        || (restingCloudTargets.has(targetId) && !gate.isConnected(targetId))
         ? Promise.resolve(true)
         : gate.isOffline(targetId)
     ),
+    isConnected: (targetId) => gate.isConnected(targetId),
   };
 }
 
@@ -2715,6 +2720,7 @@ const adeCloudBridge: AdeCloudBridge = {
   savedSessions: (args) => ipcRenderer.invoke(IPC.adeCloudSavedSessions, args),
   accountCall: ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
   setRestingTargets: (targets) => {
+    const wasResting = [...restingCloudTargets.keys()];
     restingCloudTargets.clear();
     for (const target of Array.isArray(targets) ? targets : []) {
       if (restingCloudTargets.size >= MAX_RESTING_CLOUD_TARGETS) break;
@@ -2724,6 +2730,11 @@ const adeCloudBridge: AdeCloudBridge = {
       if (!targetId || !machineKey || isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null) continue;
       const origin = typeof target.origin === "string" && target.origin.trim() ? target.origin.trim().slice(0, 500) : null;
       restingCloudTargets.set(targetId, { machineKey: machineKey.slice(0, 200), origin });
+    }
+    // A pump parked by this list hears nothing from the machine gate, which
+    // may have ended the rest long before (a wake request ends it at once).
+    for (const targetId of wasResting) {
+      if (!restingCloudTargets.has(targetId)) pinnedRuntimeEvents.resumePinnedRuntimeEventPumps(targetId);
     }
   },
 };
@@ -2741,6 +2752,13 @@ const remoteTargetGate = withAdeCloudAccountReads(createRemoteTargetGate({
   },
   // The pinned pumps parked while the machine was offline poll again at once.
   onBackOnline: (targetId) => pinnedRuntimeEvents.resumePinnedRuntimeEventPumps(targetId),
+  onConnected: (targetId) => {
+    pinnedRuntimeEvents.repollPinnedRuntimeEventPumps(targetId);
+    const binding = currentProjectBinding;
+    if (binding?.kind === "remote" && binding.targetId === targetId && hasRemoteRuntimeEventSubscribers()) {
+      repollActiveRemoteRuntimeEventsNow();
+    }
+  },
 }));
 
 function isValidPreviewTargetPort(value: unknown): value is number {
@@ -5420,6 +5438,8 @@ function subscribeAgentChatEvents(
     forcePinned?: boolean;
     mode?: "full" | "lifecycle";
     sessionIds?: readonly string[];
+    /** The feed may have missed events (a gap, a restarted brain, a new link): read the chat again. */
+    onResync?: () => void;
   },
 ): () => void {
   const releaseScope = registerChatEventSubscriptionScope(options);
@@ -5432,6 +5452,7 @@ function subscribeAgentChatEvents(
       pin,
       label: "chat",
       suppressReplay: pin.kind === "remote",
+      ...(options?.onResync ? { onResync: options.onResync } : {}),
       dispatch: (event) => {
         if (isPinnedRuntimeEventStale(startedAtMs, event.timestamp)) return;
         const envelope = toAgentChatEventEnvelope(event.payload);
@@ -5447,9 +5468,11 @@ function subscribeAgentChatEvents(
     };
   }
   const removeRemote = subscribeRemoteAgentChatEvents(cb);
+  const removeResync = options?.onResync ? subscribeActiveRuntimeEventResync(options.onResync) : null;
   return () => {
     releaseScope();
     removeRemote();
+    removeResync?.();
     removeLocal();
   };
 }

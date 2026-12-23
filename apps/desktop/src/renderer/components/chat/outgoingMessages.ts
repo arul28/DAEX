@@ -1,0 +1,237 @@
+/**
+ * Messages the person sent into a chat that is busy (its agent works, or an
+ * earlier message is still going out), from Enter until the chat shows them.
+ *
+ * Such a message is a call to the chat's computer, and the chat drew it only
+ * once that computer had written it and sent it back: seconds on a slow link,
+ * and nothing on screen meanwhile. Here it shows at once, marked as sending,
+ * and gives way to the real one by id: the first row carries the message's
+ * `clientSendId`, and the call's answer names the steer (`steerId`).
+ *
+ * Kept outside the pane, by chat: one pane shows many chats, and a message
+ * still on its way must be there again when the person comes back.
+ */
+
+import type {
+  AgentChatContextAttachment,
+  AgentChatDispatchSteerMode,
+  AgentChatEvent,
+  AgentChatEventEnvelope,
+  AgentChatFileRef,
+} from "../../../shared/types/chat";
+import { OUTGOING_MESSAGE_METADATA_KEY } from "../../../shared/chatUserMessageStatus";
+import { userMessageVisibleText } from "./chatRuntimeState";
+
+type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
+
+export type OutgoingMessage = {
+  clientSendId: string;
+  sessionId: string;
+  /** Enter, ISO 8601: the bubble's time. */
+  timestamp: string;
+  /**
+   * Where the message shows once the chat has it: in the conversation (it
+   * joins the running turn), or in the list above the box (it waits for the
+   * turn's end). It shows there from the start, so it does not jump.
+   */
+  place: "conversation" | "queue";
+  /** The words the person sees on it. */
+  text: string;
+  attachments: AgentChatFileRef[];
+  contextAttachments: AgentChatContextAttachment[];
+  /** The turn that ran at Enter. */
+  turnId: string | null;
+  /** `sent`: the chat's computer took it, and its row is on the way. */
+  state: "sending" | "sent";
+  steerId: string | null;
+  /** The person took it back before the chat's computer answered. */
+  cancelled: boolean;
+  /** Rows with these words that were there at Enter (`userMessageRowId`): never this message. */
+  before: ReadonlySet<string>;
+};
+
+const NONE: readonly OutgoingMessage[] = [];
+const byChat = new Map<string, readonly OutgoingMessage[]>();
+const listeners = new Set<() => void>();
+
+function write(sessionId: string, next: readonly OutgoingMessage[]): void {
+  if (next.length) byChat.set(sessionId, next);
+  else byChat.delete(sessionId);
+  for (const listener of listeners) listener();
+}
+
+export function subscribeOutgoingMessages(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function outgoingMessagesOf(sessionId: string | null | undefined): readonly OutgoingMessage[] {
+  return (sessionId ? byChat.get(sessionId) : undefined) ?? NONE;
+}
+
+export function addOutgoingMessage(message: OutgoingMessage): void {
+  write(message.sessionId, [...outgoingMessagesOf(message.sessionId), message]);
+}
+
+export function patchOutgoingMessage(sessionId: string, clientSendId: string, patch: Partial<OutgoingMessage>): void {
+  const current = outgoingMessagesOf(sessionId);
+  if (!current.some((message) => message.clientSendId === clientSendId)) return;
+  write(sessionId, current.map((message) => (message.clientSendId === clientSendId ? { ...message, ...patch } : message)));
+}
+
+export function dropOutgoingMessages(sessionId: string, clientSendIds: ReadonlySet<string>): void {
+  const current = outgoingMessagesOf(sessionId);
+  const next = current.filter((message) => !clientSendIds.has(message.clientSendId));
+  if (next.length !== current.length) write(sessionId, next);
+}
+
+/* ── One at a time, in order ── */
+
+const lastSendByChat = new Map<string, Promise<void>>();
+
+/** Whether a message to this chat is still going out: the next one waits behind it. */
+export function chatSendGoingOut(sessionId: string | null | undefined): boolean {
+  return Boolean(sessionId && lastSendByChat.has(sessionId));
+}
+
+/**
+ * This send's place in its chat's line. `turn` settles when every earlier send
+ * to the chat was answered or failed; `done` lets the next one go.
+ */
+export function takeChatSendTurn(sessionId: string): { turn: Promise<void>; done: () => void } {
+  const turn = lastSendByChat.get(sessionId) ?? Promise.resolve();
+  let release = (): void => {};
+  const mine = new Promise<void>((resolve) => { release = resolve; });
+  const line = turn.then(() => mine);
+  lastSendByChat.set(sessionId, line);
+  for (const listener of listeners) listener();
+  return {
+    turn,
+    done: () => {
+      release();
+      void line.then(() => {
+        if (lastSendByChat.get(sessionId) !== line) return;
+        lastSendByChat.delete(sessionId);
+        for (const listener of listeners) listener();
+      });
+    },
+  };
+}
+
+/* ── The message and its row ── */
+
+/** Names a message's row: every row of one steer (queued, then delivered) is the same message. */
+function userMessageRowId(envelope: AgentChatEventEnvelope, event: UserMessageEvent): string {
+  return event.steerId?.trim() || `@${envelope.timestamp}`;
+}
+
+/** The rows with these words that the chat shows now. */
+export function rowsWithWords(events: readonly AgentChatEventEnvelope[], text: string): Set<string> {
+  const rows = new Set<string>();
+  for (const envelope of events) {
+    const { event } = envelope;
+    if (event.type === "user_message" && userMessageVisibleText(event) === text) rows.add(userMessageRowId(envelope, event));
+  }
+  return rows;
+}
+
+/**
+ * The messages the transcript does not show yet, oldest first. A row is a
+ * message's by its send id or its steer id. A host older than steer send ids
+ * writes neither before it answers: then the first new row with the same words
+ * is the oldest such message, one row for one message.
+ */
+export function openOutgoingMessages(
+  messages: readonly OutgoingMessage[],
+  events: readonly AgentChatEventEnvelope[],
+): readonly OutgoingMessage[] {
+  if (messages.length === 0) return NONE;
+  const sendIds = new Set<string>();
+  const steerIds = new Set<string>();
+  const unnamed = new Map<string, string>();
+  for (const envelope of events) {
+    const { event } = envelope;
+    if (event.type !== "user_message") continue;
+    const steerId = event.steerId?.trim();
+    if (steerId) steerIds.add(steerId);
+    if (event.clientSendId) sendIds.add(event.clientSendId);
+    else unnamed.set(userMessageRowId(envelope, event), userMessageVisibleText(event));
+  }
+  const isNamed = (message: OutgoingMessage): boolean => (
+    sendIds.has(message.clientSendId) || (message.steerId != null && steerIds.has(message.steerId))
+  );
+  // A later row of a steer that is already someone's message is not a second one.
+  for (const message of messages) if (message.steerId) unnamed.delete(message.steerId);
+  const open = messages.filter((message) => {
+    if (isNamed(message)) return false;
+    for (const [rowId, text] of unnamed) {
+      if (text !== message.text || message.before.has(rowId)) continue;
+      unnamed.delete(rowId);
+      return false;
+    }
+    return true;
+  });
+  return open.length === messages.length ? messages : open;
+}
+
+/** The message as the conversation's own bubble, until its row is there. */
+export function outgoingMessageEnvelope(message: OutgoingMessage): AgentChatEventEnvelope {
+  return {
+    sessionId: message.sessionId,
+    timestamp: message.timestamp,
+    event: {
+      type: "user_message",
+      text: message.text,
+      ...(message.attachments.length ? { attachments: message.attachments } : {}),
+      ...(message.contextAttachments.length ? { contextAttachments: message.contextAttachments } : {}),
+      ...(message.turnId ? { turnId: message.turnId } : {}),
+      // As the host's own row for a message offered to the running turn.
+      steerId: message.clientSendId,
+      deliveryState: "accepted",
+      clientSendId: message.clientSendId,
+      ...(message.state === "sending" ? { metadata: { [OUTGOING_MESSAGE_METADATA_KEY]: true } } : {}),
+    },
+  };
+}
+
+/** The turn the newest rows belong to. */
+export function newestTurnId(events: readonly AgentChatEventEnvelope[]): string | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const turnId = (events[index]!.event as { turnId?: unknown }).turnId;
+    if (typeof turnId === "string" && turnId) return turnId;
+  }
+  return null;
+}
+
+/** Where a message to a busy chat shows once the chat has it (`OutgoingMessage.place`). */
+export function outgoingPlace(args: {
+  /** The mode it goes with; none waits for the turn's end. */
+  dispatchMode: AgentChatDispatchSteerMode | undefined;
+  /** A scout's thread: the host puts every message into the running turn. */
+  scout: boolean;
+  /** The chat's cloud computer sleeps: the account keeps the message, and the chat shows it as a bubble. */
+  computerResting: boolean;
+}): OutgoingMessage["place"] {
+  return args.dispatchMode || args.scout || args.computerResting ? "conversation" : "queue";
+}
+
+/* ── The rows that were there before a send ── */
+
+const rowsBeforeSend = new Map<string, ReadonlySet<string>>();
+const MAX_ROWS_BEFORE_SENDS = 50;
+
+/** Remembers the rows with a send's own words that were there at Enter, by its send id. */
+export function noteRowsBeforeSend(clientSendId: string, rows: ReadonlySet<string>): void {
+  if (rows.size === 0) return;
+  rowsBeforeSend.set(clientSendId, rows);
+  for (const oldest of rowsBeforeSend.keys()) {
+    if (rowsBeforeSend.size <= MAX_ROWS_BEFORE_SENDS) break;
+    rowsBeforeSend.delete(oldest);
+  }
+}
+
+/** Whether this row was in the chat before the send went out, so it is another message with the same words. */
+export function wasThereBeforeSend(clientSendId: string, envelope: AgentChatEventEnvelope): boolean {
+  return envelope.event.type === "user_message"
+    && rowsBeforeSend.get(clientSendId)?.has(userMessageRowId(envelope, envelope.event)) === true;
+}

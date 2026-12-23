@@ -64,11 +64,12 @@ export type ClientSendLedger = {
     clientSendId: unknown,
     send: () => Promise<T>,
     whenTakenWithoutResult: () => T,
-    /** `sentAt`: when the person sent it, for a send held on the way (`user_message.sentAt`). */
-    extras?: { sentAt?: string | null },
+    extras?: ClientSendExtras<T>,
   ): Promise<T>;
   /** The running send for this chat wrote the user's message. */
   noteMessageWritten(sessionId: string): void;
+  /** When the running send for this chat wrote the user's message (ms since epoch); null while it has not. */
+  messageWrittenAt(sessionId: string): number | null;
   /**
    * The running send's id for this chat, once: the first person's message it
    * writes carries the id (`user_message.clientSendId`). Null outside a send
@@ -81,11 +82,48 @@ export type ClientSendLedger = {
    * send, for another chat, or for a send that was not held.
    */
   sentAtOf(sessionId: string): string | null;
+  /**
+   * The running send for this chat goes out as the steer `steerId` (the first
+   * steer it makes; another client's queued steer it may deliver is not it).
+   * Does nothing for a send that does not name its steer (`namesSteer`).
+   */
+  noteSteer(sessionId: string, steerId: string): void;
+  /**
+   * The id and `sentAt` of the send behind a steer, once: the first row the
+   * steer writes carries them. Its later rows (queued, then delivered) name
+   * the steer, and a chat copied to another computer keeps one row per send id.
+   * Read by steer, not by the running send: Codex can take a queued message
+   * into a turn before the send returns.
+   */
+  claimSteerSend(sessionId: string, steerId: string): { clientSendId: string; sentAt: string | null } | null;
   /** Runs `work` outside any send, so a message it writes (a `/compact` before the send) is not the send's. */
   outsideSend<T>(work: () => T): T;
 };
 
-type SendScope = { sessionId: string; id: string; written: boolean; claimed: boolean; sentAt: string | null };
+export type ClientSendExtras<T> = {
+  /** When the person sent it, for a send held on the way (`user_message.sentAt`). */
+  sentAt?: string | null;
+  /** Whether this result took the message. A dropped one (a full queue) is forgotten, so the same id can go again. */
+  taken?: (value: T) => boolean;
+  /** A person's own send: when it goes out as a steer, the steer's first row carries its id (`noteSteer`). */
+  namesSteer?: boolean;
+};
+
+type SendScope = {
+  sessionId: string;
+  id: string;
+  writtenAt: number | null;
+  claimed: boolean;
+  sentAt: string | null;
+  namesSteer: boolean;
+  /** The steer this send went out as, once it is one (`noteSteer`). */
+  steerId: string | null;
+  /** Its message is that steer's row, not one of its own. */
+  wroteSteerRow: boolean;
+};
+
+/** Steers whose first row has not been written yet; far more than any chat holds at once. */
+const MAX_UNCLAIMED_STEERS = 256;
 
 type LedgerEntry =
   | { state: "running"; settled: Promise<void> }
@@ -101,6 +139,7 @@ export function createClientSendLedger(options: {
   const maxEntries = options.maxEntries ?? 4096;
   const entries = new Map<string, LedgerEntry>();
   const scopes = new AsyncLocalStorage<SendScope>();
+  const steers = new Map<string, SendScope>();
 
   const expired = (entry: LedgerEntry): boolean => entry.state === "taken" && entry.at < now() - options.ttlMs;
 
@@ -127,7 +166,7 @@ export function createClientSendLedger(options: {
       clientSendId: unknown,
       send: () => Promise<T>,
       whenTakenWithoutResult: () => T,
-      extras?: { sentAt?: string | null },
+      extras?: ClientSendExtras<T>,
     ): Promise<T> {
       const id = normalizeClientSendId(clientSendId);
       if (!id) return send();
@@ -145,22 +184,32 @@ export function createClientSendLedger(options: {
       }
       let settle = (): void => {};
       put(key, { state: "running", settled: new Promise<void>((resolve) => { settle = resolve; }) });
-      const scope: SendScope = { sessionId, id, written: false, claimed: false, sentAt: extras?.sentAt ?? null };
+      const scope: SendScope = { sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false };
       try {
         const value = await scopes.run(scope, send);
-        put(key, { state: "taken", at: now(), result: { value } });
+        if (extras?.taken?.(value) === false) entries.delete(key);
+        else put(key, { state: "taken", at: now(), result: { value } });
         return value;
       } catch (error) {
-        if (scope.written) put(key, { state: "taken", at: now(), result: null });
+        // A steer that failed after its row showed left that row as failed:
+        // nothing took the message, so the same id can go again.
+        if (scope.writtenAt != null && !scope.wroteSteerRow) put(key, { state: "taken", at: now(), result: null });
         else entries.delete(key);
         throw error;
       } finally {
+        // What a steer started may keep running in this scope (a reader of the
+        // provider's stream): a message it writes later is not this send's.
+        if (scope.steerId) scope.claimed = true;
         settle();
       }
     },
     noteMessageWritten(sessionId) {
       const scope = scopes.getStore();
-      if (scope && scope.sessionId === sessionId) scope.written = true;
+      if (scope && scope.sessionId === sessionId) scope.writtenAt ??= now();
+    },
+    messageWrittenAt(sessionId) {
+      const scope = scopes.getStore();
+      return scope && scope.sessionId === sessionId ? scope.writtenAt : null;
     },
     claimSendId(sessionId) {
       const scope = scopes.getStore();
@@ -171,6 +220,24 @@ export function createClientSendLedger(options: {
     sentAtOf(sessionId) {
       const scope = scopes.getStore();
       return scope && scope.sessionId === sessionId ? scope.sentAt : null;
+    },
+    noteSteer(sessionId, steerId) {
+      const scope = scopes.getStore();
+      if (!scope?.namesSteer || scope.sessionId !== sessionId || scope.steerId || scope.claimed) return;
+      scope.steerId = steerId;
+      steers.set(steerId, scope);
+      for (const oldest of steers.keys()) {
+        if (steers.size <= MAX_UNCLAIMED_STEERS) break;
+        steers.delete(oldest);
+      }
+    },
+    claimSteerSend(sessionId, steerId) {
+      const scope = steers.get(steerId);
+      if (!scope || scope.sessionId !== sessionId) return null;
+      steers.delete(steerId);
+      scope.claimed = true;
+      scope.wroteSteerRow = true;
+      return { clientSendId: scope.id, sentAt: scope.sentAt };
     },
     outsideSend(work) {
       return scopes.exit(work);

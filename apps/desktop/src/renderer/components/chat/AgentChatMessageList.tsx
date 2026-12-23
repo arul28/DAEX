@@ -1196,7 +1196,7 @@ function UserMessageStatusRow({
 }) {
   const status = describeUserMessageStatus(event);
   if (!status) return null;
-  if (quiet && status.tone === "muted" && status.kind !== "steer_unprocessed") return null;
+  if (quiet && status.tone === "muted" && status.kind !== "steer_unprocessed" && status.kind !== "sending") return null;
   return (
     <div className="mt-1 flex min-w-0 max-w-[82%] flex-col items-end" data-testid="user-message-status-row">
       {status.kind === "steer_unprocessed" ? (
@@ -3556,7 +3556,8 @@ function renderEvent(
 
   /* ── User message ── */
   if (event.type === "user_message" && userBody) {
-    const playSendEntrance = claimUserMessageSendEntrance(envelope.key) && playEntrance;
+    // By the send's id where there is one: the message's own row takes over from the bubble it was sent with.
+    const playSendEntrance = claimUserMessageSendEntrance(event.clientSendId ?? envelope.key) && playEntrance;
     const copyText = userMessageCopyText(event);
     const metadataKind = event.metadata?.hideFullPrompt === true && typeof event.metadata?.kind === "string"
       ? event.metadata.kind

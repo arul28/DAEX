@@ -228,7 +228,7 @@ export const LANE_SHARE_GUEST_COMMANDS: Readonly<Record<string, LaneShareGuestCo
   "chat.updateDraft": { scope: "none", args: ["id", "text"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.deleteDraft": { scope: "none", args: ["id"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.send": { scope: "session", kinds: CHAT, args: ["text", "clientSendId"], needs: (rights) => rights.speak.send, kind: "write" },
-  "chat.steer": { scope: "session", kinds: CHAT, args: ["text", "dispatchMode"], needs: (rights) => rights.speak.steer, kind: "write" },
+  "chat.steer": { scope: "session", kinds: CHAT, args: ["text", "dispatchMode", "clientSendId"], needs: (rights) => rights.speak.steer, kind: "write" },
   // Stop a running turn. The host also checks whose turn it is: a guest's
   // own turn needs `speak.steer`, anyone else's needs `speak.interruptAnyTurn`.
   "chat.interrupt": {

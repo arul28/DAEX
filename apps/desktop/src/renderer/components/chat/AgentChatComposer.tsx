@@ -388,6 +388,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
 import type { ContextWindowChoice } from "./modelHint";
+import type { OutgoingMessage } from "./outgoingMessages";
 import { PENDING_STEER_DND_MIME, usePendingSteerReorder, type PendingSteerReorder } from "./usePendingSteerReorder";
 import { ChatAttachmentDropOverlay } from "./ChatAttachmentDropOverlay";
 import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
@@ -1747,6 +1748,8 @@ function resolveCursorModeOption(snapshot: AgentChatCursorModeSnapshot | null | 
   return snapshot.configOptions.find((option) => option.id === snapshot.modeConfigId || option.category === "mode") ?? null;
 }
 
+const NO_OUTGOING_MESSAGES: readonly OutgoingMessage[] = [];
+
 /** Inline display of a single pending (queued) steer message with cancel and edit controls. */
 function PendingSteerItem({
   steer,
@@ -1768,7 +1771,8 @@ function PendingSteerItem({
   };
   capability: ActiveTurnSendCapability;
   onCancel: () => void;
-  onEdit: () => void;
+  /** Left out while the message is still on its way: there is nothing to edit yet. */
+  onEdit?: () => void;
   onSendNow?: () => void;
   onInterrupt?: () => void;
   /** Present only when the queue can be reordered and holds more than one row. */
@@ -1901,16 +1905,18 @@ function PendingSteerItem({
               </button>
             </SmartTooltip>
           ) : null}
-          <SmartTooltip forceEnabled content={{ label: "Edit queued message", description: "Move this message back to the composer so you can edit it and choose how to send it again." }}>
-            <button
-              type="button"
-              onClick={onEdit}
-              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-fg/[0.06] hover:text-fg/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
-              aria-label="Edit queued message"
-            >
-              <PencilSimple size={11} />
-            </button>
-          </SmartTooltip>
+          {onEdit ? (
+            <SmartTooltip forceEnabled content={{ label: "Edit queued message", description: "Move this message back to the composer so you can edit it and choose how to send it again." }}>
+              <button
+                type="button"
+                onClick={onEdit}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/30 hover:bg-fg/[0.06] hover:text-fg/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+                aria-label="Edit queued message"
+              >
+                <PencilSimple size={11} />
+              </button>
+            </SmartTooltip>
+          ) : null}
           <SmartTooltip forceEnabled content={{ label: "Remove queued message", description: "Remove this steer message from the queue without interrupting the active turn." }}>
             <button
               type="button"
@@ -2747,6 +2753,8 @@ function AgentChatComposerImpl({
   promptSuggestion,
   onDismissPromptSuggestion,
   pendingSteers = [],
+  outgoingMessages = NO_OUTGOING_MESSAGES,
+  onCancelOutgoingMessage,
   onCancelSteer,
   onEditSteer,
   onDispatchSteerInline,
@@ -3154,6 +3162,9 @@ function AgentChatComposerImpl({
     attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[];
   }>;
+  /** Messages for that list that are still on their way to the chat's computer, oldest first. */
+  outgoingMessages?: readonly OutgoingMessage[];
+  onCancelOutgoingMessage?: (clientSendId: string) => void;
   onCancelSteer?: (steerId: string) => void;
   onEditSteer?: (
     steerId: string,
@@ -11734,12 +11745,12 @@ function AgentChatComposerImpl({
         return (
           <>
       {/* Pending steers queue — shows queued messages above the input */}
-      {pendingSteers.length > 0 ? (
+      {pendingSteers.length + outgoingMessages.length > 0 ? (
         <div className="px-2 pb-1 pt-2">
         <div
           className="space-y-1"
           role="list"
-          aria-label={pendingSteers.length === 1 ? "Queued message" : `${pendingSteers.length} queued messages`}
+          aria-label={pendingSteers.length + outgoingMessages.length === 1 ? "Queued message" : `${pendingSteers.length + outgoingMessages.length} queued messages`}
         >
           {orderedPendingSteers.map((steer, index) => (
             <PendingSteerItem
@@ -11775,6 +11786,25 @@ function AgentChatComposerImpl({
                 ? () => onDispatchSteerInline(steer.steerId)
                 : undefined}
               onInterrupt={onDispatchSteerInterrupt ? () => onDispatchSteerInterrupt(steer.steerId) : undefined}
+            />
+          ))}
+          {outgoingMessages.map((message) => (
+            <PendingSteerItem
+              key={message.clientSendId}
+              steer={{ ...message, steerId: message.clientSendId }}
+              capability={activeTurnSendCapability}
+              statusLabel={message.state === "sending" ? "Sending…" : "Queued"}
+              statusHint={message.state === "sending" ? "On its way to the chat's computer." : "Sent when this turn ends."}
+              attachmentTray={message.attachments.length || message.contextAttachments.length ? (
+                <ChatAttachmentTray
+                  attachments={message.attachments}
+                  contextAttachments={message.contextAttachments}
+                  machinePin={composerMachineBinding}
+                  mode={surfaceMode}
+                  className="mt-1 gap-1.5 px-0 py-0"
+                />
+              ) : null}
+              onCancel={() => onCancelOutgoingMessage?.(message.clientSendId)}
             />
           ))}
         </div>

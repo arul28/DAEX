@@ -919,6 +919,26 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     }
   };
 
+  /**
+   * The machine `targetId` has a new link: every pump on it reads now, parked
+   * or not. Main lost the old link's subscriptions with it, and a pump whose
+   * polls failed meanwhile would otherwise wait up to
+   * `PINNED_RUNTIME_EVENT_FAILURE_MAX_POLL_MS`.
+   */
+  const repollPinnedRuntimeEventPumps = (targetId: string): void => {
+    for (const state of [...pinnedRuntimeEventPumps.values()]) {
+      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
+      state.parked = false;
+      pollPinnedRuntimeEventsNow(state);
+    }
+    for (const state of [...pinnedPtyEventStates.values()]) {
+      if (state.pin.kind !== "remote" || state.pin.targetId !== targetId) continue;
+      state.parked = false;
+      if (state.inFlight) state.repollWhenDone = true;
+      else repollPinnedPtyEventsNow(state);
+    }
+  };
+
   /** Push delivery for every shared generic pump on the binding. */
   const handlePinnedRuntimeEventNotification = (
     bindingKey: string,
@@ -984,5 +1004,6 @@ export function createPinnedRuntimeEvents(deps: PinnedRuntimeEventsDeps) {
     handlePinnedPtyRuntimeEventNotification,
     releaseRuntimeEventSubscriptionIfUnpinned,
     resumePinnedRuntimeEventPumps,
+    repollPinnedRuntimeEventPumps,
   };
 }

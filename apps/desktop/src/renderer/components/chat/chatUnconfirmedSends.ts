@@ -133,6 +133,20 @@ export function deliveredSendsFor(sessionId: string, now = Date.now()): Delivere
 }
 
 /**
+ * The steers that ended up going nowhere: their rows stay in the chat, marked
+ * as failed, and are not a message that arrived.
+ */
+function failedSteerIds(envelopeLists: readonly (readonly AgentChatEventEnvelope[])[]): ReadonlySet<string> {
+  const failed = new Set<string>();
+  for (const list of envelopeLists) {
+    for (const { event } of list) {
+      if (event.type === "user_message" && event.deliveryState === "failed" && event.steerId) failed.add(event.steerId);
+    }
+  }
+  return failed;
+}
+
+/**
  * Counts matching user messages across one or more envelope lists, deduped by
  * canonical event identity so overlapping local caches and fetched host tails
  * never double-count or lose an earlier baseline copy.
@@ -147,6 +161,7 @@ export function countSentMessagesInEnvelopes(
   if (texts.length === 0 && !reviewSignature) return 0;
   const since = Date.parse(sentAt) - 5 * 60_000;
   const withoutClientSendId = options?.withoutClientSendId === true;
+  const failedSteers = failedSteerIds(envelopeLists);
   const seen = new Set<string>();
   let count = 0;
   for (const list of envelopeLists) {
@@ -155,6 +170,7 @@ export function countSentMessagesInEnvelopes(
       if (event.type !== "user_message") continue;
       if (withoutClientSendId && event.clientSendId) continue;
       if (Date.parse(timestamp) < since) continue;
+      if (event.steerId && failedSteers.has(event.steerId)) continue;
       const matches = reviewSignature
         ? sentThreadReviewSignature(event.text) === reviewSignature
         : texts.some((text) => text === event.text.trim() || text === event.displayText?.trim());
@@ -186,8 +202,10 @@ export function sendArrivedInEnvelopes(
   if (isSendDelivered(send.clientSendId)) return true;
   if (send.clientSendId) {
     const id = send.clientSendId;
+    const failedSteers = failedSteerIds(envelopeLists);
     for (const list of envelopeLists) {
-      if (list.some(({ event }) => event.type === "user_message" && event.clientSendId === id)) return true;
+      if (list.some(({ event }) => event.type === "user_message" && event.clientSendId === id
+        && !(event.steerId && failedSteers.has(event.steerId)))) return true;
     }
   }
   return countSentMessagesInEnvelopes(envelopeLists, send.texts, send.submittedAt, {

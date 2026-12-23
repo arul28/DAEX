@@ -33943,14 +33943,16 @@ export function createAgentChatService(args: {
     if (event.type === "user_message") clientSends.noteMessageWritten(managed.session.id);
     // The person's message carries that send's id, so a client finds it by id
     // (a queued message from the web or phone, or a send whose answer was lost
-    // on a slow link). A message ADE wrote does not, and neither does a steer
-    // row: a send's own continuation can deliver another client's queued
-    // steer, and that row must not read as this send's message.
-    if (event.type === "user_message" && !event.clientSendId && !event.steerId && !event.metadata?.hostContinuation) {
-      const clientSendId = clientSends.claimSendId(managed.session.id);
+    // on a slow link). A message ADE wrote does not. A steer's row carries it
+    // only for the send that made that steer: a send's own continuation can
+    // deliver another client's queued steer, and that row must not read as
+    // this send's message.
+    if (event.type === "user_message" && !event.clientSendId && !event.metadata?.hostContinuation) {
+      const steered = event.steerId ? clientSends.claimSteerSend(managed.session.id, event.steerId) : null;
+      const clientSendId = event.steerId ? steered?.clientSendId : clientSends.claimSendId(managed.session.id);
       if (clientSendId) {
         // A send held on the way says when the person sent it; the same message only.
-        const sentAt = event.sentAt ?? clientSends.sentAtOf(managed.session.id);
+        const sentAt = event.sentAt ?? (steered ? steered.sentAt : clientSends.sentAtOf(managed.session.id));
         event = { ...event, clientSendId, ...(sentAt ? { sentAt } : {}) };
       }
     }
@@ -84163,7 +84165,7 @@ export function createAgentChatService(args: {
       clientSendId,
       () => sendMessageOnce(sendArgs, options),
       () => undefined,
-      { sentAt },
+      { sentAt, taken: (result) => !isDroppedSteer(result), namesSteer: true },
     );
   }
 
@@ -85003,6 +85005,58 @@ export function createAgentChatService(args: {
       onAcceptedDispatch?: () => void;
     },
   ): Promise<AgentChatSteerResult> => {
+    // As a send (`sendMessage`): a repeat of a steer the chat already took
+    // answers with the first one's result, and the steer's first row names it.
+    const { clientSendId, clientSubmittedAtMs, ...unstamped } = steerArgs;
+    const { sessionId } = steerArgs;
+    if (!normalizeClientSendId(clientSendId)) return await steerOnce(unstamped, options);
+    const receivedAt = Date.now();
+    const timing = (outcome: string, writtenAt: number | null): void => {
+      logger.info("agent_chat.steer_timing", {
+        sessionId,
+        provider: managedSessions.get(sessionId)?.session.provider ?? "unknown",
+        dispatchMode: steerArgs.dispatchMode ?? "queue",
+        outcome,
+        clientSubmittedAtMs: typeof clientSubmittedAtMs === "number" ? Math.round(clientSubmittedAtMs) : null,
+        receivedAtMs: receivedAt,
+        // Wall clocks of one computer; a client on another machine can be off.
+        enterToReceiveMs: typeof clientSubmittedAtMs === "number" ? receivedAt - Math.round(clientSubmittedAtMs) : null,
+        rowMs: writtenAt != null ? writtenAt - receivedAt : null,
+        answeredMs: Date.now() - receivedAt,
+      });
+    };
+    return await clientSends.run<AgentChatSteerResult>(
+      sessionId,
+      clientSendId,
+      async () => {
+        try {
+          const result = await steerOnce(unstamped, options);
+          const writtenAt = clientSends.messageWrittenAt(sessionId);
+          timing(isDroppedSteer(result) ? "queue_full" : result.queued ? "queued" : "sent", writtenAt);
+          return writtenAt == null ? { ...result, recorded: false } : result;
+        } catch (error) {
+          timing("failed", clientSends.messageWrittenAt(sessionId));
+          throw error;
+        }
+      },
+      // Its message is in the chat, but the call that wrote it threw.
+      () => ({ steerId: randomUUID(), queued: false }),
+      {
+        sentAt: heldSendSentAt(clientSubmittedAtMs, receivedAt),
+        taken: (result) => !isDroppedSteer(result),
+        namesSteer: true,
+      },
+    );
+  };
+
+  const steerOnce = async (
+    steerArgs: AgentChatSteerArgs,
+    options?: {
+      allowPendingInput?: boolean;
+      releasingHeldSteer?: boolean;
+      onAcceptedDispatch?: () => void;
+    },
+  ): Promise<AgentChatSteerResult> => {
     // A steer feeds a turn too: refused before the thread comments are taken.
     const refusedTurn = turnStartRefusal?.() ?? null;
     if (refusedTurn) throw new Error(refusedTurn);
@@ -85523,6 +85577,7 @@ export function createAgentChatService(args: {
     }
     const trimmed = text.trim();
     const steerId = randomUUID();
+    clientSends.noteSteer(sessionId, steerId);
     // Allow attachment-only steers: prepareSendMessage substitutes the same
     // fallback prompt used by normal attachment-only sends.
     if (!trimmed.length && attachments.length === 0 && contextAttachments.length === 0) {
