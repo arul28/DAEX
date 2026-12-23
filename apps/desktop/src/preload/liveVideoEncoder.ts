@@ -125,6 +125,7 @@ function runEncoder(port: MessagePort): void {
   let encoderConfig: VideoEncoderConfig | null = null;
   const budget = createFrameBudget(() => performance.now());
   let jpegCanvas: HTMLCanvasElement | null = null;
+  let screencastCanvas: HTMLCanvasElement | null = null;
   let lastJpegAt = 0;
   /** The newest picture goes out when this ends. */
   let heldTimer: ReturnType<typeof setTimeout> | null = null;
@@ -339,6 +340,22 @@ function runEncoder(port: MessagePort): void {
     throw new Error("The tab's picture ended.");
   };
 
+  /**
+   * A JPEG's colours are full range. Media Foundation marks that video limited
+   * range without converting it, and every dark colour comes out near black.
+   * A canvas gives it the colours that it does convert. Takes the image over.
+   */
+  const inVideoColours = (image: VideoFrame): VideoFrame => {
+    const { displayWidth: width, displayHeight: height } = image;
+    screencastCanvas ??= document.createElement("canvas");
+    if (screencastCanvas.width !== width || screencastCanvas.height !== height) Object.assign(screencastCanvas, { width, height });
+    const context = screencastCanvas.getContext("2d", { alpha: false });
+    if (!context) return image;
+    context.drawImage(image, 0, 0);
+    image.close();
+    return new VideoFrame(screencastCanvas, { timestamp: 0 });
+  };
+
   const drawScreencastFrame = async (message: Uint8Array): Promise<void> => {
     const frame = readScreencastFrame(textDecoder.decode(message));
     if (!frame) return;
@@ -348,7 +365,7 @@ function runEncoder(port: MessagePort): void {
       const { image } = await decoder.decode();
       decoder.close();
       const { viewportWidth, viewportHeight } = frame;
-      await present(image, viewportWidth && viewportHeight ? { viewportWidth, viewportHeight } : null);
+      await present(inVideoColours(image), viewportWidth && viewportHeight ? { viewportWidth, viewportHeight } : null);
     } catch (error) {
       fail(error);
     } finally {
