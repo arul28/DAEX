@@ -4074,6 +4074,15 @@ describe("adeRpcServer", () => {
     });
     expect(humanDrive?.isError).toBeUndefined();
     expect(sendBrowserTabInput).toHaveBeenCalledTimes(1);
+
+    // Its clicks in a lane's app name its window, and wait on the same one-device rule as a phone's.
+    const click = vi.fn(async () => ({ ok: true }));
+    const runCommand = vi.fn(async () => { throw new Error("Another device has control."); });
+    Object.assign(fixture.runtime, { appControlService: { click }, surfaceStreams: { runCommand } });
+    const args = { laneId: "lane-b", x: 1, y: 2, clientId: "window-1" };
+    expect((await callTool(desktop, "run_ade_action", { domain: "app_control", action: "click", args })).isError).toBe(true);
+    expect(runCommand).toHaveBeenCalledWith({ surface: "app-control", laneId: "lane-b" }, "desktop:window-1", expect.any(Function));
+    expect(click).not.toHaveBeenCalled();
   });
 
   it("resolves both compact drag handles on one snapshot and refuses a stale destination before dispatch", async () => {

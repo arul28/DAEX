@@ -3894,6 +3894,16 @@ function callAppControlActionOr<T>(
   return callPinnedOrBoundRuntimeActionOr(pin, "app_control", action, request, local);
 }
 
+/** Input to the lane's app, or a switch of its window: names this window, so another device in control keeps it. */
+function driveAppControlOr<T>(
+  pin: OpenProjectBinding | null | undefined,
+  action: string,
+  args: object,
+  local: () => Promise<T>,
+): Promise<T> {
+  return callAppControlActionOr(pin, action, { args: { ...args, clientId: surfaceStreamClientId } }, local);
+}
+
 /**
  * The lane's Android emulator runs on the machine that owns the lane, so
  * every call is per-lane in exactly the way `callIosSimulatorActionOr`
@@ -12542,28 +12552,28 @@ const adeBridge = {
       args: AppControlClickArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "click", { args }, () =>
+      driveAppControlOr(pin, "click", args, () =>
         ipcRenderer.invoke(IPC.appControlClick, args),
       ),
     typeText: async (
       args: AppControlTypeTextArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "typeText", { args }, () =>
+      driveAppControlOr(pin, "typeText", args, () =>
         ipcRenderer.invoke(IPC.appControlTypeText, args),
       ),
     scroll: async (
       args: AppControlScrollArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "scroll", { args }, () =>
+      driveAppControlOr(pin, "scroll", args, () =>
         ipcRenderer.invoke(IPC.appControlScroll, args),
       ),
     dispatchKey: async (
       args: AppControlDispatchKeyArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: true }> =>
-      callAppControlActionOr(pin, "dispatchKey", { args }, () =>
+      driveAppControlOr(pin, "dispatchKey", args, () =>
         ipcRenderer.invoke(IPC.appControlDispatchKey, args),
       ),
     listTargets: async (
@@ -12685,7 +12695,7 @@ const adeBridge = {
       clearAround(
         () => appControlStatusCache.clear(),
         () =>
-          callAppControlActionOr(pin, "switchWindow", { args }, () =>
+          driveAppControlOr(pin, "switchWindow", args, () =>
             appControlNeedsProjectRuntime("switchWindow"),
           ),
       ),

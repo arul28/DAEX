@@ -20,6 +20,25 @@ export function desktopPeerId(payload: Record<string, unknown>): string {
   return `desktop:${requiredText(payload, "clientId")}`;
 }
 
+/** The `app_control` actions with which a desktop window without live video drives the lane's app. */
+const DESKTOP_APP_INPUT_ACTIONS = new Set(["click", "typeText", "scroll", "dispatchKey", "switchWindow"]);
+
+/**
+ * A desktop window's own input to the lane's app (`app_control`), which names
+ * the window as its live view does. Null for every other call: an agent's, a
+ * terminal's, or an action that is no input.
+ */
+export function readDesktopAppInput(action: string, input: Record<string, unknown>): {
+  target: SurfaceStreamTarget;
+  peerId: string;
+  args: Record<string, unknown>;
+} | null {
+  const laneId = optionalText(input, "laneId");
+  if (!laneId || !DESKTOP_APP_INPUT_ACTIONS.has(action) || !optionalText(input, "clientId")) return null;
+  const { clientId: _window, ...args } = input;
+  return { target: { surface: "app-control", laneId }, peerId: desktopPeerId(input), args };
+}
+
 /**
  * The device in a peer id. A sync client's is `[scope, device, account]` as
  * JSON, and one phone can come through two scopes. Any other id is whole.
