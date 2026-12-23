@@ -347,7 +347,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud limits balanced",
     },
     health: {
-      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
+      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null, signedOut?: true (it lost its DAEX sign-in: computer_sign_in)}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
       input: "object { machine: string (name, id or machine key) }",
       example: "daex cloud health \"android vm\" --text",
     },
@@ -420,6 +420,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description: "Wake an asleep DAEX Cloud machine (about a second; DAEX on it is online a few seconds later). The server refuses it at 0 credits. A --machine call to an asleep machine wakes it on its own.",
       input: "object { machine: string }",
       example: "daex cloud wake \"android vm\"",
+    },
+    computer_sign_in: {
+      description: "Give a DAEX Cloud machine a new DAEX sign-in when it lost its own (status shows signedOut: true). An asleep machine wakes first. DAEX on it restarts, so running work there stops. Asks the person first. Refused for a machine that is not signed out. Takes up to a few minutes.",
+      input: "object { machine: string }",
+      example: "daex cloud sign-in \"android vm\"",
     },
     resize: {
       description: "Change a DAEX Cloud machine's size (same type). It restarts: files stay, running work stops. Asks the person first.",

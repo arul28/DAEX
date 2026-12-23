@@ -105,16 +105,16 @@ describe("team board readers", () => {
     const post = (seq: number, text: string) => `${JSON.stringify({ seq, agent: "alpha", text, time: "2026-12-09 15:56:20" })}\n`;
     fs.writeFileSync(board, post(1, "@coordinator started") + post(2, "@coordinator [done] wrote a.txt"));
 
-    const first = await readAntigravitySwarmBoard({ coordinatorId, cursor: null, cliDir: root });
+    const first = await readAntigravitySwarmBoard({ coordinatorId, cursor: null, cliDir: root, activeSince: 0 });
     expect(first?.posts.map((entry) => entry.seq)).toEqual([1, 2]);
 
     fs.appendFileSync(board, post(3, "one more"));
-    const next = await readAntigravitySwarmBoard({ coordinatorId, cursor: decodeTeamBoardCursor(first!.cursor), cliDir: root });
+    const next = await readAntigravitySwarmBoard({ coordinatorId, cursor: decodeTeamBoardCursor(first!.cursor), cliDir: root, activeSince: 0 });
     expect(next?.posts.map((entry) => entry.seq)).toEqual([3]);
 
     // The same positions, read for another team.
     const otherTeam = decodeTeamBoardCursor(encodeTeamBoardCursor("another-team", decodeTeamBoardCursor(first!.cursor)!.files));
-    const fresh = await readAntigravitySwarmBoard({ coordinatorId, cursor: otherTeam, cliDir: root });
+    const fresh = await readAntigravitySwarmBoard({ coordinatorId, cursor: otherTeam, cliDir: root, activeSince: 0 });
     expect(fresh?.posts.map((entry) => entry.seq)).toEqual([1, 2, 3]);
   });
 
@@ -140,7 +140,7 @@ describe("team board readers", () => {
     writeJson(path.join(root, "config.json"), { leadSessionId: lead, members: [{ name: "escapee" }] });
     writeJson(path.join(root, "teams", "orders", "config.json"), { leadSessionId: "someone-else", members: [{ name: "migration" }] });
 
-    const read = () => readClaudeTeamBoard({ claudeSessionId: lead, cwd: null, configHomes: [root], cursor: null });
+    const read = () => readClaudeTeamBoard({ claudeSessionId: lead, cwd: null, configHomes: [root], cursor: null, activeSince: 0, leadWorking: true });
     const stale = await read();
     expect(stale?.teamId).toBe("orders");
     expect(stale?.members.map((member) => member.name)).toEqual(["team-lead", "migration"]);

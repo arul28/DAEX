@@ -1530,6 +1530,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       // A kept ask was already accepted: the queue's limit only makes it wait.
       if (code === "rate_limited") return retry ? keptForLater(retry, true) : done(refusal("rate_limited", errorText(error)));
       if (code === "bot_ask_too_deep") return done(refusal("hops", errorText(error)));
+      // Nothing can wake its computer (it lost its sign-in, or isn't available), so a new ask doesn't wait for it unseen.
+      if (code === "computer_unavailable" && !retry) return done(refusal("home_offline", errorText(error)));
       logger.warn("bots.ask_queue_failed", { botId: input.botId, code, error: errorText(error) });
       // Kept here and sent again when the scout's home or status changes.
       return keptForLater(retry ?? { ask: input, at: now() }, retry !== null);

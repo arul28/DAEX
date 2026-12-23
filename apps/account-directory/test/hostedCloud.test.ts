@@ -5,7 +5,7 @@ import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
-import { failUnjoinedLaunches, macBootJoinCode, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
+import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { clientPrefixHash, spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
 import { runJob } from "../src/cloud/jobs";
 import type { CloudProvider } from "../src/cloud/provider";
@@ -48,7 +48,6 @@ async function setup(mac = false) {
       githubReads.push(url.pathname);
       return Response.json({ private: false });
     }
-    if (url.hostname === "api.clerk.com") return Response.json({ url: "https://clerk.test/ticket" });
     if (init?.method === "POST" && url.pathname.endsWith("/mac/sessions")) {
       const body = JSON.parse(String(init.body));
       starts.push(body);
@@ -247,16 +246,11 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
   expect(starts).toHaveLength(0);
 });
 
-it("a Mac that joined outlives a sign-in that never came, and only a person's use ends its free wait", async () => {
+it("a Mac that signed in outlives a chat that never started, and only a person's use ends its free wait", async () => {
   const { env, exec, rows, project, launch, send } = await setup(true);
-  Object.assign(env, { CLERK_SECRET_KEY: "sk_test" });
   const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
   const now = Date.now();
-  exec(`insert into device_authorizations (device_code, user_code, device_secret_hash, status, poll_interval_seconds, created_at, expires_at)
-    values ('d1', 'BCDF-2345', 'hash', 'pending', 5, ?, ?)`, now, now + 600_000);
-  const nonce = await macBootJoinCode(env, launchId, instanceId!, now);
-  const joined = await send("POST", `/cloud/launches/${launchId}/join`, { nonce, userCode: "BCDF-2345" }, { "x-ade-instance": instanceId! });
-  expect(joined.status).toBe(200);
+  expect((await send("PUT", `/cloud/launches/${launchId}/stages`, { state: "joined" })).status).toBe(200);
 
   exec("update cloud_launches set state = 'waiting_for_sign_in', sign_in_free_at = ? where launch_id = ?", now - 60_000, launchId);
   exec("update cloud_computers set free_wake_started_at = ?, awake_since = ? where instance_id = ?", now - 60_000, now + 600_000, instanceId);

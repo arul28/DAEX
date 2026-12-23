@@ -514,7 +514,8 @@ export type BotAskArgs = {
  * - `hops`: passed on more than `BOT_ASK_MAX_HOPS` times.
  * - `unknown_bot` / `deleted`: no such bot on the account (or it was deleted).
  * - `home_offline`: its home is one of the person's computers and it is off.
- *   A cloud home never answers this: the account's queue keeps the ask and wakes it.
+ *   A cloud home answers it only when nothing can wake its computer (it is
+ *   signed out, say): else the account's queue keeps the ask and wakes it.
  * - `rate_limited`: `BOT_ASKS_PER_BOT_PER_DAY`.
  * - `self`: a bot asked itself.
  */
