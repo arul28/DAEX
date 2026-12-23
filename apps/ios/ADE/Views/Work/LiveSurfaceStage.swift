@@ -41,6 +41,86 @@ let liveSurfacePreviewOpensMenu: Bool = {
   #endif
 }()
 
+/// One passing line over the picture.
+@MainActor
+final class LiveSurfaceHint: ObservableObject {
+  @Published private(set) var text: String?
+  private var task: Task<Void, Never>?
+
+  func flash(_ text: String, seconds: Double = 2.4) {
+    self.text = text
+    task?.cancel()
+    task = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(seconds))
+      guard !Task.isCancelled else { return }
+      self?.text = nil
+    }
+  }
+
+  func stop() { task?.cancel() }
+}
+
+/// A row of a stage's menus with the system's own check mark.
+struct LiveSurfaceChoice: View {
+  let title: String
+  var systemImage: String?
+  let on: Bool
+  let pick: () -> Void
+
+  var body: some View {
+    Toggle(isOn: Binding(get: { on }, set: { _ in pick() })) {
+      if let systemImage { Label(title, systemImage: systemImage) } else { Text(title) }
+    }
+  }
+}
+
+/// The rows of More that are about this phone's own view of the picture.
+struct LiveSurfaceViewRows: View {
+  /// The unturned picture's shape, and the room it is drawn in.
+  let aspect: CGFloat?
+  let stageSize: CGSize
+  let turnKey: String
+  /// Only video has a speed.
+  let offersSpeed: Bool
+  @ObservedObject private var turns = LiveStageTurns.shared
+  /// One switch for all live viewers: the person asked for the readout, not
+  /// for one kind of picture.
+  @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    if turnHelps {
+      LiveSurfaceChoice(title: "Turn picture", systemImage: "rotate.right", on: turns.isTurned(turnKey)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82)) { turns.toggle(turnKey) }
+      }
+    }
+    if offersSpeed {
+      LiveSurfaceChoice(title: "Stream speed", systemImage: "speedometer", on: showsSpeed) { showsSpeed.toggle() }
+    }
+  }
+
+  /// A wide picture on an upright phone is small: turned, it fills the screen.
+  private var turnHelps: Bool {
+    turns.isTurned(turnKey) || ((aspect ?? 1) > 1.2 && stageSize.height > stageSize.width * 1.2)
+  }
+}
+
+extension LiveStageOrbTile {
+  /// Undoes a zoom. `whole` is what it shows again.
+  static func fit(_ whole: String, action: @escaping () -> Void) -> LiveStageOrbTile {
+    LiveStageOrbTile(
+      id: "fit", title: "Fit", systemImage: "arrow.down.right.and.arrow.up.left", hint: "Shows the whole \(whole) again.",
+      action: action
+    )
+  }
+}
+
+extension Binding where Value == MacDesktopZoom {
+  func reset(reduceMotion: Bool) {
+    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) { wrappedValue = .identity }
+  }
+}
+
 /// The keyboard's way to the surface.
 struct LiveSurfaceKeys {
   let text: (String) -> Void
@@ -678,6 +758,7 @@ private struct LiveSurfaceLoadingLine: View {
     }
     .clipped()
     .allowsHitTesting(false)
+    .accessibilityElement()
     .accessibilityLabel("Loading page")
   }
 }

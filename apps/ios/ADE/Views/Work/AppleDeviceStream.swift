@@ -1294,11 +1294,7 @@ final class AppleStreamSocket: NSObject, @unchecked Sendable {
   /// Dispatched on `inputQueue` directly to the live WebSocket task so touch
   /// uplink never sits behind video frame parsing/decoding on `queue`.
   func sendLiveTouch(gestureId: Int, phase: String, screenId: Int?, samples: [[Double]]) {
-    let text = Self.encodeLiveTouchJSON(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples)
-    inputQueue.async { [weak self] in
-      guard let task = self?.currentTask() else { return }
-      task.send(.string(text)) { _ in }
-    }
+    sendLiveInput(Self.encodeLiveTouchJSON(gestureId: gestureId, phase: phase, screenId: screenId, samples: samples))
   }
 
   /// One finished live input message (`LiveSurfaceInput`), on the same lane as

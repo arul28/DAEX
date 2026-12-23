@@ -341,9 +341,6 @@ private struct DuoPaneControlsInBarKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-  /// Only panes that install DuoPaneHeaderActionsKey can host a tool's toolbar.
-  @Entry var hostsToolHeader = false
-
   /// The pane's controls are drawn by the system bar (the Duo's edge bar), not
   /// the pane's own header row: controls drop their own glass, and the
   /// Watch | Control pair stands vertically like the rest of the bar.
@@ -390,7 +387,6 @@ struct DuoPaneRowOnly<Content: View>: View {
 /// in its own header row.
 struct DuoPaneHeaderActions {
   let content: AnyView
-  var replacesTitle = false
 }
 
 struct DuoPaneHeaderActionsKey: PreferenceKey {
@@ -567,7 +563,6 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
               .id("\(tab.rawValue)|\(model.targetLaneId ?? "")")
               // The surface's controls are drawn in this pane's header row.
               .environment(\.duoPaneControlsInBar, false)
-              .environment(\.hostsToolHeader, true)
               .transition(.opacity)
           }
         }
@@ -629,7 +624,7 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
   private func sideHeader(tab: DuoToolTab?, showingGrid: Bool, actions: DuoPaneHeaderActions?) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        if !showingGrid, let tab, actions?.replacesTitle != true {
+        if !showingGrid, let tab {
           WorkToolBrandMarkView(tab: WorkUnifiedToolTab(duoToolTab: tab), size: 19, colored: true)
         }
         DuoPaneHeaderRow(
@@ -654,19 +649,15 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
         if !showingGrid {
           backToGridButton
         }
-        if let actions, actions.replacesTitle {
-          actions.content
-        } else {
-          Text(showingGrid ? "Tools" : (tab?.title ?? "Tools"))
-            .font(.headline)
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
-          Spacer(minLength: 8)
-          if let actions {
-            HStack(spacing: 6) { actions.content }
-              .fixedSize()
-          }
+        Text(showingGrid ? "Tools" : (tab?.title ?? "Tools"))
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 8)
+        if let actions {
+          HStack(spacing: 6) { actions.content }
+            .fixedSize()
         }
         closeButton
       }
@@ -710,37 +701,33 @@ struct DuoPaneHeaderRow: View {
   let actions: DuoPaneHeaderActions?
 
   var body: some View {
-    if let actions, actions.replacesTitle {
-      actions.content.environment(\.duoPaneControlsInBar, false)
-    } else {
-      HStack(spacing: 10) {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-          if let title {
-            Text(title)
-              .font(.headline)
-              .foregroundStyle(ADEColor.textPrimary)
-              .accessibilityAddTraits(.isHeader)
-              .layoutPriority(1)
-          }
-          if let status {
-            // Whole or not at all: a status cut to "iPh…ing" says nothing.
-            ViewThatFits(in: .horizontal) {
-              Text(status)
-              Color.clear.frame(width: 0, height: 0)
-            }
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textSecondary)
-          }
+    HStack(spacing: 10) {
+      HStack(alignment: .firstTextBaseline, spacing: 10) {
+        if let title {
+          Text(title)
+            .font(.headline)
+            .foregroundStyle(ADEColor.textPrimary)
+            .accessibilityAddTraits(.isHeader)
+            .layoutPriority(1)
         }
-        Spacer(minLength: 8)
-        if let actions {
-          HStack(spacing: 6) { actions.content }
-            .fixedSize()
-            .environment(\.duoPaneControlsInBar, false)
+        if let status {
+          // Whole or not at all: a status cut to "iPh…ing" says nothing.
+          ViewThatFits(in: .horizontal) {
+            Text(status)
+            Color.clear.frame(width: 0, height: 0)
+          }
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
         }
       }
-      .lineLimit(1)
+      Spacer(minLength: 8)
+      if let actions {
+        HStack(spacing: 6) { actions.content }
+          .fixedSize()
+          .environment(\.duoPaneControlsInBar, false)
+      }
     }
+    .lineLimit(1)
   }
 }
 

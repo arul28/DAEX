@@ -41,10 +41,12 @@ struct WorkToolsSheet: View {
   /// Set for the live browser: where it is drawn. The sheet then has no chrome
   /// of its own.
   var stage: WorkToolsBrowserStageHost?
-  /// Moves a browser drawn inside the tools drawer to the live stage.
-  var onOpenStage: (() -> Void)?
+  /// Moves the watched tab from the tools drawer to the live stage.
+  var onOpenStage: ((String?) -> Void)?
   /// The opener's last read, so the first look is not an empty page.
   var initialState: WorkToolsLaneState?
+  /// The tab the opener watched, until the person picks another.
+  var initialTabId: String?
 
   /// Poll cadence while the sheet is visible. Slow enough to be free on a
   /// cellular link, fast enough that switching tools on the Mac reads as live.
@@ -161,7 +163,7 @@ struct WorkToolsSheet: View {
   private static let legacyDesktopClearGraceSeconds: TimeInterval = 2.2
   /// After a failed read, wait this long before asking again.
   private static let liveFrameRetryDelay: Duration = .seconds(1)
-  /// No frame for this long and the card falls back to the last observation.
+  /// No picture for this long and the stage says that it waits for one.
   private static let liveFrameStaleAfter: TimeInterval = 5
   /// Width asked of the desktop. 1,280 px covers crisp 1:1 Desktop viewports
   /// while keeping each JPEG compact.
@@ -298,7 +300,6 @@ struct WorkToolsSheet: View {
       active: stage != nil,
       key: surfaceKey,
       inControl: browserInControl,
-      connection: syncService.$connectionState.removeDuplicates().eraseToAnyPublisher(),
       update: updateSurface,
       onControlLost: { loss in
         requestBrowserControl(false)
@@ -310,6 +311,7 @@ struct WorkToolsSheet: View {
         state = initialState
         loaded = true
       }
+      if watchedTabId == nil { watchedTabId = initialTabId }
       updateIdleTimer()
     }
     .onChange(of: stage) { _, _ in updateIdleTimer() }
@@ -368,9 +370,7 @@ struct WorkToolsSheet: View {
 
   /// Changes whenever the live video should watch something else, or nothing.
   private var surfaceKey: String {
-    guard scenePhase != .background else { return "hidden" }
-    guard stage != nil, supportsLiveBrowser, let liveTabId else { return "" }
-    return "\(laneId)|\(liveTabId)"
+    scenePhase == .background ? "hidden" : (livePollKey ?? "")
   }
 
   private func updateSurface() {
@@ -382,7 +382,7 @@ struct WorkToolsSheet: View {
       surface.setVisible(false)
       return
     }
-    guard supportsLiveBrowser, let liveTabId else {
+    guard livePollKey != nil, let liveTabId else {
       surface.stop()
       return
     }
@@ -518,11 +518,16 @@ struct WorkToolsSheet: View {
           requestBrowserControl(active, reloadOnAcquire: reload)
         },
         send: { event in
+          // Back, Reload and an address count as use of the page, as a touch does.
+          surface.noteControlActivity()
           if let liveTabId { sendBrowserInput(event, tabId: liveTabId) }
         },
         phoneSize: desktopIgnoresPhoneSize || tab == nil ? nil : activeBrowserPhoneSize,
         viewportState: browserViewportState,
-        selectViewport: selectBrowserViewport,
+        selectViewport: { isPhone in
+          surface.noteControlActivity()
+          selectBrowserViewport(isPhone: isPhone)
+        },
         notice: browserNotice,
         clearNotices: {
           browserNotice = nil
@@ -539,7 +544,7 @@ struct WorkToolsSheet: View {
           surface.reconnect()
           Task { await refresh(.fresh) }
         },
-        openStage: onOpenStage,
+        openStage: onOpenStage.map { open in { open(liveTabId) } },
         onPageSize: { size in
           if abs(contentWidth - size.width) >= 1 { contentWidth = size.width }
           if abs(visibleHeight - size.height) >= 1 { visibleHeight = size.height }
@@ -585,6 +590,9 @@ struct WorkToolsSheet: View {
       )
     }
     if surface.showsLive || (liveFrame != nil && liveFrameTabId == tabId) { return nil }
+    if syncService.connectionState != .connected {
+      return WorkToolsBrowserStandIn(title: "Waiting for \(syncService.laneMachineName(laneId: laneId))…", busy: true)
+    }
     let url = visibleTabs.first { $0.id == tabId }?.url
     let site = url.flatMap { URL(string: $0)?.host } ?? "the page"
     return WorkToolsBrowserStandIn(title: "Opening \(site)…", busy: true)
@@ -644,8 +652,8 @@ struct WorkToolsSheet: View {
     .refreshable { await refresh(.fresh) }
   }
 
-  /// Sheet opened from the compact toolbar's Tabs button (`⧉ N`): flat tabs
-  /// list (with Close + Undo) and lane dev servers, without card-in-card clutter.
+  /// Sheet opened from the orb's Tabs tile: a flat list of the tabs (with
+  /// Close and Undo) and the lane's dev servers.
   private var browserTabsAndServersSheet: some View {
     NavigationStack {
       ScrollView {
@@ -839,7 +847,7 @@ struct WorkToolsSheet: View {
   /// The requested Phone or Desktop layout sent with `readBrowserTabFrame`.
   ///
   /// - Phone layout: clamps CSS width to real phone breakpoints (`280...430`)
-  ///   so Phone mode always triggers mobile layouts even on a wide Duo/expanded view.
+  ///   so Phone mode always triggers mobile layouts even on a wide Duo view.
   /// - Desktop layout: sends an explicit `1280` px `mobile: false` viewport
   ///   whenever the host advertises `supportsDesktopViewport`, so switching to
   ///   Desktop actually changes the remote page layout even if the desktop
@@ -922,7 +930,7 @@ struct WorkToolsSheet: View {
 
   #if DEBUG
   /// Renders the preview fixture image at the exact `browserViewport` requested
-  /// for the current pane/expanded geometry so Phone and Desktop previews match
+  /// for the current stage so Phone and Desktop previews match
   /// real host sizing without letterboxing mismatch.
   private func refreshPreviewFrameIfNeeded(force: Bool = false) {
     guard previewLiveBrowser else { return }
@@ -1291,9 +1299,9 @@ struct WorkToolsSheet: View {
         if case .applying = browserViewportState { return true }
         return false
       }()
-      // Live video carries the picture. This read then only brings the tab's
-      // details and keeps its layout.
-      let live = !surface.needsFallback
+      // Once live video carries the picture, this read only brings the tab's
+      // details and keeps its layout. Until then it brings the picture too.
+      let live = surface.showsLive
       var delay = isVerifyingViewport
         ? Self.viewportVerifyInterval
         : (live ? Self.liveDetailsInterval : Self.liveFrameInterval)
@@ -1332,8 +1340,7 @@ struct WorkToolsSheet: View {
           displayedAt = nil
           liveFrameInfo = answer
           liveFrameTabId = answer == nil ? nil : tabId
-          // The last picture stays until the video has one of its own.
-          if surface.showsLive { liveFrame = nil }
+          liveFrame = nil
           if answer != nil { lastFrameAt = Date() }
         } else if unchanged || image != nil {
           if let image {
@@ -1358,6 +1365,8 @@ struct WorkToolsSheet: View {
             // Video shows the new layout as soon as the page has it.
             receivedFreshFrame: image != nil || live
           )
+          // Nothing to touch on a page that failed and cannot be loaded again.
+          if browserInControl, answer.loadError != nil, answer.navigation == nil { requestBrowserControl(false) }
         }
       } catch {
         guard !Task.isCancelled else { return }
@@ -1425,7 +1434,7 @@ struct WorkToolsSheet: View {
     }
   }
 
-  /// Frames stopped: back to the last observation, and out of control. The
+  /// Frames stopped: no picture, and out of control. The
   /// frame's info goes too, so a pending sign-in's sheet closes rather than
   /// waiting on a desktop this phone cannot reach.
   private func dropLiveFrame() {
@@ -1645,7 +1654,8 @@ struct WorkToolsSheet: View {
     }
     let next = try? await syncService.fetchWorkToolsLaneState(laneId: laneId)
     guard !Task.isCancelled else { return }
-    state = next
+    // One lost answer must not end a live view, or the control it carries.
+    if next != nil || stage == nil { state = next }
     loaded = true
     if tool == .browser, syncService.supportsWorkToolsDevServers(laneId: laneId) {
       // The poll takes the list the lane state carries (no scan on the host);

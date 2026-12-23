@@ -301,7 +301,8 @@ final class LiveStage: ObservableObject {
     case android(AndroidDeviceStatus?)
     /// Seeded with the account's DAEX Cloud iPhone status (`cloudPhone.status`).
     case cloudIphone(CloudIphoneStatus?)
-    case browser(WorkToolsLaneState?)
+    /// `tabId` is the tab the opener watched. Nil follows the agent's.
+    case browser(WorkToolsLaneState?, tabId: String? = nil)
 
     var kind: Kind {
       switch self {
@@ -1037,8 +1038,8 @@ private struct LiveStageSessionView: View {
       macDesktop(state)
     case .appControl(let state):
       appControl(state)
-    case .browser(let state):
-      browser(state)
+    case .browser(let state, let tabId):
+      browser(state, tabId: tabId)
     case .android(let status):
       android(status)
     case .cloudIphone(let status):
@@ -1113,7 +1114,7 @@ private struct LiveStageSessionView: View {
   }
 
   @ViewBuilder
-  private func browser(_ state: WorkToolsLaneState?) -> some View {
+  private func browser(_ state: WorkToolsLaneState?, tabId: String?) -> some View {
     let host = WorkToolsBrowserStageHost(
       chatSessionId: session.chatSessionId, presentation: presentation, chromeInsets: chromeInsets
     )
@@ -1121,10 +1122,10 @@ private struct LiveStageSessionView: View {
     if case .browser(let scenario)? = session.preview {
       WorkToolsBrowserPreviewProvider.view(for: scenario, stage: host)
     } else {
-      WorkToolsSheet(laneId: session.laneId, tool: .browser, stage: host, initialState: state)
+      WorkToolsSheet(laneId: session.laneId, tool: .browser, stage: host, initialState: state, initialTabId: tabId)
     }
     #else
-    WorkToolsSheet(laneId: session.laneId, tool: .browser, stage: host, initialState: state)
+    WorkToolsSheet(laneId: session.laneId, tool: .browser, stage: host, initialState: state, initialTabId: tabId)
     #endif
   }
 

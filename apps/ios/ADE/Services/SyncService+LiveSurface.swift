@@ -53,12 +53,9 @@ enum LiveSurfaceErrorCode {
   static let notRunning = "SURFACE_STREAM_NOT_RUNNING"
   static let controlTaken = "SURFACE_CONTROL_TAKEN"
 
+  /// The surface's own code, else the sync layer's (`unsupported_action`).
   static func of(_ error: Error) -> String? {
-    let nsError = error as NSError
-    if let code = nsError.userInfo["ADEErrorCode"] as? String, code.hasPrefix("SURFACE_") { return code }
-    // A code can also lead the sentence ("CODE: message").
-    let lead = nsError.localizedDescription.prefix { $0 != ":" }
-    return lead.hasPrefix("SURFACE_") ? String(lead) : (nsError.userInfo["ADEErrorCode"] as? String)
+    syncErrorCode(error, prefix: "SURFACE_") ?? ((error as NSError).userInfo["ADEErrorCode"] as? String)
   }
 }
 
@@ -76,13 +73,11 @@ extension SyncService {
   }
 
   /// A single-use pass for the surface's video socket.
-  func requestLiveSurfaceTicket(_ target: LiveSurfaceTarget, maxLongEdge: Int?) async throws -> LiveSurfaceTicket {
-    var args = target.args
-    if let maxLongEdge, maxLongEdge > 0 { args["maxLongEdge"] = maxLongEdge }
-    return try decode(
+  func requestLiveSurfaceTicket(_ target: LiveSurfaceTarget) async throws -> LiveSurfaceTicket {
+    try decode(
       try await sendCommand(
         action: target.ticketAction,
-        args: args,
+        args: target.args,
         disconnectOnTimeout: false,
         // The computer may start its encoder for this pass.
         timeoutNanoseconds: 12_000_000_000,

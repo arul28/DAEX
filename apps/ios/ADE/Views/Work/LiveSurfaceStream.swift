@@ -49,16 +49,30 @@ enum LiveSurfaceInput: Equatable {
     }
   }
 
-  /// `text` without the control characters the host refuses, in messages it takes.
+  /// Lifts a held button, so it always has to arrive.
+  var lifts: Bool {
+    switch self {
+    case .up, .cancel: return true
+    default: return false
+    }
+  }
+
+  /// `text` with plain line breaks, without the control characters a host refuses.
+  static func typable(_ text: String) -> String {
+    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    return String(lines.unicodeScalars.filter { scalar in
+      scalar == "\n" || scalar == "\t" || (scalar.value >= 0x20 && scalar.value != 0x7f)
+    })
+  }
+
+  /// `text` in messages the host takes.
   static func texts(_ text: String) -> [LiveSurfaceInput] {
-    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     var chunks: [LiveSurfaceInput] = []
     var chunk = ""
     var units = 0
-    for character in normalized {
-      let controls = character.unicodeScalars.contains { ($0.value < 0x20 && $0 != "\n" && $0 != "\t") || $0.value == 0x7f }
+    for character in typable(text) {
       let size = character.utf16.count
-      guard !controls, size <= maxTextUnits else { continue }
+      guard size <= maxTextUnits else { continue }
       if units + size > maxTextUnits {
         chunks.append(.text(chunk))
         chunk = ""
@@ -102,6 +116,8 @@ private final class LiveSurfacePictures: @unchecked Sendable {
   // Only on the socket's queue from here on.
   private var connection = 0
   private var jpeg = false
+  /// One picture of this connection could not be read, and the log says so.
+  private var reportedUnreadable = false
 
   init(decoder: AppleStreamDecoder) {
     self.decoder = decoder
@@ -113,6 +129,7 @@ private final class LiveSurfacePictures: @unchecked Sendable {
     if next != connection {
       connection = next
       jpeg = false
+      reportedUnreadable = false
     }
     switch record {
     case .config(let codec, _, _, _):
@@ -134,7 +151,13 @@ private final class LiveSurfacePictures: @unchecked Sendable {
     telemetry.received(bytes: bytes.count, at: Date())
     guard bytes.count <= Self.maxBytes, let picture = UIImage(data: bytes),
           let image = (picture.preparingForDisplay() ?? picture).cgImage
-    else { return }
+    else {
+      if !reportedUnreadable {
+        reportedUnreadable = true
+        liveSurfaceLog.error("unreadable picture of \(bytes.count, privacy: .public) bytes")
+      }
+      return
+    }
     let now = Date()
     let tapMs = telemetry.decoded(bytes: bytes.count, keyframe: true, at: now)
     let source = connection
@@ -161,6 +184,10 @@ private final class LiveSurfacePictures: @unchecked Sendable {
 /// - **Control is granted, never assumed.** A stream ticket is a viewer's, so
 ///   the phone asks over its own controller connection and renews the grant
 ///   while it drives.
+///
+/// Between `start` and `stop` the model runs its own clock and watches the
+/// connection to the computer; a viewer only says what to watch and whether
+/// anyone looks.
 @MainActor
 final class LiveSurfaceModel: ObservableObject {
   enum Control: Equatable {
@@ -220,8 +247,15 @@ final class LiveSurfaceModel: ObservableObject {
   private var everShown = false
   /// Sockets that ended before the first picture.
   private var fruitless = 0
-  /// Asks again after a wait: the app is not there yet, or live video failed.
+  /// Quick redials since a socket last stayed up.
+  private var redials = 0
+  /// When this socket showed its first picture.
+  private var shownSince: Date?
+  /// Asks again after a wait: a drop, an app that is not there yet, or live
+  /// video that failed.
   private var laterTask: Task<Void, Never>?
+  private var clock: Task<Void, Never>?
+  private var connectionWatch: AnyCancellable?
   /// Back on screen, and no picture has come since. The old socket may be dead.
   private var returnedAt: Date?
 
@@ -230,6 +264,14 @@ final class LiveSurfaceModel: ObservableObject {
   /// renewal may not.
   private var mayTake = false
   private var asking = false
+  /// The host took this phone's input for the socket that is open now. After a
+  /// drop control stays on, and input waits until the new socket has it too.
+  private var granted = false
+  /// When the person asked, until the host answers.
+  private var askedAt: Date?
+  /// Goes up whenever control is given back: an answer to an ask from before
+  /// that is not about the control wanted now.
+  private var releases = 0
   private var failedAsks = 0
   private var renewTask: Task<Void, Never>?
   private var controlledSessionId: String?
@@ -243,6 +285,8 @@ final class LiveSurfaceModel: ObservableObject {
   /// Well before the host's 30 s.
   private static let renewEvery: TimeInterval = 10
   private static let askAgainAfter: TimeInterval = 3
+  /// "Taking over…" is over by then, whatever the host does.
+  private static let askTimeout: TimeInterval = 10
   private static let maxFailedAsks = 6
   static let controlIdleTimeout: TimeInterval = 5 * 60
   /// Input older than this would land on another picture.
@@ -319,7 +363,9 @@ final class LiveSurfaceModel: ObservableObject {
     stop()
     self.service = service
     self.target = target
+    watch(service)
     guard service.supportsLiveSurface(target) else {
+      // An older computer. `tick` starts once it is one with live video.
       needsFallback = true
       return
     }
@@ -327,14 +373,40 @@ final class LiveSurfaceModel: ObservableObject {
     Task { await connect(keepPicture: false) }
   }
 
+  /// The clock and the connection, for as long as something is watched.
+  private func watch(_ service: SyncService) {
+    clock = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled, let self else { return }
+        self.tick()
+      }
+    }
+    // Changes only: a view that draws again must not cut a wait short.
+    connectionWatch = service.$connectionState
+      .map { $0 == .connected }
+      .removeDuplicates()
+      .dropFirst()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] connected in
+        guard connected else { return }
+        MainActor.assumeIsolated { self?.connectionReturned() }
+      }
+  }
+
   func stop() {
     endControl()
     dialNumber += 1
+    clock?.cancel()
+    clock = nil
+    connectionWatch = nil
     laterTask?.cancel()
     laterTask = nil
     returnedAt = nil
     everShown = false
     fruitless = 0
+    redials = 0
+    shownSince = nil
     appSessionId = nil
     target = nil
     clearStill()
@@ -346,21 +418,16 @@ final class LiveSurfaceModel: ObservableObject {
 
   /// The person asked for a new connection.
   func reconnect() {
-    guard stream.started else {
-      // The host had no live video when this view opened. It may now.
-      if let target, let service, service.supportsLiveSurface(target) {
-        self.target = nil
-        start(target, using: service)
-      }
-      return
-    }
+    guard stream.started else { return }
     laterTask?.cancel()
     laterTask = nil
+    fruitless = 0
+    redials = 0
     Task { await stream.reconnect() }
   }
 
   /// The connection to the computer is back: a wait between two tries ends.
-  func connectionReturned() {
+  private func connectionReturned() {
     guard stream.started, stream.visible else { return }
     switch stream.health.phase {
     case .streaming, .connecting, .requestingTicket: return
@@ -385,12 +452,18 @@ final class LiveSurfaceModel: ObservableObject {
     }
   }
 
-  /// Once a second, from the viewer.
-  func tick() {
-    guard stream.started else { return }
+  /// Once a second.
+  private func tick() {
+    guard stream.started else {
+      if stream.visible, let target, let service { start(target, using: service) }
+      return
+    }
     let now = Date()
     if stream.tickHealth(now: now) { lost() }
     if let returnedAt, now.timeIntervalSince(returnedAt) >= Self.returnGrace { lost() }
+    if control == .asking, let askedAt, now.timeIntervalSince(askedAt) >= Self.askTimeout {
+      loseControl(.refused, revoke: true)
+    }
     if control == .on,
        let notice = stream.controlEndNotice(now: now, lastControlActivity: lastControlActivity, idleTimeout: Self.controlIdleTimeout) {
       loseControl(.timedOut(notice), revoke: true)
@@ -403,10 +476,12 @@ final class LiveSurfaceModel: ObservableObject {
     dialNumber += 1
     let dial = dialNumber
     returnedAt = nil
+    shownSince = nil
+    granted = false
     stream.health.requestTicket()
     let ticket: LiveSurfaceTicket
     do {
-      ticket = try await service.requestLiveSurfaceTicket(target, maxLongEdge: nil)
+      ticket = try await service.requestLiveSurfaceTicket(target)
     } catch {
       guard stream.started, dial == dialNumber else { return }
       ticketFailed(error)
@@ -437,9 +512,11 @@ final class LiveSurfaceModel: ObservableObject {
       stream.health.reconnecting()
       if !notRunning { notRunning = true }
       askLater(Self.notRunningDelay)
-    case LiveSurfaceErrorCode.unavailable, "unsupported_action", "unsupported_command", "forbidden_command":
-      // A host that never had live video keeps not having it.
-      fallBack(retry: everShown)
+    case LiveSurfaceErrorCode.unavailable:
+      fallBack(retry: true)
+    case "unsupported_action", "unsupported_command", "forbidden_command":
+      // A host without live video keeps not having it.
+      fallBack(retry: false)
     default:
       lost()
     }
@@ -447,17 +524,34 @@ final class LiveSurfaceModel: ObservableObject {
 
   /// The socket ended or brought nothing: dial again with the picture kept,
   /// and after a few quick tries show the older view.
+  ///
+  /// The waits are the device viewers'. The count is kept here, by how long
+  /// the socket showed a picture: a still page may send only one.
   private func lost() {
     guard stream.started, laterTask == nil else { return }
+    if let shownSince, Date().timeIntervalSince(shownSince) >= AppleStreamRetryPolicy.steadyAfter { redials = 0 }
+    shownSince = nil
     returnedAt = nil
-    if !everShown { fruitless += 1 }
-    if everShown || fruitless < Self.maxFruitless, stream.scheduleAutoRetry(transient: true, keepPicture: true) { return }
+    granted = false
     // Hidden: coming back dials.
     guard stream.visible else { return }
-    fallBack(retry: true)
+    if !everShown { fruitless += 1 }
+    let delays = AppleStreamRetryPolicy.delays
+    guard everShown || fruitless < Self.maxFruitless, redials < delays.count else {
+      fallBack(retry: true)
+      return
+    }
+    let delay = delays[redials]
+    redials += 1
+    liveSurfaceLog.notice("redial \(self.redials, privacy: .public) in \(delay, privacy: .public)s")
+    stream.socket.close()
+    stream.retainedPicture = hasPicture
+    stream.health.reconnecting()
+    askLater(delay)
   }
 
   private func fallBack(retry: Bool) {
+    liveSurfaceLog.notice("showing pictures instead, retry=\(retry, privacy: .public)")
     if wantsControl { loseControl(.timedOut("Control ended. The picture stopped."), revoke: true) }
     stream.socket.close()
     stream.health.reconnecting()
@@ -481,7 +575,6 @@ final class LiveSurfaceModel: ObservableObject {
     let keepPicture = hasPicture
     laterTask?.cancel()
     laterTask = nil
-    stream.cancelAutoRetry()
     stream.socket.close()
     stream.retainedPicture = keepPicture
     Task { await connect(keepPicture: keepPicture) }
@@ -511,6 +604,7 @@ final class LiveSurfaceModel: ObservableObject {
 
   private func pictureArrived() {
     everShown = true
+    if shownSince == nil { shownSince = Date() }
     returnedAt = nil
     if needsFallback { needsFallback = false }
     if notRunning { notRunning = false }
@@ -525,7 +619,10 @@ final class LiveSurfaceModel: ObservableObject {
     mayTake = true
     failedAsks = 0
     lastControlActivity = Date()
-    if control == .off { control = .asking }
+    if control == .off {
+      control = .asking
+      askedAt = Date()
+    }
     askControl()
   }
 
@@ -544,6 +641,9 @@ final class LiveSurfaceModel: ObservableObject {
     held = false
     wantsControl = false
     mayTake = false
+    granted = false
+    askedAt = nil
+    releases += 1
     controlledSessionId = nil
     renewTask?.cancel()
     renewTask = nil
@@ -553,13 +653,24 @@ final class LiveSurfaceModel: ObservableObject {
     if control != .off { control = .off }
     guard revoke, let service, let target, let viewerId = stream.ticket?.viewerId else { return }
     let session = appSessionId
-    Task {
-      try? await service.grantLiveSurfaceControl(target, viewerId: viewerId, appSessionId: session, revoke: true)
+    Task { await Self.giveBack(target, viewerId: viewerId, appSessionId: session, using: service) }
+  }
+
+  /// Best effort: the host also ends control when the socket closes, and after
+  /// its own 30 s.
+  private static func giveBack(
+    _ target: LiveSurfaceTarget, viewerId: String, appSessionId: String?, using service: SyncService
+  ) async {
+    do {
+      try await service.grantLiveSurfaceControl(target, viewerId: viewerId, appSessionId: appSessionId, revoke: true)
+    } catch {
+      liveSurfaceLog.notice("giving control back failed: \(LiveSurfaceErrorCode.of(error) ?? "-", privacy: .public)")
     }
   }
 
   private func loseControl(_ loss: ControlLoss, revoke: Bool) {
     guard wantsControl || control != .off else { return }
+    liveSurfaceLog.notice("control lost: \(String(describing: loss), privacy: .public)")
     release(revoke: revoke)
     onControlLost?(loss)
   }
@@ -570,6 +681,7 @@ final class LiveSurfaceModel: ObservableObject {
     renewTask?.cancel()
     asking = true
     let dial = dialNumber
+    let releases = releases
     let session = appSessionId
     let renew = !mayTake
     Task { [weak self] in
@@ -581,19 +693,21 @@ final class LiveSurfaceModel: ObservableObject {
       }
       guard let self else { return }
       self.asking = false
-      guard dial == self.dialNumber else {
-        // The socket was replaced while asking: its successor asks for itself.
-        self.askControl()
+      guard dial == self.dialNumber, releases == self.releases else {
+        // The socket was replaced, or control was given back, meanwhile.
+        if self.wantsControl {
+          self.askControl()
+        } else if failure == nil {
+          await Self.giveBack(target, viewerId: viewerId, appSessionId: session, using: service)
+        }
         return
       }
       if let failure {
         self.askFailed(failure)
         return
       }
-      guard self.wantsControl else {
-        try? await service.grantLiveSurfaceControl(target, viewerId: viewerId, appSessionId: session, revoke: true)
-        return
-      }
+      self.granted = true
+      self.askedAt = nil
       self.mayTake = false
       self.failedAsks = 0
       self.controlledSessionId = session
@@ -615,7 +729,7 @@ final class LiveSurfaceModel: ObservableObject {
       renew(after: Self.askAgainAfter)
       return
     }
-    liveSurfaceLog.notice("control refused: \(LiveSurfaceErrorCode.of(error) ?? "-", privacy: .public)")
+    liveSurfaceLog.notice("control ask failed: \(LiveSurfaceErrorCode.of(error) ?? "-", privacy: .public)")
     loseControl(control == .on ? .timedOut("Control ended. The connection dropped.") : .refused, revoke: false)
   }
 
@@ -632,7 +746,9 @@ final class LiveSurfaceModel: ObservableObject {
     switch state {
     case "taken": loseControl(.taken, revoke: false)
     // It ran out, or the surface changed under it. Still wanted: ask again.
-    case "ended" where wantsControl: askControl()
+    case "ended" where wantsControl:
+      granted = false
+      askControl()
     default: break
     }
   }
@@ -645,8 +761,9 @@ final class LiveSurfaceModel: ObservableObject {
     guard wantsControl else { return false }
     let now = Date()
     lastControlActivity = now
-    guard control == .on else {
-      if waiting.count < Self.maxWaitingInput { waiting.append((input, now)) }
+    guard granted else {
+      // A full list still takes a lift: without it the button stays down.
+      if waiting.count < Self.maxWaitingInput || input.lifts { waiting.append((input, now)) }
       return true
     }
     switch input {
@@ -711,11 +828,8 @@ final class LiveSurfaceModel: ObservableObject {
     case .dragMoved(let point): send(.move(point))
     case .dragEnded(let point): send(.up(point))
     case .dragCancelled: send(.cancel)
-    case .drag(let points):
-      guard let first = points.first, let last = points.last else { return }
-      send(.down(first))
-      for point in points.dropFirst() { transmitInOrder(.move(point)) }
-      send(.up(last))
+    // A drag went out as it happened.
+    case .drag: break
     }
   }
 
@@ -724,13 +838,6 @@ final class LiveSurfaceModel: ObservableObject {
     let fresh = waiting.filter { now.timeIntervalSince($0.at) <= Self.waitingInputAge }
     waiting = []
     for entry in fresh { send(entry.input) }
-  }
-
-  /// A finished path keeps every point: the host sees them all at once.
-  private func transmitInOrder(_ input: LiveSurfaceInput) {
-    guard control == .on else { return }
-    flushMovement()
-    transmit(input)
   }
 
   /// A finger reports several samples in one pass of the main loop. They go
@@ -757,11 +864,8 @@ final class LiveSurfaceModel: ObservableObject {
 
   private func transmit(_ input: LiveSurfaceInput) {
     guard let message = input.message else { return }
-    switch input {
-    case .down: held = true
-    case .up, .cancel: held = false
-    default: break
-    }
+    if case .down = input { held = true }
+    if input.lifts { held = false }
     switch input {
     case .down, .wheel, .key, .text: stream.latency.gestureSent(at: Date())
     default: break

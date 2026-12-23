@@ -239,7 +239,7 @@ final class AppControlInputController: ObservableObject {
     }
     // Keep the host's byte limit even for paste from a hardware keyboard.
     var chunk = ""
-    for character in text {
+    for character in LiveSurfaceInput.typable(text) {
       let bytes = character.utf8.count
       guard bytes <= Self.maxPasteBytes else {
         notice = "A character was too large to send."
@@ -265,17 +265,17 @@ final class AppControlInputController: ObservableObject {
       bytes += character.utf8.count
       return bytes <= Self.maxPasteBytes
     }
-    // Control characters other than line breaks and tabs are refused by the host.
-    let cleaned = String(clipped.unicodeScalars.filter { scalar in
-      scalar == "\n" || scalar == "\t" || !(scalar.value < 0x20 || scalar.value == 0x7f)
-    })
-    type(cleaned)
+    type(String(clipped))
     if clipped.endIndex != text.endIndex { notice = "Paste limited to the first \(clipped.count) characters." }
   }
 
   /// A key by the key capture's name, with its held modifiers. A shortcut goes
   /// only to a host that takes them.
   func key(_ name: String, modifiers: [String]) {
+    if let live {
+      live.pressCaptured(name, modifiers: modifiers)
+      return
+    }
     let host = modifiers.compactMap { AppControlKeys.modifierFromCapture[$0] }
     let chord = host.contains { $0 != "Shift" }
     if !chord, name == "space" {
@@ -621,6 +621,9 @@ struct AppControlTouchInterpreter {
     touches.removeAll()
     order.removeAll()
     kind = .undecided
+    // The finger may still be on the glass. Its lift is nothing any more: a
+    // hold that took control must not also right-click.
+    maxFingers = 0
     lastTap = nil
     return intents
   }

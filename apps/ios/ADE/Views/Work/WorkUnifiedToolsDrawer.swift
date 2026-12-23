@@ -315,9 +315,9 @@ struct WorkUnifiedToolsDrawer: View {
         stage: WorkToolsBrowserStageHost(
           chatSessionId: sessionId, presentation: .pane(.beside), chromeInsets: EdgeInsets()
         ),
-        onOpenStage: {
+        onOpenStage: { tabId in
           dismiss()
-          onOpenLiveStage(.browser(nil), laneId)
+          onOpenLiveStage(.browser(nil, tabId: tabId), laneId)
         }
       )
       .environment(\.liveStageTransparentBackdrop, true)

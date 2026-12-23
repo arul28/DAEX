@@ -63,12 +63,9 @@ struct AppControlViewer: View {
   @StateObject private var control = AppControlInputController()
   @State private var menuOpen = liveSurfacePreviewOpensMenu
   @State private var keyboardOn = false
-  @State private var hint: String?
-  @State private var hintTask: Task<Void, Never>?
+  @StateObject private var hint = LiveSurfaceHint()
   @State private var zoom = MacDesktopZoom.identity
   @State private var stageSize = CGSize.zero
-  /// One switch for all live viewers: the person asked for the readout, not
-  /// for one kind of picture.
   @AppStorage("ade.appleViewer.showsSpeed") private var showsSpeed = false
   /// The frozen inspect view, over everything, until its Close resumes the
   /// live view.
@@ -185,7 +182,7 @@ struct AppControlViewer: View {
         liveDrag: control.isLive
       ),
       noun: "app",
-      hint: hint,
+      hint: hint.text,
       speedStore: showsSpeed && live.showsLive ? live.speedStore : nil,
       zoom: $zoom,
       menuOpen: $menuOpen,
@@ -236,12 +233,24 @@ struct AppControlViewer: View {
         }
       }
       // The host's own video, or its pictures: each has its own subscription.
-      .onChange(of: live.needsFallback) { _, _ in updateLifecycle() }
-      .onChange(of: control.notice) { _, notice in
-        if let notice { flashHint(notice) }
+      .onChange(of: live.needsFallback) { _, fallback in
+        // The video is back: control of the pictures becomes control of it.
+        let carries = !fallback && control.active && !control.isLive
+        if carries { control.end() }
+        updateLifecycle()
+        if carries { live.takeControl() }
       }
-      .onChange(of: isLive) { _, live in
-        if !live { control.end(notice: "Control ended. The app is no longer connected.") }
+      .onChange(of: control.notice) { _, notice in
+        guard let notice else { return }
+        hint.flash(notice)
+        // Said: the same notice again is a new one.
+        control.notice = nil
+      }
+      .onChange(of: isLive) { _, connected in
+        guard !connected else { return }
+        // Also an ask that is still open: the app may come back much later.
+        live.endControl()
+        control.end(notice: "Control ended. The app is no longer connected.")
       }
       .onChange(of: mirror.phase) { _, phase in
         // Live video watches its own socket.
@@ -251,14 +260,6 @@ struct AppControlViewer: View {
         guard !focused else { return }
         live.endControl()
         control.end(notice: "Control ended.")
-      }
-      .task(id: laneId) {
-        guard !isPreview else { return }
-        while !Task.isCancelled {
-          try? await Task.sleep(for: .seconds(1))
-          guard !Task.isCancelled else { return }
-          live.tick()
-        }
       }
       .task(id: laneId) {
         guard !isPreview else { return }
@@ -279,15 +280,17 @@ struct AppControlViewer: View {
           live.installPreview(size: CGSize(width: 1_600, height: 1_000), controlling: preview.controlling)
         }
         #endif
-        live.onControlLost = { loss in flashHint(loss.message) }
+        live.onControlLost = { loss in hint.flash(loss.message) }
         updateLifecycle()
         updateIdleTimer()
       }
       .notesLaneWatching(laneId: laneId, tool: "app-control", using: syncService)
       .onDisappear {
-        hintTask?.cancel()
+        hint.stop()
         stopSession()
         live.stop()
+        // The closure holds this view, and with it the model.
+        live.onControlLost = nil
         if !isPreview, !secondary { UIApplication.shared.isIdleTimerDisabled = false }
       }
       .onChange(of: presentation) { _, _ in
@@ -298,9 +301,8 @@ struct AppControlViewer: View {
       // Every transition, from the service itself: through the menu-safe
       // publisher a drop and reconnect under an open menu could coalesce
       // into no change, and the stream would not restart.
-      .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { state in
+      .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in
         updateLifecycle()
-        if state == .connected { live.connectionReturned() }
       }
       .onChange(of: isLiveCapable) { _, _ in updateLifecycle() }
   }
@@ -439,16 +441,14 @@ struct AppControlViewer: View {
     if supportsReload {
       tiles.append(LiveStageOrbTile(
         id: "reload", title: "Reload", systemImage: "arrow.clockwise", busy: working.contains("reload"),
-        dimmed: !controlling && controlBlocker != nil,
+        dimmed: !controlling,
         identifier: "AppControlViewer.Reload", hint: "Reloads the app's page."
       ) {
-        if controlling { reload(ignoreCache: false) } else { flashHint("Take over to reload the app.") }
+        if controlling { reload(ignoreCache: false) } else { hint.flash("Take over to reload the app.") }
       })
     }
     if zoom.isZoomed {
-      tiles.append(LiveStageOrbTile(
-        id: "fit", title: "Fit", systemImage: "arrow.down.right.and.arrow.up.left", hint: "Shows the whole window again."
-      ) { resetZoom() })
+      tiles.append(.fit("window") { $zoom.reset(reduceMotion: reduceMotion) })
     } else if controlling, offersInspect {
       tiles.append(inspectTile)
     }
@@ -467,7 +467,7 @@ struct AppControlViewer: View {
       identifier: "AppControlViewer.Inspect",
       hint: "Freezes the picture so you can pick an element and mark it up."
     ) {
-      if hasPicture { beginInspect() } else { flashHint("Inspect needs the live picture.") }
+      if hasPicture { beginInspect() } else { hint.flash("Inspect needs the live picture.") }
     }
   }
 
@@ -479,7 +479,7 @@ struct AppControlViewer: View {
       speedStore: live.speedStore,
       isStreaming: live.showsLive && live.isLive,
       hero: orbHero,
-      statusHint: hint,
+      statusHint: hint.text,
       placementContext: stageContext,
       tiles: orbTiles,
       closeID: "AppControlViewer.Close",
@@ -489,7 +489,7 @@ struct AppControlViewer: View {
       if controlling, supportsWindows, windows.count > 1 {
         ADEMenu {
           ForEach(windows) { window in
-            choice(window.title ?? "Untitled window", on: window.active) { switchWindow(to: window) }
+            LiveSurfaceChoice(title: window.title ?? "Untitled window", on: window.active) { switchWindow(to: window) }
           }
         } label: {
           LiveStageOrbRowLabel(
@@ -558,31 +558,14 @@ struct AppControlViewer: View {
       }
     }
     Section {
-      if turnHelps {
-        choice("Turn picture", systemImage: "rotate.right", on: turned) {
-          withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82)) { turns.toggle(turnKey) }
-        }
-      }
-      if isPreview || live.showsLive {
-        choice("Stream speed", systemImage: "speedometer", on: showsSpeed) { showsSpeed.toggle() }
-      }
+      LiveSurfaceViewRows(
+        aspect: pictureAspect, stageSize: stageSize, turnKey: turnKey, offersSpeed: isPreview || live.showsLive
+      )
       Button("Reconnect", systemImage: "arrow.clockwise") {
         menuOpen = false
         reconnect()
       }
       .disabled(!isLiveCapable)
-    }
-  }
-
-  /// A wide window on an upright phone is small: turned, it fills the screen.
-  private var turnHelps: Bool {
-    turned || ((pictureAspect ?? 1) > 1.2 && stageSize.height > stageSize.width * 1.2)
-  }
-
-  /// A menu row with the system's own check mark.
-  private func choice(_ title: String, systemImage: String? = nil, on: Bool, pick: @escaping () -> Void) -> some View {
-    Toggle(isOn: Binding(get: { on }, set: { _ in pick() })) {
-      if let systemImage { Label(title, systemImage: systemImage) } else { Text(title) }
     }
   }
 
@@ -605,17 +588,13 @@ struct AppControlViewer: View {
   private var shownAppSessionId: String? { live.showsLive ? live.appSessionId : nil }
 
   private func openLog() {
-    if canReadLog { showsLog = true } else { flashHint("The log opens once the app is live.") }
-  }
-
-  private func resetZoom() {
-    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) { zoom = .identity }
+    if canReadLog { showsLog = true } else { hint.flash("The log opens once the app is live.") }
   }
 
   private func takeControl() {
     if let blocker = controlBlocker {
       ADEHaptics.warning()
-      flashHint(blocker)
+      hint.flash(blocker)
       return
     }
     if live.showsLive {
@@ -647,17 +626,6 @@ struct AppControlViewer: View {
     UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen || control.active
   }
 
-  private func flashHint(_ text: String) {
-    hint = text
-    hintTask?.cancel()
-    hintTask = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(2.4))
-      guard !Task.isCancelled else { return }
-      hint = nil
-      control.notice = nil
-    }
-  }
-
   // MARK: - The host's extras
 
   /// The app session control is tied to, and this phone's subscription, for a
@@ -667,10 +635,18 @@ struct AppControlViewer: View {
     return (session, appSessionId)
   }
 
+  /// `controlTarget` for a command the person asked for, one of a kind at a
+  /// time. It counts as use of the app, as a touch does.
+  private func begin(_ command: String) -> (session: AppControlLiveSession, appSessionId: String)? {
+    guard let target = controlTarget, !working.contains(command) else { return nil }
+    working.insert(command)
+    live.noteControlActivity()
+    return target
+  }
+
   private func reload(ignoreCache: Bool) {
-    guard !isPreview else { return flashHint(ignoreCache ? "Reloaded without cache." : "Reloaded.") }
-    guard let target = controlTarget, !working.contains("reload") else { return }
-    working.insert("reload")
+    guard !isPreview else { return hint.flash(ignoreCache ? "Reloaded without cache." : "Reloaded.") }
+    guard let target = begin("reload") else { return }
     Task {
       defer { working.remove("reload") }
       do {
@@ -680,7 +656,7 @@ struct AppControlViewer: View {
           sessionId: target.appSessionId,
           ignoreCache: ignoreCache
         )
-        flashHint(ignoreCache ? "Reloaded without cache." : "Reloaded.")
+        hint.flash(ignoreCache ? "Reloaded without cache." : "Reloaded.")
       } catch {
         control.refused(error)
       }
@@ -692,10 +668,9 @@ struct AppControlViewer: View {
     let done = preset.map { "Page set to \($0.detail)." } ?? "Page back to its own size."
     guard !isPreview else {
       pageSize?.resized = preset != nil
-      return flashHint(done)
+      return hint.flash(done)
     }
-    guard let target = controlTarget, !working.contains("resize") else { return }
-    working.insert("resize")
+    guard let target = begin("resize") else { return }
     Task {
       defer { working.remove("resize") }
       do {
@@ -709,7 +684,7 @@ struct AppControlViewer: View {
         pageSize = AppControlPageSize(
           supported: true, resized: result.resized, width: result.width, height: result.height
         )
-        flashHint(done)
+        hint.flash(done)
       } catch {
         guard stillControls(target) else { return }
         control.refused(error)
@@ -741,10 +716,9 @@ struct AppControlViewer: View {
     guard !window.active else { return }
     guard !isPreview else {
       windows = windows.map { AppControlSyncWindow(id: $0.id, title: $0.title, active: $0.id == window.id) }
-      return flashHint("Switched to \(window.title ?? "the window").")
+      return hint.flash("Switched to \(window.title ?? "the window").")
     }
-    guard let target = controlTarget, !working.contains("window") else { return }
-    working.insert("window")
+    guard let target = begin("window") else { return }
     Task {
       defer { working.remove("window") }
       do {
@@ -757,8 +731,8 @@ struct AppControlViewer: View {
         guard stillControls(target) else { return }
         windows = result.windows
         pageSize = result.pageSize
-        resetZoom()
-        flashHint("Switched to \(window.title ?? "the window").")
+        $zoom.reset(reduceMotion: reduceMotion)
+        hint.flash("Switched to \(window.title ?? "the window").")
       } catch {
         control.refused(error)
       }
@@ -898,7 +872,7 @@ struct AppControlViewer: View {
       if still.image != nil, scenePhase != .background {
         showInspect(of: still)
       } else {
-        flashHint("Couldn't freeze the picture. Try again.")
+        hint.flash("Couldn't freeze the picture. Try again.")
       }
       still.stop(using: syncService)
     }

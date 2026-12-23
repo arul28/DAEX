@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 import UIKit
 
@@ -85,7 +84,7 @@ struct WorkToolsBrowserLiveCard: View {
   let devServerCount: Int
   let openTabs: () -> Void
   let reconnect: () -> Void
-  /// Moves the browser from the drawer to the live stage. Nil on the stage.
+  /// Moves the page from the drawer to the live stage. Nil on the stage.
   var openStage: (() -> Void)?
   let onPageSize: (CGSize) -> Void
   let onClose: () -> Void
@@ -100,8 +99,7 @@ struct WorkToolsBrowserLiveCard: View {
   @State private var keyboardOn = false
   @State private var zoom = MacDesktopZoom.identity
   @State private var stageSize = CGSize.zero
-  @State private var hint: String?
-  @State private var hintTask: Task<Void, Never>?
+  @StateObject private var hint = LiveSurfaceHint()
   @State private var address = ""
   @State private var editingAddress = false
 
@@ -126,7 +124,7 @@ struct WorkToolsBrowserLiveCard: View {
         controlling: inControl, canDrag: surface.showsLive, liveDrag: surface.showsLive
       ),
       noun: "page",
-      hint: hint,
+      hint: hint.text,
       speedStore: showsSpeed && surface.showsLive ? surface.speedStore : nil,
       badge: needsAttention,
       loading: isLoading,
@@ -162,7 +160,7 @@ struct WorkToolsBrowserLiveCard: View {
     }
     .onChange(of: inControl) { _, active in
       if active {
-        flash("Tap to click. Drag to scroll.")
+        hint.flash("Tap to click. Drag to scroll.")
       } else {
         editingAddress = false
         address = ""
@@ -172,23 +170,23 @@ struct WorkToolsBrowserLiveCard: View {
       if !allowed { setControl(false, false) }
     }
     .onChange(of: notice) { _, notice in
-      if let notice, !notice.isEmpty { flash(notice, seconds: 4) }
+      if let notice, !notice.isEmpty { hint.flash(notice, seconds: 4) }
     }
     .onChange(of: viewportState) { _, state in
       switch state {
-      case .blocked(let reason): flash(reason, seconds: 4)
-      case .applying(let isPhone): flash("Switching to the \(isPhone ? "phone" : "desktop") layout…")
+      case .blocked(let reason): hint.flash(reason, seconds: 4)
+      case .applying(let isPhone): hint.flash("Switching to the \(isPhone ? "phone" : "desktop") layout…")
       case .applied, .idle: break
       }
     }
     .onChange(of: handoffReason, initial: true) { _, reason in
-      if let reason, !reason.isEmpty { flash("The agent needs you to sign in: \(reason)", seconds: 4) }
+      if let reason, !reason.isEmpty { hint.flash("The agent needs you to sign in: \(reason)", seconds: 4) }
     }
     .onChange(of: menuOpen) { wasOpen, isOpen in
       if wasOpen, !isOpen { clearNotices() }
     }
     .onChange(of: host.presentation) { _, _ in menuOpen = false }
-    .onDisappear { hintTask?.cancel() }
+    .onDisappear { hint.stop() }
   }
 
   // MARK: - Picture
@@ -242,7 +240,7 @@ struct WorkToolsBrowserLiveCard: View {
       ADEHaptics.light()
       send(.click(x: Double(point.x), y: Double(point.y)))
     case .secondaryTap:
-      flash("Right-click needs a newer \(Brand.name) on the computer.")
+      hint.flash("Right-click needs a newer \(Brand.name) on the computer.")
     case .scroll(let point, let travel):
       // An older computer scrolls by the picture's own pixels, up and down only.
       let height = still.map { $0.size.height * $0.scale } ?? 0
@@ -265,11 +263,13 @@ struct WorkToolsBrowserLiveCard: View {
       surface.pressCaptured(name, modifiers: modifiers)
       return
     }
-    guard modifiers.allSatisfy({ $0 == "shift" }) else { return }
-    if name == "space" {
+    let plain = modifiers.allSatisfy { $0 == "shift" }
+    if plain, name == "space" {
       send(.text(" "))
-    } else if let key = Self.legacyKeys[name] {
+    } else if plain, let key = Self.legacyKeys[name] {
       send(.key(key))
+    } else {
+      hint.flash("That key needs a newer \(Brand.name) on the computer.")
     }
   }
 
@@ -282,7 +282,7 @@ struct WorkToolsBrowserLiveCard: View {
   private func takeOver() {
     guard canControl else {
       ADEHaptics.warning()
-      flash("This phone can only watch \(machineName).")
+      hint.flash("This phone can only watch \(machineName).")
       return
     }
     setControl(true, false)
@@ -299,12 +299,12 @@ struct WorkToolsBrowserLiveCard: View {
 
   private func paste() {
     guard let text = UIPasteboard.general.string, !text.isEmpty else {
-      flash("The iPhone clipboard has no text.")
+      hint.flash("The iPhone clipboard has no text.")
       return
     }
     let clipped = String(text.prefix(Self.maxPaste))
     type(clipped)
-    if clipped.count < text.count { flash("Paste limited to the first \(clipped.count) characters.") }
+    if clipped.count < text.count { hint.flash("Paste limited to the first \(clipped.count) characters.") }
   }
 
   private static let maxPaste = 1_000
@@ -343,7 +343,7 @@ struct WorkToolsBrowserLiveCard: View {
 
   /// The lasting reason behind the badge, once the passing hint is gone.
   private var statusHint: String? {
-    hint ?? notice ?? blockedReason ?? (agentWaits ? handoffReason.map { "The agent needs you to sign in: \($0)" } : nil)
+    hint.text ?? notice ?? blockedReason ?? (agentWaits ? handoffReason.map { "The agent needs you to sign in: \($0)" } : nil)
   }
 
   private var orbHero: LiveStageOrbHero {
@@ -383,15 +383,15 @@ struct WorkToolsBrowserLiveCard: View {
         LiveStageOrbTile(
           id: "reload", title: "Reload", systemImage: "arrow.clockwise", dimmed: true,
           identifier: "WorkToolsBrowser.Reload", hint: "Take over to reload the page."
-        ) { flash("Take over to reload the page.") },
+        ) { hint.flash("Take over to reload the page.") },
       ]
       if let url, !url.isEmpty {
         tiles.append(LiveStageOrbTile(id: "copy", title: "Copy link", systemImage: "link") {
           UIPasteboard.general.string = url
-          flash("Link copied.")
+          hint.flash("Link copied.")
         })
       }
-      if zoom.isZoomed { tiles.append(fitTile) }
+      if zoom.isZoomed { tiles.append(.fit("page", action: resetZoom)) }
       return tiles
     }
     return [
@@ -412,12 +412,6 @@ struct WorkToolsBrowserLiveCard: View {
         identifier: "WorkToolsBrowser.Keyboard", hint: "Types into the field you tapped in the page."
       ) { keyboardOn.toggle() },
     ]
-  }
-
-  private var fitTile: LiveStageOrbTile {
-    LiveStageOrbTile(
-      id: "fit", title: "Fit", systemImage: "arrow.down.right.and.arrow.up.left", hint: "Shows the whole page again."
-    ) { resetZoom() }
   }
 
   private var orbMenuPanel: some View {
@@ -468,8 +462,8 @@ struct WorkToolsBrowserLiveCard: View {
 
   @ViewBuilder
   private var layoutChoices: some View {
-    choice("Phone", systemImage: "iphone", on: phoneSize == true) { selectViewport(true) }
-    choice("Desktop", systemImage: "desktopcomputer", on: phoneSize == false) { selectViewport(false) }
+    LiveSurfaceChoice(title: "Phone", systemImage: "iphone", on: phoneSize == true) { selectViewport(true) }
+    LiveSurfaceChoice(title: "Desktop", systemImage: "desktopcomputer", on: phoneSize == false) { selectViewport(false) }
   }
 
   @ViewBuilder
@@ -489,7 +483,7 @@ struct WorkToolsBrowserLiveCard: View {
           Button("Copy link", systemImage: "link") {
             menuOpen = false
             UIPasteboard.general.string = url
-            flash("Link copied.")
+            hint.flash("Link copied.")
           }
         }
         if zoom.isZoomed {
@@ -513,14 +507,9 @@ struct WorkToolsBrowserLiveCard: View {
           openStage()
         }
       }
-      if turnHelps {
-        choice("Turn picture", systemImage: "rotate.right", on: turned) {
-          withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82)) { turns.toggle(turnKey) }
-        }
-      }
-      if surface.showsLive {
-        choice("Stream speed", systemImage: "speedometer", on: showsSpeed) { showsSpeed.toggle() }
-      }
+      LiveSurfaceViewRows(
+        aspect: pictureAspect, stageSize: stageSize, turnKey: turnKey, offersSpeed: surface.showsLive
+      )
       Button("Reconnect", systemImage: "arrow.clockwise") {
         menuOpen = false
         reconnect()
@@ -528,29 +517,7 @@ struct WorkToolsBrowserLiveCard: View {
     }
   }
 
-  /// A page wider than an upright phone is small: turned, it fills the screen.
-  private var turnHelps: Bool {
-    turned || ((pictureAspect ?? 1) > 1.2 && stageSize.height > stageSize.width * 1.2)
-  }
-
-  /// A menu row with the system's own check mark.
-  private func choice(_ title: String, systemImage: String, on: Bool, pick: @escaping () -> Void) -> some View {
-    Toggle(isOn: Binding(get: { on }, set: { _ in pick() })) { Label(title, systemImage: systemImage) }
-  }
-
-  private func resetZoom() {
-    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86)) { zoom = .identity }
-  }
-
-  private func flash(_ text: String, seconds: Double = 2.4) {
-    hint = text
-    hintTask?.cancel()
-    hintTask = Task { @MainActor in
-      try? await Task.sleep(for: .seconds(seconds))
-      guard !Task.isCancelled else { return }
-      hint = nil
-    }
-  }
+  private func resetZoom() { $zoom.reset(reduceMotion: reduceMotion) }
 
   private var destination: String? {
     let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -565,14 +532,13 @@ struct WorkToolsBrowserLiveCard: View {
 }
 
 /// Ties the browser's live video to the sheet that shows it: what it watches,
-/// the once-a-second clock, and control in both directions.
+/// and control in both directions.
 struct WorkToolsBrowserSurfaceLifecycle: ViewModifier {
   @ObservedObject var surface: LiveSurfaceModel
   /// The live stage shows the browser. Otherwise this does nothing.
   let active: Bool
   let key: String
   let inControl: Bool
-  let connection: AnyPublisher<RemoteConnectionState, Never>
   let update: () -> Void
   let onControlLost: (LiveSurfaceModel.ControlLoss) -> Void
 
@@ -591,20 +557,9 @@ struct WorkToolsBrowserSurfaceLifecycle: ViewModifier {
       .onChange(of: surface.showsLive) { _, live in
         if active, live, inControl { surface.takeControl() }
       }
-      .onReceive(connection.receive(on: DispatchQueue.main)) { state in
-        guard active, state == .connected else { return }
-        update()
-        surface.connectionReturned()
-      }
       .onAppear { surface.onControlLost = onControlLost }
-      .task(id: active) {
-        guard active else { return }
-        while !Task.isCancelled {
-          try? await Task.sleep(for: .seconds(1))
-          guard !Task.isCancelled else { return }
-          surface.tick()
-        }
-      }
+      // The closure holds the sheet, and with it the model.
+      .onDisappear { surface.onControlLost = nil }
   }
 }
 
