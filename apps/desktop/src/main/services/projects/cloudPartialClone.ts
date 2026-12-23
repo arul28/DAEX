@@ -251,7 +251,8 @@ export async function finishLeanClone(rootPath: string, authEnv: NodeJS.ProcessE
  * entries came back.
  */
 export async function revealLeanPrimaryWork(rootPath: string, logger?: Pick<Logger, "info" | "warn">): Promise<number> {
-  if (!(await fs.promises.stat(path.join(rootPath, ".git"))).isDirectory()) return 0;
+  // A project in a subfolder of its repository has no `.git` of its own; the config read answers for it.
+  if ((await fs.promises.stat(path.join(rootPath, ".git")).catch(() => null))?.isFile()) return 0;
   const git = leanGitIn(rootPath);
   if (!await isLeanPrimary(git)) return 0;
   let failure = "";

@@ -741,7 +741,9 @@ for the current branch tips.
   out. An edit to a file the repository tracks in a live folder is saved
   (`readHandoffWorkingTreeSha`).
   DAEX itself never edits a file there that the repository tracks when it opens
-  a project (`trackedDataFiles.ts`), so a change there is a person's. The lean
+  a project (`trackedDataFiles.ts`), so a change there is a person's. The one
+  exception is a data folder `.gitignore` whose rules would show the person's
+  keys to git: DAEX puts its own in its place. The lean
   main folder is read with its hidden files revealed (`revealLeanPrimaryWork`),
   and a lane whose folder is gone is saved from its branch.
 - **A failed call is tried once more after 2 s**, except a refusal: the backup

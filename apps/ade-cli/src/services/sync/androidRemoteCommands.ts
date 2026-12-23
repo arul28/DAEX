@@ -56,7 +56,6 @@ export type AndroidDeviceRemoteService = AndroidEmulatorServiceApi;
 export type AndroidStatusPayload = {
   laneId: string;
   unavailable: string | null;
-  /** Null when the SDK was not looked at. */
   canSetupSdkRemotely: boolean;
   device: {
     avdName: string;

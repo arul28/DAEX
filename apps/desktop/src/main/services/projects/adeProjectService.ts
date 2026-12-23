@@ -29,7 +29,7 @@ import { createLogIntegrityService, type LogIntegrityService } from "./logIntegr
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
-import { gitWouldShow, repositoryTracks } from "./trackedDataFiles";
+import { gitWouldShow, repositoryShowsPrivateFiles, repositoryTracks } from "./trackedDataFiles";
 import { gitCommonDirOf } from "./worktreeParent";
 
 type RepairOptions = {
@@ -200,11 +200,6 @@ function scrubAdeExcludeRule(projectRoot: string): AdeSyncAction | null {
 }
 
 /**
- * Keeps a project that shares nothing under its data folder out of git: the
- * folder in use (`.daex/`, or `.ade/` until it moves) goes in the local
- * exclude file, never the committed `.gitignore`.
- */
-/**
  * Appends to the checkout's `.git/info/exclude` each rule `missing` returns
  * for its current lines. False when there is no git dir or nothing to add.
  */
@@ -219,6 +214,11 @@ function appendExcludeLines(projectRoot: string, missing: (lines: string[]) => s
   return true;
 }
 
+/**
+ * Keeps a project that shares nothing under its data folder out of git: the
+ * folder in use (`.daex/`, or `.ade/` until it moves) goes in the local
+ * exclude file, never the committed `.gitignore`.
+ */
 function ensureAdeLocalExcludeRule(projectRoot: string, adeDir: string): AdeSyncAction | null {
   const name = path.basename(adeDir);
   const added = appendExcludeLines(projectRoot, (lines) => [
@@ -453,14 +453,15 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
 
   if (shouldRepairSharedScaffold) {
     // Opening a project changes nothing git shows: a `.gitignore` the
-    // repository tracks stays as it is, and a missing one is not made.
+    // repository tracks stays as it is, and a missing one is not made, unless
+    // the repository's own rules would then put the person's keys in git.
     const gitignorePath = path.join(paths.adeDir, ".gitignore");
     const existing = readTextOrNull(gitignorePath);
     if (existing?.replace(/\r\n/g, "\n") !== buildAdeGitignore()) {
-      if ((existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath)) {
-        const excludeAction = ensureDataFolderExcludeRules(projectRoot, paths.adeDir);
-        if (excludeAction) actions.push(excludeAction);
-      } else {
+      const leaveIt = (existing === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath);
+      const excludeAction = leaveIt ? ensureDataFolderExcludeRules(projectRoot, paths.adeDir) : null;
+      if (excludeAction) actions.push(excludeAction);
+      if (!leaveIt || repositoryShowsPrivateFiles(projectRoot, paths.adeDir)) {
         fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
         actions.push({ kind: existing === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
       }

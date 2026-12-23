@@ -8,6 +8,8 @@
  * the team's history. So every write or delete DAEX does on its own asks here
  * first (`repositoryTracks`), and leaves a tracked file as the repository has
  * it. A change the person asks for (an icon, the CTO's name) is not asked.
+ * One exception: a `.gitignore` in the data folder that would show the
+ * person's keys to git (`repositoryShowsPrivateFiles`) is replaced.
  *
  * The answer is kept until the repository's index changes. A project's open
  * reads it off the main thread first (`primeTrackedDataFiles`), so the
@@ -18,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { buildAdeGitignore } from "../../../shared/adeLayout";
 import { runGit } from "../git/git";
 import { GIT_PROJECT_ENV, GIT_READ_ENV } from "../git/gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
@@ -116,6 +119,41 @@ export function gitWouldShow(projectRoot: string, target: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Rules an older build wrote in the data folder's `.gitignore`; they show no private file. */
+const RETIRED_SHOW_RULES = ["!ade.yaml", "!cto/", "!cto/identity.yaml"];
+/** What a commit of everything must never carry: keys, settings, chats. */
+const PRIVATE_FILES = ["secrets/key.json", "local.secret.yaml", "local.yaml", "ade.db"];
+
+/**
+ * Whether the repository's own ignore rules show DAEX's private files in
+ * `adeDir`, so a commit of everything would carry the person's keys. Git is
+ * asked only when there is a `!` rule no build of DAEX wrote. False when git
+ * could not say.
+ */
+export function repositoryShowsPrivateFiles(projectRoot: string, adeDir: string): boolean {
+  const usual = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
+  const hasOwnShowRule = [projectRoot, adeDir].some((dir) => {
+    try {
+      return fs.readFileSync(path.join(dir, ".gitignore"), "utf8").split(/\r?\n/).some((line) => line.startsWith("!") && !usual.has(line.trim()));
+    } catch {
+      return false;
+    }
+  });
+  if (!hasOwnShowRule) return false;
+  const asked = PRIVATE_FILES.map((file) => path.join(adeDir, file)).filter((file) => !repositoryTracks(projectRoot, file));
+  const answer = spawnSync("git", ["check-ignore", "--no-index", "-z", "--stdin"], {
+    cwd: projectRoot,
+    encoding: "utf8",
+    env: { ...process.env, ...GIT_PROJECT_ENV, ...GIT_READ_ENV },
+    input: asked.map((file) => `${path.relative(projectRoot, file).replace(/\\/g, "/")}\0`).join(""),
+    timeout: LIST_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  // 0: some are ignored, 1: none is.
+  if (answer.error || (answer.status !== 0 && answer.status !== 1)) return false;
+  return answer.stdout.split("\0").filter(Boolean).length < asked.length;
 }
 
 /**

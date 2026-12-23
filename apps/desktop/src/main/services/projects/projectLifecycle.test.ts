@@ -277,6 +277,29 @@ describe("initializeOrRepairAdeProject", () => {
     expect(git(root, ["status", "--porcelain=v1", "--untracked-files=all"])).toBe("");
   });
 
+  it.each([
+    ["the data folder's own rules show them", { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!secrets/\n!secrets/**\n" }, false],
+    ["the root rules show them", { ".gitignore": "*\n!*/\n!*.json\n!*.md\n" }, false],
+    ["the repository only shares a folder of its own", { ".ade/.gitignore": "*\n!.gitignore\n!skills/**\n!docs/\n!docs/**\n" }, true],
+  ])("a commit of everything never carries the person's keys: %s", (_what, rules: Record<string, string>, staysClean) => {
+    const root = makeTempDir("ade-project-own-rules-");
+    git(root, ["init"]);
+    for (const [file, text] of Object.entries({ ".ade/skills/a/SKILL.md": "shared\n", ...rules })) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text, "utf8");
+    }
+    git(root, ["add", "-f", "."]);
+    git(root, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "ours"]);
+
+    initializeOrRepairAdeProject(root);
+    fs.writeFileSync(path.join(resolveAdeLayout(root).adeDir, "secrets", "key.json"), "private", "utf8");
+
+    git(root, ["add", "-A"]);
+    const staged = git(root, ["diff", "--cached", "--name-only"]);
+    expect(staged).not.toContain("secrets");
+    if (staysClean) expect(staged).toBe("");
+  });
+
   it("promotes local-only ADE state to shared scaffold and removes local excludes", () => {
     const root = makeTempDir("ade-project-promote-");
     git(root, ["init"]);

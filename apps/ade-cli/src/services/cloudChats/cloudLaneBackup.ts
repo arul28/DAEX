@@ -31,10 +31,11 @@
  * shared files there, are the person's work and go in like any other; only
  * DAEX's live state (`isVolatileAdeRuntimePath`) stays out. Ignored files
  * (`.env` when it is ignored, build folders, local databases) stay out, as a
- * push leaves them out; `cloudIgnoredFiles.ts` warns about the precious ones. Untracked files that git does not ignore are the person's
- * work, so they go in, sealed with the account's key on the server. Git LFS
- * files and submodule changes can't travel in a bundle: such a lane fails its
- * backup, so the computer is kept.
+ * push leaves them out; `cloudIgnoredFiles.ts` warns about the precious ones.
+ * Untracked files that git does not ignore are the person's work, so they go
+ * in, sealed with the account's key on the server. Git LFS files and submodule
+ * changes can't travel in a bundle: such a lane fails its backup, so the
+ * computer is kept.
  */
 
 import { createHash, randomUUID } from "node:crypto";
