@@ -62,8 +62,8 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   use, agent limits.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
-  `cloudLaunchFileCopies.ts`, `registerCloudLaneLaunchIpc.ts` - a new lane on its
-  own computer.
+  `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
+  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
@@ -95,7 +95,7 @@ Brain (`apps/ade-cli/src/services/`):
 - `cloudChats/` - `cloudRestSave.ts`, `cloudChatUploader.ts`, `cloudProofSave.ts`,
   `cloudLaneBackup.ts`, `cloudChatMessageQueue.ts`, `cloudChatRestore.ts`
   (details in [remote runtime > On a DAEX Cloud computer](../remote-runtime/README.md#on-a-daex-cloud-computer)).
-- `account/cloudBootLaunch.ts`, `cloudLaunchSignInWait.ts`,
+- `account/cloudBootLaunch.ts`, `cloudBootJoin.ts`, `cloudLaunchSignInWait.ts`,
   `cloudLaunchMessages.ts`, `cloudActivityReporter.ts`,
   `cloudHeadlessApproval.ts`.
 - `github/cloudGitIdentity.ts`, `github/cliGitTokenClient.ts`; `apps/ade-cli/src/cliCloudStatus.ts`,
@@ -2375,9 +2375,18 @@ and cloud automations send it with no computer. Routes:
   access (`git_credential_missing`, `github_app_not_installed`).
 - **Join**: the computer's env carries `ADE_LAUNCH_ID` and a one-time
   `ADE_LAUNCH_JOIN` code (HMAC under `CLOUD_LAUNCH_JOIN_KEY`, valid 30 minutes);
-  `cloudBootLaunch.ts` calls `POST /cloud/launches/:id/join` and completes the
-  returned Clerk ticket with no browser (`approveSignInLinkDirectly`), headless
-  Chromium as fallback, else `needs_approval` with one Approve tap. The join
+  `cloudBootLaunch.ts` / `cloudBootJoin.ts` call `POST /cloud/launches/:id/join`
+  and complete the returned Clerk ticket with no browser
+  (`approveSignInLinkDirectly`, retrying transient 5xx/429/408/network errors on
+  each step), headless Chromium as fallback, and automatic rejoin retries on
+  transient failure (collecting a late-approved session on `409 join_used`)
+  before ever reporting `needs_approval`. When `needs_approval` does occur on a
+  desktop launch, `cloudLaneComputerStages.ts` / `cloudLaunchDesktopApproval.ts`
+  approve the code silently through `/device/approve` and the hidden ticket
+  window (`openCloudApprovalWindow`), bound to the launch's owning account and
+  probing `GET /device/approve` before retrying ambiguous transport failures,
+  falling back to an inline confirmation banner only when the ticket path is
+  unavailable. The join
   first notes the address it came from, so Clerk's new-device email is not sent
   for the computer's own sign-in (`apps/account-directory/src/newDeviceEmail.ts`:
   the account server sends that email itself).

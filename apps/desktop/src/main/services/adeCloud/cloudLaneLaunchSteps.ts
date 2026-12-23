@@ -38,9 +38,9 @@ export type CloudLaneLaunchDeps = {
   emit: (event: ChatLaunchEvent) => void;
   /**
    * The provider (deletes, metadata), the account (its token, the account
-   * machines list) and the account service's address for the server
-   * launcher. Its approval parts are never used: a launch's computer joins
-   * with the server's join key.
+   * machines list), the account service's address for the server launcher,
+   * and (on desktop) the hidden ticket approval window used only if a server
+   * launch falls back to `needs_approval`.
    */
   creator: Omit<CloudMachineCreatorDeps, "pendingCreates">;
   /** This machine's update track: the launch's computer follows the same one. */

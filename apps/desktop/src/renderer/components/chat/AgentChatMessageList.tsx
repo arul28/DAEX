@@ -263,7 +263,7 @@ import { PrWatchWakeLine } from "./PrWatchWakeLine";
 import { AdeCard } from "./AdeCard";
 import { ToolHandoffCard } from "./ToolHandoffCard";
 import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
-import { LaneSetupTranscriptCard } from "./launch/LaneSetupCard";
+import { LaneSetupTranscriptCard } from "./launch/LaneSetupTranscriptCard";
 import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
 import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
 import { SPONSORED_PICK_CARD_VARIANT } from "../../../shared/sponsoredPick";
