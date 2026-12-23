@@ -63,7 +63,7 @@ export type AppControlLiveFrameSeed = {
    * True while the panel sits inside a parked (`content-visibility: hidden`)
    * surface, and while live video shows the app: no frames are wanted.
    */
-  parked?: boolean;
+  paused?: boolean;
 };
 
 export function useAppControlLiveFrame(
@@ -83,16 +83,16 @@ export function useAppControlLiveFrame(
   const rafRef = useRef<number | null>(null);
   const lastAtRef = useRef<number | null>(null);
   const frameSeqRef = useRef(0);
-  const parked = seed?.parked === true;
+  const paused = seed?.paused === true;
 
   useEffect(() => {
     activeRef.current = active;
   }, [active]);
 
   useEffect(() => {
-    if (!active || parked) return undefined;
+    if (!active || paused) return undefined;
     return subscribeToTicker(2_000, () => setHealthTick((value) => value + 1));
-  }, [active, parked]);
+  }, [active, paused]);
 
   // Live frames reach this view only while it holds its lane: over the relay
   // on the web client, over IPC from main on the desktop.
@@ -100,9 +100,9 @@ export function useAppControlLiveFrame(
   // would admit every lane's frames. Its first picture comes from the seed.
   // The pin goes with the hold: a lane on another machine has its frames read
   // from there while held. Keyed on the pin's key, never the pin object.
-  // Release the hold while parked so background tabs do not keep CDP
+  // Release the hold while paused so background tabs do not keep CDP
   // screencast encoding or remote WAN frame polling alive.
-  const holdLaneId = parked ? null : (seed?.laneId ?? null);
+  const holdLaneId = paused ? null : (seed?.laneId ?? null);
   const holdPinRef = seed?.runtimePinRef ?? null;
   const holdPinKey = holdPinRef?.current?.key ?? null;
   useEffect(
@@ -176,13 +176,13 @@ export function useAppControlLiveFrame(
   }, []);
 
   // One read when a window connects, mounts over one, or unparks over a static
-  // app whose screencast stopped while parked. A live frame event that arrives
+  // app whose screencast stopped while paused. A live frame event that arrives
   // first wins (bumps `frameSeqRef`), and a later one replaces this at once.
   const seedLaneId = seed?.laneId ?? null;
   const seedTargetId = seed?.targetId ?? null;
   const seedPinRef = seed?.runtimePinRef ?? null;
   useEffect(() => {
-    if (parked) return undefined;
+    if (paused) return undefined;
     const read = window.ade?.appControl?.getLatestFrame;
     const seedPin = seedPinRef?.current ?? null;
     if (!seedLaneId || !seedTargetId || !seedPin || typeof read !== "function") return undefined;
@@ -197,7 +197,7 @@ export function useAppControlLiveFrame(
     return () => {
       cancelled = true;
     };
-  }, [onFrame, parked, seedLaneId, seedPinRef, seedTargetId]);
+  }, [onFrame, paused, seedLaneId, seedPinRef, seedTargetId]);
 
   const clear = useCallback(() => {
     frameSeqRef.current += 1;

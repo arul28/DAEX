@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { SurfaceInputEvent, SurfaceStreamTarget } from "../../../shared/types/surfaceStream";
-import { createLiveSurfaceSession, type LiveSurfaceSession, type LiveSurfaceState } from "./liveSurfaceSession";
+import {
+  createLiveSurfaceSession,
+  INITIAL_LIVE_SURFACE_STATE,
+  type LiveSurfaceSession,
+  type LiveSurfaceState,
+} from "./liveSurfaceSession";
 
 /**
  * The live view of an App Control app or a browser tab, for a React viewer.
@@ -22,14 +27,6 @@ export type LiveSurface = LiveSurfaceState & {
   send: (event: SurfaceInputEvent) => boolean;
 };
 
-const IDLE_STATE: LiveSurfaceState = {
-  phase: "connecting",
-  hasPicture: false,
-  geometry: null,
-  controlling: false,
-  controlRefused: false,
-};
-
 export function useLiveSurface(args: {
   /** Null while there is nothing to show. */
   target: SurfaceStreamTarget | null;
@@ -42,7 +39,7 @@ export function useLiveSurface(args: {
   canvas?: () => HTMLCanvasElement | null;
 }): LiveSurface {
   const { target, pin, paused, control } = args;
-  const [state, setState] = useState<LiveSurfaceState>(IDLE_STATE);
+  const [state, setState] = useState<LiveSurfaceState>(INITIAL_LIVE_SURFACE_STATE);
   const ownCanvasRef = useRef<HTMLCanvasElement | null>(null);
   ownCanvasRef.current ??= document.createElement("canvas");
   const sessionRef = useRef<LiveSurfaceSession | null>(null);
@@ -59,16 +56,13 @@ export function useLiveSurface(args: {
     const requestTicket = api?.surfaceStreamTicket;
     const requestGrant = api?.surfaceControlGrant;
     if (!surface || !targetId || !requestTicket || !requestGrant) return undefined;
-    setState(IDLE_STATE);
     const session = createLiveSurfaceSession({
       target: surface === "browser" ? { surface, tabId: targetId } : { surface, laneId: targetId },
       canvas: latest.current.canvas?.() ?? ownCanvasRef.current!,
       requestTicket: (request) => requestTicket(request, latest.current.pin),
       requestGrant: (request) => requestGrant(request, latest.current.pin),
       control,
-      onState: (next) => {
-        if (sessionRef.current === session || sessionRef.current === null) setState(next);
-      },
+      onState: setState,
       onControlTaken: () => latest.current.onControlTaken?.(),
     });
     sessionRef.current = session;
@@ -77,7 +71,7 @@ export function useLiveSurface(args: {
       if (sessionRef.current === session) sessionRef.current = null;
       session.stop();
       // The picture on the canvas is this target's last one; the next target starts without it.
-      setState(IDLE_STATE);
+      setState(INITIAL_LIVE_SURFACE_STATE);
     };
   }, [control, pinKey, supported, surface, targetId]);
 

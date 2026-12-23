@@ -5,6 +5,7 @@
 
 import type { AppControlDispatchKeyArgs, AppControlScreencastFrame } from "../../../../desktop/src/shared/types/appControl";
 import { surfaceKeyEvents } from "../../../../desktop/src/shared/surfaceKeys";
+import { hasControlCharacters, readSurfaceModifiers } from "../../../../desktop/src/shared/types/surfaceStream";
 import {
   SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS,
   SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS,
@@ -15,7 +16,6 @@ import {
 import type {
   SyncAppControlControlCapabilities,
   SyncAppControlInputEvent,
-  SyncAppControlInputModifier,
 } from "../../../../desktop/src/shared/types/sync";
 import {
   APP_CONTROL_INPUT_INVALID_CODE,
@@ -117,21 +117,12 @@ export function parseInputEvent(value: unknown, view: FrameView, options: { poin
       const text = event.text;
       if (typeof text !== "string" || !text) throw invalidInput("text requires text.");
       if (Buffer.byteLength(text, "utf8") > APP_CONTROL_INPUT_TEXT_MAX_BYTES) throw invalidInput("text is limited to 4 KiB per call.");
-      // eslint-disable-next-line no-control-regex
-      if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text)) throw invalidInput("text has control characters.");
+      if (hasControlCharacters(text)) throw invalidInput("text has control characters.");
       return { kind: "text", text };
     }
     case "key": {
-      const rawModifiers = event.modifiers ?? [];
-      if (!Array.isArray(rawModifiers) || rawModifiers.length > SYNC_APP_CONTROL_INPUT_MODIFIERS.length) {
-        throw invalidInput("modifiers must be a short list.");
-      }
-      const modifiers: SyncAppControlInputModifier[] = [];
-      for (const raw of rawModifiers) {
-        const modifier = SYNC_APP_CONTROL_INPUT_MODIFIERS.find((allowed) => allowed === raw);
-        if (!modifier) throw invalidInput("does not support that modifier.");
-        if (!modifiers.includes(modifier)) modifiers.push(modifier);
-      }
+      const modifiers = readSurfaceModifiers(event.modifiers);
+      if (!modifiers) throw invalidInput("does not support those modifiers.");
       const named = NAMED_INPUT_KEYS.find((allowed) => allowed === event.key);
       // A character only as a shortcut: plain characters are typed as text.
       const shortcut = modifiers.some((modifier) => modifier !== "Shift");

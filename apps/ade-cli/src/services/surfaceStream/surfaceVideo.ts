@@ -1,29 +1,35 @@
-import type {
-  AppleStreamRecord,
-  AppleStreamSource,
-  AppleStreamUpstream,
+import {
+  connectAppleStream,
+  type AppleStreamRecord,
+  type AppleStreamUpstream,
 } from "../../../../desktop/src/main/services/ios/appleStreamUpstream";
-import { connectAppleStream, splitAppleStreamRecords } from "../../../../desktop/src/main/services/ios/appleStreamUpstream";
-import {
-  openCdpScreencastFeed,
-  readScreencastFrame,
-  type CdpScreencastFeed,
-} from "../../../../desktop/src/main/services/liveVideo/cdpScreencastFeed";
+import { openCdpScreencastFeed, type CdpScreencastFeed } from "../../../../desktop/src/main/services/liveVideo/cdpScreencastFeed";
+import { createVideoRecordSplitter } from "../../../../desktop/src/main/services/media/videoRecords";
 import { jpegDimensions } from "../../../../desktop/src/main/services/shared/imageDimensions";
+import { readScreencastFrame } from "../../../../desktop/src/shared/liveVideoEncoderProtocol";
 import {
+  LIVE_VIDEO_BITRATE_KBPS,
+  LIVE_VIDEO_JPEG_MAX_FPS,
+  LIVE_VIDEO_MAX_FPS,
+  LIVE_VIDEO_MAX_LONG_EDGE,
+  type LiveVideoBridgeSource,
+} from "../../../../desktop/src/shared/types/liveVideoBridge";
+import {
+  SURFACE_STREAM_JPEG_CODEC,
+  type SurfaceStreamCodec,
+  type SurfaceStreamConfig,
+} from "../../../../desktop/src/shared/types/surfaceStream";
+import {
+  encodeVideoRecord,
   VIDEO_RECORD_FLAG_KEYFRAME,
-  VIDEO_RECORD_HEADER_BYTES,
-  VIDEO_RECORD_MAGIC,
   VIDEO_RECORD_TYPE_ACCESS_UNIT,
   VIDEO_RECORD_TYPE_CONFIG,
 } from "../../../../desktop/src/shared/types/videoRecords";
-import { SURFACE_STREAM_JPEG_CODEC, type SurfaceStreamConfig } from "../../../../desktop/src/shared/types/surfaceStream";
-import type { LiveVideoBridgeSource } from "../../../../desktop/src/shared/types/liveVideoBridge";
 import type { LiveVideoBridgeClient } from "../builtInBrowser/liveVideoBridgeClient";
 
 /** One opened picture source: whole records, a keyframe on demand, and an end. */
 export type SurfaceVideo = {
-  codec: "h264" | "jpeg";
+  codec: SurfaceStreamCodec;
   start(handlers: { onRecord: (record: AppleStreamRecord) => void; onEnd: (error?: Error) => void }): void;
   requestKeyframe(): void;
   /** False when this source has no encoder to cap. */
@@ -31,76 +37,54 @@ export type SurfaceVideo = {
   close(): void;
 };
 
-/** JPEG pictures a second when no encoder runs. Each is a whole picture, so more only fills the link. */
-const JPEG_MAX_FPS = 15;
 const JPEG_MAX_LONG_EDGE = 1_280;
 
-function record(type: number, keyframe: boolean, payload: Uint8Array): AppleStreamRecord {
-  const bytes = new Uint8Array(VIDEO_RECORD_HEADER_BYTES + payload.byteLength);
-  const view = new DataView(bytes.buffer);
-  view.setUint32(0, VIDEO_RECORD_MAGIC, false);
-  view.setUint8(4, type);
-  view.setUint8(5, keyframe ? VIDEO_RECORD_FLAG_KEYFRAME : 0);
-  view.setUint32(8, payload.byteLength, false);
-  bytes.set(payload, VIDEO_RECORD_HEADER_BYTES);
-  return { type, keyframe, bytes };
+function configRecord(config: SurfaceStreamConfig): AppleStreamRecord {
+  const payload = new TextEncoder().encode(JSON.stringify(config));
+  return { type: VIDEO_RECORD_TYPE_CONFIG, keyframe: false, bytes: encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, payload) };
 }
 
-function configRecord(config: SurfaceStreamConfig): AppleStreamRecord {
-  return record(VIDEO_RECORD_TYPE_CONFIG, false, new TextEncoder().encode(JSON.stringify(config)));
+function jpegRecord(jpeg: Uint8Array): AppleStreamRecord {
+  return {
+    type: VIDEO_RECORD_TYPE_ACCESS_UNIT,
+    keyframe: true,
+    bytes: encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, jpeg, { keyframe: true }),
+  };
 }
 
 /** One still JPEG as a stream that starts and ends with it. */
 export function jpegRecords(jpeg: Uint8Array, config: SurfaceStreamConfig): AppleStreamRecord[] {
-  return [configRecord(config), record(VIDEO_RECORD_TYPE_ACCESS_UNIT, true, jpeg)];
-}
-
-/** The JSON of a config record, or null for any other record. */
-export function readSurfaceConfig(bytes: Uint8Array): Partial<SurfaceStreamConfig> | null {
-  if (bytes.byteLength <= VIDEO_RECORD_HEADER_BYTES || bytes[4] !== VIDEO_RECORD_TYPE_CONFIG) return null;
-  try {
-    const value = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset + VIDEO_RECORD_HEADER_BYTES, bytes.byteLength - VIDEO_RECORD_HEADER_BYTES).toString("utf8")) as unknown;
-    return value && typeof value === "object" ? value as Partial<SurfaceStreamConfig> : null;
-  } catch {
-    return null;
-  }
+  return [configRecord(config), jpegRecord(jpeg)];
 }
 
 /** The desktop's H.264 encoder, read from its loopback body. */
 export async function openDesktopVideo(args: {
   bridge: LiveVideoBridgeClient;
   source: LiveVideoBridgeSource;
-  maxFps: number;
-  maxLongEdge: number;
-  bitrateKbps: number;
-  connect?: (source: AppleStreamSource) => AppleStreamUpstream;
+  /** Null for the full rate. */
+  bitrateKbps: number | null;
 }): Promise<SurfaceVideo> {
   const { bridge } = args;
   const stream = await bridge.open({
     source: args.source,
-    maxFps: args.maxFps,
-    maxLongEdge: args.maxLongEdge,
-    bitrateKbps: args.bitrateKbps,
+    maxFps: LIVE_VIDEO_MAX_FPS,
+    maxLongEdge: LIVE_VIDEO_MAX_LONG_EDGE,
+    bitrateKbps: args.bitrateKbps ?? LIVE_VIDEO_BITRATE_KBPS,
   });
   let upstream: AppleStreamUpstream | null = null;
   let closed = false;
   return {
     codec: "h264",
     start({ onRecord, onEnd }) {
-      const body = (args.connect ?? connectAppleStream)({ url: stream.url, token: stream.token });
+      const body = connectAppleStream({ url: stream.url, token: stream.token });
       upstream = body;
-      let rest: Uint8Array = new Uint8Array(0);
+      const splitter = createVideoRecordSplitter();
       body.onData((chunk) => {
         if (closed) return;
-        const joined = rest.byteLength ? new Uint8Array(rest.byteLength + chunk.byteLength) : chunk;
-        if (rest.byteLength) {
-          joined.set(rest, 0);
-          joined.set(chunk, rest.byteLength);
-        }
         try {
-          const split = splitAppleStreamRecords(joined);
-          rest = split.rest;
-          for (const next of split.records) onRecord(next);
+          for (const { type, flags, raw } of splitter.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))) {
+            onRecord({ type, keyframe: (flags & VIDEO_RECORD_FLAG_KEYFRAME) !== 0, bytes: raw });
+          }
         } catch (error) {
           body.close();
           onEnd(error instanceof Error ? error : new Error(String(error)));
@@ -131,7 +115,7 @@ export async function openDesktopVideo(args: {
  * attached (a headless or cloud machine), or its GPU has no H.264 encoder.
  * Binary, so a picture costs a third less than the same one in base64 JSON.
  */
-export async function openJpegVideo(args: { cdpUrl: string; maxFps: number; maxLongEdge: number }): Promise<SurfaceVideo> {
+export async function openJpegVideo(cdpUrl: string): Promise<SurfaceVideo> {
   type Handlers = Parameters<SurfaceVideo["start"]>[0];
   let handlers: Handlers | null = null;
   let last: AppleStreamRecord | null = null;
@@ -142,15 +126,16 @@ export async function openJpegVideo(args: { cdpUrl: string; maxFps: number; maxL
   let feed: CdpScreencastFeed | null = null;
   const unacked: number[] = [];
   feed = await openCdpScreencastFeed({
-    cdpUrl: args.cdpUrl,
-    maxFps: Math.min(JPEG_MAX_FPS, args.maxFps),
-    maxLongEdge: Math.min(JPEG_MAX_LONG_EDGE, args.maxLongEdge),
+    cdpUrl,
+    maxFps: LIVE_VIDEO_JPEG_MAX_FPS,
+    maxLongEdge: JPEG_MAX_LONG_EDGE,
     onFrame: (message) => {
-      const picture = readScreencastFrame(message);
+      const picture = readScreencastFrame(message.toString("latin1"));
       if (!picture) return;
       if (feed) feed.ack(picture.frameId);
       else unacked.push(picture.frameId);
-      const size = jpegDimensions(picture.jpeg);
+      const jpeg = Buffer.from(picture.data, "base64");
+      const size = jpegDimensions(jpeg);
       if (!size) return;
       const viewportWidth = picture.viewportWidth || size.width;
       const viewportHeight = picture.viewportHeight || size.height;
@@ -160,7 +145,7 @@ export async function openJpegVideo(args: { cdpUrl: string; maxFps: number; maxL
         config = configRecord({ codec: SURFACE_STREAM_JPEG_CODEC, ...size, annexB: false, viewportWidth, viewportHeight });
         handlers?.onRecord(config);
       }
-      last = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, true, picture.jpeg);
+      last = jpegRecord(jpeg);
       handlers?.onRecord(last);
     },
     onEnd: (error) => {

@@ -1,32 +1,38 @@
-import type { Server } from "node:http";
-import { WebSocketServer } from "ws";
 import {
+  APPLE_STREAM_TICKET_TTL_MS,
   createAppleStreamRelay,
   type AppleStreamRelay,
   type AppleStreamSource,
   type AppleStreamUpstream,
 } from "../../../../desktop/src/main/services/ios/appleStreamRelay";
-import { codedError, encodeCodedErrorMessage } from "../../../../desktop/src/shared/codedError";
-import { carryExpected, markExpected } from "../../../../desktop/src/shared/expectedError";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
-import { bindLoopbackServer } from "../../../../desktop/src/main/services/media/loopbackTokenServer";
 import type { AppControlEventPayload, AppControlScreencastFrame, AppControlSession } from "../../../../desktop/src/shared/types/appControl";
+import { LIVE_VIDEO_BITRATE_KBPS } from "../../../../desktop/src/shared/types/liveVideoBridge";
 import {
   isSurfaceInputMessage,
+  readSurfaceConfigRecord,
   SURFACE_INPUT_MESSAGE_MAX_BYTES,
+  SURFACE_STREAM_FAILED_CODE,
   SURFACE_STREAM_JPEG_CODEC,
-  SURFACE_STREAM_UNAVAILABLE_CODE,
   type SurfaceControlGrant,
+  type SurfaceStreamCodec,
+  type SurfaceStreamKind,
+  type SurfaceStreamTarget,
   type SurfaceStreamTicket,
 } from "../../../../desktop/src/shared/types/surfaceStream";
+import { JsonRpcErrorCode } from "../../jsonrpc";
+import { JsonRpcResponseError } from "../../lib/jsonRpcClient";
 import type { LiveVideoBridgeClient } from "../builtInBrowser/liveVideoBridgeClient";
 import { laneSession } from "../sync/appControlSyncStreamSessions";
 import type { AppControlSyncSource } from "../sync/appControlSyncStreamTypes";
-import { tryRouteAppleStreamSocket, type AppleStreamSocketRouter } from "../sync/appleStreamListenerRoute";
+import type { AppleStreamSocketRouter } from "../sync/appleStreamListenerRoute";
 import { createAppControlLiveDriver } from "./appControlLiveDriver";
-import { createSurfaceFeed, surfaceNotRunning, type SurfaceFeed } from "./surfaceFeed";
+import { createSurfaceFeed, type SurfaceFeed } from "./surfaceFeed";
 import { createSurfaceLiveInput } from "./surfaceLiveInput";
-import { jpegRecords, openDesktopVideo, openJpegVideo, readSurfaceConfig, type SurfaceVideo } from "./surfaceVideo";
+import { createSurfaceLoopbackSocket } from "./surfaceLoopbackSocket";
+import { messageOf, surfaceError, surfaceNotRunning, surfaceUnavailable, withSurfaceCodeInMessage } from "./surfaceStreamErrors";
+import { readSurfaceGrantRequest, readSurfaceTarget, requiredText, type SurfaceGrantRequest } from "./surfaceStreamRequests";
+import { jpegRecords, openDesktopVideo, openJpegVideo, type SurfaceVideo } from "./surfaceVideo";
 
 /**
  * Live video of App Control apps and browser tabs for a phone, the web client
@@ -39,65 +45,56 @@ import { jpegRecords, openDesktopVideo, openJpegVideo, readSurfaceConfig, type S
  * send them (`surfaceLiveInput.ts`).
  */
 
-const MAX_FPS = 60;
-const DEFAULT_MAX_LONG_EDGE = 1_600;
-const MIN_LONG_EDGE = 320;
-const MAX_LONG_EDGE = 2_560;
-/** Text stays sharp at this for a 1600 px page. The relay's pacing lowers it on a slow link. */
-const BITRATE_KBPS = 6_000;
 /** A video opened for a ticket nobody used closes after this. */
 const PREPARED_TTL_MS = 10_000;
-const TICKET_TTL_SLACK_MS = 65_000;
+/** The relay refuses an expired ticket itself. Its viewer is forgotten a little later. */
+const TICKET_FORGET_MS = APPLE_STREAM_TICKET_TTL_MS + 5_000;
 
+/** The relay and the input rules know a surface by one name. */
+const surfaceKey = (target: SurfaceStreamTarget): string =>
+  target.surface === "browser" ? `browser:${target.tabId}` : appControlKey(target.laneId);
 const appControlKey = (laneId: string): string => `app-control:${laneId}`;
-const browserKey = (tabId: string): string => `browser:${tabId}`;
 
 type AppTarget = { sessionId: string; endpoint: string };
 type ViewerSocket = Parameters<AppleStreamSocketRouter["attach"]>[0];
-type TicketArgs = {
-  maxLongEdge?: unknown;
+type TicketAsker = {
   /** The device that asks, as the host knows it. Only it may take control. */
   peerId: string | null;
   /** A desktop viewer: the ticket names this machine's own loopback socket. */
   loopback?: boolean;
 };
-type GrantArgs = { viewerId: string; peerId: string | null; renew?: boolean; revoke?: boolean };
-
-export type SurfaceStreamAppControl =
-  & Pick<AppControlSyncSource, "getStatus" | "subscribeEvents" | "getLatestFrame" | "click">;
 
 export type SurfaceStreamService = ReturnType<typeof createSurfaceStreamService>;
 
-function clampLongEdge(value: unknown): number {
-  const edge = typeof value === "number" && Number.isFinite(value) ? Math.round(value) : DEFAULT_MAX_LONG_EDGE;
-  return Math.min(MAX_LONG_EDGE, Math.max(MIN_LONG_EDGE, edge));
-}
-
 export function createSurfaceStreamService(deps: {
   logger: Logger;
-  appControl: SurfaceStreamAppControl | null;
-  /** The desktop app's encoder and browser. Null on a runtime with no desktop surface. */
-  bridge: LiveVideoBridgeClient | null;
+  appControl: Pick<AppControlSyncSource, "getStatus" | "subscribeEvents" | "getLatestFrame" | "click"> | null;
+  /** The desktop app's encoder and browser. */
+  bridge: LiveVideoBridgeClient;
   /** Whether a desktop answered lately. App Control skips a bridge that is not there. */
   desktopAttached: () => boolean;
   /** Whether the tab is one this project's browser shows. */
   browserTabOpen: (tabId: string) => Promise<boolean>;
   /** A person drives the lane's app: the lane's own screen, if it is on one, is in use. */
   noteAppControlUse?: (laneId: string) => void;
-  onViewerOpened?: (surface: "app-control" | "browser", codec: "h264" | "jpeg") => void;
-  now?: () => number;
+  /** A viewer was given a ticket for a video that runs. */
+  onTicketIssued?: (surface: SurfaceStreamKind, codec: SurfaceStreamCodec) => void;
 }) {
-  const { logger } = deps;
-  const now = deps.now ?? Date.now;
+  const { logger, bridge } = deps;
   /** Each lane's connected app, kept current by App Control's own events. */
   const apps = new Map<string, AppTarget>();
   const feeds = new Map<string, SurfaceFeed>();
   /** The app session each App Control feed was opened for: its viewers' tickets name it. */
   const shownApps = new Map<string, string>();
+  /** The app window each opened video shows. */
+  const videoEndpoints = new WeakMap<SurfaceVideo, string>();
   const prepared = new Map<string, { video: Promise<SurfaceVideo>; timer: ReturnType<typeof setTimeout> }>();
   /** Feeds the relay asked for and has not read yet, by the url it was given. */
   const unread = new Map<string, SurfaceFeed>();
   const ticketViewers = new Map<string, { viewerId: string; timer: ReturnType<typeof setTimeout> }>();
+  /** The newest open of each surface. One that finishes after it is nobody's. */
+  const openTurns = new Map<string, number>();
+  let lastTurn = 0;
   let nextFeedId = 0;
   let disposed = false;
 
@@ -123,8 +120,8 @@ export function createSurfaceStreamService(deps: {
     const key = appControlKey(laneId);
     const feed = feeds.get(key);
     if (!feed) {
-      // Nobody watches. The next ticket or grant reads it again.
-      apps.delete(laneId);
+      // Nobody watches yet. A video that is opening checks this, and so does its ticket.
+      noteApp(laneId, session);
       return;
     }
     const before = apps.get(laneId);
@@ -152,31 +149,48 @@ export function createSurfaceStreamService(deps: {
 
   /* ── Opening a surface's video ────────────────────────────────────────── */
 
-  const openVideo = async (key: string, maxLongEdge: number, bitrateKbps: number): Promise<SurfaceVideo> => {
-    const laneId = laneOf(key);
-    const options = { maxFps: MAX_FPS, maxLongEdge, bitrateKbps };
-    if (laneId == null) {
-      const tabId = tabOf(key);
-      if (!deps.bridge) throw surfaceUnavailable();
-      if (!(await deps.browserTabOpen(tabId))) throw surfaceNotRunning("That browser tab is not open.");
-      try {
-        return await openDesktopVideo({ bridge: deps.bridge, source: { kind: "tab", tabId }, ...options });
-      } catch (error) {
-        logger.warn("surface_stream.browser_open_failed", { tabId, error: messageOf(error) });
-        throw surfaceUnavailable();
-      }
+  const openTabVideo = async (tabId: string, bitrateKbps: number | null): Promise<SurfaceVideo> => {
+    let open: boolean;
+    try {
+      open = await deps.browserTabOpen(tabId);
+    } catch (error) {
+      logger.warn("surface_stream.browser_unreachable", { tabId, error: messageOf(error) });
+      throw surfaceUnavailable();
     }
+    if (!open) throw surfaceNotRunning("That browser tab is not open.");
+    try {
+      return await openDesktopVideo({ bridge, source: { kind: "tab", tabId }, bitrateKbps });
+    } catch (error) {
+      logger.warn("surface_stream.browser_open_failed", { tabId, error: messageOf(error) });
+      // An older desktop never will. Anything else is this moment's, and the viewer asks again.
+      if (error instanceof JsonRpcResponseError && error.rpcCode === JsonRpcErrorCode.methodNotFound) throw surfaceUnavailable();
+      throw surfaceError(SURFACE_STREAM_FAILED_CODE, "The tab's live video did not start.", "environment");
+    }
+  };
+
+  const openVideo = async (key: string, bitrateKbps: number | null): Promise<SurfaceVideo> => {
+    const laneId = laneOf(key);
+    if (laneId == null) return await openTabVideo(tabOf(key), bitrateKbps);
     const app = await readApp(laneId);
     if (!app) throw surfaceNotRunning("No app is connected in this lane.");
-    if (deps.bridge && deps.desktopAttached()) {
+    let video: SurfaceVideo | null = null;
+    if (deps.desktopAttached()) {
       try {
-        return await openDesktopVideo({ bridge: deps.bridge, source: { kind: "screencast", cdpUrl: app.endpoint }, ...options });
+        video = await openDesktopVideo({ bridge, source: { kind: "screencast", cdpUrl: app.endpoint }, bitrateKbps });
       } catch (error) {
         // An older desktop, or one that just quit. The app's own pictures still work.
         logger.warn("surface_stream.encoder_unavailable", { laneId, error: messageOf(error) });
       }
     }
-    return await openJpegVideo({ cdpUrl: app.endpoint, ...options });
+    video ??= await openJpegVideo(app.endpoint);
+    videoEndpoints.set(video, app.endpoint);
+    return video;
+  };
+
+  /** The app may have moved to another window since: input goes there, so the picture must too. */
+  const showsCurrentWindow = (key: string, video: SurfaceVideo): boolean => {
+    const laneId = laneOf(key);
+    return laneId == null || videoEndpoints.get(video) === apps.get(laneId)?.endpoint;
   };
 
   const takePrepared = (key: string): Promise<SurfaceVideo> | null => {
@@ -191,12 +205,12 @@ export function createSurfaceStreamService(deps: {
    * Opens the video while the ticket is made: a surface that cannot be shown
    * says so to the command, and one that can is running before the socket is.
    */
-  const prepare = async (key: string, maxLongEdge: number): Promise<"h264" | "jpeg"> => {
+  const prepare = async (key: string): Promise<SurfaceStreamCodec> => {
     const running = feeds.get(key);
     if (running) return running.codec;
     let entry = prepared.get(key);
     if (!entry) {
-      const video = openVideo(key, maxLongEdge, BITRATE_KBPS);
+      const video = openVideo(key, null);
       const timer = setTimeout(() => {
         void takePrepared(key)?.then((opened) => opened.close(), () => {});
       }, PREPARED_TTL_MS);
@@ -224,17 +238,25 @@ export function createSurfaceStreamService(deps: {
     });
   };
 
-  const openSource = async (key: string, maxLongEdge: number): Promise<AppleStreamSource> => {
-    const video = await (takePrepared(key) ?? openVideo(key, maxLongEdge, BITRATE_KBPS));
-    if (disposed) {
+  const openSource = async (key: string): Promise<AppleStreamSource> => {
+    lastTurn += 1;
+    const turn = lastTurn;
+    openTurns.set(key, turn);
+    let video = await (takePrepared(key) ?? openVideo(key, null));
+    while (!disposed && openTurns.get(key) === turn && !showsCurrentWindow(key, video)) {
+      video.close();
+      video = await openVideo(key, null);
+    }
+    if (disposed || openTurns.get(key) !== turn) {
       video.close();
       throw surfaceUnavailable();
     }
+    openTurns.delete(key);
     const feed: SurfaceFeed = createSurfaceFeed({
       key,
       video,
-      now,
-      open: (bitrateKbps) => openVideo(key, maxLongEdge, bitrateKbps ?? BITRATE_KBPS),
+      now: Date.now,
+      open: (bitrateKbps) => openVideo(key, bitrateKbps),
       stillPicture: () => stillPicture(key),
       onClosed: () => {
         if (feeds.get(key) !== feed) return;
@@ -254,7 +276,7 @@ export function createSurfaceStreamService(deps: {
   };
 
   const relay: AppleStreamRelay = createAppleStreamRelay({
-    openSource: ({ laneId: key, maxLongEdge }) => openSource(key, clampLongEdge(maxLongEdge)),
+    openSource: ({ laneId: key }) => openSource(key),
     closeSource: async ({ laneId: key }) => {
       // The relay closes the feed it reads. This is one it never got to read.
       for (const [url, feed] of unread) {
@@ -273,11 +295,10 @@ export function createSurfaceStreamService(deps: {
       feeds.get(key)?.requestKeyframe();
       return { applied: true };
     },
-    bitrateCapKbps: () => BITRATE_KBPS,
+    bitrateCapKbps: () => LIVE_VIDEO_BITRATE_KBPS,
     applyBitrateCap: ({ laneId: key, bitrateKbps }) =>
       feeds.get(key)?.setBitrate(bitrateKbps) ? { status: "applied", bitrateKbps } : { status: "noop" },
     logger,
-    now,
   });
 
   /* ── Live input ───────────────────────────────────────────────────────── */
@@ -294,7 +315,7 @@ export function createSurfaceStreamService(deps: {
   });
 
   const live = createSurfaceLiveInput({
-    now,
+    now: Date.now,
     targetHolds: (key, target) => {
       const laneId = laneOf(key);
       return laneId == null ? tabOf(key) === target : apps.get(laneId)?.sessionId === target;
@@ -302,7 +323,7 @@ export function createSurfaceStreamService(deps: {
     send: async (key, target, events, picture) => {
       const laneId = laneOf(key);
       if (laneId == null) {
-        await deps.bridge?.input(target, events);
+        await bridge.input(target, events);
         return;
       }
       deps.noteAppControlUse?.(laneId);
@@ -311,7 +332,7 @@ export function createSurfaceStreamService(deps: {
     controlEnded: (key, target) => {
       const laneId = laneOf(key);
       if (laneId != null) appDriver.end(laneId);
-      else void deps.bridge?.endInput(target).catch(() => {});
+      else void bridge.endInput(target).catch(() => {});
     },
     warn: (event, data) => logger.warn(event, data),
   });
@@ -322,15 +343,8 @@ export function createSurfaceStreamService(deps: {
     return {
       send(data) {
         if (typeof data !== "string") {
-          const config = readSurfaceConfig(data);
-          if (config?.width && config.height) {
-            live.showed(viewerId, {
-              width: config.width,
-              height: config.height,
-              viewportWidth: config.viewportWidth ?? 0,
-              viewportHeight: config.viewportHeight ?? 0,
-            });
-          }
+          const config = readSurfaceConfigRecord(data);
+          if (config) live.showed(viewerId, { viewportWidth: config.viewportWidth ?? 0, viewportHeight: config.viewportHeight ?? 0 });
         }
         socket.send(data);
       },
@@ -389,117 +403,61 @@ export function createSurfaceStreamService(deps: {
     },
   };
 
-  /* ── The desktops' own socket ─────────────────────────────────────────── */
-
-  let loopback: Promise<{ server: Server; port: number }> | null = null;
-  const loopbackPort = async (): Promise<number> => {
-    loopback ??= (async () => {
-      const bound = await bindLoopbackServer((_request, response) => {
-        response.writeHead(404).end();
-      }, { bindErrorMessage: "The live view could not open a loopback port." });
-      const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: SURFACE_INPUT_MESSAGE_MAX_BYTES });
-      bound.server.on("upgrade", (request, socket, head) => {
-        const ticket = router.ticketFromUrl(request.url ?? null);
-        if (!ticket || !router.hasTicket?.(ticket)) {
-          socket.destroy();
-          return;
-        }
-        sockets.handleUpgrade(request, socket, head, (ws) => {
-          tryRouteAppleStreamSocket(ws as unknown as Parameters<typeof tryRouteAppleStreamSocket>[0], request, router);
-        });
-      });
-      bound.server.unref();
-      return bound;
-    })();
-    loopback.catch(() => {
-      loopback = null;
-    });
-    return (await loopback).port;
-  };
+  const loopback = createSurfaceLoopbackSocket(router);
 
   /* ── What the commands call ───────────────────────────────────────────── */
 
-  const issue = async (surface: "app-control" | "browser", key: string, args: TicketArgs): Promise<SurfaceStreamTicket> => {
-    const maxLongEdge = clampLongEdge(args.maxLongEdge);
-    const codec = await prepare(key, maxLongEdge);
-    const port = args.loopback ? await loopbackPort() : null;
-    const ticket = relay.issue({ laneId: key, codec, maxLongEdge, peerId: args.peerId });
-    live.register({ viewerId: ticket.viewerId, key, peerId: args.peerId });
+  const ticket = async (target: SurfaceStreamTarget, asker: TicketAsker): Promise<SurfaceStreamTicket> => {
+    if (target.surface === "app-control" && !deps.appControl) throw surfaceUnavailable();
+    const key = surfaceKey(target);
+    const codec = await prepare(key);
+    const port = asker.loopback ? await loopback.port() : null;
+    const issued = relay.issue({ laneId: key, codec, peerId: asker.peerId });
+    live.register({ viewerId: issued.viewerId, key, peerId: asker.peerId });
     const timer = setTimeout(() => {
-      const viewerId = forgetTicket(ticket.ticket);
+      const viewerId = forgetTicket(issued.ticket);
       if (viewerId) live.forget(viewerId);
-    }, TICKET_TTL_SLACK_MS);
+    }, TICKET_FORGET_MS);
     timer.unref?.();
-    ticketViewers.set(ticket.ticket, { viewerId: ticket.viewerId, timer });
-    deps.onViewerOpened?.(surface, codec);
+    ticketViewers.set(issued.ticket, { viewerId: issued.viewerId, timer });
+    deps.onTicketIssued?.(target.surface, codec);
     return {
-      url: port == null ? ticket.url : `ws://127.0.0.1:${port}${ticket.path}?token=${ticket.token}`,
-      path: ticket.path,
-      token: ticket.token,
-      ticket: ticket.ticket,
-      viewerId: ticket.viewerId,
-      expiresAt: ticket.expiresAt,
+      url: port == null ? issued.url : `ws://127.0.0.1:${port}${issued.path}?token=${issued.token}`,
+      path: issued.path,
+      token: issued.token,
+      ticket: issued.ticket,
+      viewerId: issued.viewerId,
+      expiresAt: issued.expiresAt,
       codec,
+      ...(target.surface === "app-control" ? { sessionId: apps.get(target.laneId)?.sessionId ?? null } : {}),
     };
   };
 
-  const control = (key: string, target: string, args: GrantArgs): SurfaceControlGrant =>
-    live.grant({ viewerId: args.viewerId, key, target, peerId: args.peerId, renew: args.renew === true });
-
-  const appControlTicket = async (args: TicketArgs & { laneId: string }): Promise<SurfaceStreamTicket> => {
-    if (!deps.appControl) throw surfaceUnavailable();
-    const ticket = await issue("app-control", appControlKey(args.laneId), args);
-    return { ...ticket, sessionId: apps.get(args.laneId)?.sessionId ?? null };
+  /** The caller has already checked that the asker is a controller. */
+  const grant = async (target: SurfaceStreamTarget, request: SurfaceGrantRequest, peerId: string | null): Promise<SurfaceControlGrant> => {
+    const { viewerId, renew } = request;
+    const key = surfaceKey(target);
+    if (request.revoke) return live.revoke({ viewerId, key, peerId });
+    if (target.surface === "browser") return live.grant({ viewerId, key, target: target.tabId, peerId, renew });
+    const app = await readApp(target.laneId);
+    if (!app || app.sessionId !== request.sessionId) throw surfaceNotRunning("That app is not connected any more.");
+    return live.grant({ viewerId, key, target: app.sessionId, peerId, renew });
   };
 
-  const browserTicket = (args: TicketArgs & { tabId: string }): Promise<SurfaceStreamTicket> =>
-    issue("browser", browserKey(args.tabId), args);
-
-  const appControlGrant = async (args: GrantArgs & { laneId: string; sessionId: string }): Promise<SurfaceControlGrant> => {
-    const key = appControlKey(args.laneId);
-    if (args.revoke) return live.revoke({ viewerId: args.viewerId, key, peerId: args.peerId });
-    const app = await readApp(args.laneId);
-    if (!app || app.sessionId !== args.sessionId) throw surfaceNotRunning("That app is not connected any more.");
-    return control(key, app.sessionId, args);
-  };
-
-  const browserGrant = async (args: GrantArgs & { tabId: string }): Promise<SurfaceControlGrant> => {
-    const key = browserKey(args.tabId);
-    if (args.revoke) return live.revoke({ viewerId: args.viewerId, key, peerId: args.peerId });
-    return control(key, args.tabId, args);
-  };
+  /** Tells one desktop window's viewer from another's, so a renewal never takes control back from it. */
+  const desktopPeer = (input: Record<string, unknown>): string => `desktop:${requiredText(input, "clientId")}`;
+  const desktopTarget = (input: Record<string, unknown>): SurfaceStreamTarget =>
+    readSurfaceTarget(input.surface === "browser" ? "browser" : "app-control", input);
 
   return {
     router,
-    appControlTicket,
-    browserTicket,
-    /** The caller of either grant has already checked that the asker is a controller. */
-    appControlGrant,
-    browserGrant,
-
+    ticket,
+    grant,
     /** A desktop's ticket (`work_tools.surfaceStreamTicket`), for a loopback socket on this machine. */
-    async loopbackTicket(input: Record<string, unknown>): Promise<SurfaceStreamTicket> {
-      const args = { maxLongEdge: input.maxLongEdge, peerId: desktopPeer(input), loopback: true };
-      return await withCodeInMessage(() => input.surface === "browser"
-        ? browserTicket({ ...args, tabId: requiredText(input, "tabId") })
-        : appControlTicket({ ...args, laneId: requiredText(input, "laneId") }));
-    },
-
-    async loopbackGrant(input: Record<string, unknown>): Promise<SurfaceControlGrant> {
-      const args = {
-        viewerId: requiredText(input, "viewerId"),
-        peerId: desktopPeer(input),
-        renew: input.renew === true,
-        revoke: input.revoke === true,
-      };
-      return await withCodeInMessage(() => input.surface === "browser"
-        ? browserGrant({ ...args, tabId: requiredText(input, "tabId") })
-        : appControlGrant({
-          ...args,
-          laneId: requiredText(input, "laneId"),
-          sessionId: args.revoke ? "" : requiredText(input, "sessionId"),
-        }));
-    },
+    loopbackTicket: (input: Record<string, unknown>): Promise<SurfaceStreamTicket> =>
+      withSurfaceCodeInMessage(async () => ticket(desktopTarget(input), { peerId: desktopPeer(input), loopback: true })),
+    loopbackGrant: (input: Record<string, unknown>): Promise<SurfaceControlGrant> =>
+      withSurfaceCodeInMessage(async () => grant(desktopTarget(input), readSurfaceGrantRequest(input), desktopPeer(input))),
 
     dispose(): void {
       if (disposed) return;
@@ -512,40 +470,10 @@ export function createSurfaceStreamService(deps: {
       for (const feed of [...feeds.values()]) feed.close();
       unread.clear();
       appDriver.dispose();
-      deps.bridge?.dispose();
-      void loopback?.then(({ server }) => server.close(), () => {});
+      bridge.dispose();
+      loopback.close();
     },
   };
-}
-
-function requiredText(input: Record<string, unknown>, field: string): string {
-  const value = input[field];
-  if (typeof value === "string" && value.trim() && value.length <= 256) return value.trim();
-  throw new Error(`The live view needs ${field}.`);
-}
-
-/** Tells one desktop window's viewer from another's, so a renewal never takes control back from it. */
-function desktopPeer(input: Record<string, unknown>): string {
-  return `desktop:${requiredText(input, "clientId")}`;
-}
-
-export function surfaceUnavailable(): Error & { code: string } {
-  return markExpected(codedError("Live video is not available here.", SURFACE_STREAM_UNAVAILABLE_CODE), "environment");
-}
-
-/** A desktop hears an action's failure as its message alone, so the code goes in it. */
-async function withCodeInMessage<T>(run: () => Promise<T>): Promise<T> {
-  try {
-    return await run();
-  } catch (error) {
-    const code = (error as { code?: unknown } | null)?.code;
-    if (typeof code !== "string" || !code.startsWith("SURFACE_")) throw error;
-    throw carryExpected(error, codedError(encodeCodedErrorMessage(code, messageOf(error)), code));
-  }
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function parseMessage(data: unknown): Record<string, unknown> | null {

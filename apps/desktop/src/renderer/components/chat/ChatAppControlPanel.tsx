@@ -423,7 +423,7 @@ export function ChatAppControlPanel({
     laneId: eventLaneId,
     targetId: seedSession?.status === "connected" ? seedSession.cdpTargetId ?? null : null,
     runtimePinRef,
-    parked: panelParked || !liveVideo.needsFallback,
+    paused: panelParked || !liveVideo.needsFallback,
   });
   const {
     active: liveImageActive,
@@ -1383,7 +1383,8 @@ export function ChatAppControlPanel({
         if (controlsDisabled) throw new Error(controlsDisabledMessage);
         if (modeRef.current !== "control") throw new Error("Switch to Control mode to type into the app.");
         if (!typeText.trim()) return;
-        if (typeText.length <= SURFACE_INPUT_TEXT_MAX_CHARS && sendLiveInput({ t: "text", s: typeText })) {
+        // Only once in control: text that waits for a grant is lost when the grant is refused.
+        if (typeText.length <= SURFACE_INPUT_TEXT_MAX_CHARS && liveVideoRef.current.controlling && sendLiveInput({ t: "text", s: typeText })) {
           setTypeText("");
           setMessage({ tone: "info", text: "Typed into focused element." });
           return;
@@ -2177,7 +2178,7 @@ export function ChatAppControlPanel({
           )}
           <button
             type="button"
-            disabled={Boolean(busy) || screenshotBlank || !selectedPoint || !sessionConnected || controlsDisabled}
+            disabled={Boolean(busy) || pictureBlank || !selectedPoint || !sessionConnected || controlsDisabled}
             onClick={() => {
               if (selectedPoint) void runBusy("select", () => attachSelection(selectedPoint.x, selectedPoint.y));
             }}

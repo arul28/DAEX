@@ -1,5 +1,5 @@
 import { keyEventsForAgentInput } from "./agentObservation";
-import { SURFACE_INPUT_MODIFIERS, type SurfaceInputModifier } from "./types/surfaceStream";
+import { SURFACE_INPUT_MODIFIERS, type SurfaceInputButton, type SurfaceInputModifier } from "./types/surfaceStream";
 
 /**
  * On a Mac host, edit shortcuts work through the app's Edit menu, which a CDP
@@ -51,4 +51,31 @@ export function surfaceModifierBits(modifiers: readonly SurfaceInputModifier[] |
 }
 
 /** CDP `buttons` bits while a button is held. */
-export const SURFACE_BUTTON_BITS = { left: 1, right: 2, middle: 4 } as const;
+const SURFACE_BUTTON_BITS = { left: 1, right: 2, middle: 4 } as const;
+
+/** A press the page has not had the release of. */
+export type SurfaceGesture = { button: SurfaceInputButton; clickCount: number; modifiers: number };
+
+/** The CDP `Input.dispatchMouseEvent` parameters for one step of a held press. */
+export function surfaceMouseEvent(
+  gesture: SurfaceGesture,
+  type: "mousePressed" | "mouseMoved" | "mouseReleased",
+  at: { x: number; y: number },
+): { type: string; x: number; y: number } & Record<string, unknown> {
+  return {
+    type,
+    ...at,
+    button: gesture.button,
+    buttons: type === "mouseReleased" ? 0 : SURFACE_BUTTON_BITS[gesture.button],
+    modifiers: gesture.modifiers,
+    ...(type === "mouseMoved" ? {} : { clickCount: gesture.clickCount }),
+  };
+}
+
+/**
+ * Where a press nobody meant to let go of ends (the viewer left, or lost
+ * control). One that never moved ends off the page, or it would count as a click.
+ */
+export function surfaceAbandonPoint(gesture: { moved: boolean }, last: { x: number; y: number } | undefined): { x: number; y: number } {
+  return gesture.moved && last ? last : { x: -1, y: -1 };
+}

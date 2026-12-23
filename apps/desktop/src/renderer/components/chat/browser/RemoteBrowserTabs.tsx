@@ -422,7 +422,9 @@ export function RemoteBrowserTabViewer({
     // stage's size goes only to one whose frame says it lays out desktop pages.
     let hostSupportsDesktopViewport = false;
     const isActiveSurface = (): boolean => {
-      if (document.visibilityState !== "visible") return false;
+      // Live video goes on behind another window (`usePaneOffScreen`), so the
+      // read that keeps its page laid out for this stage does too.
+      if (document.visibilityState !== "visible" && !videoShownRef.current) return false;
       const surfaceNode = surfaceRef.current;
       return !surfaceNode || !isInParkedSurface(surfaceNode);
     };
@@ -542,7 +544,7 @@ export function RemoteBrowserTabViewer({
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") resume();
-      else clearTimer();
+      else if (!isActiveSurface()) clearTimer();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     const stopUnpark = surfaceRef.current

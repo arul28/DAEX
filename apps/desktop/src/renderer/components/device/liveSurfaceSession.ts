@@ -5,6 +5,7 @@ import {
   parseCodedErrorMessage,
 } from "../../../shared/codedError";
 import {
+  readSurfaceConfigRecord,
   SURFACE_CONTROL_GRANT_TTL_MS,
   SURFACE_CONTROL_TAKEN_CODE,
   SURFACE_STREAM_JPEG_CODEC,
@@ -16,13 +17,9 @@ import {
   type SurfaceStreamConfig,
   type SurfaceStreamTarget,
   type SurfaceStreamTicket,
-  type SurfaceStreamTicketArgs,
 } from "../../../shared/types/surfaceStream";
-import {
-  isVideoRecordKeyframePacket,
-  VIDEO_RECORD_HEADER_BYTES,
-  VIDEO_RECORD_TYPE_CONFIG,
-} from "../../../shared/types/videoRecords";
+import { isVideoRecordKeyframePacket, VIDEO_RECORD_TYPE_CONFIG } from "../../../shared/types/videoRecords";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 import {
   createH264StreamPlayer,
   isWebCodecsAvailable,
@@ -69,10 +66,18 @@ export type LiveSurfaceState = {
   controlRefused: boolean;
 };
 
+export const INITIAL_LIVE_SURFACE_STATE: LiveSurfaceState = {
+  phase: "connecting",
+  hasPicture: false,
+  geometry: null,
+  controlling: false,
+  controlRefused: false,
+};
+
 export type LiveSurfaceSessionOptions = {
   target: SurfaceStreamTarget;
   canvas: HTMLCanvasElement;
-  requestTicket: (args: SurfaceStreamTicketArgs) => Promise<SurfaceStreamTicket>;
+  requestTicket: (args: SurfaceStreamTarget) => Promise<SurfaceStreamTicket>;
   requestGrant: (args: SurfaceControlGrantArgs) => Promise<SurfaceControlGrant>;
   /**
    * `held`: only between `setControl(true)` and `setControl(false)`.
@@ -124,33 +129,29 @@ const CONTROL_IDLE_MS = 25_000;
 const PENDING_INPUT_MS = 1_500;
 const PENDING_INPUT_MAX = 64;
 
-function isUnsupported(error: unknown): boolean {
-  const { code, message } = parseCodedErrorMessage(error);
-  return code === SURFACE_STREAM_UNAVAILABLE_CODE
-    || isUnsupportedAdeActionError(error)
-    || isUnknownAdeActionMessage(message)
-    || isUnavailableOnConnectedHostMessage(message);
-}
+/**
+ * Why a view opens again. `unavailable`: no live video there right now (the
+ * desktop app may start later). `unsupported`: there never will be on this
+ * host. Both show the older view at once.
+ */
+type RedialReason = "lost" | "failed" | "not-running" | "unavailable" | "unsupported";
 
-function readConfig(record: Uint8Array): SurfaceStreamConfig | null {
-  try {
-    return JSON.parse(new TextDecoder().decode(record.subarray(VIDEO_RECORD_HEADER_BYTES))) as SurfaceStreamConfig;
-  } catch {
-    return null;
-  }
+function ticketRefusal(error: unknown): RedialReason {
+  const { code, message } = parseCodedErrorMessage(error);
+  if (code === SURFACE_STREAM_UNAVAILABLE_CODE) return "unavailable";
+  if (code === SURFACE_STREAM_NOT_RUNNING_CODE) return "not-running";
+  return isUnsupportedAdeActionError(error)
+    || isUnknownAdeActionMessage(message)
+    || isUnavailableOnConnectedHostMessage(message) ? "unsupported" : "failed";
 }
 
 export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): LiveSurfaceSession {
   const { target, canvas } = options;
   let stopped = false;
   let paused = false;
-  let state: LiveSurfaceState = {
-    phase: "connecting",
-    hasPicture: false,
-    geometry: null,
-    controlling: false,
-    controlRefused: false,
-  };
+  let state = INITIAL_LIVE_SURFACE_STATE;
+  const log = (event: string, data: Record<string, unknown>): void =>
+    logRendererDebugEvent(`live_view.${event}`, { surface: target.surface, ...data });
 
   /* ── The socket in use ────────────────────────────────────────────────── */
 
@@ -253,7 +254,11 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       for (const entry of waiting) post(entry.event);
     }, (error: unknown) => {
       asking = false;
-      if (stopped || link !== asked) return;
+      if (stopped || link !== asked) {
+        // The new socket asked while this answer was still out, and was not heard.
+        if (!stopped) askControl();
+        return;
+      }
       const { code } = parseCodedErrorMessage(error);
       if (code === SURFACE_CONTROL_TAKEN_CODE) {
         wantsControl = false;
@@ -270,6 +275,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       wantsControl = false;
       failedRenewals = 0;
       dropControl();
+      log("control_refused", { code: code ?? null });
       // The app closing is a moment. Any other answer is this viewer's rights.
       if (code !== SURFACE_STREAM_NOT_RUNNING_CODE) update({ controlRefused: true });
     });
@@ -299,7 +305,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
 
   /* ── Opening, and opening again ───────────────────────────────────────── */
 
-  const redial = (reason: "lost" | "not-running" | "failed" | "unsupported"): void => {
+  const redial = (reason: RedialReason): void => {
     if (stopped) return;
     link?.close();
     link = null;
@@ -307,8 +313,9 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     if (state.phase === "live") withoutPictureSince = Date.now();
     const waited = Date.now() - withoutPictureSince;
     const budget = state.hasPicture ? RECONNECT_BUDGET_MS : FIRST_PICTURE_BUDGET_MS;
-    const giveUp = reason === "unsupported" || (reason !== "not-running" && waited > budget);
+    const giveUp = reason === "unsupported" || reason === "unavailable" || (reason !== "not-running" && waited > budget);
     if (giveUp) {
+      if (state.phase !== "unavailable") log("gave_up", { reason, hadPicture: state.hasPicture, waitedMs: waited });
       if (state.controlling || wantsControl) {
         wantsControl = false;
         dropControl();
@@ -322,7 +329,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     if (state.phase === "unavailable") delay = UNAVAILABLE_RETRY_MS;
     attempts += 1;
     if (redialTimer) clearTimeout(redialTimer);
-    // A host that never had live video keeps not having it: ask again only when this view is opened again.
+    // An older host stays one: ask again only when this view is opened again.
     if (reason === "unsupported" && !state.hasPicture) return;
     redialTimer = setTimeout(() => {
       redialTimer = null;
@@ -338,9 +345,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     try {
       mine.ticket = await options.requestTicket({ ...target });
     } catch (error) {
-      if (!current()) return;
-      const { code } = parseCodedErrorMessage(error);
-      redial(isUnsupported(error) ? "unsupported" : code === SURFACE_STREAM_NOT_RUNNING_CODE ? "not-running" : "failed");
+      if (current()) redial(ticketRefusal(error));
       return;
     }
     if (!current()) return;
@@ -448,26 +453,28 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
           if (status === "connecting" && undrawn > 0) post({ t: "keyframe" });
           if (status !== "error") return;
           decoderFailures += 1;
+          log("decoder_failed", { failures: decoderFailures });
           redial(decoderFailures >= DECODER_GIVE_UP ? "unsupported" : "failed");
         },
       });
     };
 
     const onConfig = (packet: Uint8Array): boolean => {
-      const config = readConfig(packet);
+      const config = readSurfaceConfigRecord(packet);
       if (!config || typeof config.codec !== "string") return false;
       jpeg = config.codec === SURFACE_STREAM_JPEG_CODEC;
       if (!jpeg && !isWebCodecsAvailable()) {
         redial("unsupported");
         return false;
       }
-      if (config.width > 0 && config.height > 0) {
+      const { width = 0, height = 0 } = config;
+      if (width > 0 && height > 0) {
         update({
           geometry: {
-            width: config.width,
-            height: config.height,
-            viewportWidth: config.viewportWidth || config.width,
-            viewportHeight: config.viewportHeight || config.height,
+            width,
+            height,
+            viewportWidth: config.viewportWidth || width,
+            viewportHeight: config.viewportHeight || height,
           },
         });
       }
@@ -534,8 +541,10 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       update({ controlRefused: false });
       if (wantsControl) askControl();
     };
-    socket.onclose = () => {
-      if (current()) redial("lost");
+    socket.onclose = (event) => {
+      if (!current()) return;
+      log("socket_closed", { code: event.code, reason: event.reason, phase: state.phase });
+      redial("lost");
     };
     mine.close = () => {
       if (pictureTimer) clearTimeout(pictureTimer);

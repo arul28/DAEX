@@ -5,6 +5,7 @@ import type {
 } from "../chat/agentChatService";
 import type { AppleDeviceAnalyticsOutcome } from "../../../shared/types/iosSimulator";
 import type { AndroidDeviceAnalyticsOutcome } from "../../../shared/types/androidEmulator";
+import type { SurfaceStreamCodec, SurfaceStreamKind } from "../../../shared/types/surfaceStream";
 import type { ChatAutoResumeAnalyticsProperties } from "../chat/chatAutoResumeCoordinator";
 import type { CrossMachineMoveOutcome } from "../chat/crossMachineHandoffOrchestrator";
 import type { MacDesktopAnalyticsProperties } from "../macDesktop/macDesktopService";
@@ -418,8 +419,8 @@ export function captureAppControlAnalytics(args: {
  */
 export function captureLiveSurfaceAnalytics(args: {
   analytics: AgentTurnAnalytics | null | undefined;
-  surface: "app-control" | "browser";
-  codec: "h264" | "jpeg";
+  surface: SurfaceStreamKind;
+  codec: SurfaceStreamCodec;
 }): void {
   const action = args.surface === "browser" ? "browser_live_view" : "app_control";
   const outcome = args.codec === "h264" ? "viewed_video" : "viewed_pictures";

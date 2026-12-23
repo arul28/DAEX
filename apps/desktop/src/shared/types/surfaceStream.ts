@@ -9,6 +9,8 @@
  * (`jpeg` where no encoder runs) and the input messages below.
  */
 
+import { VIDEO_RECORD_HEADER_BYTES, VIDEO_RECORD_TYPE_CONFIG } from "./videoRecords";
+
 /** Config record `codec` when every access unit is one whole JPEG picture. */
 export const SURFACE_STREAM_JPEG_CODEC = "jpeg";
 
@@ -21,14 +23,25 @@ export type SurfaceStreamConfig = {
   width: number;
   height: number;
   annexB: boolean;
-  /** The page's own size in CSS px, for a hit test on a frozen picture. App Control only. */
+  /** The page's own size in CSS px: what the host places live input with, and a viewer a hit test. App Control only. */
   viewportWidth?: number;
   viewportHeight?: number;
 };
 
+/** What a config record says, or null for any other record. Its fields are as the sender wrote them. */
+export function readSurfaceConfigRecord(record: Uint8Array): Partial<SurfaceStreamConfig> | null {
+  if (record.byteLength <= VIDEO_RECORD_HEADER_BYTES || record[4] !== VIDEO_RECORD_TYPE_CONFIG) return null;
+  try {
+    const value = JSON.parse(new TextDecoder().decode(record.subarray(VIDEO_RECORD_HEADER_BYTES))) as unknown;
+    return value && typeof value === "object" ? value as Partial<SurfaceStreamConfig> : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The answer to `appControl.streamTicket` and `workTools.browserStreamTicket`. */
 export type SurfaceStreamTicket = {
-  /** Absolute only when the host knows its public origin. */
+  /** Absolute only for a desktop viewer, whose socket is this machine's own. Others dial `path` on the host they are on. */
   url: string | null;
   path: string;
   token: string;
@@ -45,7 +58,6 @@ export type SurfaceStreamTicket = {
 export type SurfaceStreamTarget =
   | { surface: "browser"; tabId: string }
   | { surface: "app-control"; laneId: string };
-export type SurfaceStreamTicketArgs = SurfaceStreamTarget & { maxLongEdge?: number };
 /** `sessionId`: App Control's, from the ticket. A grant is for one app session. */
 export type SurfaceControlGrantArgs = SurfaceStreamTarget & {
   viewerId: string;
@@ -70,6 +82,8 @@ export type SurfaceControlNote = { t: "control"; state: "taken" | "ended" };
 export const SURFACE_STREAM_UNAVAILABLE_CODE = "SURFACE_STREAM_UNAVAILABLE";
 /** The app is not connected, or the tab is not open. Nothing to show on any path. */
 export const SURFACE_STREAM_NOT_RUNNING_CODE = "SURFACE_STREAM_NOT_RUNNING";
+/** The video did not start this time. Worth asking again. */
+export const SURFACE_STREAM_FAILED_CODE = "SURFACE_STREAM_FAILED";
 /** One code for "no such viewer", "another surface's" and "another device's": it says nothing about the id. */
 export const SURFACE_STREAM_VIEWER_UNKNOWN_CODE = "SURFACE_STREAM_VIEWER_UNKNOWN";
 export const SURFACE_CONTROL_TAKEN_CODE = "SURFACE_CONTROL_TAKEN";
@@ -114,7 +128,7 @@ function wheelDistance(value: unknown): number | null {
 }
 
 /** Null when the list names something that is not a modifier. */
-function readModifiers(value: unknown): SurfaceInputModifier[] | null {
+export function readSurfaceModifiers(value: unknown): SurfaceInputModifier[] | null {
   if (value == null) return [];
   if (!Array.isArray(value) || value.length > SURFACE_INPUT_MODIFIERS.length) return null;
   const modifiers: SurfaceInputModifier[] = [];
@@ -126,15 +140,20 @@ function readModifiers(value: unknown): SurfaceInputModifier[] | null {
   return modifiers;
 }
 
+/** Characters no typed text may carry. Tab and line feed are typing. */
+export function hasControlCharacters(text: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u0008\u000b-\u001f\u007f]/.test(text);
+}
+
 /** The event off the wire, rebuilt from the allowed fields only. Null for anything else. */
 export function readSurfaceInputEvent(message: Record<string, unknown>): SurfaceInputEvent | null {
   if (message.t === "text") {
     const s = message.s;
     if (typeof s !== "string" || !s || s.length > SURFACE_INPUT_TEXT_MAX_CHARS) return null;
-    // eslint-disable-next-line no-control-regex
-    return /[\u0000-\u0008\u000b-\u001f\u007f]/.test(s) ? null : { t: "text", s };
+    return hasControlCharacters(s) ? null : { t: "text", s };
   }
-  const modifiers = readModifiers(message.m);
+  const modifiers = readSurfaceModifiers(message.m);
   if (!modifiers) return null;
   const m = modifiers.length ? { m: modifiers } : {};
   if (message.t === "key") {

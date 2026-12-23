@@ -1,8 +1,7 @@
 import type { AppleStreamRecord, AppleStreamUpstream } from "../../../../desktop/src/main/services/ios/appleStreamUpstream";
-import { VIDEO_RECORD_TYPE_ACCESS_UNIT } from "../../../../desktop/src/shared/types/videoRecords";
-import { codedError } from "../../../../desktop/src/shared/codedError";
-import { markExpected } from "../../../../desktop/src/shared/expectedError";
-import { SURFACE_STREAM_NOT_RUNNING_CODE } from "../../../../desktop/src/shared/types/surfaceStream";
+import type { SurfaceStreamCodec } from "../../../../desktop/src/shared/types/surfaceStream";
+import { VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
+import { codeOf, messageOf } from "./surfaceStreamErrors";
 import type { SurfaceVideo } from "./surfaceVideo";
 
 /**
@@ -25,7 +24,7 @@ const STILL_PICTURE_AFTER_MS = 1_200;
 
 export type SurfaceFeed = AppleStreamUpstream & {
   readonly key: string;
-  readonly codec: SurfaceVideo["codec"];
+  readonly codec: SurfaceStreamCodec;
   requestKeyframe(): void;
   setBitrate(kbps: number): boolean;
   /** The surface moved to another capture: open that one now. */
@@ -33,11 +32,6 @@ export type SurfaceFeed = AppleStreamUpstream & {
   /** The surface is gone for good. */
   end(error?: Error): void;
 };
-
-export function errorCode(error: unknown): string | null {
-  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : null;
-  return typeof code === "string" ? code : null;
-}
 
 export function createSurfaceFeed(deps: {
   key: string;
@@ -58,6 +52,8 @@ export function createSurfaceFeed(deps: {
   let generation = 0;
   let closed = false;
   let reopening = false;
+  /** The surface moved again while a capture was opening, so that one is of the old place. */
+  let movedAgain = false;
   let bitrateKbps: number | null = null;
   let reopens: number[] = [];
   let stillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -88,20 +84,33 @@ export function createSurfaceFeed(deps: {
     codec = next.codec;
     generation += 1;
     const mine = generation;
+    let drew = false;
+    let config: Uint8Array | null = null;
+    /** The viewers read by the still's config, not this capture's. */
+    let showsStill = false;
     stillTimer = setTimeout(() => {
       stillTimer = null;
       void deps.stillPicture().then((records) => {
-        if (generation !== mine || closed) return;
-        for (const record of records ?? []) onData(record.bytes);
+        // The capture's own picture is newer, whenever this one was taken.
+        if (generation !== mine || closed || drew || !records) return;
+        showsStill = true;
+        for (const record of records) onData(record.bytes);
       }, () => {});
     }, STILL_PICTURE_AFTER_MS);
     stillTimer.unref?.();
     next.start({
       onRecord(record) {
         if (generation !== mine) return;
-        if (stillTimer && record.type === VIDEO_RECORD_TYPE_ACCESS_UNIT) {
-          clearTimeout(stillTimer);
+        if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
+          config = record.bytes;
+          showsStill = false;
+        } else {
+          drew = true;
+          if (stillTimer) clearTimeout(stillTimer);
           stillTimer = null;
+          // An encoder says its config once, before the still replaced it.
+          if (showsStill && config) onData(config);
+          showsStill = false;
         }
         onData(record.bytes);
       },
@@ -122,25 +131,28 @@ export function createSurfaceFeed(deps: {
     }
     reopening = true;
     let last: unknown = cause;
-    for (const delayMs of REOPEN_DELAYS_MS) {
+    for (let attempt = 0; attempt < REOPEN_DELAYS_MS.length; attempt += 1) {
+      const delayMs = REOPEN_DELAYS_MS[attempt]!;
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
       if (closed) return;
       try {
+        movedAgain = false;
         const next = await deps.open(bitrateKbps);
         if (closed) {
           next.close();
           return;
+        }
+        if (movedAgain) {
+          next.close();
+          attempt = -1;
+          continue;
         }
         reopening = false;
         run(next);
         return;
       } catch (error) {
         last = error;
-        deps.debug("surface_stream.reopen_failed", {
-          key: deps.key,
-          code: errorCode(error),
-          error: error instanceof Error ? error.message : String(error),
-        });
+        deps.debug("surface_stream.reopen_failed", { key: deps.key, code: codeOf(error), error: messageOf(error) });
       }
     }
     end(last instanceof Error ? last : new Error("The live video ended."));
@@ -167,11 +179,10 @@ export function createSurfaceFeed(deps: {
       bitrateKbps = kbps;
       return video?.setBitrate(kbps) ?? codec === "h264";
     },
-    retarget: () => void reopen(),
+    retarget() {
+      movedAgain = true;
+      void reopen();
+    },
     end,
   };
-}
-
-export function surfaceNotRunning(message: string): Error & { code: string } {
-  return markExpected(codedError(message, SURFACE_STREAM_NOT_RUNNING_CODE), "user");
 }

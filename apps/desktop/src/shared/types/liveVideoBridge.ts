@@ -12,6 +12,17 @@ export function isLiveVideoBridgeMethod(name: string): name is LiveVideoBridgeMe
   return (LIVE_VIDEO_BRIDGE_METHODS as readonly string[]).includes(name);
 }
 
+/** What a live view is encoded at. The relay's pacing lowers the bitrate on a slow link. */
+export const LIVE_VIDEO_MAX_FPS = 60;
+export const LIVE_VIDEO_MAX_LONG_EDGE = 1_600;
+/** Text stays sharp at this for a picture that size. */
+export const LIVE_VIDEO_BITRATE_KBPS = 6_000;
+/** JPEG pictures a second where no encoder runs. Each is a whole picture, so more only fills the link. */
+export const LIVE_VIDEO_JPEG_MAX_FPS = 15;
+
+/** Events one `input` call may carry. A longer list is refused whole. */
+export const LIVE_VIDEO_INPUT_BATCH_MAX = 256;
+
 export type LiveVideoBridgeSource =
   | { kind: "tab"; tabId: string }
   | { kind: "screencast"; cdpUrl: string };

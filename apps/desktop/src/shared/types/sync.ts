@@ -17,6 +17,7 @@ import type { MachineTailnetHttpsRoute } from "./account";
 import type { PersonalChatRemoteCommandAction } from "./personalChats";
 import type { ChatLaunchEvent } from "./chatLaunch";
 import type { BotEvent } from "./bots";
+import { SURFACE_INPUT_MODIFIERS, type SurfaceInputModifier } from "./surfaceStream";
 import type { MachineDesktopFeatureFlag, MachineDesktopSyncAction } from "./machineDesktop";
 import type {
   CloneProjectInput,
@@ -3092,7 +3093,7 @@ export const SYNC_APP_CONTROL_INPUT_KEYS = [
 export const SYNC_APP_CONTROL_INPUT_MORE_KEYS = ["Delete", "Home", "End", "PageUp", "PageDown", "Space"] as const;
 
 /** Held keys a shortcut may name. */
-export const SYNC_APP_CONTROL_INPUT_MODIFIERS = ["Meta", "Control", "Alt", "Shift"] as const;
+export const SYNC_APP_CONTROL_INPUT_MODIFIERS = SURFACE_INPUT_MODIFIERS;
 
 /**
  * Besides a named key, a shortcut (at least one of Meta, Control or Alt held)
@@ -3103,7 +3104,7 @@ export const SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS = "abcdefghijklmnopqrstuvwx
 /** At most this many points in one drag. */
 export const SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS = 64;
 
-export type SyncAppControlInputModifier = (typeof SYNC_APP_CONTROL_INPUT_MODIFIERS)[number];
+export type SyncAppControlInputModifier = SurfaceInputModifier;
 
 /**
  * What a controller may do to the app it watches. Points and deltas are

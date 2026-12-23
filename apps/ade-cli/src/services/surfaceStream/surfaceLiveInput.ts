@@ -1,5 +1,4 @@
-import { codedError } from "../../../../desktop/src/shared/codedError";
-import { markExpected } from "../../../../desktop/src/shared/expectedError";
+import { LIVE_VIDEO_INPUT_BATCH_MAX } from "../../../../desktop/src/shared/types/liveVideoBridge";
 import {
   readSurfaceInputEvent,
   SURFACE_CONTROL_GRANT_TTL_MS,
@@ -9,6 +8,7 @@ import {
   type SurfaceControlNote,
   type SurfaceInputEvent,
 } from "../../../../desktop/src/shared/types/surfaceStream";
+import { messageOf, surfaceError } from "./surfaceStreamErrors";
 
 /**
  * Who may drive an App Control app or a browser tab over its stream socket,
@@ -49,10 +49,10 @@ export type SurfaceLiveInputDeps = {
   warn: (event: string, data: Record<string, unknown>) => void;
 };
 
-/** What the viewer is looking at: the last config record its socket was sent. */
-export type SurfacePicture = { width: number; height: number; viewportWidth: number; viewportHeight: number };
+/** The page's size in CSS px, from the last config record the viewer's socket was sent. */
+export type SurfacePicture = { viewportWidth: number; viewportHeight: number };
 
-export type SurfaceGrantArgs = {
+type SurfaceGrantArgs = {
   viewerId: string;
   key: string;
   /** What the grant is for. A surface that becomes another one ends it. */
@@ -65,7 +65,6 @@ export type SurfaceGrantArgs = {
 
 type Grant = { target: string; expiresAtMs: number; timer: ReturnType<typeof setTimeout> };
 type Viewer = {
-  id: string;
   key: string;
   peerId: string | null;
   grant: Grant | null;
@@ -79,10 +78,6 @@ type Viewer = {
 };
 type Queued = { event: SurfaceInputEvent; viewer: Viewer; target: string; picture: SurfacePicture | null };
 type Surface = { queue: Queued[]; sending: boolean; controller: Viewer | null; endedTarget: string | null };
-
-function coded(code: string, message: string): Error & { code: string } {
-  return markExpected(codedError(message, code), "user");
-}
 
 /** A button comes up. It is never dropped, whatever else is. */
 function isLift(event: SurfaceInputEvent): boolean {
@@ -105,8 +100,6 @@ function folded(last: SurfaceInputEvent, next: SurfaceInputEvent): SurfaceInputE
   if (last.t === "ptr" && next.t === "ptr" && last.p === "move" && next.p === "move" && sameModifiers(last, next)) return next;
   return null;
 }
-
-export type SurfaceLiveInput = ReturnType<typeof createSurfaceLiveInput>;
 
 export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
   const viewers = new Map<string, Viewer>();
@@ -133,15 +126,13 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
     }
     // One batch is for one target and one picture.
     const count = surface.queue.findIndex((queued) => queued.target !== first.target || queued.picture !== first.picture);
-    const batch = surface.queue.splice(0, count < 0 ? surface.queue.length : count);
+    // Lifts are queued past the limit, and a batch over it is refused whole.
+    const batch = surface.queue.splice(0, Math.min(LIVE_VIDEO_INPUT_BATCH_MAX, count < 0 ? surface.queue.length : count));
     surface.sending = true;
     void Promise.resolve()
       .then(() => deps.send(key, first.target, batch.map((queued) => queued.event), first.picture))
       .catch((error: unknown) => {
-        deps.warn("surface_stream.live_input_failed", {
-          key,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        deps.warn("surface_stream.live_input_failed", { key, error: messageOf(error) });
       })
       .then(() => {
         surface.sending = false;
@@ -224,7 +215,6 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
     /** Names a ticket's viewer. It has no grant. */
     register(args: { viewerId: string; key: string; peerId: string | null }): void {
       viewers.set(args.viewerId, {
-        id: args.viewerId,
         key: args.key,
         peerId: args.peerId,
         grant: null,
@@ -268,13 +258,13 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
     grant(args: SurfaceGrantArgs): SurfaceControlGrant {
       const viewer = find(args);
       if (!viewer) {
-        throw coded(SURFACE_STREAM_VIEWER_UNKNOWN_CODE, "This live view is not open any more. Open it again to take control.");
+        throw surfaceError(SURFACE_STREAM_VIEWER_UNKNOWN_CODE, "This live view is not open any more. Open it again to take control.");
       }
       const previous = surfaces.get(args.key)?.controller ?? null;
       // A viewer that reconnected renews under a new id: its own old socket is not another device.
       const otherDevice = previous != null && previous !== viewer && previous.peerId !== viewer.peerId;
       if (args.renew && !viewer.grant && (viewer.taken || otherDevice)) {
-        throw coded(SURFACE_CONTROL_TAKEN_CODE, "Another device took control.");
+        throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device took control.");
       }
       if (viewer.grant && viewer.grant.target !== args.target) endGrant(viewer, null);
       if (viewer.grant) clearTimeout(viewer.grant.timer);

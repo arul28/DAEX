@@ -158,6 +158,7 @@ import {
   BUILT_IN_BROWSER_VIEW_CORNER_RADIUS,
 } from "../../../shared/types";
 import type { ComputerUseActionEffect } from "../../../shared/types/agentObservation";
+import { surfaceKeyEvents } from "../../../shared/surfaceKeys";
 import type { SurfaceInputEvent } from "../../../shared/types/surfaceStream";
 import type { BuiltInBrowserRemoteViewport } from "../../../shared/types/builtInBrowser";
 import { normalizeBuiltInBrowserRemoteViewport } from "../../../shared/builtInBrowserEmulation";
@@ -2522,7 +2523,8 @@ export function createBuiltInBrowserService(args: {
       return service ? await service.liveView.input(input.tabId, input.events) : { ok: false };
     },
     async endLiveInputForRuntime(input: { tabId: string }): Promise<void> {
-      await allWindowServices().find((entry) => entry.hasLiveTab(input.tabId))?.liveView.endInput(input.tabId);
+      // Every window's: a tab that closed mid-press is nobody's, and its press must still end.
+      await Promise.all(allWindowServices().map((entry) => entry.liveView.endInput(input.tabId)));
     },
     keepTab(input: BuiltInBrowserTabArgs, sourceWindow?: BrowserWindow | null): BuiltInBrowserStatus {
       return serviceForInput(input, sourceWindow).keepTab(input);
@@ -10301,6 +10303,10 @@ function createBuiltInBrowserWindowService(args: {
     };
   };
 
+  /** The scale Chromium draws the page at: an emulated device's, or the recording viewport's. */
+  const pageInputScale = (tab: BrowserTabState): number =>
+    tab.emulation ? tabCapabilities.emulationInputScale(tab) : recordingViewport.inputScale(tab);
+
   /**
    * Send a synthesized mouse event at a point in CSS viewport pixels.
    *
@@ -10319,9 +10325,7 @@ function createBuiltInBrowserWindowService(args: {
     /** A cross-site frame's session (`createBrowserPointFrameInput`); `x/y` are then that frame's. */
     sessionId?: string,
   ): Promise<void> => {
-    const scale = tab.emulation
-      ? tabCapabilities.emulationInputScale(tab)
-      : recordingViewport.inputScale(tab);
+    const scale = pageInputScale(tab);
     await sendDebuggerCommand(
       tab.webContents,
       "Input.dispatchMouseEvent",
@@ -11324,12 +11328,8 @@ function createBuiltInBrowserWindowService(args: {
       return release;
     },
     overriddenViewport: (tab) => {
-      if (tab.emulation) {
-        return { width: tab.emulation.width, height: tab.emulation.height, scale: tabCapabilities.emulationInputScale(tab) };
-      }
-      return tabUsesRecordingViewport(tab)
-        ? { ...BUILT_IN_BROWSER_RECORDING_VIEWPORT, scale: recordingViewport.inputScale(tab) }
-        : null;
+      if (tab.emulation) return { width: tab.emulation.width, height: tab.emulation.height, scale: pageInputScale(tab) };
+      return tabUsesRecordingViewport(tab) ? { ...BUILT_IN_BROWSER_RECORDING_VIEWPORT, scale: pageInputScale(tab) } : null;
     },
     viewBounds: (tab) => tab.view?.getBounds() ?? null,
     displayScaleFactor: () => (win && !win.isDestroyed()
@@ -11717,18 +11717,10 @@ function tabStatus(
   };
 }
 
-/** A remote viewer's key names (Electron's) as the agent key names CDP events are built from. */
-const REMOTE_KEY_TO_AGENT_KEY: Record<string, string> = {
-  Up: "ArrowUp",
-  Down: "ArrowDown",
-  Left: "ArrowLeft",
-  Right: "ArrowRight",
-};
-
 /** CDP key events for a remote viewer's key; null for a key CDP has no name for (it goes the native way only). */
-function remoteKeyEvents(key: string): ReturnType<typeof keyEventsForAgentInput> | null {
+function remoteKeyEvents(key: string): ReturnType<typeof surfaceKeyEvents> | null {
   try {
-    return keyEventsForAgentInput(REMOTE_KEY_TO_AGENT_KEY[key] ?? key);
+    return surfaceKeyEvents(key, undefined, process.platform);
   } catch {
     return null;
   }

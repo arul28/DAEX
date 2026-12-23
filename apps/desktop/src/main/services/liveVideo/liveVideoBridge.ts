@@ -1,8 +1,15 @@
-import { isLiveVideoBridgeMethod } from "../../../shared/types/liveVideoBridge";
+import {
+  isLiveVideoBridgeMethod,
+  LIVE_VIDEO_BITRATE_KBPS,
+  LIVE_VIDEO_INPUT_BATCH_MAX,
+  LIVE_VIDEO_MAX_FPS,
+  LIVE_VIDEO_MAX_LONG_EDGE,
+  type LiveVideoBridgeStream,
+} from "../../../shared/types/liveVideoBridge";
 import { readSurfaceInputEvent, type SurfaceInputEvent } from "../../../shared/types/surfaceStream";
 import type { BuiltInBrowserService } from "../builtInBrowser/builtInBrowserService";
 import { isRecord } from "../shared/utils";
-import type { LiveVideoEncoderHost, LiveVideoOpenOptions, LiveVideoStream } from "./liveVideoEncoderHost";
+import type { LiveVideoEncoderHost, LiveVideoOpenOptions } from "./liveVideoEncoderHost";
 
 /**
  * `live_video.*` on the desktop bridge: the brain opens a live view here and
@@ -16,13 +23,12 @@ export type LiveVideoBridgeSession = {
   dispose: () => void;
 };
 
-/** One batch never carries more than the brain's own queue does. */
-const MAX_EVENTS_PER_BATCH = 256;
-
-function clamped(value: unknown, fallback: number, min: number, max: number): number {
-  const number = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+/** A number up to `max`, which a caller that names none gets. */
+function clamped(value: unknown, min: number, max: number): number {
+  const number = typeof value === "number" && Number.isFinite(value) ? value : max;
   return Math.round(Math.min(max, Math.max(min, number)));
 }
+const bitrate = (value: unknown): number => clamped(value, 200, LIVE_VIDEO_BITRATE_KBPS);
 
 export function createLiveVideoBridgeSession(deps: {
   host: LiveVideoEncoderHost;
@@ -45,14 +51,14 @@ export function createLiveVideoBridgeSession(deps: {
     return streamIds.has(streamId) ? streamId : null;
   };
 
-  const open = async (params: Record<string, unknown>): Promise<LiveVideoStream> => {
+  const open = async (params: Record<string, unknown>): Promise<LiveVideoBridgeStream> => {
     const source = isRecord(params.source) ? params.source : {};
     const options: LiveVideoOpenOptions = {
-      maxFps: clamped(params.maxFps, 60, 1, 60),
-      maxLongEdge: clamped(params.maxLongEdge, 1_600, 320, 2_560),
-      bitrateKbps: clamped(params.bitrateKbps, 6_000, 200, 20_000),
+      maxFps: clamped(params.maxFps, 1, LIVE_VIDEO_MAX_FPS),
+      maxLongEdge: clamped(params.maxLongEdge, 320, LIVE_VIDEO_MAX_LONG_EDGE),
+      bitrateKbps: bitrate(params.bitrateKbps),
     };
-    let stream: LiveVideoStream;
+    let stream: LiveVideoBridgeStream;
     if (source.kind === "tab") {
       const tab = await service.openLiveTabForRuntime({ tabId: text(source.tabId, "tabId"), maxLongEdge: options.maxLongEdge });
       if (!tab) throw invalidParams("That browser tab is not open.");
@@ -69,7 +75,7 @@ export function createLiveVideoBridgeSession(deps: {
 
   const input = async (params: Record<string, unknown>): Promise<{ ok: boolean }> => {
     const tabId = text(params.tabId, "tabId");
-    if (!Array.isArray(params.events) || params.events.length > MAX_EVENTS_PER_BATCH) {
+    if (!Array.isArray(params.events) || params.events.length > LIVE_VIDEO_INPUT_BATCH_MAX) {
       throw invalidParams("live_video.input needs a list of events.");
     }
     const events = params.events
@@ -93,7 +99,7 @@ export function createLiveVideoBridgeSession(deps: {
       const streamId = ownStream(params);
       if (!streamId) return { ok: false };
       if (name === "keyframe") return { ok: host.requestKeyframe(streamId) };
-      if (name === "bitrate") return { ok: host.setBitrate(streamId, clamped(params.kbps, 6_000, 200, 20_000)) };
+      if (name === "bitrate") return { ok: host.setBitrate(streamId, bitrate(params.kbps)) };
       streamIds.delete(streamId);
       host.close(streamId);
       return { ok: true };

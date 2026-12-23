@@ -203,9 +203,9 @@ function AppControlMiniPlayerBox({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pip = useCanvasPictureInPicture(() => canvasRef.current);
   const stopPip = pip.stop;
-  const [stillSize, setFrameSize] = useState<FloatingPlayerSize | null>(null);
-  const [stillViewport, setViewport] = useState<{ viewportWidth: number; viewportHeight: number } | null>(null);
-  const [hasStillFrame, setHasFrame] = useState(false);
+  const [stillSize, setStillSize] = useState<FloatingPlayerSize | null>(null);
+  const [stillViewport, setStillViewport] = useState<{ viewportWidth: number; viewportHeight: number } | null>(null);
+  const [hasStillFrame, setHasStillFrame] = useState(false);
   const [capture, setCapture] = useState<AppControlCaptureState>(NO_CAPTURE);
   const recording = capture.running;
   const [cursor, setCursor] = useState<AgentCursorState | null>(null);
@@ -272,7 +272,7 @@ function AppControlMiniPlayerBox({
     pendingRef.current = frame;
     if (rafRef.current == null) rafRef.current = window.requestAnimationFrame(pump);
     if (frame.width > 0 && frame.height > 0) {
-      setFrameSize((current) => (
+      setStillSize((current) => (
         current && current.width === frame.width && current.height === frame.height
           ? current
           : { width: frame.width, height: frame.height }
@@ -283,13 +283,13 @@ function AppControlMiniPlayerBox({
       const viewportHeight = frame.viewportHeight && frame.viewportHeight > 0
         ? frame.viewportHeight
         : Math.round(frame.height / (frame.scale || 1));
-      setViewport((current) => (
+      setStillViewport((current) => (
         current && current.viewportWidth === viewportWidth && current.viewportHeight === viewportHeight
           ? current
           : { viewportWidth, viewportHeight }
       ));
     }
-    setHasFrame(true);
+    setHasStillFrame(true);
   }, [pump]);
 
   const lastTraceIdRef = useRef<string | null>(session.lastTraceEntryId);
@@ -307,7 +307,7 @@ function AppControlMiniPlayerBox({
       // The recording is filed by its own stop path; a demo still being made
       // keeps saying so until its `recording-changed` arrives.
       setCapture((current) => (current.makingDemo ? { ...NO_CAPTURE, makingDemo: true } : NO_CAPTURE));
-      setHasFrame(false);
+      setHasStillFrame(false);
       return;
     }
     if (event.type !== "session-started" && event.type !== "session-updated") return;

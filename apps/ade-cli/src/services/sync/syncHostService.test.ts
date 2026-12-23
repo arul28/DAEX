@@ -6432,10 +6432,8 @@ describe("CTO-gated Linear sync commands", () => {
         },
         // Live video of an app or a browser tab: every brain builds it.
         surfaceStreams: {
-          appControlTicket: vi.fn(async () => null),
-          appControlGrant: vi.fn(async () => null),
-          browserTicket: vi.fn(async () => null),
-          browserGrant: vi.fn(async () => null),
+          ticket: vi.fn(async () => null),
+          grant: vi.fn(async () => null),
         },
         // A runtime with automations wires its webhook source, which is what
         // registers the optional `automations.webhook*` actions.

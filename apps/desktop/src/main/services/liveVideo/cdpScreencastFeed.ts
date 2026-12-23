@@ -7,14 +7,13 @@ import { WebSocket, type RawData } from "ws";
  * parses every frame's JSON and keeps the base64 for snapshots. Here a frame
  * message stays raw bytes, so the process that opened the socket (the
  * desktop's main process, where the window's UI also runs) never parses the
- * picture. Whoever draws it does (`readScreencastFrame`).
+ * picture. Whoever draws it does (`readScreencastFrame`, `liveVideoEncoderProtocol.ts`).
  *
  * Chromium sends the next frame only after an ack, with two in flight. Acking
  * no faster than `maxFps` is what caps the rate at the source: a frame that is
  * never made costs the app no JPEG encode.
  */
 
-export const LIVE_SCREENCAST_MAX_FPS = 60;
 const LIVE_SCREENCAST_QUALITY = 80;
 const CONNECT_TIMEOUT_MS = 5_000;
 const COMMAND_TIMEOUT_MS = 5_000;
@@ -33,7 +32,7 @@ export type CdpScreencastFeed = {
  * which only this account can open, and is checked anyway: a connection to any
  * other host is never this feature.
  */
-export function isLoopbackCdpUrl(value: string): boolean {
+function isLoopbackCdpUrl(value: string): boolean {
   try {
     const url = new URL(value);
     return url.protocol === "ws:"
@@ -51,7 +50,7 @@ function asBuffer(data: RawData): Buffer {
 
 export async function openCdpScreencastFeed(args: {
   cdpUrl: string;
-  maxFps?: number;
+  maxFps: number;
   maxLongEdge: number;
   /** The raw `Page.screencastFrame` message. Ack it once it is drawn. */
   onFrame: (message: Buffer) => void;
@@ -59,7 +58,7 @@ export async function openCdpScreencastFeed(args: {
   onEnd: (error?: Error) => void;
 }): Promise<CdpScreencastFeed> {
   if (!isLoopbackCdpUrl(args.cdpUrl)) throw new Error("App Control live video needs a loopback DevTools address.");
-  const minAckGapMs = 1000 / Math.min(LIVE_SCREENCAST_MAX_FPS, Math.max(1, args.maxFps ?? LIVE_SCREENCAST_MAX_FPS));
+  const minAckGapMs = 1000 / args.maxFps;
   const ws = new WebSocket(args.cdpUrl, { handshakeTimeout: CONNECT_TIMEOUT_MS, perMessageDeflate: false });
   const pending = new Map<number, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const ackTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -67,8 +66,9 @@ export async function openCdpScreencastFeed(args: {
   let nextAckAt = 0;
   let closed = false;
 
-  const finish = (error?: Error): void => {
-    if (closed) return;
+  /** True once, for whoever ends it first. */
+  const settle = (error?: Error): boolean => {
+    if (closed) return false;
     closed = true;
     for (const timer of ackTimers) clearTimeout(timer);
     ackTimers.clear();
@@ -77,7 +77,10 @@ export async function openCdpScreencastFeed(args: {
       entry.reject(error ?? new Error("The app's DevTools connection closed."));
     }
     pending.clear();
-    args.onEnd(error);
+    return true;
+  };
+  const finish = (error?: Error): void => {
+    if (settle(error)) args.onEnd(error);
   };
   const post = (method: string, params: Record<string, unknown>): number => {
     const id = nextId++;
@@ -133,7 +136,7 @@ export async function openCdpScreencastFeed(args: {
       everyNthFrame: 1,
     });
   } catch (error) {
-    closed = true;
+    settle();
     ws.terminate();
     throw error;
   }
@@ -155,42 +158,8 @@ export async function openCdpScreencastFeed(args: {
       ackTimers.add(timer);
     },
     close() {
-      if (closed) return;
-      closed = true;
-      for (const timer of ackTimers) clearTimeout(timer);
-      ackTimers.clear();
-      for (const entry of pending.values()) clearTimeout(entry.timer);
-      pending.clear();
       // The socket owns its screencast: closing it is what stops the frames.
-      ws.close();
+      if (settle()) ws.close();
     },
   };
-}
-
-export type ScreencastPicture = {
-  frameId: number;
-  jpeg: Buffer;
-  /** The page's size in CSS px. */
-  viewportWidth: number;
-  viewportHeight: number;
-};
-
-/** The picture in a raw frame message, for a process that has no page to parse it in. */
-export function readScreencastFrame(message: Buffer): ScreencastPicture | null {
-  try {
-    const { params } = JSON.parse(message.toString("latin1")) as {
-      params?: { data?: unknown; sessionId?: unknown; metadata?: { deviceWidth?: unknown; deviceHeight?: unknown } };
-    };
-    if (typeof params?.data !== "string" || typeof params.sessionId !== "number") return null;
-    const width = Number(params.metadata?.deviceWidth);
-    const height = Number(params.metadata?.deviceHeight);
-    return {
-      frameId: params.sessionId,
-      jpeg: Buffer.from(params.data, "base64"),
-      viewportWidth: width > 0 ? Math.round(width) : 0,
-      viewportHeight: height > 0 ? Math.round(height) : 0,
-    };
-  } catch {
-    return null;
-  }
 }

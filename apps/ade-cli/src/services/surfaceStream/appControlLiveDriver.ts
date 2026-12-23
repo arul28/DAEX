@@ -1,7 +1,15 @@
 import { CdpClient } from "../../../../desktop/src/main/services/shared/cdpClient";
-import { SURFACE_BUTTON_BITS, surfaceKeyEvents, surfaceModifierBits } from "../../../../desktop/src/shared/surfaceKeys";
-import type { SurfaceInputButton, SurfaceInputEvent } from "../../../../desktop/src/shared/types/surfaceStream";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
+import {
+  surfaceAbandonPoint,
+  surfaceKeyEvents,
+  surfaceModifierBits,
+  surfaceMouseEvent,
+  type SurfaceGesture,
+} from "../../../../desktop/src/shared/surfaceKeys";
+import type { SurfaceInputEvent } from "../../../../desktop/src/shared/types/surfaceStream";
 import type { SurfacePicture } from "./surfaceLiveInput";
+import { messageOf } from "./surfaceStreamErrors";
 
 /**
  * Live input into one lane's App Control app, over a DevTools connection of
@@ -19,12 +27,14 @@ const ANSWER_WAIT_MS = 60;
 /** Unanswered commands past which movement is dropped. Presses and keys never are. */
 const MAX_UNANSWERED = 48;
 const CONNECT_TIMEOUT_MS = 3_000;
+/** The first press waits this long to learn whether the window is hidden. */
+const VISIBILITY_WAIT_MS = 300;
+/** A window that is replaced or let go gets this long to take the release of a held button. */
+const RELEASE_WAIT_MS = 1_000;
 
 type Point = { x: number; y: number };
-type Gesture = {
-  button: SurfaceInputButton;
-  clickCount: number;
-  modifiers: number;
+type Command = [method: string, params: Record<string, unknown>];
+type Gesture = SurfaceGesture & {
   at: Point;
   moved: boolean;
   /** The window was hidden at the press, where Chromium drops real mouse input. */
@@ -38,8 +48,6 @@ type Connection = {
   hidden: boolean;
 };
 
-export type AppControlLiveDriver = ReturnType<typeof createAppControlLiveDriver>;
-
 export function createAppControlLiveDriver(deps: {
   /** The lane's connected app right now. Null when it is another session or gone. */
   endpointFor: (laneId: string, sessionId: string) => string | null;
@@ -49,25 +57,30 @@ export function createAppControlLiveDriver(deps: {
 }) {
   const connections = new Map<string, Promise<Connection>>();
 
-  const readHidden = (connection: Connection): void => {
-    void connection.client
-      .send<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true })
-      .then((answer) => {
-        connection.hidden = answer.result?.value === "hidden";
-      }, () => {});
+  const readHidden = async (connection: Connection): Promise<void> => {
+    const answer = await connection.client.send<{ result?: { value?: unknown } }>("Runtime.evaluate", {
+      expression: "document.visibilityState",
+      returnByValue: true,
+    }).catch(() => null);
+    if (answer) connection.hidden = answer.result?.value === "hidden";
   };
 
   const open = async (endpoint: string): Promise<Connection> => {
     const client = await CdpClient.connect(endpoint, { timeoutMs: CONNECT_TIMEOUT_MS });
     const connection: Connection = { endpoint, client, gesture: null, unanswered: 0, hidden: false };
-    readHidden(connection);
+    await withTimeout(readHidden(connection), VISIBILITY_WAIT_MS);
     return connection;
   };
 
+  /** Lets the window go, and the button somebody still holds in it first. */
   const drop = (laneId: string): void => {
     const opening = connections.get(laneId);
     connections.delete(laneId);
-    void opening?.then((connection) => connection.client.close(), () => {});
+    void opening?.then(async (connection) => {
+      const [release] = abandon(connection);
+      if (release) await withTimeout(connection.client.send(...release), RELEASE_WAIT_MS);
+      connection.client.close();
+    }, () => {});
   };
 
   const connectionFor = async (laneId: string, endpoint: string): Promise<Connection> => {
@@ -86,17 +99,17 @@ export function createAppControlLiveDriver(deps: {
     return await opening;
   };
 
-  const mouse = (gesture: Gesture, type: string, at: Point): [string, Record<string, unknown>] => [
+  const mouse = (gesture: Gesture, type: Parameters<typeof surfaceMouseEvent>[1], at: Point): Command => [
     "Input.dispatchMouseEvent",
-    {
-      type,
-      ...at,
-      button: gesture.button,
-      buttons: type === "mouseReleased" ? 0 : SURFACE_BUTTON_BITS[gesture.button],
-      modifiers: gesture.modifiers,
-      ...(type === "mouseMoved" ? {} : { clickCount: gesture.clickCount }),
-    },
+    surfaceMouseEvent(gesture, type, at),
   ];
+
+  /** Ends the held press for somebody who did not mean to let go. */
+  const abandon = (connection: Connection): Command[] => {
+    const { gesture } = connection;
+    connection.gesture = null;
+    return gesture && !gesture.hidden ? [mouse(gesture, "mouseReleased", surfaceAbandonPoint(gesture, gesture.at))] : [];
+  };
 
   /** The DevTools commands for one event. */
   const commandsFor = (
@@ -104,20 +117,14 @@ export function createAppControlLiveDriver(deps: {
     event: SurfaceInputEvent,
     picture: SurfacePicture,
     clickHidden: (at: Point) => void,
-  ): Array<[string, Record<string, unknown>]> => {
+  ): Command[] => {
     if (event.t === "text") return [["Input.insertText", { text: event.s }]];
     if (event.t === "key") {
       const { down, up } = surfaceKeyEvents(event.k, event.m, process.platform);
       return [["Input.dispatchKeyEvent", down], ["Input.dispatchKeyEvent", up]];
     }
+    if (event.t === "ptr" && event.p === "cancel") return abandon(connection);
     const { gesture } = connection;
-    if (event.t === "ptr" && event.p === "cancel") {
-      connection.gesture = null;
-      if (!gesture || gesture.hidden) return [];
-      // Nobody meant to let go here. A press that never moved ends off the
-      // page, or it would count as a click.
-      return [mouse(gesture, "mouseReleased", gesture.moved ? gesture.at : { x: -1, y: -1 })];
-    }
     const at = { x: event.x * picture.viewportWidth, y: event.y * picture.viewportHeight };
     if (event.t === "wheel") {
       return [["Input.dispatchMouseEvent", {
@@ -170,12 +177,12 @@ export function createAppControlLiveDriver(deps: {
       for (const event of events) {
         const isMove = event.t === "ptr" && event.p === "move";
         if (isMove && connection.unanswered >= MAX_UNANSWERED) continue;
-        let commands: Array<[string, Record<string, unknown>]>;
+        let commands: Command[];
         try {
           commands = commandsFor(connection, event, picture, clickHidden);
         } catch (error) {
           // A key this keyboard map does not know. The rest of the batch still goes.
-          deps.debug("surface_stream.app_control_event_refused", { laneId, error: error instanceof Error ? error.message : String(error) });
+          deps.debug("surface_stream.app_control_event_refused", { laneId, error: messageOf(error) });
           continue;
         }
         pressed ||= event.t === "ptr" && event.p === "down";
@@ -187,15 +194,8 @@ export function createAppControlLiveDriver(deps: {
         }
       }
       // For the next press: a window can be minimized or restored at any time.
-      if (pressed) readHidden(connection);
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      await Promise.race([
-        Promise.all(answers),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, ANSWER_WAIT_MS);
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
+      if (pressed) void readHidden(connection);
+      await withTimeout(Promise.all(answers), ANSWER_WAIT_MS);
     },
     /** Nobody drives the app any more. */
     end: drop,

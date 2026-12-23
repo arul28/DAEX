@@ -1,16 +1,19 @@
 import { ipcRenderer } from "electron";
 import {
   LIVE_VIDEO_ENCODER_PORT_CHANNEL,
+  readScreencastFrame,
   type LiveVideoEncoderCommand,
   type LiveVideoEncoderEvent,
   type LiveVideoEncoderStart,
   type LiveVideoTabLayout,
+  type LiveVideoTabStart,
 } from "../shared/liveVideoEncoderProtocol";
+import { LIVE_VIDEO_JPEG_MAX_FPS } from "../shared/types/liveVideoBridge";
 import { SURFACE_STREAM_JPEG_CODEC } from "../shared/types/surfaceStream";
 import {
-  VIDEO_RECORD_FLAG_KEYFRAME,
+  allocateVideoRecord,
+  encodeVideoRecord,
   VIDEO_RECORD_HEADER_BYTES,
-  VIDEO_RECORD_MAGIC,
   VIDEO_RECORD_TYPE_ACCESS_UNIT,
   VIDEO_RECORD_TYPE_CONFIG,
 } from "../shared/types/videoRecords";
@@ -30,8 +33,7 @@ import {
 
 /** Frames waiting in the encoder before a new one is dropped. */
 const MAX_QUEUED_FRAMES = 2;
-/** Where this machine has no H.264 encoder: whole JPEG pictures, at most this many a second. */
-const JPEG_MAX_FPS = 15;
+/** Where this machine has no H.264 encoder: whole JPEG pictures. */
 const JPEG_QUALITY = 0.8;
 /**
  * A picture that stopped moving was encoded at a moving picture's quality.
@@ -42,22 +44,8 @@ const REFINE_AFTER_MS = [120, 400] as const;
 type MediaStreamTrackProcessorCtor = new (init: { track: MediaStreamTrack; maxBufferSize?: number }) => {
   readable: ReadableStream<VideoFrame>;
 };
-type ScreencastMessage = {
-  params?: { data?: string; sessionId?: number; metadata?: { deviceWidth?: number; deviceHeight?: number } };
-};
 type Geometry = { viewportWidth: number; viewportHeight: number };
 type PictureConfig = { codec: string; width: number; height: number };
-
-function framedRecord(type: number, keyframe: boolean, byteLength: number, fill: (payload: Uint8Array) => void): Uint8Array {
-  const record = new Uint8Array(VIDEO_RECORD_HEADER_BYTES + byteLength);
-  const view = new DataView(record.buffer);
-  view.setUint32(0, VIDEO_RECORD_MAGIC, false);
-  view.setUint8(4, type);
-  view.setUint8(5, keyframe ? VIDEO_RECORD_FLAG_KEYFRAME : 0);
-  view.setUint32(8, byteLength, false);
-  fill(record.subarray(VIDEO_RECORD_HEADER_BYTES));
-  return record;
-}
 
 function bytesFromBase64(data: string): Uint8Array {
   const fromBase64 = (Uint8Array as unknown as { fromBase64?: (text: string) => Uint8Array }).fromBase64;
@@ -78,10 +66,11 @@ function codecCandidates(width: number, height: number, fps: number): string[] {
   return [`avc1.6400${level}`, `avc1.4d00${level}`, `avc1.4200${level}`];
 }
 
-function tabConstraints(start: LiveVideoEncoderStart, layout: LiveVideoTabLayout | undefined): MediaTrackConstraints {
+function tabConstraints(maxFps: number, layout: LiveVideoTabLayout): MediaTrackConstraints {
   return {
-    frameRate: { ideal: start.maxFps, max: start.maxFps },
-    ...(layout ? { width: { max: layout.maxWidth }, height: { max: layout.maxHeight } } : {}),
+    frameRate: { ideal: maxFps, max: maxFps },
+    width: { max: layout.maxWidth },
+    height: { max: layout.maxHeight },
   };
 }
 
@@ -154,8 +143,7 @@ function runEncoder(port: MessagePort): void {
     const text = JSON.stringify({ ...config, annexB: config.codec !== SURFACE_STREAM_JPEG_CODEC, ...geometry });
     if (text === announced) return;
     announced = text;
-    const payload = new TextEncoder().encode(text);
-    post({ t: "record", bytes: framedRecord(VIDEO_RECORD_TYPE_CONFIG, false, payload.byteLength, (out) => out.set(payload)) });
+    post({ t: "record", bytes: encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, new TextEncoder().encode(text)) });
   };
 
   const configure = async (width: number, height: number): Promise<void> => {
@@ -183,8 +171,9 @@ function runEncoder(port: MessagePort): void {
       const next: VideoEncoder = new VideoEncoder({
         output: (chunk) => {
           if (encoder !== next) return;
-          const keyframe = chunk.type === "key";
-          post({ t: "record", bytes: framedRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, keyframe, chunk.byteLength, (out) => chunk.copyTo(out)) });
+          const bytes = allocateVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, chunk.byteLength, { keyframe: chunk.type === "key" });
+          chunk.copyTo(bytes.subarray(VIDEO_RECORD_HEADER_BYTES));
+          post({ t: "record", bytes });
         },
         error: (error) => {
           if (encoder === next) fail(error);
@@ -205,7 +194,7 @@ function runEncoder(port: MessagePort): void {
   /** Sends the newest picture as a JPEG, now or when the rate allows. */
   const encodeJpeg = async (): Promise<void> => {
     if (jpegBusy || jpegTimer || !lastFrame || !config) return;
-    const waitMs = lastJpegAt + 1000 / JPEG_MAX_FPS - performance.now();
+    const waitMs = lastJpegAt + 1000 / LIVE_VIDEO_JPEG_MAX_FPS - performance.now();
     if (waitMs > 1) {
       jpegTimer = setTimeout(() => {
         jpegTimer = null;
@@ -223,7 +212,7 @@ function runEncoder(port: MessagePort): void {
       const blob = await jpegCanvas.convertToBlob({ type: "image/jpeg", quality: JPEG_QUALITY });
       const jpeg = new Uint8Array(await blob.arrayBuffer());
       announce();
-      post({ t: "record", bytes: framedRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, true, jpeg.byteLength, (out) => out.set(jpeg)) });
+      post({ t: "record", bytes: encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, jpeg, { keyframe: true }) });
     } catch (error) {
       fail(error);
     } finally {
@@ -292,11 +281,11 @@ function runEncoder(port: MessagePort): void {
     }
   };
 
-  const startTabCapture = async (start: LiveVideoEncoderStart): Promise<void> => {
+  const startTabCapture = async (start: LiveVideoTabStart): Promise<void> => {
     const Processor = (globalThis as unknown as { MediaStreamTrackProcessor?: MediaStreamTrackProcessorCtor }).MediaStreamTrackProcessor;
     if (!Processor) throw new Error("This Chromium cannot read a tab's frames.");
-    drawnScale = start.layout?.drawnScale ?? 1;
-    const stream = await navigator.mediaDevices.getDisplayMedia({ video: tabConstraints(start, start.layout), audio: false });
+    drawnScale = start.layout.drawnScale;
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: tabConstraints(start.maxFps, start.layout), audio: false });
     const track = stream.getVideoTracks()[0];
     if (!track) throw new Error("The tab gave no picture.");
     tabTrack = track;
@@ -316,27 +305,19 @@ function runEncoder(port: MessagePort): void {
   };
 
   const drawScreencastFrame = async (message: Uint8Array): Promise<void> => {
-    let params: ScreencastMessage["params"];
+    const frame = readScreencastFrame(textDecoder.decode(message));
+    if (!frame) return;
     try {
-      params = (JSON.parse(textDecoder.decode(message)) as ScreencastMessage).params;
-    } catch {
-      return;
-    }
-    const frameId = params?.sessionId;
-    try {
-      if (!params?.data || ended) return;
-      const decoder = new ImageDecoder({ data: bytesFromBase64(params.data), type: "image/jpeg" });
+      if (ended) return;
+      const decoder = new ImageDecoder({ data: bytesFromBase64(frame.data), type: "image/jpeg" });
       const { image } = await decoder.decode();
       decoder.close();
-      const width = params.metadata?.deviceWidth ?? 0;
-      const height = params.metadata?.deviceHeight ?? 0;
-      await present(image, width > 0 && height > 0
-        ? { viewportWidth: Math.round(width), viewportHeight: Math.round(height) }
-        : null);
+      const { viewportWidth, viewportHeight } = frame;
+      await present(image, viewportWidth && viewportHeight ? { viewportWidth, viewportHeight } : null);
     } catch (error) {
       fail(error);
     } finally {
-      if (typeof frameId === "number") post({ t: "ack", frameId });
+      post({ t: "ack", frameId: frame.frameId });
     }
   };
   /**
@@ -378,7 +359,7 @@ function runEncoder(port: MessagePort): void {
       case "layout":
         drawnScale = command.layout.drawnScale;
         // A refused change keeps the size it had: a softer picture, not a lost one.
-        if (settings) void tabTrack?.applyConstraints(tabConstraints(settings, command.layout)).catch(() => {});
+        if (settings) void tabTrack?.applyConstraints(tabConstraints(settings.maxFps, command.layout)).catch(() => {});
         return;
       case "keyframe":
         wantsKeyframe = true;

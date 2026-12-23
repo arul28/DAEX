@@ -1,8 +1,14 @@
 import type { Rectangle, WebContents } from "electron";
 import type { LiveVideoTabLayout } from "../../../shared/liveVideoEncoderProtocol";
 import { withDeadline } from "../shared/withTimeout";
-import { SURFACE_BUTTON_BITS, surfaceKeyEvents, surfaceModifierBits } from "../../../shared/surfaceKeys";
-import type { SurfaceInputButton, SurfaceInputEvent, SurfaceInputModifier } from "../../../shared/types/surfaceStream";
+import {
+  surfaceAbandonPoint,
+  surfaceKeyEvents,
+  surfaceModifierBits,
+  surfaceMouseEvent,
+  type SurfaceGesture,
+} from "../../../shared/surfaceKeys";
+import type { SurfaceInputEvent, SurfaceInputModifier } from "../../../shared/types/surfaceStream";
 import type { Logger } from "../logging/logger";
 import { errorMessage } from "./builtInBrowserConstants";
 import type { BrowserTabState } from "./builtInBrowserService";
@@ -29,11 +35,10 @@ export type BuiltInBrowserLiveTab = {
   release: () => void;
 };
 
-/** A press the page has not had the release of. */
-type Gesture = {
-  button: SurfaceInputButton;
-  clickCount: number;
-  modifiers: number;
+/** One event on its way. `over`: its time ran out, so whatever it still waits for must not reach the page. */
+type Attempt = { over: boolean };
+
+type Gesture = SurfaceGesture & {
   moved: boolean;
   /** A cross-site frame's own session, with the page point its origin sits at. */
   frame: { sessionId: string; origin: Point } | null;
@@ -68,6 +73,8 @@ export function createBuiltInBrowserLiveView(deps: {
   keepTabForPerson: (tab: BrowserTabState) => void;
 }) {
   const gestures = new Map<string, Gesture>();
+  /** The tabs somebody drives. */
+  const driven = new Set<string>();
   /** Where each tab's pointer was last, for a release that names no point. */
   const lastPoint = new Map<string, Point>();
 
@@ -99,6 +106,8 @@ export function createBuiltInBrowserLiveView(deps: {
     if (tab.debuggerHolds.has("live-input")) return true;
     try {
       await deps.acquireDebuggerHold(tab);
+      // Nobody is left to release a hold that came after the last input.
+      if (!driven.has(tab.id)) deps.releaseDebuggerHold(tab);
       return true;
     } catch (error) {
       deps.logger()?.debug("built_in_browser.live_input_without_debugger", { tabId: tab.id, err: errorMessage(error) });
@@ -138,25 +147,19 @@ export function createBuiltInBrowserLiveView(deps: {
     });
   };
 
-  const sendMouse = async (tab: BrowserTabState, gesture: Gesture, type: string, page: Point): Promise<void> => {
+  const sendMouse = async (
+    tab: BrowserTabState,
+    gesture: Gesture,
+    type: Parameters<typeof surfaceMouseEvent>[1],
+    page: Point,
+  ): Promise<void> => {
     const at = gesture.frame ? { x: page.x - gesture.frame.origin.x, y: page.y - gesture.frame.origin.y } : page;
-    await deps.dispatchPageMouseEvent(tab, {
-      type,
-      ...at,
-      button: gesture.button,
-      buttons: type === "mouseReleased" ? 0 : SURFACE_BUTTON_BITS[gesture.button],
-      modifiers: gesture.modifiers,
-      ...(type === "mouseMoved" ? {} : { clickCount: gesture.clickCount }),
-    }, gesture.frame?.sessionId);
+    await deps.dispatchPageMouseEvent(tab, surfaceMouseEvent(gesture, type, at), gesture.frame?.sessionId);
   };
 
-  /**
-   * Nobody meant to let go here (the viewer left, or lost control). A press
-   * that never moved ends off the page, or it would count as a click.
-   */
-  const cancel = (tab: BrowserTabState): Promise<void> => {
-    const at = gestures.get(tab.id)?.moved ? lastPoint.get(tab.id) : undefined;
-    return release(tab, at ?? { x: -1, y: -1 });
+  const cancel = async (tab: BrowserTabState): Promise<void> => {
+    const gesture = gestures.get(tab.id);
+    if (gesture) await release(tab, surfaceAbandonPoint(gesture, lastPoint.get(tab.id)));
   };
 
   const release = async (tab: BrowserTabState, page: Point): Promise<void> => {
@@ -170,14 +173,16 @@ export function createBuiltInBrowserLiveView(deps: {
     }
   };
 
-  const press = async (tab: BrowserTabState, event: Extract<SurfaceInputEvent, { p: "down" }>): Promise<void> => {
+  const press = async (tab: BrowserTabState, event: Extract<SurfaceInputEvent, { p: "down" }>, attempt: Attempt): Promise<void> => {
     const place = placeOnPage(tab, event);
     if (!place) return;
     await release(tab, lastPoint.get(tab.id) ?? place.page);
     lastPoint.set(tab.id, place.page);
     const button = event.b ?? "left";
     const clickCount = event.c ?? 1;
-    if (!(await holdDebugger(tab))) {
+    const held = await holdDebugger(tab);
+    if (attempt.over) return;
+    if (!held) {
       // DevTools owns the debugger. The person still gets a click, sent the way the page's own view takes it.
       const { x, y } = place.drawn;
       tab.webContents.sendInputEvent({ type: "mouseDown", x, y, button, clickCount });
@@ -191,6 +196,10 @@ export function createBuiltInBrowserLiveView(deps: {
       moved: false,
       ...(await openFrameSession(tab, place.page)),
     };
+    if (attempt.over) {
+      gesture.finish();
+      return;
+    }
     gestures.set(tab.id, gesture);
     try {
       await sendMouse(tab, gesture, "mousePressed", place.page);
@@ -201,9 +210,15 @@ export function createBuiltInBrowserLiveView(deps: {
     }
   };
 
-  const pressKey = async (tab: BrowserTabState, key: string, modifiers: SurfaceInputModifier[] | undefined): Promise<void> => {
+  const pressKey = async (
+    tab: BrowserTabState,
+    key: string,
+    modifiers: SurfaceInputModifier[] | undefined,
+    attempt: Attempt,
+  ): Promise<void> => {
     const { down, up } = surfaceKeyEvents(key, modifiers, process.platform);
     const send = async (sessionId?: string): Promise<void> => {
+      if (attempt.over) return;
       await deps.sendDebuggerCommand(tab.webContents, "Input.dispatchKeyEvent", down, sessionId);
       await deps.sendDebuggerCommand(tab.webContents, "Input.dispatchKeyEvent", up, sessionId);
     };
@@ -212,21 +227,22 @@ export function createBuiltInBrowserLiveView(deps: {
       await send();
       return;
     }
+    if (attempt.over) return;
     tab.webContents.sendInputEvent({ type: "keyDown", keyCode: key });
     tab.webContents.sendInputEvent({ type: "keyUp", keyCode: key });
   };
 
-  const dispatch = async (tab: BrowserTabState, event: SurfaceInputEvent): Promise<void> => {
+  const dispatch = async (tab: BrowserTabState, event: SurfaceInputEvent, attempt: Attempt): Promise<void> => {
     const wc = tab.webContents;
     if (event.t === "text") {
       const routed = await deps.sendToFocusedFrame(wc, async (sessionId) => {
-        await deps.sendDebuggerCommand(wc, "Input.insertText", { text: event.s }, sessionId);
+        if (!attempt.over) await deps.sendDebuggerCommand(wc, "Input.insertText", { text: event.s }, sessionId);
       });
-      if (routed === "tab") await wc.insertText(event.s);
+      if (routed === "tab" && !attempt.over) await wc.insertText(event.s);
       return;
     }
     if (event.t === "key") {
-      await pressKey(tab, event.k, event.m);
+      await pressKey(tab, event.k, event.m, attempt);
       return;
     }
     if (event.t === "ptr" && event.p === "cancel") {
@@ -234,7 +250,7 @@ export function createBuiltInBrowserLiveView(deps: {
       return;
     }
     if (event.t === "ptr" && event.p === "down") {
-      await press(tab, event);
+      await press(tab, event, attempt);
       return;
     }
     const place = placeOnPage(tab, event);
@@ -301,9 +317,12 @@ export function createBuiltInBrowserLiveView(deps: {
         for (const event of events) {
           const tab = deps.tabById(tabId);
           if (!tab) return { ok: false };
+          driven.add(tabId);
+          const attempt: Attempt = { over: false };
           try {
-            await withDeadline(dispatch(tab, event), EVENT_TIMEOUT_MS);
+            await withDeadline(dispatch(tab, event, attempt), EVENT_TIMEOUT_MS);
           } catch (error) {
+            attempt.over = true;
             // A page that navigated mid-press refuses one event, not the rest.
             deps.logger()?.debug("built_in_browser.live_input_failed", { tabId, kind: event.t, err: errorMessage(error) });
             continue;
@@ -314,9 +333,10 @@ export function createBuiltInBrowserLiveView(deps: {
       });
     },
 
-    /** Nobody drives the tab any more: lift what is held and let the debugger go. */
+    /** Nobody drives the tab any more, or it closed: lift what is held and let the debugger go. */
     endInput(tabId: string): Promise<void> {
       return deps.queueInput(tabId, async () => {
+        driven.delete(tabId);
         const tab = deps.tabById(tabId);
         if (tab) await withDeadline(cancel(tab), EVENT_TIMEOUT_MS).catch(() => {});
         lastPoint.delete(tabId);

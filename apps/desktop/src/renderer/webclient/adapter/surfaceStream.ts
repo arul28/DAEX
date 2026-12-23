@@ -3,7 +3,6 @@ import type {
   SurfaceControlGrantArgs,
   SurfaceStreamTarget,
   SurfaceStreamTicket,
-  SurfaceStreamTicketArgs,
 } from "../../../shared/types/surfaceStream";
 import { resolveAppleStreamUrl, withStreamTicketToken } from "./streamTicket";
 import type { AdapterInfra, AdeNamespace } from "./types";
@@ -23,10 +22,10 @@ export function createSurfaceStreamMembers(
   const target = (args: SurfaceStreamTarget): Record<string, string> =>
     args.surface === "browser" ? { tabId: args.tabId } : { laneId: args.laneId };
   return {
-    surfaceStreamTicket: async (args: SurfaceStreamTicketArgs) => {
+    surfaceStreamTicket: async (args: SurfaceStreamTarget) => {
       const ticket = await commands.call<SurfaceStreamTicket>(
         args.surface === "browser" ? "workTools.browserStreamTicket" : "appControl.streamTicket",
-        { ...target(args), ...(args.maxLongEdge ? { maxLongEdge: args.maxLongEdge } : {}) },
+        target(args),
         { idempotent: false },
       );
       const { url } = withStreamTicketToken(resolveAppleStreamUrl(getEndpoint(), ticket.path), ticket);

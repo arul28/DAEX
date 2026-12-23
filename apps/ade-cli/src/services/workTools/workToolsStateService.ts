@@ -51,7 +51,8 @@ import {
 } from "../../../../desktop/src/shared/types/workTools";
 import type { WorkToolShowResult } from "../../../../desktop/src/shared/types/workToolShow";
 import type { SurfaceControlGrant, SurfaceStreamTicket } from "../../../../desktop/src/shared/types/surfaceStream";
-import { surfaceUnavailable, type SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
+import { surfaceUnavailable } from "../surfaceStream/surfaceStreamErrors";
+import type { SurfaceStreamService } from "../surfaceStream/surfaceStreamService";
 import type { AgentDeviceActivity, WorkToolShowRequests } from "./workToolShowRequests";
 import { createToolHoldActions, type ToolHoldActions, type ToolHolds, type ToolOpenForHandoff } from "./toolHolds";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";

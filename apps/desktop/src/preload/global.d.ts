@@ -1363,7 +1363,7 @@ import type {
   SurfaceControlGrant,
   SurfaceControlGrantArgs,
   SurfaceStreamTicket,
-  SurfaceStreamTicketArgs,
+  SurfaceStreamTarget,
 } from "../shared/types/surfaceStream";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
@@ -6418,7 +6418,7 @@ declare global {
          * app. Rejects where that machine has none; feature-detect before use.
          */
         surfaceStreamTicket?: (
-          args: SurfaceStreamTicketArgs,
+          args: SurfaceStreamTarget,
           pin?: OpenProjectBinding | null,
         ) => Promise<SurfaceStreamTicket>;
         /** Takes, renews or gives back control of what a ticket's viewer watches. */

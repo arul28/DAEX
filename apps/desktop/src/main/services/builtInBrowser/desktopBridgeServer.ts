@@ -565,7 +565,7 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
         maxWidth: Number.isFinite(maxWidth) ? maxWidth : null,
         // Normalized by the service: this is the phone's picture size, untrusted.
         viewport: rawParams.viewport,
-        live: rawParams.live === true,
+        ...(rawParams.live === true ? { live: true } : {}),
         ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
       });
     }

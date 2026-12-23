@@ -36,7 +36,7 @@ function modifiersOf(event: Modified): { m?: SurfaceInputModifier[] } {
 }
 
 /** What a key press sends, or null for one this window keeps (its own shortcuts, a bare modifier). */
-export function surfaceKeyInput(event: Modified & Pick<KeyboardEvent, "key" | "isComposing">): SurfaceInputEvent | null {
+function surfaceKeyInput(event: Modified & Pick<KeyboardEvent, "key" | "isComposing">): SurfaceInputEvent | null {
   if (event.isComposing) return null;
   const named = NAMED_KEYS[event.key];
   const shortcut = event.ctrlKey || event.metaKey;
@@ -235,6 +235,9 @@ export function attachLiveSurfaceInput(node: HTMLElement, deps: LiveSurfaceInput
     if (deps.enabled()) event.preventDefault();
   };
 
+  // Or the window takes a finger's drag for its own scrolling and ends the touch.
+  const { touchAction } = node.style;
+  node.style.touchAction = "none";
   node.addEventListener("pointerdown", onPointerDown);
   node.addEventListener("pointermove", onPointerMove);
   node.addEventListener("pointerup", onPointerUp);
@@ -249,6 +252,7 @@ export function attachLiveSurfaceInput(node: HTMLElement, deps: LiveSurfaceInput
     if (wheelFrame != null) window.cancelAnimationFrame(wheelFrame);
     if (press && !press.touch) deps.send({ t: "ptr", p: "cancel" });
     press = null;
+    node.style.touchAction = touchAction;
     node.removeEventListener("pointerdown", onPointerDown);
     node.removeEventListener("pointermove", onPointerMove);
     node.removeEventListener("pointerup", onPointerUp);

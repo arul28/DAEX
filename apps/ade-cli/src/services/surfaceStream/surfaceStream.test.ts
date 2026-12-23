@@ -5,6 +5,8 @@ import {
   SURFACE_STREAM_VIEWER_UNKNOWN_CODE,
   type SurfaceInputEvent,
 } from "../../../../desktop/src/shared/types/surfaceStream";
+import { LIVE_VIDEO_INPUT_BATCH_MAX } from "../../../../desktop/src/shared/types/liveVideoBridge";
+import { VIDEO_RECORD_TYPE_ACCESS_UNIT, VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
 import { createSurfaceFeed } from "./surfaceFeed";
 import { createSurfaceLiveInput } from "./surfaceLiveInput";
 import type { SurfaceVideo } from "./surfaceVideo";
@@ -26,11 +28,12 @@ describe("live input on a surface's stream socket", () => {
 
   function surface() {
     const sent: Array<{ target: string; event: SurfaceInputEvent }> = [];
-    const state = { target: "session-1", ended: [] as string[], page: null as Promise<void> | null };
+    const state = { target: "session-1", ended: [] as string[], page: null as Promise<void> | null, largestBatch: 0 };
     const live = createSurfaceLiveInput({
       now: () => Date.now(),
       targetHolds: (_key, target) => target === state.target,
       send: async (_key, target, events) => {
+        state.largestBatch = Math.max(state.largestBatch, events.length);
         for (const event of events) sent.push({ target, event });
         await state.page;
       },
@@ -136,6 +139,22 @@ describe("live input on a surface's stream socket", () => {
     expect(phases()).toEqual(["down", "move", "up"]);
     const last = sent[1]?.event;
     expect(last?.t === "ptr" && "x" in last ? last.x : 1).toBeLessThan(0.3);
+
+    // A full queue of keys, which cannot be folded: the release still goes out,
+    // in batches the desktop takes.
+    await vi.advanceTimersByTimeAsync(5_000);
+    state.page = new Promise((resolve) => {
+      answer = resolve;
+    });
+    phone.send(down);
+    await settle();
+    for (let index = 0; index < LIVE_VIDEO_INPUT_BATCH_MAX; index += 1) phone.send({ t: "key", k: "a" });
+    phone.send(up);
+    state.page = null;
+    answer();
+    await settle();
+    expect(phases().at(-1)).toBe("up");
+    expect(state.largestBatch).toBe(LIVE_VIDEO_INPUT_BATCH_MAX);
   });
 });
 
@@ -153,14 +172,15 @@ describe("a surface's video across captures", () => {
       close: () => {
         video.closed = true;
       },
-      record: (byte: number) => handlers?.onRecord({ type: 2, keyframe: true, bytes: Uint8Array.of(byte) }),
+      record: (byte: number) => handlers?.onRecord({ type: VIDEO_RECORD_TYPE_ACCESS_UNIT, keyframe: true, bytes: Uint8Array.of(byte) }),
+      config: (byte: number) => handlers?.onRecord({ type: VIDEO_RECORD_TYPE_CONFIG, keyframe: false, bytes: Uint8Array.of(byte) }),
       fail: () => handlers?.onEnd(new Error("late")),
     };
     return video;
   }
 
   it("keeps its reader through a new capture, and ignores what an old one still says", async () => {
-    const [first, second, late] = [capture(), capture(), capture()];
+    const [first, stale, second, late] = [capture(), capture(), capture(), capture()];
     let openNext: (video: SurfaceVideo) => void = () => {};
     const open = vi.fn(async () => await new Promise<SurfaceVideo>((resolve) => {
       openNext = resolve;
@@ -176,6 +196,11 @@ describe("a surface's video across captures", () => {
 
     feed.retarget();
     await settle();
+    // The app moved again before that window's capture opened.
+    feed.retarget();
+    openNext(stale);
+    await settle();
+    expect(stale.closed).toBe(true);
     openNext(second);
     await settle();
     first.record(9);
@@ -183,7 +208,7 @@ describe("a surface's video across captures", () => {
     second.record(2);
     await settle();
     expect(seen).toEqual([1, 2]);
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(2);
     expect(first.closed).toBe(true);
 
     // Closed while another capture was opening: that capture must not run on.
@@ -194,5 +219,39 @@ describe("a surface's video across captures", () => {
     await settle();
     expect(late.closed).toBe(true);
     expect(ended).not.toHaveBeenCalled();
+  });
+
+  it("shows a still for a window that draws nothing, and never in place of its video", async () => {
+    const still = [
+      { type: VIDEO_RECORD_TYPE_CONFIG, keyframe: false, bytes: Uint8Array.of(20) },
+      { type: VIDEO_RECORD_TYPE_ACCESS_UNIT, keyframe: true, bytes: Uint8Array.of(21) },
+    ];
+    for (const drawsFirst of [true, false]) {
+      const video = capture();
+      const seen: number[] = [];
+      let answer = () => {};
+      const feed = createSurfaceFeed({
+        key: "app-control:lane-1",
+        video,
+        open: async () => capture(),
+        stillPicture: () => new Promise((resolve) => {
+          answer = () => resolve(still);
+        }),
+        onClosed: () => {},
+        now: () => Date.now(),
+        debug: () => {},
+      });
+      feed.onData((chunk) => seen.push(chunk[0]!));
+      feed.onEnd(() => {});
+      video.config(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      if (drawsFirst) video.record(2);
+      answer();
+      await settle();
+      if (!drawsFirst) video.record(2);
+      // The encoder says its config once, so the feed says it again after a still.
+      expect(seen).toEqual(drawsFirst ? [1, 2] : [1, 20, 21, 1, 2]);
+      feed.close();
+    }
   });
 });

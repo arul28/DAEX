@@ -16,16 +16,11 @@ export const LIVE_VIDEO_ENCODER_PORT_CHANNEL = "ade.liveVideo.encoderPort";
  */
 export type LiveVideoTabLayout = { maxWidth: number; maxHeight: number; drawnScale: number };
 
-export type LiveVideoEncoderStart = {
-  t: "start";
-  /** `tab`: this page's own `getDisplayMedia`, which main has armed. `screencast`: `frame` messages. */
-  source: "tab" | "screencast";
-  maxFps: number;
-  maxLongEdge: number;
-  bitrateKbps: number;
-  /** `tab` only. */
-  layout?: LiveVideoTabLayout;
-};
+type StartOptions = { t: "start"; maxFps: number; maxLongEdge: number; bitrateKbps: number };
+/** This page's own `getDisplayMedia`, which main has armed. */
+export type LiveVideoTabStart = StartOptions & { source: "tab"; layout: LiveVideoTabLayout };
+/** The pictures come as `frame` messages. */
+export type LiveVideoEncoderStart = LiveVideoTabStart | (StartOptions & { source: "screencast" });
 
 export type LiveVideoEncoderCommand =
   | LiveVideoEncoderStart
@@ -35,6 +30,35 @@ export type LiveVideoEncoderCommand =
   | { t: "keyframe" }
   | { t: "bitrate"; kbps: number }
   | { t: "stop" };
+
+/** What a raw `Page.screencastFrame` message says. `data` is the JPEG in base64. */
+export type ScreencastFrame = {
+  frameId: number;
+  data: string;
+  /** The page's size in CSS px. 0 when the app did not say. */
+  viewportWidth: number;
+  viewportHeight: number;
+};
+
+/** Null for a message that is no picture. Pass the bytes as latin1: they are ASCII, and it decodes fastest. */
+export function readScreencastFrame(message: string): ScreencastFrame | null {
+  type Raw = { params?: { data?: unknown; sessionId?: unknown; metadata?: { deviceWidth?: unknown; deviceHeight?: unknown } } };
+  let params: Raw["params"];
+  try {
+    params = (JSON.parse(message) as Raw).params;
+  } catch {
+    return null;
+  }
+  if (typeof params?.data !== "string" || typeof params.sessionId !== "number") return null;
+  const width = Number(params.metadata?.deviceWidth);
+  const height = Number(params.metadata?.deviceHeight);
+  return {
+    frameId: params.sessionId,
+    data: params.data,
+    viewportWidth: width > 0 ? Math.round(width) : 0,
+    viewportHeight: height > 0 ? Math.round(height) : 0,
+  };
+}
 
 export type LiveVideoEncoderEvent =
   /** One framed record (`videoRecords.ts`). */

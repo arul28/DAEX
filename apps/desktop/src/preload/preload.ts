@@ -207,7 +207,7 @@ import {
   remoteAppControlFrameHoldKey,
   type RemoteAppControlFrameHold,
 } from "../shared/appControlFrameDemand";
-import { isUnsupportedAdeActionError } from "../shared/codedError";
+import { encodeCodedErrorMessage, isUnsupportedAdeActionError } from "../shared/codedError";
 import { normalizeSyncStatusLaneIds, settleLaneSyncStatuses } from "../shared/gitSyncStatuses";
 import { settlePrDetailBundle } from "../shared/prDetailBundle";
 import type { SceneStillRecord } from "../shared/chatScene";
@@ -330,7 +330,7 @@ import {
   type SurfaceControlGrant,
   type SurfaceControlGrantArgs,
   type SurfaceStreamTicket,
-  type SurfaceStreamTicketArgs,
+  type SurfaceStreamTarget,
 } from "../shared/types/surfaceStream";
 import {
   WORK_TOOL_SHOW_REQUEST_EVENT,
@@ -16287,7 +16287,7 @@ const adeBridge = {
      * (`SURFACE_STREAM_UNAVAILABLE`, or an older DAEX without the action).
      */
     surfaceStreamTicket: async (
-      args: SurfaceStreamTicketArgs,
+      args: SurfaceStreamTarget,
       pin?: OpenProjectBinding | null,
     ): Promise<SurfaceStreamTicket> => {
       const ticket = await callPinnedOrBoundRuntimeActionOr<SurfaceStreamTicket>(
@@ -16295,7 +16295,7 @@ const adeBridge = {
         "work_tools",
         "surfaceStreamTicket",
         { args: { ...args, clientId: surfaceStreamClientId } },
-        async () => { throw new Error(`${SURFACE_STREAM_UNAVAILABLE_CODE}: Live video needs an open project.`); },
+        async () => { throw new Error(encodeCodedErrorMessage(SURFACE_STREAM_UNAVAILABLE_CODE, "Live video needs an open project.")); },
       );
       // The forward knows http addresses. It is the same port either way.
       const resolved = await resolveSurfaceStreamUrl(ticket.url?.replace(/^ws:/, "http:") ?? null, pin);
@@ -16311,7 +16311,7 @@ const adeBridge = {
       "work_tools",
       "surfaceControlGrant",
       { args: { ...args, clientId: surfaceStreamClientId } },
-      async () => { throw new Error(`${SURFACE_STREAM_UNAVAILABLE_CODE}: Live video needs an open project.`); },
+      async () => { throw new Error(encodeCodedErrorMessage(SURFACE_STREAM_UNAVAILABLE_CODE, "Live video needs an open project.")); },
     ),
     /** Dev servers on the lane's machine; see `builtInBrowser.getDevServers`. */
     listDevServers: async (

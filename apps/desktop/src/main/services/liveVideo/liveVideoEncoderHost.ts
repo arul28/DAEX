@@ -8,7 +8,12 @@ import {
   type LiveVideoEncoderEvent,
   type LiveVideoTabLayout,
 } from "../../../shared/liveVideoEncoderProtocol";
-import { VIDEO_RECORD_TYPE_CONFIG, isVideoRecordKeyframePacket } from "../../../shared/types/videoRecords";
+import type { LiveVideoBridgeOpen, LiveVideoBridgeStream } from "../../../shared/types/liveVideoBridge";
+import {
+  VIDEO_RECORD_HEADER_BYTES,
+  VIDEO_RECORD_TYPE_CONFIG,
+  isVideoRecordKeyframePacket,
+} from "../../../shared/types/videoRecords";
 import type { Logger } from "../logging/logger";
 import {
   ZERO_CLIENT_GRACE_MS,
@@ -49,8 +54,7 @@ export type LiveVideoSource =
   | { kind: "tab"; webContents: WebContents; layout: () => LiveVideoTabLayout; release: () => void }
   | { kind: "screencast"; cdpUrl: string };
 
-export type LiveVideoOpenOptions = { maxFps: number; maxLongEdge: number; bitrateKbps: number };
-export type LiveVideoStream = { streamId: string; url: string; token: string };
+export type LiveVideoOpenOptions = Omit<LiveVideoBridgeOpen, "source">;
 
 type Reader = BacklogClient & { response: ServerResponse; started: boolean };
 type Stream = {
@@ -72,6 +76,13 @@ type Stream = {
 };
 
 export type LiveVideoEncoderHost = ReturnType<typeof createLiveVideoEncoderHost>;
+
+const encoderWindows = new WeakSet<BrowserWindow>();
+
+/** True for the hidden window that encodes. `main.ts` leaves it out wherever it counts or picks DAEX's own windows. */
+export function isLiveVideoEncoderWindow(win: BrowserWindow): boolean {
+  return encoderWindows.has(win);
+}
 
 export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" | "warn" | "debug"> }) {
   const { logger } = deps;
@@ -104,7 +115,8 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
     });
   };
 
-  const openWindow = async (): Promise<BrowserWindow> => {
+  /** `isCurrent`: whether streams still open in this window, and not in one that replaced it. */
+  const openWindow = async (isCurrent: () => boolean): Promise<BrowserWindow> => {
     prepareSession();
     const created = new BrowserWindow({
       show: false,
@@ -119,9 +131,12 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
         backgroundThrottling: false,
       },
     });
+    encoderWindows.add(created);
     const gone = (reason: string): void => {
-      if (window === opening) window = null;
-      for (const stream of [...streams.values()]) endStream(stream, new Error(`The live video encoder stopped (${reason}).`));
+      if (isCurrent()) {
+        window = null;
+        for (const stream of [...streams.values()]) endStream(stream, new Error(`The live video encoder stopped (${reason}).`));
+      }
       if (!created.isDestroyed()) created.destroy();
     };
     created.webContents.once("render-process-gone", (_event, details) => {
@@ -129,18 +144,22 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
       gone(details.reason);
     });
     created.once("closed", () => gone("closed"));
-    await created.loadURL(ENCODER_PAGE_URL);
+    try {
+      await created.loadURL(ENCODER_PAGE_URL);
+    } catch (error) {
+      if (!created.isDestroyed()) created.destroy();
+      throw error;
+    }
     return created;
   };
-  let opening: Promise<BrowserWindow> | null = null;
   const encoderWindow = (): Promise<BrowserWindow> => {
     if (windowIdleTimer) clearTimeout(windowIdleTimer);
     windowIdleTimer = null;
     if (!window) {
-      opening = openWindow();
+      const opening: Promise<BrowserWindow> = openWindow(() => window === opening);
       window = opening;
       opening.catch(() => {
-        window = null;
+        if (window === opening) window = null;
       });
     }
     return window;
@@ -171,6 +190,7 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
 
   /** Tells the page when the tab's own size or drawn scale changed. */
   const followLayout = (stream: Stream, read: () => LiveVideoTabLayout, sent: LiveVideoTabLayout): void => {
+    if (stream.ended) return;
     let last = JSON.stringify(sent);
     stream.layoutTimer = setInterval(() => {
       const layout = read();
@@ -235,7 +255,8 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
   };
 
   const onRecord = (stream: Stream, bytes: Uint8Array): void => {
-    if (bytes[4] === VIDEO_RECORD_TYPE_CONFIG) {
+    const config = bytes[4] === VIDEO_RECORD_TYPE_CONFIG;
+    if (config) {
       stream.config = bytes;
     } else {
       stream.frames += 1;
@@ -245,7 +266,8 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
     stream.onFirstRecord = null;
     for (const reader of [...stream.readers]) {
       // A reader joins on a keyframe: earlier deltas name frames it never saw.
-      if (!reader.started) {
+      // A config that comes before it is that keyframe's own.
+      if (!reader.started && !config) {
         if (!isVideoRecordKeyframePacket(bytes)) continue;
         reader.started = true;
       }
@@ -312,7 +334,8 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
     if (source.kind === "tab") {
       const turn = captureTurn.then(async () => {
         // `getDisplayMedia` needs a user gesture, which this page never gets.
-        await page.executeJavaScript("void 0", true);
+        // A page that crashes here never answers, and the stream's end does.
+        await Promise.race([page.executeJavaScript("void 0", true), firstRecord]);
         const granted = new Promise<void>((resolve) => {
           armed = { target: source.webContents, granted: resolve };
         });
@@ -342,7 +365,7 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
 
   return {
     /** Resolves once the stream has a picture. An app that draws nothing yet (minimized) resolves without one. */
-    async open(source: LiveVideoSource, options: LiveVideoOpenOptions): Promise<LiveVideoStream> {
+    async open(source: LiveVideoSource, options: LiveVideoOpenOptions): Promise<LiveVideoBridgeStream> {
       const release = source.kind === "tab" ? source.release : () => {};
       if (disposed || streams.size >= MAX_STREAMS) {
         release();
@@ -382,7 +405,7 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
           source: source.kind,
           drew,
           startMs: Date.now() - stream.openedAt,
-          config: stream.config ? Buffer.from(stream.config.subarray(12)).toString("utf8") : null,
+          config: stream.config ? Buffer.from(stream.config.subarray(VIDEO_RECORD_HEADER_BYTES)).toString("utf8") : null,
         });
         return { streamId: stream.id, url: `http://127.0.0.1:${port}/live/${stream.id}`, token: stream.token };
       } catch (error) {
