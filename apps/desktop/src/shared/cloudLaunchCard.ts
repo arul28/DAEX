@@ -11,6 +11,7 @@ import { CLOUD_COMPUTER_LIMIT_CODE, CLOUD_OUTSIDE_AGENT_FREE_CODE, readCloudComp
 import { BRAND } from "./brand";
 import { isChatLaunchCloudStageId } from "./chatLaunch";
 import { CloudApiError } from "./cloudApiClient";
+import { repositoryLabel } from "./codeHost";
 import { cloudLaunchAppArgs, cloudLaunchLaneFields } from "./cloudLaneLaunch";
 import type { CloudTier } from "./cloudTiers";
 import { isFreeModelId } from "./freeModels";
@@ -346,7 +347,7 @@ export function showCloudLaunchRecord(
   fact("approvalUrl", null);
   show("join", "done", null);
   const clone = reported.get("clone");
-  show("clone", clone?.status === "done" ? "done" : "running", clone?.detail?.trim() || cloud.projectOrigin.replace(/^github\.com\//i, ""));
+  show("clone", clone?.status === "done" ? "done" : "running", repositoryLabel(clone?.detail?.trim() || cloud.projectOrigin));
   // The computer waits for the chat's provider sign-in: the card shows the link and code.
   const waiting = state === "waiting_for_sign_in" ? server.signIn ?? null : null;
   fact("signIn", waiting

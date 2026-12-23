@@ -792,7 +792,9 @@ for the current branch tips.
   with the code they describe.
 - Sealed with the account key (encryption at rest, not end to end). Git LFS and
   submodule changes can't travel (that lane fails its backup and the computer is
-  kept). Caps: 50 MB a lane, 1 GB an account.
+  kept). A main folder with no commit yet is read against `FIRST_COMMIT`: with no
+  file in it, it holds no work; with files, they are saved. A commit on any other
+  local branch keeps the computer (`hasNoCommitYet`). Caps: 50 MB a lane, 1 GB an account.
 
 ### Disk grows
 
