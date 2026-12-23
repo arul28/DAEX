@@ -81,6 +81,8 @@ import { createAntigravityWorkflowTracker } from "./antigravityWorkflowWork";
 const POLL_MS = 2_000;
 /** A step dated this far ahead of the clock was written before the clock was set back. */
 const CLOCK_TOLERANCE_MS = 5_000;
+/** Step times are whole seconds. */
+const STEP_TIME_GRAIN_MS = 1_000;
 /** After the last child settles and the parent's log goes quiet, how long to keep watching for a launch. */
 const REPLY_GRACE_MS = 90_000;
 /** A child with no new step this long is let go. */
@@ -462,6 +464,9 @@ export function createAntigravityBackgroundWork(args: {
             child.cursor = tail.at(-1)?.idx ?? -1;
             child.tail = tail;
             child.caughtUp = true;
+            // Read late, the roster can hold a worker of this process: its own steps say so.
+            worker.run = antigravityRunStateOf(tail);
+            child.lastActivityAt = worker.run?.atMs ?? 0;
           }
           continue;
         }
@@ -528,6 +533,14 @@ export function createAntigravityBackgroundWork(args: {
     return { steps, ok: false };
   };
 
+  /** For a log first read some time after the open: its last step from before that, undefined while unreadable. */
+  const historyEnd = (file: string): number | undefined => {
+    const tail = readAntigravityTail(file, READ_BATCH);
+    if (!tail) return undefined;
+    const isNew = tail.findIndex((step) => (antigravityStepAtMs(step) ?? 0) >= openedAt - STEP_TIME_GRAIN_MS);
+    return isNew < 0 ? tail.at(-1)?.idx ?? -1 : tail[isNew]!.idx - 1;
+  };
+
   /**
    * New parent steps: launches and the results of open children. False when
    * a read failed (a locked log): the caller keeps the old signature so the
@@ -536,8 +549,8 @@ export function createAntigravityBackgroundWork(args: {
   const readParent = (events: AcpBackgroundEvent[], options: { trackCommands?: boolean } = {}): boolean => {
     if (!parentFile) return true;
     if (cursor === undefined) {
-      cursor = antigravityLastStepIndex(parentFile);
-      return cursor !== undefined;
+      cursor = historyEnd(parentFile);
+      if (cursor === undefined) return false;
     }
     const trackCommands = options.trackCommands ?? true;
     const { steps, ok } = readParentSteps(cursor);
@@ -776,6 +789,7 @@ export function createAntigravityBackgroundWork(args: {
 
   /** Conversations this turn launched that `readParent` has not reached: it reads them when the turn ends. */
   const launchedThisTurn = (): Iterable<string> => {
+    if (cursor === undefined && parentFile) cursor = historyEnd(parentFile);
     if (cursor === undefined) return [];
     if (turnLaunches.cursor < cursor) {
       turnLaunches.cursor = cursor;
@@ -864,7 +878,7 @@ export function createAntigravityBackgroundWork(args: {
         // A step "later than now" was written before the clock was set back.
         if (!run?.atMs || run.atMs > at + CLOCK_TOLERANCE_MS) continue;
         // A long tool writes nothing until it ends: its helper is at work now.
-        const inTool = run.toolRunning && run.atMs >= openedAt - 1_000 && at - run.atMs <= SILENCE_MS;
+        const inTool = run.toolRunning && run.atMs >= openedAt - STEP_TIME_GRAIN_MS && at - run.atMs <= SILENCE_MS;
         newest = Math.max(newest, inTool ? at : run.atMs);
       }
       // The parent's cursor stands where this turn began: an older failed try is an earlier turn's.
