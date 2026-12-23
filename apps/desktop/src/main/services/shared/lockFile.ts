@@ -248,14 +248,16 @@ export function lockOwnerIsGone(owner: LockFileOwner, options: LockFileOptions =
   if (owner.startId == null && ageMs >= 0 && ageMs < UNREADABLE_LOCK_STALE_MS) return !pidRuns(owner.pid);
   const state = writerProcessState(owner, LOCK_START_TOLERANCE_MS);
   if (state === "gone") return true;
-  // An exact match is a live holder, whatever the age. Longer work with an exact name never goes by its age.
-  if (owner.startId != null && (state === "running" || !options.heldBriefly)) return false;
+  // An exact match is a live holder, whatever the age.
+  if (owner.startId != null && state === "running") return false;
   if (options.heldBriefly) return Math.abs(ageMs) > BRIEF_LOCK_STALE_MS && watchedForMs(owner) > BRIEF_LOCK_WATCH_MS;
+  if (!(Math.abs(ageMs) > INEXACT_LOCK_STALE_MS && watchedForMs(owner) > INEXACT_LOCK_WATCH_MS)) return false;
+  // An exact name, and no start to compare it with. A live holder can be this old after a sleep, and `ps`
+  // fails on a busy computer or in a sandbox. So it counts only while this process can read a start: its own.
+  if (owner.startId != null) return processStartId(process.pid) != null && processStartId(owner.pid) !== owner.startId;
   // The tolerance also covers a later process that started right after the lock was made. `ps` drops the
   // part of a second, so a start inside the second before the lock can be a later one too.
-  return Math.abs(ageMs) > INEXACT_LOCK_STALE_MS
-    && watchedForMs(owner) > INEXACT_LOCK_WATCH_MS
-    && writerProcessState(owner, -START_ROUNDING_MS) !== "running";
+  return writerProcessState(owner, -START_ROUNDING_MS) !== "running";
 }
 
 /** The owner in a lock file's text, or null when it names no process. Reads older builds' formats too. */

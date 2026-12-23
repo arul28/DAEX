@@ -14,6 +14,7 @@ import type {
   AndroidSdkStatus,
 } from "../../../shared/types/androidEmulator";
 import { androidCliArgs, androidCliDownloadUrl, androidCliInstallPath, locateAndroidCli, readAndroidCliVersion } from "./androidCli";
+import { ownProcessStartId, writerProcessIsGone } from "../shared/lockFile";
 import { getErrorMessage } from "../shared/utils";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import {
@@ -622,25 +623,15 @@ export function androidSdkInstaller(): AndroidSdkInstaller {
 
 /* ---------- lock ---------- */
 
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 /**
  * `<sdk>/.ade-install.lock` holds the pid of the process that installs. A
  * second ADE process on the machine (the desktop's own runtime, another
- * brain) is refused while that pid lives.
+ * brain) is refused while that process runs.
  */
 function acquireInstallLock(sdkRoot: string): { release(): void } {
   fs.mkdirSync(sdkRoot, { recursive: true });
   const lockPath = path.join(sdkRoot, LOCK_FILE);
-  const body = JSON.stringify({ pid: process.pid, at: new Date().toISOString() });
+  const body = JSON.stringify({ pid: process.pid, startId: ownProcessStartId(), at: new Date().toISOString() });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       fs.writeFileSync(lockPath, body, { flag: "wx" });
@@ -656,14 +647,15 @@ function acquireInstallLock(sdkRoot: string): { release(): void } {
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let held: { pid?: number; at?: string } = {};
+      let held: { pid?: number; startId?: string | null; at?: string } = {};
       try {
         held = JSON.parse(fs.readFileSync(lockPath, "utf8")) as typeof held;
       } catch {
         // Unreadable lock: treat as stale.
       }
       const age = held.at ? Date.now() - Date.parse(held.at) : Number.POSITIVE_INFINITY;
-      if (held.pid && held.pid !== process.pid && pidAlive(held.pid) && age < LOCK_STALE_MS) {
+      const isOther = held.pid && held.pid !== process.pid;
+      if (isOther && age < LOCK_STALE_MS && !writerProcessIsGone({ pid: held.pid!, startId: held.startId, createdAtMs: Date.now() - age })) {
         throw new AndroidEmulatorFailure("ANDROID_SDK_INSTALL_BUSY", `Another ${BRAND.NAME} process (pid ${held.pid}) installs into ${sdkRoot}.`);
       }
       fs.rmSync(lockPath, { force: true });
