@@ -1359,6 +1359,12 @@ import type {
   WorkToolsLaneState,
   WorkToolsObservationPreview,
 } from "../shared/types/workTools";
+import type {
+  SurfaceControlGrant,
+  SurfaceControlGrantArgs,
+  SurfaceStreamTicket,
+  SurfaceStreamTicketArgs,
+} from "../shared/types/surfaceStream";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
   ToolHold,
@@ -6402,9 +6408,24 @@ declare global {
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
             ifNoneMatchCapturedAt?: string | null;
+            /** The live view shows the picture: answer everything else, with `frame: null`. */
+            live?: boolean;
           },
           pin?: OpenProjectBinding | null,
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;
+        /**
+         * A single-use address for live video of a browser tab or the lane's
+         * app. Rejects where that machine has none; feature-detect before use.
+         */
+        surfaceStreamTicket?: (
+          args: SurfaceStreamTicketArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceStreamTicket>;
+        /** Takes, renews or gives back control of what a ticket's viewer watches. */
+        surfaceControlGrant?: (
+          args: SurfaceControlGrantArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<SurfaceControlGrant>;
         /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
         sendBrowserTabInput: (
           args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },

@@ -326,6 +326,13 @@ import type {
   WorkToolsSetActiveToolArgs,
 } from "../shared/types/workTools";
 import {
+  SURFACE_STREAM_UNAVAILABLE_CODE,
+  type SurfaceControlGrant,
+  type SurfaceControlGrantArgs,
+  type SurfaceStreamTicket,
+  type SurfaceStreamTicketArgs,
+} from "../shared/types/surfaceStream";
+import {
   WORK_TOOL_SHOW_REQUEST_EVENT,
   type WorkToolShowAck,
   type WorkToolShowRequest,
@@ -5751,6 +5758,9 @@ function createLoopbackStreamUrlResolver(forwardTag: string) {
 
 const resolveAndroidEmulatorStreamUrl = createLoopbackStreamUrlResolver("android");
 const resolveMacDesktopStreamUrl = createLoopbackStreamUrlResolver("mac-desktop");
+const resolveSurfaceStreamUrl = createLoopbackStreamUrlResolver("live-view");
+/** Tells this window's live views from another window's, for who has control. */
+const surfaceStreamClientId = globalThis.crypto.randomUUID();
 
 /**
  * Lanes whose screencast frames a mounted viewer is painting, refcounted. Main
@@ -16250,6 +16260,7 @@ const adeBridge = {
         maxWidth?: number | null;
         viewport?: BuiltInBrowserRemoteViewport | null;
         ifNoneMatchCapturedAt?: string | null;
+        live?: boolean;
       },
       pin?: OpenProjectBinding | null,
     ): Promise<BuiltInBrowserRemoteTabFrame | null> => {
@@ -16270,6 +16281,38 @@ const adeBridge = {
       "sendBrowserTabInput",
       { args },
       async () => ({ ok: false }),
+    ),
+    /**
+     * A single-use address for live video of a browser tab or the lane's app
+     * on the pinned machine. Rejects where that machine has none
+     * (`SURFACE_STREAM_UNAVAILABLE`, or an older DAEX without the action).
+     */
+    surfaceStreamTicket: async (
+      args: SurfaceStreamTicketArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<SurfaceStreamTicket> => {
+      const ticket = await callPinnedOrBoundRuntimeActionOr<SurfaceStreamTicket>(
+        pin,
+        "work_tools",
+        "surfaceStreamTicket",
+        { args: { ...args, clientId: surfaceStreamClientId } },
+        async () => { throw new Error(`${SURFACE_STREAM_UNAVAILABLE_CODE}: Live video needs an open project.`); },
+      );
+      // The forward knows http addresses. It is the same port either way.
+      const resolved = await resolveSurfaceStreamUrl(ticket.url?.replace(/^ws:/, "http:") ?? null, pin);
+      if (resolved.error) throw new Error(resolved.error);
+      return { ...ticket, url: resolved.url?.replace(/^http:/, "ws:") ?? null };
+    },
+    /** Takes, renews or gives back control of what a ticket's viewer watches. */
+    surfaceControlGrant: async (
+      args: SurfaceControlGrantArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<SurfaceControlGrant> => callPinnedOrBoundRuntimeActionOr<SurfaceControlGrant>(
+      pin,
+      "work_tools",
+      "surfaceControlGrant",
+      { args: { ...args, clientId: surfaceStreamClientId } },
+      async () => { throw new Error(`${SURFACE_STREAM_UNAVAILABLE_CODE}: Live video needs an open project.`); },
     ),
     /** Dev servers on the lane's machine; see `builtInBrowser.getDevServers`. */
     listDevServers: async (

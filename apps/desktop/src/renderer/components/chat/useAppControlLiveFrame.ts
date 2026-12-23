@@ -37,8 +37,11 @@ export type AppControlLiveFrame = {
   ageMs: number | null;
   /** Feed one screencast frame. Frames for another CDP target are dropped. */
   onFrame: (frame: AppControlScreencastFrame, activeTargetId: string | null) => void;
-  /** The session went away: keep the last frame as the stale one, drop the rest. */
-  reset: () => void;
+  /**
+   * The session went away: keep the last frame as the stale one, drop the rest.
+   * `still`: the live video's last picture, when that was on screen.
+   */
+  reset: (still?: string | null) => void;
   /** A reattach: drop everything including the stale frame. */
   clear: () => void;
 };
@@ -56,7 +59,10 @@ export type AppControlLiveFrameSeed = {
   /** The connected window, or null while nothing is connected. */
   targetId: string | null;
   runtimePinRef: RefObject<OpenProjectBinding | null>;
-  /** True while the panel sits inside a parked (`content-visibility: hidden`) surface. */
+  /**
+   * True while the panel sits inside a parked (`content-visibility: hidden`)
+   * surface, and while live video shows the app: no frames are wanted.
+   */
   parked?: boolean;
 };
 
@@ -155,11 +161,11 @@ export function useAppControlLiveFrame(
     });
   }, [imageRef]);
 
-  const reset = useCallback(() => {
+  const reset = useCallback((still?: string | null) => {
     frameSeqRef.current += 1;
     // Keep the last painted frame so a dropped session can show it dimmed
     // behind Reconnect instead of blanking to an empty pane.
-    setStaleSrc(srcRef.current);
+    setStaleSrc(still ?? srcRef.current);
     setActive(false);
     setInitialSrc(null);
     activeRef.current = false;

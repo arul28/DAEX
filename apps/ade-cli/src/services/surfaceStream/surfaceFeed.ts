@@ -1,5 +1,7 @@
 import type { AppleStreamRecord, AppleStreamUpstream } from "../../../../desktop/src/main/services/ios/appleStreamUpstream";
 import { VIDEO_RECORD_TYPE_ACCESS_UNIT } from "../../../../desktop/src/shared/types/videoRecords";
+import { codedError } from "../../../../desktop/src/shared/codedError";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { SURFACE_STREAM_NOT_RUNNING_CODE } from "../../../../desktop/src/shared/types/surfaceStream";
 import type { SurfaceVideo } from "./surfaceVideo";
 
@@ -171,5 +173,5 @@ export function createSurfaceFeed(deps: {
 }
 
 export function surfaceNotRunning(message: string): Error & { code: string } {
-  return Object.assign(new Error(message), { code: SURFACE_STREAM_NOT_RUNNING_CODE });
+  return markExpected(codedError(message, SURFACE_STREAM_NOT_RUNNING_CODE), "user");
 }

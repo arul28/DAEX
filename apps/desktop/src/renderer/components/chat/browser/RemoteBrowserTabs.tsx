@@ -7,13 +7,14 @@
  * chat runs on another machine and its agent used *that* machine's browser —
  * a chat started from the phone, a Mac Studio doing the dev work — its tabs
  * are listed under one button named for that machine, at the end of the tab
- * strip, so they never read as this computer's tabs. Picking one streams it: a few
- * frames a second, only while you watch (each poll renews a short watch on
- * that machine; stop polling and it stops capturing). Two buttons sit on the
- * picture:
+ * strip, so they never read as this computer's tabs. Picking one streams it as
+ * live video, only while you watch. A machine that has no live video sends a
+ * few pictures a second instead (each poll renews a short watch there; stop
+ * polling and it stops capturing). Two buttons sit on the picture:
  *
- * - **Take over**: your clicks, scrolls and typing go to that tab. The tab
- *   becomes yours, so ADE will not close it on its own.
+ * - **Take over**: your pointer, scrolls and typing go to that tab, over the
+ *   video's own socket. The tab becomes yours, so agents stop closing it.
+ *   Another device that takes over ends control here.
  * - **Open here**: load the page in this computer's browser instead (a
  *   localhost page goes through a tunnel, as any remote localhost does).
  *
@@ -41,7 +42,10 @@ import { browserHostLabel } from "../../../lib/browserUrl";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SEPARATOR_CLASS } from "../../ui/paneMenuTokens";
 import { captureBrowserFact } from "./browserAnalytics";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
-import { isInParkedSurface, observeSurfaceUnparked } from "../../../lib/parkedSurface";
+import { isInParkedSurface, observeSurfaceUnparked, usePaneOffScreen } from "../../../lib/parkedSurface";
+import { attachLiveSurfaceInput } from "../../device/liveSurfaceInput";
+import { LiveSurfaceCanvas } from "../../device/LiveSurfaceCanvas";
+import { useLiveSurface } from "../../device/useLiveSurface";
 import { BRAND } from "../../../../shared/brand";
 
 type RemotePin = Extract<OpenProjectBinding, { kind: "remote" }>;
@@ -50,6 +54,10 @@ type RemotePin = Extract<OpenProjectBinding, { kind: "remote" }>;
 const REMOTE_TABS_POLL_MS = 5_000;
 /** Frames a second while watching. The other machine's capture loop runs at the same rate. */
 const FRAME_POLL_MS = 250;
+/** With live video on screen the poll reads only what the tab says about itself, and keeps its layout. */
+const LIVE_META_POLL_MS = 1_000;
+/** A reconnect shorter than this keeps its last picture and says nothing. */
+const RECONNECT_NOTICE_MS = 1_000;
 /** With no fresh frame for this long, the picture is called lost and input stops. */
 const FRAME_LOST_AFTER_MS = 3_000;
 /** Reads that fail in a row before the list is dropped: that machine is not answering. */
@@ -327,8 +335,9 @@ function sameRemoteTabFrameMeta(
 /**
  * The live picture of one tab on another machine, over the stage.
  *
- * Polls one frame at a time (never two in flight), so a slow link lowers the
- * frame rate instead of queueing. Watching is passive; Take over turns the
+ * Live video where that machine has it. Otherwise it polls one frame at a time
+ * (never two in flight), so a slow link lowers the frame rate instead of
+ * queueing. Watching is passive; Take over turns the
  * picture into an input surface until Esc or the button again. Input goes only
  * to a picture that is fresh: with no frame for a few seconds the viewer says
  * the link is lost and stops control until frames come back. The caller keys
@@ -357,6 +366,15 @@ export function RemoteBrowserTabViewer({
   const imageRef = useRef<HTMLImageElement | null>(null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
+  const video = useLiveSurface({
+    target: gone ? null : { surface: "browser", tabId },
+    pin,
+    paused: usePaneOffScreen(surfaceRef, { parked: true }),
+    control: "held",
+    onControlTaken: () => setControlling(false),
+  });
+  const videoShownRef = useRef(false);
+  videoShownRef.current = video.showing;
   // The stage's size in CSS pixels, for the page's layout on that machine. A
   // ref, so a resize changes the next read without restarting the poll.
   const stageSizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -419,7 +437,7 @@ export function RemoteBrowserTabViewer({
       if (cancelled || !isActiveSurface()) return;
       timer = window.setTimeout(() => {
         void tick();
-      }, FRAME_POLL_MS);
+      }, videoShownRef.current ? LIVE_META_POLL_MS : FRAME_POLL_MS);
     };
     const tick = async () => {
       clearTimer();
@@ -445,7 +463,9 @@ export function RemoteBrowserTabViewer({
               tabId,
               maxWidth: 1_440,
               ...(viewport ? { viewport } : {}),
-              ...(ifNoneMatch ? { ifNoneMatchCapturedAt: ifNoneMatch } : {}),
+              ...(videoShownRef.current
+                ? { live: true }
+                : ifNoneMatch ? { ifNoneMatchCapturedAt: ifNoneMatch } : {}),
             },
             pinRef.current,
           );
@@ -543,10 +563,49 @@ export function RemoteBrowserTabViewer({
 
   // A closed tab or a lost link ends control; it comes back only by choice.
   // A failed load shows a message, not the page, so there is nothing to click.
-  const canControl = Boolean(snapshot?.frame) && !gone && !lost && !snapshot?.loadError;
+  const canControl = (video.showing || Boolean(snapshot?.frame)) && !gone && !lost && !snapshot?.loadError;
   useEffect(() => {
     if (!canControl) setControlling(false);
   }, [canControl]);
+
+  const { canvas: videoCanvas, needsFallback: videoUnavailable, setControl: setVideoControl, send: sendVideoInput } = video;
+  useEffect(() => {
+    if (!controlling || videoUnavailable) return undefined;
+    setVideoControl(true);
+    return () => setVideoControl(false);
+  }, [controlling, setVideoControl, videoUnavailable]);
+
+  // Input goes on the video's socket. Where that machine refuses it, the
+  // commands below carry it, and that machine decides on each one.
+  const drivesVideo = video.showing && !video.controlRefused;
+  const videoInputRef = useRef(false);
+  videoInputRef.current = drivesVideo && controlling && canControl;
+  useEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return undefined;
+    return attachLiveSurfaceInput(surface, {
+      picture: () => videoCanvas,
+      enabled: () => videoInputRef.current,
+      keysOnFocus: true,
+      send: sendVideoInput,
+      onKey: (event) => {
+        if (event.key !== "Escape") return false;
+        setControlling(false);
+        return true;
+      },
+    });
+  }, [sendVideoInput, videoCanvas]);
+
+  const [slowReconnect, setSlowReconnect] = useState(false);
+  useEffect(() => {
+    if (video.phase !== "reconnecting") {
+      setSlowReconnect(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setSlowReconnect(true), RECONNECT_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [video.phase]);
+  const linkLost = lost || slowReconnect;
 
   // A lost link hides the form: an answer could not reach that machine, and
   // the form must not trap the person. It comes back with the frames.
@@ -580,9 +639,9 @@ export function RemoteBrowserTabViewer({
 
   /** Where in the picture (0–1 each way) the pointer is; null outside it. */
   const fractionAt = (event: { clientX: number; clientY: number }): { x: number; y: number } | null => {
-    const image = imageRef.current;
-    if (!image) return null;
-    const rect = image.getBoundingClientRect();
+    const picture = video.showing ? videoCanvas : imageRef.current;
+    if (!picture) return null;
+    const rect = picture.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const x = (event.clientX - rect.left) / rect.width;
     const y = (event.clientY - rect.top) / rect.height;
@@ -591,17 +650,17 @@ export function RemoteBrowserTabViewer({
   };
 
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (!controlling || !canControl) return;
+    if (!controlling || !canControl || drivesVideo) return;
     const at = fractionAt(event);
     if (at) send({ type: "click", ...at });
   };
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (!controlling || !canControl) return;
+    if (!controlling || !canControl || drivesVideo) return;
     const at = fractionAt(event);
     if (at) send({ type: "scroll", ...at, deltaY: event.deltaY });
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (!controlling || !canControl) return;
+    if (!controlling || !canControl || drivesVideo) return;
     if (event.key === "Escape") {
       event.preventDefault();
       setControlling(false);
@@ -630,10 +689,10 @@ export function RemoteBrowserTabViewer({
       <div className="flex h-8 shrink-0 items-center gap-2 px-3 text-[11.5px]">
         <span
           className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-muted-fg/75"
-          title={[lost ? `Lost the link to ${machineName}` : `Watching a tab on ${machineName}`, snapshot?.title].filter(Boolean).join(" · ")}
+          title={[linkLost ? `Lost the link to ${machineName}` : `Watching a tab on ${machineName}`, snapshot?.title].filter(Boolean).join(" · ")}
         >
-          <span aria-hidden="true" className={cn("h-[6px] w-[6px] shrink-0 rounded-full", lost ? "bg-amber-400/90" : "bg-emerald-400/90")} />
-          <span className="min-w-0 truncate">{lost ? `Lost the link to ${machineName} · reconnecting…` : `Watching a tab on ${machineName}`}</span>
+          <span aria-hidden="true" className={cn("h-[6px] w-[6px] shrink-0 rounded-full", linkLost ? "bg-amber-400/90" : "bg-emerald-400/90")} />
+          <span className="min-w-0 truncate">{linkLost ? `Lost the link to ${machineName} · reconnecting…` : `Watching a tab on ${machineName}`}</span>
           {snapshot?.title ? <span className="min-w-0 truncate text-fg/80">· {snapshot.title}</span> : null}
         </span>
         <button
@@ -684,11 +743,18 @@ export function RemoteBrowserTabViewer({
         className={cn(
           "relative mx-2 mb-2 flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-[10px] outline-none",
           "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-fg)_8%,transparent)]",
-          controlling ? "cursor-pointer shadow-[inset_0_0_0_2px_var(--color-accent)]" : "cursor-default",
+          controlling && !drivesVideo && "cursor-pointer",
+          controlling ? "shadow-[inset_0_0_0_2px_var(--color-accent)]" : "cursor-default",
         )}
         aria-label={controlling ? `Controlling a tab on ${machineName}. Press Escape to stop.` : `Live picture of a tab on ${machineName}`}
       >
-        {frame ? (
+        {video.showing && !gone && !loadError ? (
+          <LiveSurfaceCanvas
+            canvas={videoCanvas}
+            label={`Live picture of a tab on ${machineName}`}
+            canvasClassName="max-h-full max-w-full select-none object-contain"
+          />
+        ) : frame ? (
           <img
             ref={imageRef}
             src={frame.dataUrl}

@@ -41,6 +41,19 @@ export type SurfaceStreamTicket = {
   sessionId?: string | null;
 };
 
+/** What a desktop or web viewer watches (`work_tools.surfaceStreamTicket`). */
+export type SurfaceStreamTarget =
+  | { surface: "browser"; tabId: string }
+  | { surface: "app-control"; laneId: string };
+export type SurfaceStreamTicketArgs = SurfaceStreamTarget & { maxLongEdge?: number };
+/** `sessionId`: App Control's, from the ticket. A grant is for one app session. */
+export type SurfaceControlGrantArgs = SurfaceStreamTarget & {
+  viewerId: string;
+  sessionId?: string;
+  renew?: boolean;
+  revoke?: boolean;
+};
+
 /** The answer to `appControl.controlGrant` and `workTools.browserControlGrant`. */
 export type SurfaceControlGrant = { ok: true; expiresInMs: number };
 /** A grant ends this long after it was given or renewed. A viewer in control renews well before. */

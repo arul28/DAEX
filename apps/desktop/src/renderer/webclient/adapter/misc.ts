@@ -70,6 +70,7 @@ import { forwardLogToSentry } from "../../../shared/sentry/logBridge";
 import { isPageHidden, observePageVisibility } from "../../lib/pageVisibility";
 import { appleEndpointReader, createAppleDeviceNamespace } from "./appleDevice";
 import { createAndroidDeviceNamespace } from "./androidDevice";
+import { createSurfaceStreamMembers } from "./surfaceStream";
 import { createComputerUseNamespace } from "./computerUse";
 import { createGithubNamespace, githubDisconnectedStatus } from "./githubStub";
 import { createProviderAccountsNamespace } from "./providerAccounts";
@@ -1257,6 +1258,7 @@ function createWorkToolsNamespace(call: MiscCall, infra: AdapterInfra): AdeNames
     // still reads frames; its input and layout size are refused there.
     readBrowserTabFrame: (args: unknown) => call("workTools.readBrowserTabFrame", args, null),
     sendBrowserTabInput: (args: unknown) => call("workTools.sendBrowserTabInput", args, { ok: false }),
+    ...createSurfaceStreamMembers(commands, appleEndpointReader(client)),
     noteWatching: async (_pin: unknown, tool?: string) => { await call("workTools.noteWatching", { tool }, null); },
     // Take over and hand back, through the same commands the phone uses. The
     // web client hears a hold change through the chat's hand-off card, so it

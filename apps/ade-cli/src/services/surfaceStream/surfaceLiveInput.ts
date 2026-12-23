@@ -1,3 +1,5 @@
+import { codedError } from "../../../../desktop/src/shared/codedError";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import {
   readSurfaceInputEvent,
   SURFACE_CONTROL_GRANT_TTL_MS,
@@ -79,7 +81,7 @@ type Queued = { event: SurfaceInputEvent; viewer: Viewer; target: string; pictur
 type Surface = { queue: Queued[]; sending: boolean; controller: Viewer | null; endedTarget: string | null };
 
 function coded(code: string, message: string): Error & { code: string } {
-  return Object.assign(new Error(message), { code });
+  return markExpected(codedError(message, code), "user");
 }
 
 /** A button comes up. It is never dropped, whatever else is. */

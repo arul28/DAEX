@@ -6,6 +6,8 @@ import {
   type AppleStreamSource,
   type AppleStreamUpstream,
 } from "../../../../desktop/src/main/services/ios/appleStreamRelay";
+import { codedError, encodeCodedErrorMessage } from "../../../../desktop/src/shared/codedError";
+import { carryExpected, markExpected } from "../../../../desktop/src/shared/expectedError";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { bindLoopbackServer } from "../../../../desktop/src/main/services/media/loopbackTokenServer";
 import type { AppControlEventPayload, AppControlScreencastFrame, AppControlSession } from "../../../../desktop/src/shared/types/appControl";
@@ -464,9 +466,9 @@ export function createSurfaceStreamService(deps: {
     /** A desktop's ticket (`work_tools.surfaceStreamTicket`), for a loopback socket on this machine. */
     async loopbackTicket(input: Record<string, unknown>): Promise<SurfaceStreamTicket> {
       const args = { maxLongEdge: input.maxLongEdge, peerId: desktopPeer(input), loopback: true };
-      return input.surface === "browser"
-        ? await browserTicket({ ...args, tabId: requiredText(input, "tabId") })
-        : await appControlTicket({ ...args, laneId: requiredText(input, "laneId") });
+      return await withCodeInMessage(() => input.surface === "browser"
+        ? browserTicket({ ...args, tabId: requiredText(input, "tabId") })
+        : appControlTicket({ ...args, laneId: requiredText(input, "laneId") }));
     },
 
     async loopbackGrant(input: Record<string, unknown>): Promise<SurfaceControlGrant> {
@@ -476,13 +478,13 @@ export function createSurfaceStreamService(deps: {
         renew: input.renew === true,
         revoke: input.revoke === true,
       };
-      return input.surface === "browser"
-        ? await browserGrant({ ...args, tabId: requiredText(input, "tabId") })
-        : await appControlGrant({
+      return await withCodeInMessage(() => input.surface === "browser"
+        ? browserGrant({ ...args, tabId: requiredText(input, "tabId") })
+        : appControlGrant({
           ...args,
           laneId: requiredText(input, "laneId"),
           sessionId: args.revoke ? "" : requiredText(input, "sessionId"),
-        });
+        }));
     },
 
     dispose(): void {
@@ -514,7 +516,18 @@ function desktopPeer(input: Record<string, unknown>): string {
 }
 
 export function surfaceUnavailable(): Error & { code: string } {
-  return Object.assign(new Error("Live video is not available here."), { code: SURFACE_STREAM_UNAVAILABLE_CODE });
+  return markExpected(codedError("Live video is not available here.", SURFACE_STREAM_UNAVAILABLE_CODE), "environment");
+}
+
+/** A desktop hears an action's failure as its message alone, so the code goes in it. */
+async function withCodeInMessage<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (typeof code !== "string" || !code.startsWith("SURFACE_")) throw error;
+    throw carryExpected(error, codedError(encodeCodedErrorMessage(code, messageOf(error)), code));
+  }
 }
 
 function messageOf(error: unknown): string {
