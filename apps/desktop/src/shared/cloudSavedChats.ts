@@ -65,6 +65,23 @@ export const SAVED_CHAT_STOPPED_STATUS = "interrupted";
  */
 export const SAVED_CHAT_WAITING_STATUS = "waiting";
 
+/**
+ * A saved row that is no chat of its own: the transcript of a subagent inside
+ * a chat (Claude's Agent tool, a workflow). An awake computer lists no such
+ * row, so no chat list shows one; the parent chat's subagent view reads it.
+ */
+export const NATIVE_SUBAGENT_SPAWN_KIND = "native_subagent";
+
+export function isNativeSubagentCopy(row: Pick<CloudChatRow, "spawnKind">): boolean {
+  return row.spawnKind === NATIVE_SUBAGENT_SPAWN_KIND;
+}
+
+/** The saved row id of one such subagent (the server's `[A-Za-z0-9._:-]{1,160}`). */
+export function nativeSubagentCopyId(parentSessionId: string, agentId: string): string {
+  const clean = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "-");
+  return `${clean(parentSessionId)}:sub:${clean(agentId)}`.slice(0, 160);
+}
+
 /** The machine key a saved-chat machine id names, or null. */
 export function savedChatsMachineKey(machineId: string | null | undefined): string | null {
   if (!machineId?.startsWith(SAVED_CHATS_MACHINE_PREFIX)) return null;

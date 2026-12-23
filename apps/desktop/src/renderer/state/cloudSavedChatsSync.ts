@@ -26,7 +26,7 @@ import { MachineConnectError } from "../../shared/machineAddress";
 import { adeCloudEnabled } from "./cloudAccess";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { watchedCloudMachines } from "../components/remoteTargets/useCloudMachines";
-import { SAVED_CHATS_MACHINE_PREFIX, cloudLaneColorOf, savedChatsMachineKey } from "../../shared/cloudSavedChats";
+import { SAVED_CHATS_MACHINE_PREFIX, cloudLaneColorOf, isNativeSubagentCopy, savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import {
   cloudConnectionMachineKey,
@@ -450,6 +450,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         ? (!row.projectKey || sameRepositoryNow(row.projectKey, context.projectKey))
         : (context.projectId != null && row.projectId === context.projectId))
       && !scoutChats.has(row.chatId)
+      && !isNativeSubagentCopy(row)
       && !deletedAfter(startTick, row.laneId, row.chatId),
     );
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {

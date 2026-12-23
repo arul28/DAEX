@@ -53,6 +53,7 @@ import type {
 } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
 import { CLOUD_LANE_BRANCH_METADATA, cloudMachineLaneFactsOf } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../../desktop/src/shared/cloudMachineOfInstance";
 import { isRestingStatus } from "../../../../account-directory/src/cloud/plans";
@@ -192,7 +193,8 @@ async function laneRows(
     for (let page = 0; page < LIST_PAGES; page += 1) {
       const listed = await api.savedChats({ ...scope, laneId: kept.laneId, limit: 500, cursor });
       for (const row of listed.chats) {
-        if (row.laneId !== kept.laneId) continue;
+        // A subagent's transcript comes back inside its chat, never as a chat.
+        if (row.laneId !== kept.laneId || isNativeSubagentCopy(row)) continue;
         const current = chats.get(row.chatId);
         if (!current || row.updatedAt > current.updatedAt) chats.set(row.chatId, row);
       }

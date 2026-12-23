@@ -20,6 +20,7 @@ import {
   cloudSavedChatPartUrl,
   cloudSavedChatUrl,
   cloudSavedChatsUrl,
+  NATIVE_SUBAGENT_SPAWN_KIND,
   type CloudSavedChatList,
   type CloudSavedChatRowInput,
 } from "../../../../desktop/src/shared/cloudSavedChats";
@@ -989,7 +990,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         status: "idle",
         lastActivityAt: copy.lastActivityAt ?? parentRow.lastActivityAt,
         parentChatId: parentSessionId,
-        spawnKind: "native_subagent",
+        spawnKind: NATIVE_SUBAGENT_SPAWN_KIND,
       };
       try {
         const response = await fetcher(cloudSavedChatPartUrl(base, machineKey, copy.chatId, 1), {

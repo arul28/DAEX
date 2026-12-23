@@ -46,11 +46,13 @@ describe("kept lane restore", () => {
     let failing = options.chatFailsOnce ?? null;
     // Saved copies by `machineKey/chatId`, as the server files them.
     // `key-desk` is another machine of the person's (no computer): a move there that didn't finish.
-    const copies = new Map<string, number>([["key-old/c1", 20], ["key-old/c2", 10], ...(options.alsoOnAnotherMachine ? [["key-desk/c3", 5] as [string, number]] : [])]);
+    // `c1:sub:a` is the transcript of a subagent inside c1: restored, it would come back as a chat nobody started.
+    const copies = new Map<string, number>([["key-old/c1", 20], ["key-old/c1:sub:a", 19], ["key-old/c2", 10], ...(options.alsoOnAnotherMachine ? [["key-desk/c3", 5] as [string, number]] : [])]);
     const row = (key: string) => {
       const [machineKey, chatId] = key.split("/") as [string, string];
       return {
         machineKey, chatId, laneId: LANE, title: chatId, provider: "claude", model: "claude-sonnet", lastSeq: 1, updatedAt: copies.get(key)!,
+        ...(chatId.includes(":sub:") ? { parentChatId: "c1", spawnKind: "native_subagent" } : {}),
         computer: machineKey === "key-old" ? { state: "deleted", deletedAt: 1, reason: "idle" } : null,
       };
     };
