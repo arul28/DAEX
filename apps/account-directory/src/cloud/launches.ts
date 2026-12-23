@@ -1507,6 +1507,11 @@ export async function startServerLaunch(
           env.DB.prepare("update cloud_launches set state = 'draft', expires_at = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
             .bind(existing.expires_at, now, launchId),
         ]);
+      } else if (options.restarted) {
+        // A refused Retry stays the failed launch it was, now with this reason, and keeps the messages that wait in it.
+        const refusal = await outcome.response.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+        await env.DB.prepare("update cloud_launches set state = 'failed', error = ?, updated_at = ? where launch_id = ? and state = 'making' and instance_id is null")
+          .bind(refusal?.error?.message ?? "DAEX Cloud couldn't start this again.", now, launchId).run();
       } else {
         // Its messages go with it; the same start sent again writes them again.
         await env.DB.batch([

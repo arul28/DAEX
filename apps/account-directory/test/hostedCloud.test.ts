@@ -274,7 +274,7 @@ it("counts registration and manual runs once and rechecks soft limits on the una
 });
 
 it("makes no computer for a DAEX project only while the channel's image is known not to open one", async () => {
-  const { exec, project, starts, launch } = await setup();
+  const { exec, rows, project, starts, launch, send } = await setup();
   const image = (template: string) => exec("update cloud_settings set value = ? where key = 'template_version'", template);
   const report = (id: string, template: string, features: string, updatedFrom: string | null = null) => exec(`insert into cloud_computers
     (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, status, status_changed_at, created_at, deleted_at, ade_version_at, ade_features, previous_template)
@@ -287,11 +287,23 @@ it("makes no computer for a DAEX project only while the channel's image is known
   image("ade@269");
   // An update that was put off: the new image's name with the old image's report.
   report("moved-there", "ade@269", "chat_queue", "ade@268");
-  expect((await launch(project.origin)).status).toBe(201);
+  const started = await launch(project.origin);
+  expect(started.status).toBe(201);
   report("made-there", "ade@269", "chat_queue");
   const refused = await launch(project.origin);
   expect(refused.status).toBe(409);
   expect(await refused.json()).toMatchObject({ error: { code: "computer_image_too_old" } });
+  // The Retry of a launch that failed there is refused too, and the launch keeps what the person sent.
+  const { launchId } = await started.json() as CloudLaunchRecord;
+  exec("update cloud_launches set state = 'failed', instance_id = null where launch_id = ?", launchId);
+  exec("delete from cloud_computers where request_id = ?", launchId);
+  exec(`insert into cloud_launch_messages (launch_id, message_id, user_id, seq, text, state, created_at, updated_at)
+    values (?, 'm2', ?, 2, 'And this', 'queued', 1, 1)`, launchId, owner);
+  expect((await send("POST", "/cloud/launches", {
+    launchId, kind: "lane", os: "linux", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
+  })).status).toBe(409);
+  expect(rows("select l.state, l.error is not null as told, m.text from cloud_launches l join cloud_launch_messages m using (launch_id) where l.launch_id = ?", launchId))
+    .toEqual([{ state: "failed", told: 1, text: "And this" }]);
   expect(starts).toHaveLength(2);
   expect((await launch("github.com/acme/app")).status).toBe(201);
   // An image nobody started yet, as after each release.
