@@ -18,7 +18,8 @@ import {
   VIDEO_RECORD_TYPE_CONFIG,
 } from "../../../../desktop/src/shared/types/videoRecords";
 import { SURFACE_STREAM_JPEG_CODEC, type SurfaceStreamConfig } from "../../../../desktop/src/shared/types/surfaceStream";
-import type { LiveVideoBridgeClient, LiveVideoBridgeSource } from "../builtInBrowser/liveVideoBridgeClient";
+import type { LiveVideoBridgeSource } from "../../../../desktop/src/shared/types/liveVideoBridge";
+import type { LiveVideoBridgeClient } from "../builtInBrowser/liveVideoBridgeClient";
 
 /** One opened picture source: whole records, a keyframe on demand, and an end. */
 export type SurfaceVideo = {

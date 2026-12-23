@@ -1,4 +1,10 @@
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import {
+  LIVE_VIDEO_BRIDGE_PREFIX,
+  type LiveVideoBridgeMethod,
+  type LiveVideoBridgeOpen,
+  type LiveVideoBridgeStream,
+} from "../../../../desktop/src/shared/types/liveVideoBridge";
 import type { SurfaceInputEvent } from "../../../../desktop/src/shared/types/surfaceStream";
 import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
 
@@ -11,26 +17,6 @@ import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
  * asked for them and lets go of both when it closes, so a brain that crashes
  * leaves no hidden capture running and no button held in a page.
  */
-
-export const LIVE_VIDEO_BRIDGE_PREFIX = "live_video.";
-export const LIVE_VIDEO_BRIDGE_METHODS = ["open", "keyframe", "bitrate", "close", "input", "endInput"] as const;
-export type LiveVideoBridgeMethod = (typeof LIVE_VIDEO_BRIDGE_METHODS)[number];
-
-export function isLiveVideoBridgeMethod(name: string): name is LiveVideoBridgeMethod {
-  return (LIVE_VIDEO_BRIDGE_METHODS as readonly string[]).includes(name);
-}
-
-export type LiveVideoBridgeSource =
-  | { kind: "tab"; tabId: string }
-  | { kind: "screencast"; cdpUrl: string };
-export type LiveVideoBridgeOpen = {
-  source: LiveVideoBridgeSource;
-  maxFps: number;
-  maxLongEdge: number;
-  bitrateKbps: number;
-};
-/** A loopback HTTP body of video records, read with a bearer token. */
-export type LiveVideoBridgeStream = { streamId: string; url: string; token: string };
 
 /** A first stream starts the encoder window and may retry a capture that drew nothing. */
 const OPEN_TIMEOUT_MS = 15_000;

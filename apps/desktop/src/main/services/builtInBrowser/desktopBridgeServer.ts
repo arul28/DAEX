@@ -60,7 +60,7 @@ import {
   type DemoPlan,
 } from "../../../shared/demoVideo/demoContract";
 import { DEMO_ENGINE_INPUT_EXTENSIONS } from "../demoVideo/demoMp4Source";
-import { LIVE_VIDEO_BRIDGE_PREFIX } from "../../../../../ade-cli/src/services/builtInBrowser/liveVideoBridgeClient";
+import { LIVE_VIDEO_BRIDGE_PREFIX } from "../../../shared/types/liveVideoBridge";
 import { createLiveVideoBridgeSession, type LiveVideoBridgeSession } from "../liveVideo/liveVideoBridge";
 import type { LiveVideoEncoderHost } from "../liveVideo/liveVideoEncoderHost";
 import {
@@ -259,7 +259,13 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     const connection: BridgeConnectionState = {
       recorderKeys: new Set(),
       demoJobs: new Map(),
-      liveVideo: args.liveVideo ? createLiveVideoBridgeSession({ host: args.liveVideo, service }) : null,
+      liveVideo: args.liveVideo
+        ? createLiveVideoBridgeSession({
+            host: args.liveVideo,
+            service,
+            invalidParams: (message) => new JsonRpcError(JsonRpcErrorCode.invalidParams, message),
+          })
+        : null,
       closed: false,
     };
     const transport: JsonRpcTransport = {
@@ -593,7 +599,8 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     params: Record<string, unknown>,
     connection: BridgeConnectionState,
   ): Promise<unknown> {
-    if (connection.liveVideo) return await connection.liveVideo.handle(name, params);
+    const result = await connection.liveVideo?.handle(name, params);
+    if (result !== undefined) return result;
     throw new JsonRpcError(
       JsonRpcErrorCode.methodNotFound,
       `Action '${LIVE_VIDEO_BRIDGE_PREFIX}${name}' is not exposed by the desktop bridge.`,

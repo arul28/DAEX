@@ -1,8 +1,4 @@
-import { JsonRpcError, JsonRpcErrorCode } from "../../../../../ade-cli/src/jsonrpc";
-import {
-  isLiveVideoBridgeMethod,
-  LIVE_VIDEO_BRIDGE_PREFIX,
-} from "../../../../../ade-cli/src/services/builtInBrowser/liveVideoBridgeClient";
+import { isLiveVideoBridgeMethod } from "../../../shared/types/liveVideoBridge";
 import { readSurfaceInputEvent, type SurfaceInputEvent } from "../../../shared/types/surfaceStream";
 import type { BuiltInBrowserService } from "../builtInBrowser/builtInBrowserService";
 import { isRecord } from "../shared/utils";
@@ -14,6 +10,7 @@ import type { LiveVideoEncoderHost, LiveVideoOpenOptions, LiveVideoStream } from
  * bridge connection holds what that connection started.
  */
 export type LiveVideoBridgeSession = {
+  /** `undefined` for a method this bridge does not have. */
   handle: (name: string, params: Record<string, unknown>) => Promise<unknown>;
   /** The connection closed: end its streams and lift every button it held. */
   dispose: () => void;
@@ -30,15 +27,17 @@ function clamped(value: unknown, fallback: number, min: number, max: number): nu
 export function createLiveVideoBridgeSession(deps: {
   host: LiveVideoEncoderHost;
   service: Pick<BuiltInBrowserService, "openLiveTabForRuntime" | "sendLiveInputForRuntime" | "endLiveInputForRuntime">;
+  /** The bridge's own "bad params" error. */
+  invalidParams: (message: string) => Error;
 }): LiveVideoBridgeSession {
-  const { host, service } = deps;
+  const { host, service, invalidParams } = deps;
   const streamIds = new Set<string>();
   const drivenTabIds = new Set<string>();
   let closed = false;
 
   const text = (value: unknown, name: string): string => {
     if (typeof value === "string" && value.trim()) return value.trim();
-    throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `live_video needs ${name}.`);
+    throw invalidParams(`live_video needs ${name}.`);
   };
   /** A connection reaches only the streams it opened. */
   const ownStream = (params: Record<string, unknown>): string | null => {
@@ -56,12 +55,12 @@ export function createLiveVideoBridgeSession(deps: {
     let stream: LiveVideoStream;
     if (source.kind === "tab") {
       const tab = await service.openLiveTabForRuntime({ tabId: text(source.tabId, "tabId"), maxLongEdge: options.maxLongEdge });
-      if (!tab) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "That browser tab is not open.");
+      if (!tab) throw invalidParams("That browser tab is not open.");
       stream = await host.open({ kind: "tab", ...tab }, options);
     } else if (source.kind === "screencast") {
       stream = await host.open({ kind: "screencast", cdpUrl: text(source.cdpUrl, "cdpUrl") }, options);
     } else {
-      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "live_video.open needs a tab or a screencast.");
+      throw invalidParams("live_video.open needs a tab or a screencast.");
     }
     if (closed) host.close(stream.streamId);
     else streamIds.add(stream.streamId);
@@ -71,7 +70,7 @@ export function createLiveVideoBridgeSession(deps: {
   const input = async (params: Record<string, unknown>): Promise<{ ok: boolean }> => {
     const tabId = text(params.tabId, "tabId");
     if (!Array.isArray(params.events) || params.events.length > MAX_EVENTS_PER_BATCH) {
-      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "live_video.input needs a list of events.");
+      throw invalidParams("live_video.input needs a list of events.");
     }
     const events = params.events
       .map((event) => (isRecord(event) ? readSurfaceInputEvent(event) : null))
@@ -82,12 +81,7 @@ export function createLiveVideoBridgeSession(deps: {
 
   return {
     async handle(name, params) {
-      if (!isLiveVideoBridgeMethod(name)) {
-        throw new JsonRpcError(
-          JsonRpcErrorCode.methodNotFound,
-          `Action '${LIVE_VIDEO_BRIDGE_PREFIX}${name}' is not exposed by the desktop bridge.`,
-        );
-      }
+      if (!isLiveVideoBridgeMethod(name)) return undefined;
       if (name === "open") return await open(params);
       if (name === "input") return await input(params);
       if (name === "endInput") {
