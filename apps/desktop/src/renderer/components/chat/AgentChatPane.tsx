@@ -21093,8 +21093,16 @@ function AgentChatPaneContent({
       patchOutgoingMessage(sessionId, clientSendId, { takenBackBy: "cancel" });
       return;
     }
-    dropOutgoingMessages(sessionId, new Set([clientSendId]));
-    if (message.steerId) void cancelQueuedSteer(sessionId, message.steerId);
+    if (!message.steerId) {
+      dropOutgoingMessages(sessionId, new Set([clientSendId]));
+      return;
+    }
+    // Hidden at once. When its queue does not let it go, it shows again, with its X.
+    patchOutgoingMessage(sessionId, clientSendId, { takenBackBy: "cancel" });
+    void cancelQueuedSteer(sessionId, message.steerId).then((removed) => {
+      if (removed) dropOutgoingMessages(sessionId, new Set([clientSendId]));
+      else patchOutgoingMessage(sessionId, clientSendId, { takenBackBy: null });
+    });
   }, [cancelQueuedSteer, selectedSessionId]);
 
   const homeHandoffSubmitSeqRef = useRef(0);
@@ -22153,15 +22161,24 @@ function AgentChatPaneContent({
       { message: "The agent already had this message, so it was not removed.", kind: "status" },
       "A message was not removed",
     );
+    // The cancel does not say whether the agent took the message first, and the row that does can still be on its
+    // way here: its computer's own history says. Null: that could not be read.
+    const agentTookSteer = async (sessionId: string, steerId: string): Promise<boolean | null> => {
+      for (const waitMs of [0, 2_000, 6_000]) {
+        if (waitMs) await new Promise((resolve) => window.setTimeout(resolve, waitMs));
+        if (steerReachedAgent(residentRows(sessionId), steerId)) return true;
+        const snapshot = await withChatPin(sendPin(), (chatPin) => (
+          agentChatApiRef.current.getEventHistory({ sessionId, maxEvents: 200 }, chatPin)
+        )).catch(() => null);
+        if (snapshot && !snapshot.unavailable) return steerReachedAgent(snapshot.events, steerId);
+      }
+      return null;
+    };
     // Taken back while the call was out, and the chat has it in its queue. True: it is off, and no agent had it.
     // Then what Stop took back returns to the box.
     const takeOffQueue = async (sessionId: string, steerId: string, by: "cancel" | "stop"): Promise<boolean> => {
       if (!await cancelQueuedSteer(sessionId, steerId, sendPin())) return false;
-      // The cancel does not say whether the agent took it first, and the row that does can still be on its way
-      // here: its computer's own history says.
-      const agentHasIt = steerReachedAgent(residentRows(sessionId), steerId)
-        || await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.getEventHistory({ sessionId, maxEvents: 200 }, chatPin))
-          .then((snapshot) => steerReachedAgent(snapshot?.events ?? [], steerId), () => false);
+      const agentHasIt = await agentTookSteer(sessionId, steerId);
       if (agentHasIt) {
         if (by === "cancel") sayAgentHasIt(sessionId);
         return false;
@@ -22169,6 +22186,13 @@ function AgentChatPaneContent({
       if (by === "stop") {
         forgetDeliveredSend(sendId);
         putBackInDraft();
+        // Never lost, and never called unsent when nobody knows.
+        if (agentHasIt === null) {
+          noteForChat(sessionId, {
+            message: `${BRAND.NAME} couldn't check if the agent got this message. Look in the chat before you send it again.`,
+            kind: "status",
+          }, "Check a message before you send it again");
+        }
       }
       return true;
     };
@@ -22653,9 +22677,10 @@ function AgentChatPaneContent({
       };
       pendingSendListPatchRef.current = listPatch;
 
-      const steerMessage = async (): Promise<AgentChatSteerResult> => {
+      const steerMessage = async (): Promise<AgentChatSteerResult | null> => {
         if (freeModelSendSeenRef.current && onFreeModelAtSend) {
           await noteFreeModelChatSend(sessionId);
+          if (takenBackBy()) return null;
         }
         return await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.steer({
           sessionId,
@@ -22695,6 +22720,7 @@ function AgentChatPaneContent({
             && onFreeModelAtSend
           ) {
             await noteFreeModelChatSend(sessionId);
+            if (takenBackBy()) return;
           }
           sendTiming.attach(sessionId);
           sendTiming.mark("sendCalled");
