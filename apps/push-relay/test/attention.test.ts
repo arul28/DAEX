@@ -3594,6 +3594,44 @@ describe("account Attention contract", () => {
     }
   });
 
+  it("gives a first read every live item, however many tombstones came before", async () => {
+    const database = new SqliteD1Database();
+    const item = attentionTestInternals.parseAttentionItem(validAgentItem(), MACHINE_KEY);
+    if (!item) throw new Error("setup precondition: the Attention item must parse");
+    const deleted = 600;
+    try {
+      database.native.prepare("insert into attention_revisions (user_id, revision, updated_at) values (?, ?, ?)")
+        .run("account-a", deleted, "2026-07-28T07:00:00.000Z");
+      const bury = database.native.prepare(`
+        insert into attention_tombstones(user_id, item_id, source_revision, account_revision, deleted_at)
+        values (?, ?, 1, ?, '2026-07-28T07:00:00.000Z')
+      `);
+      for (let revision = 1; revision <= deleted; revision += 1) bury.run("account-a", `gone-${revision}`, revision);
+      const head = await attentionTestInternals.commitAttentionMachineChanges(makeAttentionEnv(database), {
+        userId: "account-a",
+        machineKey: MACHINE_KEY,
+        items: [item],
+        tombstones: [],
+        sealCapacityTombstones: false,
+        now: "2026-07-28T08:00:00.000Z",
+      });
+
+      const read = async (query: string) => await (
+        await accountRoute(database, "account-a", "GET", `/attention/account/snapshot?${query}`)
+      ).json() as { revision: number; items: Array<{ id: string }>; tombstones: Array<{ id: string }> };
+      const first = await read("since=0");
+      expect(first.items.map((entry) => entry.id)).toEqual([item.id]);
+      expect(first.revision).toBe(head);
+      expect(first.tombstones[0]?.id).toBe(`gone-${deleted}`);
+      // A reader that follows along still gets every tombstone, page by page.
+      const next = await read("since=1&streamId=account-a");
+      expect(next.tombstones[0]?.id).toBe("gone-2");
+      expect(next.revision).toBeLessThan(deleted);
+    } finally {
+      database.close();
+    }
+  });
+
   it("revives capacity-displaced items but seals confirmed removals", async () => {
     const database = new SqliteD1Database();
     const env = makeAttentionEnv(database);

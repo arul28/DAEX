@@ -3446,6 +3446,10 @@ async function handleSnapshot(
     requestedStreamId,
     userId,
   );
+  // A first read holds no items that a tombstone could delete. Old tombstones
+  // never cut its page short, or the newest items would wait for the reader's
+  // next poll. The newest tombstones go along for a reader that merges.
+  const firstRead = since === 0;
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const linkResults = (linksBatch?.results ?? []) as Array<{
@@ -3487,7 +3491,7 @@ async function handleSnapshot(
         select item_id, source_revision, account_revision, deleted_at
         from attention_tombstones
         where user_id = ? and account_revision > ?
-        order by account_revision asc
+        order by account_revision ${firstRead ? "desc" : "asc"}
         limit ?
       `).bind(userId, since, pageSize),
     ];
@@ -3512,7 +3516,7 @@ async function handleSnapshot(
   const itemBoundary = itemRowResults.length === pageSize
     ? Math.max(since, Number(itemRowResults.at(-1)?.account_revision ?? since) - 1)
     : Number.POSITIVE_INFINITY;
-  const tombstoneBoundary = tombstoneRowResults.length === pageSize
+  const tombstoneBoundary = !firstRead && tombstoneRowResults.length === pageSize
     ? Math.max(since, Number(tombstoneRowResults.at(-1)?.account_revision ?? since) - 1)
     : Number.POSITIVE_INFINITY;
   const boundary = Math.min(itemBoundary, tombstoneBoundary);

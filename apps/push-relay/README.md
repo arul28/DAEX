@@ -83,7 +83,7 @@ None of these routes returns a secret value.
 | POST | `/machines/:key/live-activity-tokens` | Upsert or remove one activity's update token (an empty token removes it). |
 | POST | `/machines/:key/publish` | Publish alert `notifications` and `liveActivity` events. |
 | POST | `/machines/:key/attention` | Publish the machine's Activity items (HMAC and Clerk bearer). |
-| GET | `/attention/account/snapshot?since=<revision>` | Read account Activity changes. |
+| GET | `/attention/account/snapshot?since=<revision>` | Read account Activity changes, in pages of 512, oldest first. Old removal marks do not cut the first read (`since=0`) short. |
 | POST | `/attention/account/ack` | Mark items seen or dismissed on every device. |
 | POST | `/attention/account/presence` | Report foreground presence, for desktop-first alerts. |
 | POST | `/attention/account/notify` | Send a custom push (`ade notify`): `title` (≤ 64), `body` (≤ 160), `deepLink` (`ade://` only), `machineKey`. 60 per account per hour, then `429` with `retryAfterSeconds`. |
