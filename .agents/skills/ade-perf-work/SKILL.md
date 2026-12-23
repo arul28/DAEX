@@ -827,6 +827,15 @@ events fell from 3,890 ms to 2,200 ms, and the row builder from 3.5 ms to
   relation with `recordAgentChatLiveAppend`, or every fold after it loses the
   shortcut. Do not build a new filtered array per event: `selectedEventsForDisplay`
   did, and that hid the append from the whole list.
+- **One new object can turn the tail patch off for the whole thread.** The
+  message list patches only the last row while text streams, but only if every
+  value that `groupedStage` compares keeps its identity. `turnSourcesByTurnId`
+  was a new `Map` for each token, and the time of the growing row moved for each
+  token (`unreadSince`, proofs), so the patch never ran: 40 full row builds for
+  40 tokens, 14 ms each at 1,500 events; now none, 1 ms each. Compare such times
+  with `tailStaysNewerThan`. In a chat with a web source, `deriveChatSources`
+  also read all prose again for each token: 10.9 ms at 5,000 events, now 0.2 ms
+  (it reads only the word that the text continues).
 - **A same-value `setState` is not free.** A locked pane wrote its own session
   id to `selectedSessionId` on every event. React cannot drop that write early
   while the component has other updates queued, so the 17,000-line pane ran

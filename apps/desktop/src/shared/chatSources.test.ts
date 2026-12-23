@@ -423,7 +423,8 @@ describe("deriveChatSources", () => {
     let collapsed = collapseChatTranscriptEventsIncrementalWithContext(events, [], [], null);
     let grouped = foldTurnFailureRows(groupChatTranscriptRows(filterVisibleTranscriptRows(collapsed.rows), []));
 
-    const steps: Array<{ delta: AgentChatEventEnvelope; expectTailOnly: boolean }> = [
+    // `sourcesKept`: the added event cannot change the sources, so the last answer itself comes back.
+    const steps: Array<{ delta: AgentChatEventEnvelope; expectTailOnly: boolean; sourcesKept?: boolean }> = [
       { delta: env({ type: "text", turnId: "t2", text: " with more tokens" }, 10), expectTailOnly: true },
       { delta: env({ type: "text", turnId: "t2", text: " see [spec](https://spec.example.com/v2)" }, 11), expectTailOnly: true },
       { delta: env({ type: "text", turnId: "t2", text: "\n```scene\n{}\n```" }, 12), expectTailOnly: false },
@@ -443,6 +444,24 @@ describe("deriveChatSources", () => {
       { delta: env({ type: "text", turnId: "t3", text: "Starting t3" }, 16), expectTailOnly: false },
       { delta: env({ type: "text", turnId: "t3", text: " streaming delta" }, 17), expectTailOnly: true },
       { delta: env({ type: "text", turnId: "t3", text: "\n~~~ SCENE\n{}\n~~~" }, 18), expectTailOnly: false },
+      { delta: env({ type: "user_message", turnId: "t4", text: "Look it up" }, 19), expectTailOnly: false },
+      {
+        delta: env({
+          type: "web_search",
+          turnId: "t4",
+          itemId: "w1",
+          query: "docs",
+          results: [{ url: "https://docs.example.com/a", title: "A" }],
+          status: "completed",
+        }, 20),
+        expectTailOnly: false,
+      },
+      // One link in pieces: it names the source above only until its last piece arrives.
+      { delta: env({ type: "text", turnId: "t4", text: "Read https://docs.exam" }, 21), expectTailOnly: false, sourcesKept: true },
+      { delta: env({ type: "text", turnId: "t4", text: "ple.com/a" }, 22), expectTailOnly: true, sourcesKept: false },
+      { delta: env({ type: "text", turnId: "t4", text: "/b" }, 23), expectTailOnly: true, sourcesKept: false },
+      { delta: env({ type: "text", turnId: "t4", text: " and then" }, 24), expectTailOnly: true, sourcesKept: true },
+      { delta: env({ type: "text", turnId: "t4", text: " the rest." }, 25), expectTailOnly: true, sourcesKept: true },
     ];
 
     for (const step of steps) {
@@ -471,7 +490,11 @@ describe("deriveChatSources", () => {
       }
 
       const freshCopy = nextEvents.slice();
+      const sourcesBefore = deriveChatSources(events);
       expect(deriveChatSources(nextEvents)).toEqual(deriveChatSources(freshCopy));
+      if (step.sourcesKept !== undefined) {
+        expect(deriveChatSources(nextEvents) === sourcesBefore).toBe(step.sourcesKept);
+      }
       expect(deriveStaleInterruptReceiptsIncremental(nextEvents, receiptIdentity)).toEqual(
         deriveStaleInterruptReceiptsIncremental(freshCopy, receiptIdentity),
       );

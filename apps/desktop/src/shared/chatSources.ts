@@ -454,7 +454,6 @@ function pushUnique<T>(list: T[], value: T): void {
 type CachedChatSourcesEntry = {
   provider: string | null;
   result: ChatSources;
-  hasUncitedUrlSource: boolean;
 };
 
 const chatSourcesCacheByEvents = new WeakMap<
@@ -462,10 +461,58 @@ const chatSourcesCacheByEvents = new WeakMap<
   CachedChatSourcesEntry
 >();
 
-function eventMayAffectChatSources(
-  event: AgentChatEvent,
-  hasUncitedUrlSource: boolean,
+type AssistantTextEvent = Extract<AgentChatEvent, { type: "text" }>;
+
+/** The message a fragment of assistant prose belongs to. */
+function proseMessageKey(event: AssistantTextEvent): string {
+  return text(event.messageId) ?? `${text(event.turnId) ?? ""}:${text(event.itemId) ?? ""}`;
+}
+
+/** The part of `prose` after the last character that no {@link PROSE_URL} can hold, or null without one. */
+function proseAfterUrlBreak(prose: string): string | null {
+  for (let at = prose.length - 1; at >= 0; at -= 1) {
+    if (/[\s<>]/.test(prose[at]!)) return prose.slice(at + 1);
+  }
+  return null;
+}
+
+/**
+ * Whether the assistant text at `index` changes which of `sources` its message
+ * links to. A URL never crosses a space, so only the word the text continues
+ * counts, not the message (or the transcript) before it. A link can also stop
+ * being one: `https://a.dev/x` names a source until `/y` arrives.
+ */
+function textChangesCitedSources(
+  events: readonly AgentChatEventEnvelope[],
+  index: number,
+  added: AssistantTextEvent,
+  sources: readonly ChatSource[],
 ): boolean {
+  if (!added.text || !sources.some((source) => source.url)) return false;
+  const messageKey = proseMessageKey(added);
+  let word = "";
+  for (let at = index - 1; at >= 0; at -= 1) {
+    const earlier = events[at]!.event;
+    if (earlier.type !== "text" || !earlier.text || proseMessageKey(earlier) !== messageKey) continue;
+    const rest = proseAfterUrlBreak(earlier.text);
+    word = (rest ?? earlier.text) + word;
+    if (rest !== null) break;
+  }
+  const before = linkedSourceUrls(word);
+  const after = linkedSourceUrls(word + added.text);
+  return sources.some(({ id }) => {
+    if (!id.startsWith("url:")) return false;
+    const url = id.slice("url:".length);
+    return before.has(url) !== after.has(url);
+  });
+}
+
+function eventMayAffectChatSources(
+  events: readonly AgentChatEventEnvelope[],
+  index: number,
+  sources: readonly ChatSource[],
+): boolean {
+  const event = events[index]!.event;
   switch (event.type) {
     case "user_message":
       return Boolean(event.attachments?.length || event.contextAttachments?.length);
@@ -475,7 +522,7 @@ function eventMayAffectChatSources(
     case "tool_result":
       return true;
     case "text":
-      return hasUncitedUrlSource && Boolean(event.text);
+      return textChangesCitedSources(events, index, event, sources);
     default:
       return false;
   }
@@ -496,7 +543,7 @@ export function deriveChatSources(
     if (baseCached && baseCached.provider === provider) {
       let mayChange = false;
       for (let i = liveAppend.appendedFrom; i < events.length; i += 1) {
-        if (eventMayAffectChatSources(events[i]!.event, baseCached.hasUncitedUrlSource)) {
+        if (eventMayAffectChatSources(events, i, baseCached.result.sources)) {
           mayChange = true;
           break;
         }
@@ -603,8 +650,7 @@ export function deriveChatSources(
 
     if (event.type === "text") {
       if (!event.text) continue;
-      const messageKey = text(event.messageId)
-        ?? `${text(event.turnId) ?? ""}:${text(event.itemId) ?? ""}`;
+      const messageKey = proseMessageKey(event);
       const fragments = assistantProse.get(messageKey);
       if (fragments) fragments.push(event.text);
       else assistantProse.set(messageKey, [event.text]);
@@ -764,15 +810,7 @@ export function deriveChatSources(
     if (list.length) byTurn.set(turnId, list);
   }
   const result: ChatSources = { sources, cited, web, files, apps, total: sources.length, byTurn };
-  let hasUncitedUrlSource = false;
-  for (let i = 0; i < sources.length; i += 1) {
-    const s = sources[i]!;
-    if (s.url && !s.cited) {
-      hasUncitedUrlSource = true;
-      break;
-    }
-  }
-  chatSourcesCacheByEvents.set(events, { provider, result, hasUncitedUrlSource });
+  chatSourcesCacheByEvents.set(events, { provider, result });
   return result;
 }
 

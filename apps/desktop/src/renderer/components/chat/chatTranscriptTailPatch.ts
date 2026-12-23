@@ -21,8 +21,8 @@ function hasSceneFenceText(text: string): boolean {
  * The tail row's `timestamp` MAY advance as new streaming tokens arrive: every
  * row-list memo patches the tail row with `nextTail` (preserving its fresh
  * timestamp), and timestamp-sensitive memos (`turnProofTimeline` when proof
- * artifacts exist, `groupedRows` when `unreadSince` is set) check timestamp
- * equality themselves.
+ * artifacts exist, `groupedRows` when `unreadSince` is set) ask
+ * `tailStaysNewerThan` themselves.
  *
  * When true, every structural transcript derivation (`doneTurnIds`,
  * `compactOnlyTurnIds`, `turnFolds`, `wakeChains`, `sceneAnswers`,
@@ -55,6 +55,22 @@ export function detectTailOnlyTextGrowth(
     if (prevRows[i] !== nextRows[i]) return false;
   }
   return true;
+}
+
+/**
+ * Whether the growing tail row was, and still is, newer than each of `times`
+ * (epoch ms; an unreadable one is skipped). What places those times among the
+ * rows then gives the same answer, although each token moves the tail's time.
+ */
+export function tailStaysNewerThan(
+  prevTail: ChatTranscriptRenderEnvelope | null,
+  nextTail: ChatTranscriptRenderEnvelope | null,
+  times: readonly number[],
+): boolean {
+  if (!prevTail || !nextTail) return false;
+  if (prevTail.timestamp === nextTail.timestamp) return true;
+  const earlier = Math.min(Date.parse(prevTail.timestamp), Date.parse(nextTail.timestamp));
+  return Number.isFinite(earlier) && !times.some((at) => at >= earlier);
 }
 
 /**
