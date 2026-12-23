@@ -663,8 +663,14 @@ export async function startCloudUpdate(
       && computer.template_version === computer.update_failed_template
       && computer.previous_template != null);
   const previousDbCompat = preservePrevious ? beforeMeta?.previous_db_compat_level ?? null : null;
-  const automaticRollbackGuard = reason === "manual"
-    ? ""
+  const rollbackClaimGuard = reason === "manual"
+    ? ` and not (coalesce(update_state, '') = 'failed' and coalesce(update_reason, '') = 'wake_rollback' and update_started_at is not null)
+        and not exists (
+          select 1 from cloud_computer_update_meta
+           where instance_id = cloud_computers.instance_id
+             and in_flight_started_at is not null
+             and ? - in_flight_started_at < ${IN_FLIGHT_UPDATE_LEASE_MS}
+        )`
     : " and not (coalesce(update_state, '') = 'failed' and coalesce(update_reason, '') in ('rollback', 'wake_rollback') and update_started_at is not null)";
   const claimed = await env.DB.prepare(`
     update cloud_computers set previous_template = case
@@ -674,8 +680,8 @@ export async function startCloudUpdate(
       template_version = ?, update_state = 'updating',
       update_started_at = ?, update_reason = ?, update_error = null, update_expects_report = ?
     where instance_id = ? and deleted_at is null
-      and coalesce(update_state, '') <> 'updating'${automaticRollbackGuard}
-  `).bind(target, now, reason, expects, computer.instance_id).run();
+      and coalesce(update_state, '') <> 'updating'${rollbackClaimGuard}
+  `).bind(target, now, reason, expects, computer.instance_id, ...(reason === "manual" ? [now] : [])).run();
   if (claimed.meta.changes !== 1) throw new CloudUpdateInProgressError();
   const before = { ...computer };
   // An automatic update of an awake computer — or a wake-triggered update of a

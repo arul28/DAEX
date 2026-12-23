@@ -6180,13 +6180,59 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
       // card and this host process's boot time (after a resize/move reboot). Do NOT
       // short-circuit on `summary.status === "active"` / `turnAcceptedAt`, because host
       // auto-resume after a reboot can mark the chat active without a human message.
+      // If a long active turn pushed the triggering `user_message` past the 250-event
+      // tail while still within this boot window, page backward via `getChatEventHistoryPage`
+      // until we reach the card, a human `user_message`, or pre-boot timestamps.
       const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch((error: unknown) => {
         runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
         return null;
       });
-      const events = history?.events ?? [];
-      if (!events.length) return false;
+      const initialEvents = history?.events ?? [];
+      if (!initialEvents.length) return false;
       const targetCardId = `cloud_tier_request:${requestId}`;
+      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
+      type ChatEventList = typeof initialEvents;
+      const chunks: ChatEventList[] = [initialEvents];
+      const findCard = (list: ChatEventList): boolean =>
+        list.some((entry) => entry.event.type === "ade_card" && entry.event.cardId === targetCardId);
+      const oldestTimestampOf = (list: ChatEventList): number => {
+        for (const entry of list) {
+          const ts = Date.parse(entry.timestamp);
+          if (Number.isFinite(ts)) return ts;
+        }
+        return Number.NEGATIVE_INFINITY;
+      };
+      if (
+        !findCard(initialEvents)
+        && oldestTimestampOf(initialEvents) >= hostBootMs
+        && history?.hasOlderHistory === true
+        && typeof history.tailStartOffset === "number"
+        && history.tailStartOffset > 0
+        && typeof holder.chat.getChatEventHistoryPage === "function"
+      ) {
+        let cursor: number | null = history.tailStartOffset;
+        for (let pageIndex = 0; pageIndex < 16 && cursor != null && cursor > 0; pageIndex += 1) {
+          const page: Awaited<ReturnType<typeof holder.chat.getChatEventHistoryPage>> | null = await holder.chat
+            .getChatEventHistoryPage(chatSessionId, { beforeOffset: cursor })
+            .catch((error: unknown) => {
+              runtime.logger.warn("cloud.tier_request_resume_page_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
+              return null;
+            });
+          const pageEvents = page?.events ?? [];
+          if (!pageEvents.length) break;
+          chunks.unshift(pageEvents);
+          if (
+            findCard(pageEvents)
+            || oldestTimestampOf(pageEvents) < hostBootMs
+            || !page?.hasMore
+            || page.startOffset >= cursor
+          ) {
+            break;
+          }
+          cursor = page.startOffset;
+        }
+      }
+      const events = chunks.length === 1 ? initialEvents : chunks.flat();
       let cardIndex = -1;
       let cardTs = Number.NEGATIVE_INFINITY;
       for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -6198,7 +6244,6 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
           break;
         }
       }
-      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
       const anchorMs = Math.max(cardTs, hostBootMs);
       const tail = cardIndex >= 0 ? events.slice(cardIndex + 1) : events;
       return tail.some((entry) => {
@@ -6208,8 +6253,8 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
           const meta = (entry.event as { metadata?: { hostContinuation?: unknown } }).metadata;
           return !meta?.hostContinuation;
         }
-        // If >250 events occurred since the card so the card scrolled out of the tail,
-        // a completed turn after this container booted also proves the chat already resumed.
+        // If even after bounded paging the card scrolled off and a turn completed
+        // after this container booted without a hostContinuation marker, treat as resumed.
         return cardIndex === -1 && entry.event.type === "done";
       });
     },
