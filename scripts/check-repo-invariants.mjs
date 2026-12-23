@@ -1182,9 +1182,10 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
 }
 
 /**
- * iOS draws an SVG path with squeezed arc flags wrong ("a4 4 0 012-3" where
- * "0 0 1 2 -3" is meant), so half of a logo goes missing. Browsers draw both
- * forms, so nobody notices on desktop. Write the two flags on their own.
+ * iOS draws part of an SVG wrong when three or more arcs share one command and
+ * a flag touches what follows it ("a1 1 0 012-3 1 1 0 012-3 1 1 0 012-3").
+ * One or two arcs are read right, and so is every form with the flags apart.
+ * Browsers read them all, so nobody notices on desktop.
  */
 export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
   const errors = [];
@@ -1204,17 +1205,20 @@ export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
       if (!entry.name.endsWith(".svg")) continue;
       const text = fs.readFileSync(full, "utf8");
       const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
-        [...d.matchAll(/[aA]([^a-zA-Z]*)/g)].some(([, args]) => {
+        [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
+          let arcs = 0;
+          let touching = false;
           let rest = args;
           for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
+            arcs += 1;
             // "0 1-3" is fine: the sign starts the next number.
-            if (!hit.groups.gap || /[\d.]/.test(hit.groups.next)) return true;
+            touching ||= !hit.groups.gap || /[\d.]/.test(hit.groups.next);
             rest = rest.slice(hit[0].length);
           }
-          return false;
+          return arcs > 2 && touching;
         }));
       if (squeezed) {
-        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws squeezed ones wrong.`);
+        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws chained arcs wrong without it.`);
       }
     }
   };

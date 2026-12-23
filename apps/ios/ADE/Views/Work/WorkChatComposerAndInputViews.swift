@@ -2019,10 +2019,13 @@ struct WorkStructuredQuestionCard: View {
         .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
         .disabled(busy)
         .accessibilityLabel("Next question")
-      } else if let skippedPage, isQuestionAnswered(activeQuestion) {
-        Button("\(question.questions.filter { !isQuestionAnswered($0) }.count) left to answer") { show(skippedPage) }
+      } else if let skippedPage {
+        // Short, so the row stays one row.
+        let left = question.questions.filter { !isQuestionAnswered($0) }.count
+        Button("\(left) left") { show(skippedPage) }
           .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
           .disabled(busy)
+          .accessibilityLabel("\(left) left to answer")
       } else {
         Button(submitLabel) {
           Task { await submitAll() }

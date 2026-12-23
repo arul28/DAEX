@@ -43,7 +43,13 @@ export function usePromptCardAsker(family: string | null): PromptCardAsker {
 const PromptCardStopContext = createContext<ReactNode>(null);
 export const PromptCardStopProvider = PromptCardStopContext.Provider;
 export function PromptCardStop() {
-  return <>{useContext(PromptCardStopContext)}</>;
+  const stop = useContext(PromptCardStopContext);
+  return stop ? <span className="contents" data-prompt-card-stop="">{stop}</span> : null;
+}
+
+/** Stop and its menu are not the card's own: Enter there stops the turn, it never answers the card. */
+function fromStop(event: { target: EventTarget }): boolean {
+  return event.target instanceof Element && event.target.closest("[data-prompt-card-stop], [data-active-stop-menu]") != null;
 }
 
 /** White or near-black words, whichever reads better on a color. */
@@ -132,8 +138,8 @@ export function PromptCard({
       data-testid={testId}
       data-art={art ? "true" : undefined}
       className={cn("ade-pc", className)}
-      onKeyDown={onKeyDown}
-      onMouseDown={onMouseDown}
+      onKeyDown={onKeyDown && ((event) => { if (!fromStop(event)) onKeyDown(event); })}
+      onMouseDown={onMouseDown && ((event) => { if (!fromStop(event)) onMouseDown(event); })}
       onDragOver={onDragOver}
       onDrop={onDrop}
       tabIndex={-1}

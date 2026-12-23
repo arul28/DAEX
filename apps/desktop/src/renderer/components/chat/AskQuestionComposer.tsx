@@ -526,6 +526,10 @@ export function AskQuestionComposer({
     // sends two `chat.respondToInput` for one itemId (Codex answers the second
     // with "That request is no longer active"; OpenCode throws).
     if (event.key === "Enter" && !event.shiftKey && !inField) {
+      // A focused button keeps its own Enter: "Not now" must never send. On an
+      // answer, or on the tab already open, Enter moves on.
+      const button = target?.closest("button");
+      if (button && !button.matches("[role='radio'], [role='checkbox'], [role='tab'][aria-selected='true']")) return;
       event.preventDefault();
       if (canAdvance) advance();
     }
