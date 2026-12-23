@@ -226,6 +226,7 @@ import {
 import { redactDiagnosticText } from "./services/diagnostics/diagnosticReport";
 import { sanitizeAgentFailureText } from "../../desktop/src/shared/chatErrorPresentation";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { browserSignInAsk } from "../../desktop/src/shared/types/builtInBrowser";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../desktop/src/shared/chatLaunch";
 import { blockingSetupDone } from "../../desktop/src/shared/laneSetupBackground";
 export { readInstalledDesktopVersion };
@@ -23183,7 +23184,7 @@ function buildBrowserHandoffPlan(args: string[], literalTail: string[] = []): Cl
   const steps = [
     actionStep("handoff", "built_in_browser", "startHandoff", startArgs),
     actionStep("attention", "session", "requestSessionAttention", {
-      message: `Sign in for me: ${reason}`,
+      message: browserSignInAsk(reason),
       // The phone alert's subject is the ask, not the session, so it reads
       // "Sign in for me" / "<reason>" instead of "<chat> needs you".
       alertTitle: "Sign in for me",
@@ -37948,6 +37949,7 @@ async function runServe(
       return await scoutRelay.send(notice);
     };
     let router: ReturnType<typeof createBotHostRouter> | null = null;
+    let syncHost: import("./services/sync/botRemoteCommands").BotsSyncHost | null = null;
     const link = (): import("./services/bots/botHostRouter").ScoutsLink | null => router
       ? {
           registry,
@@ -37968,6 +37970,7 @@ async function runServe(
             const scope = router!.chatScope(botId);
             return scope ? { projectId: scope.kind === "project" ? scope.projectId : BOTS_SCOPE_PROJECT_ID } : null;
           },
+          syncHost: () => syncHost,
         }
       : null;
     const botsScope = new BotsScope({
@@ -38023,6 +38026,19 @@ async function runServe(
       logger: headlessProjectLogger,
     });
     const linked = link()!;
+    syncHost = {
+      list: () => registry.read(),
+      available: () => registry.available(),
+      call: router.call,
+      adoptChat: router.adoptChat,
+      writeRegistry: (writes) => registry.write(writes),
+      subscribe: linked.subscribe,
+      chatTarget: linked.chatTarget,
+      screen: (botId) => botsScope.screenHost(botId),
+      tools: (botId) => botsScope.toolsHost(botId),
+      unsubscribeScreen: (subscriptionId, connectionId) => botsScope.unsubscribeScreen(subscriptionId, connectionId),
+      releaseScreenConnection: (connectionId) => botsScope.releaseScreenConnection(connectionId),
+    };
     return {
       registry,
       router,
@@ -38033,18 +38049,7 @@ async function runServe(
       botsStateRoot: resolveBotsStateRoot(layout),
       projectId: BOTS_SCOPE_PROJECT_ID,
       localDeviceId,
-      syncHost: {
-        list: () => registry.read(),
-        available: () => registry.available(),
-        call: router.call,
-        adoptChat: router.adoptChat,
-        writeRegistry: (writes: import("../../desktop/src/shared/types/bots").BotRegistryChange[]) => registry.write(writes),
-        subscribe: linked.subscribe,
-        chatTarget: linked.chatTarget,
-        screen: (botId: import("../../desktop/src/shared/types/bots").BotId) => botsScope.screenHost(botId),
-        unsubscribeScreen: (subscriptionId: string, connectionId: string | null) => botsScope.unsubscribeScreen(subscriptionId, connectionId),
-        releaseScreenConnection: (connectionId: string) => botsScope.releaseScreenConnection(connectionId),
-      },
+      syncHost,
     };
   })().catch((error: unknown) => {
     // Scouts are optional: every chat, lane and terminal on this machine needs

@@ -64,6 +64,7 @@ import {
 import { MacDesktopFullscreenView } from "./MacDesktopFullscreenView";
 import { CloudMacEmbedView } from "./CloudMacEmbedView";
 import { ScreenStopQuestion } from "./ScreenStopQuestion";
+import { useToolRowsAbove } from "../terminals/workToolsMaximize";
 import { ScreenControlButton, ScreenTakeOverLayer } from "./ScreenTakeOver";
 import { WindowsDesktopStateCard } from "./WindowsDesktopStateCard";
 import { LinuxDesktopSetupCard, linuxScreenSetupNeeded } from "./LinuxDesktopSetupCard";
@@ -159,6 +160,8 @@ const MacDesktopWindowCard = memo(function MacDesktopWindowCard({
 });
 
 export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanelController }) {
+  // A scout's panel has Take over and Done — hand back in its own rows. Full screen covers those, so it keeps the button.
+  const rowsAbove = useToolRowsAbove();
   const {
     laneId, laneName, sessionId, runtimePin, machineFacts, status, statusError, setStatusError, readError,
     unconfirmed, stopDisplay, stopping, start, starting, gaveUp, notParked, dismissNotParked,
@@ -169,19 +172,22 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
     supported, iHaveControl, parkedWindows, claimAppIcons, missingPermissions, takeoverBlocked, permissionCheck, confirmStop,
     setConfirmStop, restartingCapture, restartCapture, canRecheckPermissions, hostScreenIsLocal,
     connectSlow, videoDetailsOpen, setVideoDetailsOpen, laneHostIsLocal, laneNames, live,
-    cursorPoint, contentBox, lastFrame, handoverFrame, returnControl, takeControl, realInput, recording, toggleRecording,
+    cursorPoint, contentBox, lastFrame, handoverFrame, returnToAgent, takeOverPicture, realInput, recording, toggleRecording,
     saveScreenshot, openReceipt, nowTick, present, refreshClaimable, claimWindow, releaseWindowById, openApp, closeWindowById,
     selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, SETTINGS_PANE, desktopTool, hostPlatform, seatKind, owner,
     cloudMacEmbed,
   } = controller;
-  // A scout's own screen: its words say scout, and only the scout starts it (from its chat).
-  const scoutScreen = owner === "bot";
-  const ownerNoun = scoutScreen ? BRAND.BOT_NOUN : "lane";
+  // A scout's own screen is a lane's in every way but the word.
+  const ownerNoun = owner === "bot" ? BRAND.BOT_NOUN : "lane";
   // The host's own answer, else what the Work tab knows: an unreachable host
   // answers nothing, and the name must still match the tab.
   const platform = status?.platform ?? hostPlatform ?? null;
   const windowsHost = desktopTool === "windows-desktop" || platform === "win32";
-  const desktopName = desktopToolProductName(windowsHost ? "windows-desktop" : "mac-desktop", platform);
+  // A scout's tab says "Screen", so its cards do too.
+  const desktopName = owner === "bot"
+    ? "the screen"
+    : desktopToolProductName(windowsHost ? "windows-desktop" : "mac-desktop", platform);
+  const desktopNameFirst = desktopName.charAt(0).toUpperCase() + desktopName.slice(1);
   const windowsShared = Boolean(display) && seatKind === "windows-shared";
   // A private Windows screen is another Windows session: a window cannot move
   // between it and the user's screen, so the two "move" controls are not drawn.
@@ -214,11 +220,12 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
    * Every screen without a picture keeps a slim top row with the per-chat
    * floating-preview toggle, as the Apple tool's rail does. The Off, permission
    * and waiting screens used to return early with no row at all, so the toggle
-   * was only reachable once a display was live.
+   * was only reachable once a display was live. A scout's panel has no such
+   * toggle, so there the row is empty and goes away.
    */
   const idle = (screen: ReactNode) => (
     <div className="relative flex h-full min-h-0 flex-col gap-2" data-testid="mac-desktop-panel">
-      <div className={cn(WORK_TOOL_CHROME_ROW, "flex-nowrap justify-end gap-1")} data-testid="mac-desktop-idle-row">
+      <div className={cn(WORK_TOOL_CHROME_ROW, "flex-nowrap justify-end gap-1 empty:hidden")} data-testid="mac-desktop-idle-row">
         <WorkToolPreviewControls tool="mac-desktop" chatSessionId={sessionId} showMaximize={false} />
       </div>
       <div className="min-h-0 flex-1">{screen}</div>
@@ -340,14 +347,14 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
           lastCheck={permissionCheck}
           onOpenSettings={(kind) => openSettingsPane(SETTINGS_PANE[kind])}
           onCheckAgain={() => void checkAgain()}
-          onStartAnyway={scoutScreen || missingPermissions.includes("screenRecording") ? null : () => void start()}
+          onStartAnyway={missingPermissions.includes("screenRecording") ? null : () => void start()}
         />
       );
     }
     // A Linux computer with no virtual display installed: set it up here, one
     // click, instead of a Start that fails with a terminal command.
     const linuxFacts = platform === "linux" ? status.linuxDesktop ?? null : null;
-    if (linuxFacts && !scoutScreen && linuxScreenSetupNeeded(linuxFacts)) {
+    if (linuxFacts && linuxScreenSetupNeeded(linuxFacts)) {
       return idle(
         <LinuxDesktopSetupCard
           facts={linuxFacts}
@@ -364,9 +371,9 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
         <MacDesktopStateCard
           testId="mac-desktop-failed"
           tone="error"
-          title={gaveUp ? `${desktopName} did not start` : "Something went wrong"}
+          title={gaveUp ? `${desktopNameFirst} did not start` : "Something went wrong"}
           detail={statusError}
-          actions={scoutScreen ? undefined : (
+          actions={(
             <button
               type="button"
               data-testid="mac-desktop-start"
@@ -384,10 +391,8 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
       <MacDesktopStateCard
         testId="mac-desktop-off"
         tone="idle"
-        title={`${desktopName} is off`}
-        detail={scoutScreen
-          ? `A private screen for this ${ownerNoun}'s apps. It starts when the ${ownerNoun} opens it.`
-          : "A private screen for this lane's apps."}
+        title={`${desktopNameFirst} is off`}
+        detail={`A private screen for this ${ownerNoun}'s apps.`}
         footer={appsLeftOpen.length > 0 ? (
           /* The apps the stop could not quit, in the driver's own sentence.
              Nothing at all when every app quit. */
@@ -410,7 +415,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
             ))}
           </ul>
         ) : null}
-        actions={scoutScreen ? undefined : (
+        actions={(
           <button
             type="button"
             data-testid="mac-desktop-start"
@@ -549,13 +554,13 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
               onReturn={cloudMacEmbed.watchOnly}
               suffix={suffix}
             />
-          ) : null) : (
+          ) : null) : rowsAbove && scope === "pane" ? null : (
             <ScreenControlButton
               driving={iHaveControl}
               busy={busy}
               blockedReason={takeoverBlocked ? "Grant the permissions first" : null}
-              onTakeOver={() => void takeControl()}
-              onReturn={() => void returnControl()}
+              onTakeOver={takeOverPicture}
+              onReturn={returnToAgent}
               suffix={suffix}
             />
           )}
@@ -763,7 +768,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
       return {
         key: `unconfirmed:${readError ?? ""}`,
         tone: "error",
-        sentence: `${desktopName} is not answering. This picture may be out of date.`,
+        sentence: `${desktopNameFirst} is not answering. This picture may be out of date.`,
         detail: readError === MAC_DESKTOP_NOT_ANSWERING ? null : readError,
         actions: [
           { label: "Try again", onClick: () => void readAgain() },
@@ -843,7 +848,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
         title={stopped ? "Video stopped" : "The picture is not coming through"}
         line={restartingCapture
           ? "Restarting the capture…"
-          : stopped ? `${desktopName} is still running.` : `${desktopName} is up, but no video has arrived yet.`}
+          : stopped ? `${desktopNameFirst} is still running.` : `${desktopNameFirst} is up, but no video has arrived yet.`}
       >
           {restartingCapture ? null : (
           <div className="flex items-center gap-3">
@@ -924,7 +929,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
     }
     // A card in the middle of the picture (no video, nothing open) keeps its place.
     const offer = live.status === "playing" && !takeoverBlocked && !emptyScreenHint;
-    return <ScreenTakeOverLayer testId={`mac-desktop-screen${suffix}`} busy={busy} onTakeOver={offer ? () => void takeControl() : null} />;
+    return <ScreenTakeOverLayer testId={`mac-desktop-screen${suffix}`} busy={busy} onTakeOver={offer ? takeOverPicture : null} />;
   };
 
   /** Missing grants while a display is live: the card, not a strip line. */

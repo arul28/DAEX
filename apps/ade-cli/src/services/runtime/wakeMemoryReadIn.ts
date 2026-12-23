@@ -25,11 +25,17 @@ import { Worker } from "node:worker_threads";
  * still while the container is frozen), or its own tick arriving a minute
  * late. Then it reads the brain's readable anonymous mappings through
  * `/proc/self/mem` (where the V8 heap and malloc live), 1 MB at a time. The
- * reads copy into a scratch buffer and change nothing: a page never written
- * reads as the shared zero page, so the brain's own memory does not grow
- * (measured: it did not; its page tables grew about 5 MB). A page in swap
- * (zram on a DAEX Cloud computer) would come back into memory, so
+ * reads copy into a scratch buffer and change nothing. A page in swap (zram on
+ * a full DAEX Cloud computer) would come back into memory, so
  * `/proc/self/pagemap` is read first and those pages are left where they are.
+ *
+ * On Linux a page never written reads as the shared zero page, so the brain's
+ * memory does not grow. gVisor (a Small computer) has no such page and no
+ * pagemap: a read there gives the page real memory. V8 reserves 512 MB of code
+ * space for each isolate and uses a few, so reading everything took 1.6 GB of
+ * a 4 GB computer after each wake, and the memory guard then killed the
+ * agents (2026-12-23). With no pagemap, only a mapping at least half in memory
+ * (`Rss` in `/proc/self/smaps`) is read.
  * Code is left out: read in, the executable's pages added 64 MB to the RSS for
  * little gain. A mapping that cannot be read is skipped.
  *
@@ -55,15 +61,24 @@ const fs = require("node:fs");
 const { performance } = require("node:perf_hooks");
 const { tickMs, jumpMs, chunkBytes, maxBytes } = workerData;
 
-function anonymousMappings() {
-  const ranges = [];
-  for (const line of fs.readFileSync("/proc/self/maps", "utf8").split("\\n")) {
+/** Each readable anonymous mapping, with the bytes of it in memory (null in maps, which does not say). */
+function anonymousMappings(file) {
+  const found = [];
+  let current = null;
+  for (const line of fs.readFileSync(file, "utf8").split("\\n")) {
     const m = /^([0-9a-f]+)-([0-9a-f]+) (\\S{4}) \\S+ \\S+ \\S+\\s*(.*)$/.exec(line);
-    if (!m || m[3][0] !== "r" || m[3][3] !== "p") continue;
-    const name = m[4];
-    if (name === "" || name === "[heap]" || name === "[stack]") ranges.push([parseInt(m[1], 16), parseInt(m[2], 16)]);
+    if (!m) {
+      const rss = current && /^Rss:\\s+(\\d+) kB/.exec(line);
+      if (rss) current.resident = Number(rss[1]) * 1024;
+      continue;
+    }
+    current = null;
+    if (m[3][0] !== "r" || m[3][3] !== "p") continue;
+    if (m[4] !== "" && m[4] !== "[heap]" && m[4] !== "[stack]") continue;
+    current = { start: parseInt(m[1], 16), end: parseInt(m[2], 16), resident: null };
+    found.push(current);
   }
-  return ranges;
+  return found;
 }
 
 /** The kernel's page size: /proc/self/pagemap holds one 8-byte entry per page. */
@@ -90,12 +105,12 @@ function readIn(jumpedMs) {
   let mapFd = -1;
   let bytes = 0;
   let swapped = 0;
+  let skipped = 0;
   let pagemapMisses = 0;
   let failed = 0;
   try {
     fd = fs.openSync("/proc/self/mem", "r");
-    // A page in swap would be read back into memory: it stays in swap. With no
-    // pagemap to tell, every page is read.
+    // A page in swap would be read back into memory: it stays in swap.
     try { mapFd = fs.openSync("/proc/self/pagemap", "r"); } catch {}
     const page = pageSize();
     const scratch = Buffer.allocUnsafe(chunkBytes);
@@ -107,7 +122,12 @@ function readIn(jumpedMs) {
         failed += 1;
       }
     };
-    for (const [start, end] of anonymousMappings()) {
+    // No pagemap: a read gives a page never used real memory, so a mapping mostly out of memory is left out.
+    for (const { start, end, resident } of anonymousMappings(mapFd >= 0 ? "/proc/self/maps" : "/proc/self/smaps")) {
+      if (mapFd < 0 && (resident === null || resident * 2 < end - start)) {
+        skipped += end - start;
+        continue;
+      }
       for (let at = start; at < end && bytes < maxBytes; at += chunkBytes) {
         const length = Math.min(chunkBytes, end - at);
         const pages = Math.ceil(length / page);
@@ -153,6 +173,7 @@ function readIn(jumpedMs) {
     ms: Math.round(performance.now() - startedAt),
     mb: Math.round(bytes / 1048576),
     swappedMb: Math.round(swapped / 1048576),
+    skippedMb: Math.round(skipped / 1048576),
     pagemap: mapFd >= 0,
     // Chunks read whole because their pagemap read failed (swapped pages came back with them).
     pagemapMisses,
@@ -175,7 +196,7 @@ setInterval(() => {
 `;
 
 type ReadInMessage =
-  | { type: "done"; jumpedMs: number; ms: number; mb: number; swappedMb: number; pagemap: boolean; pagemapMisses: number; failedReads: number }
+  | { type: "done"; jumpedMs: number; ms: number; mb: number; swappedMb: number; skippedMb: number; pagemap: boolean; pagemapMisses: number; failedReads: number }
   | { type: "failed"; error: string };
 
 type Logger = {

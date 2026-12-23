@@ -26,6 +26,12 @@ export const USER_BROWSER_DETACHED_PREFIX = "detached:";
 /** The first line of every command made while attached: `target: your Google Chrome on <machine>`. */
 export const USER_BROWSER_TARGET_PREFIX = "target:";
 
+/**
+ * In place of the machine, for the Chromium on a lane's or a scout's own
+ * screen: it is the agent's browser, not one of the user's.
+ */
+export const USER_BROWSER_PRIVATE_SCREEN = "the private screen";
+
 export function userBrowserTargetLabel(browserLabel: string, machine: string): string {
   return `your ${browserLabel} on ${machine}`;
 }

@@ -12,6 +12,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
+import { MAC_DESKTOP_LANE_FREE_ACTIONS } from "../../../../desktop/src/shared/types/macDesktop";
+import { WORK_TOOL_SHOW_REQUEST_EVENT } from "../../../../desktop/src/shared/types/workToolShow";
 
 // The bots scope's id lives with the screen pin that addresses it (`shared/botScreen.ts`).
 export { BOTS_SCOPE_PROJECT_ID } from "../../../../desktop/src/shared/botScreen";
@@ -85,37 +87,72 @@ export function botsScopeProjectCommandRefusal(method: string, params: Record<st
 }
 
 /**
+ * Whose screen and browser tabs a chat acts on: its lane's on a project
+ * runtime; in the bots scope its scout's (`seatOwnerOfChat`), never the one
+ * lane every scout's chat shares there.
+ */
+export function chatSeatOwnerId(
+  runtime: {
+    seatOwnerOfChat?: ((chatSessionId: string) => string | null) | null;
+    sessionService: { get(sessionId: string): { laneId?: string | null } | null | undefined };
+  },
+  chatSessionId: string,
+): string | null {
+  if (runtime.seatOwnerOfChat) return runtime.seatOwnerOfChat(chatSessionId);
+  return runtime.sessionService.get(chatSessionId)?.laneId?.trim() || null;
+}
+
+/**
  * What the person's own client (no chat, the trusted role; this computer's
  * DAEX or another of their computers over its paired link) may do in the bots
- * scope: watch a scout's screen and stop it. Starting it, opening apps on it,
- * driving it and recording it stay the scout's own (`daex screen` in its
- * chat).
+ * scope: use a scout's tools as it uses a project chat's. That is the scout's
+ * screen (`mac_desktop`: watch, start, take over, drive, stop) and its browser
+ * tabs and take-overs (these `work_tools` actions), and answer its request to
+ * be shown one (`acknowledgeShow`). What each action may do is the scope
+ * handler's to check, as for a lane's screen; here only the owner is. Its
+ * chats, files and settings go through `bots.call`.
  */
-const PERSON_SCREEN_ACTIONS = new Set(["getStatus", "recheckPermissions", "listWindows", "startStream", "stopStream", "screenshot", "stop"]);
-/** Of those, the reads that may ask about the computer with no scout named. */
-const PERSON_SCREEN_LANE_FREE = new Set(["getStatus", "recheckPermissions", "listWindows"]);
+/** Of `work_tools`, the ones that name a tab or a show request, not a scout. */
+const PERSON_TAB_TOOL_ACTIONS = new Set(["readBrowserTabFrame", "sendBrowserTabInput", "acknowledgeShow"]);
+/** Of `work_tools`, the ones that name a chat: it must be one of this scope's. */
+const PERSON_CHAT_TOOL_ACTIONS = new Set(["takeOver", "handBack", "listHolds"]);
+/** The `mac_desktop` actions about the computer, which need no scout named. */
+const PERSON_SCREEN_OWNER_FREE = new Set<string>([
+  ...MAC_DESKTOP_LANE_FREE_ACTIONS,
+  "recheckPermissions",
+  "requestPermission",
+  "setupWindows",
+]);
+
+/** The runtime events of a scout's tools that the person's client may hear. */
+export const PERSON_TOOL_EVENT_TYPES: ReadonlySet<unknown> = new Set(["mac_desktop_event", "tool_hold_changed", WORK_TOOL_SHOW_REQUEST_EVENT]);
 
 /**
  * Why the person's client may not run this `run_ade_action` in the bots
- * scope, or null when it may. `hostsScout` says whether a scout lives in this
- * bots scope; the screen a call names must be one of theirs.
+ * scope, or null when it may. The screen a call names must be a scout's who
+ * lives here, and the chat one of this scope's.
  */
-export function botsScopePersonScreenRefusal(
+export function botsScopePersonToolRefusal(
   envelope: Record<string, unknown> | null,
-  hostsScout: (botId: string) => boolean,
+  here: { hostsScout(botId: string): boolean; hasChat(sessionId: string): boolean },
 ): string | null {
   const domain = typeof envelope?.domain === "string" ? envelope.domain : "";
   const action = typeof envelope?.action === "string" ? envelope.action : "";
-  if (domain !== "mac_desktop" || !PERSON_SCREEN_ACTIONS.has(action)) {
-    return `In the ${BRAND.BOTS_NAME} scope you can watch a ${BRAND.BOT_NOUN}'s screen and stop it; `
-      + `${domain || "that"}${action ? `.${action}` : ""} is the ${BRAND.BOT_NOUN}'s own to do.`;
-  }
   const args = envelope?.args && typeof envelope.args === "object" && !Array.isArray(envelope.args)
     ? envelope.args as Record<string, unknown>
     : {};
-  const owner = typeof args.laneId === "string" ? args.laneId.trim() : "";
-  if (!owner) return PERSON_SCREEN_LANE_FREE.has(action) ? null : `mac_desktop.${action} needs the ${BRAND.BOT_NOUN}'s id as its laneId.`;
-  return hostsScout(owner) ? null : `No ${BRAND.BOT_NOUN} with that id lives on this computer.`;
+  const named = (key: string): string => (typeof args[key] === "string" ? (args[key] as string).trim() : "");
+  if (domain === "mac_desktop" || (domain === "work_tools" && action === "getLaneState")) {
+    const owner = named("laneId");
+    if (!owner) return domain === "mac_desktop" && PERSON_SCREEN_OWNER_FREE.has(action) ? null : `${domain}.${action} needs the ${BRAND.BOT_NOUN}'s id as its laneId.`;
+    return here.hostsScout(owner) ? null : `No ${BRAND.BOT_NOUN} with that id lives on this computer.`;
+  }
+  if (domain === "work_tools" && PERSON_TAB_TOOL_ACTIONS.has(action)) return null;
+  if (domain === "work_tools" && PERSON_CHAT_TOOL_ACTIONS.has(action)) {
+    return here.hasChat(named("chatSessionId")) ? null : `No ${BRAND.BOT_NOUN} on this computer has that chat.`;
+  }
+  return `In the ${BRAND.BOTS_NAME} scope you can use a ${BRAND.BOT_NOUN}'s screen and browser; `
+    + `${domain || "that"}${action ? `.${action}` : ""} is the ${BRAND.BOT_NOUN}'s own to do.`;
 }
 
 /**

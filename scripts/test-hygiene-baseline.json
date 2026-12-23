@@ -99,16 +99,8 @@
     "apps/ade-cli/src/services/account/removedAccountCleanup.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/bots/botComputerRelease.test.ts": {
-      "no-wall-clock-sleep": 2,
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/bots/botHostRouter.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/ade-cli/src/services/bots/cloudBootBot.test.ts": {
-      "no-wall-clock-sleep": 2,
-      "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/cloudChats/cloudChatRestore.test.ts": {
       "no-splinter-test-file": 1
@@ -179,9 +171,6 @@
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/sync/appleRemoteCommands.test.ts": {
-      "no-splinter-test-file": 1
-    },
-    "apps/ade-cli/src/services/sync/botRemoteCommands.test.ts": {
       "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/sync/brainChatSubscriptions.test.ts": {
@@ -403,9 +392,6 @@
     },
     "apps/desktop/src/main/services/chat/crossMachineHandoffOrchestrator.test.ts": {
       "no-kitchen-sink-test": 1
-    },
-    "apps/desktop/src/main/services/chat/ctoThreadSettle.test.ts": {
-      "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/chat/cursorSdkPool.test.ts": {
       "no-wall-clock-sleep": 3

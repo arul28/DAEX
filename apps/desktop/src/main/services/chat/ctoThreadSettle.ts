@@ -55,10 +55,15 @@ export type CtoSettleSession = {
   ctoMidTaskReplies?: { granted: number; posted: number } | null;
 };
 
+/** A background job runs, or one just ended and its turn did not start yet. */
+export type CtoWakeAhead = "job-runs" | "job-ended";
+
 export type CtoThreadSettleDeps<M extends CtoSettleSession> = {
   logger: Logger;
   /** True while anything runs on the CTO's provider thread (see agentChatService). */
   ctoThreadIsBusy: (managed: M) => boolean;
+  /** Background work that is going to wake the thread for a turn of its own. */
+  ctoWakeAhead: (managed: M) => CtoWakeAhead | null;
   refreshCtoProviderThread: (
     managed: M,
     reason: CtoProviderThreadRefreshReason,
@@ -80,6 +85,7 @@ export function createCtoThreadSettle<M extends CtoSettleSession>(deps: CtoThrea
   const {
     logger,
     ctoThreadIsBusy,
+    ctoWakeAhead,
     refreshCtoProviderThread,
     persistChatState,
     readRecentTranscriptEnvelopes,
@@ -87,21 +93,33 @@ export function createCtoThreadSettle<M extends CtoSettleSession>(deps: CtoThrea
     sendMessage,
   } = deps;
 
+  /** How many turns of a chat settled: a newer one takes over an older one's wait. */
+  const settledTurns = new WeakMap<M, number>();
+
   /**
    * Settled-turn work waits for the turn to be fully over: `done` is committed
    * a moment before the session reads idle, and a refresh must never tear
    * down a runtime still finishing a turn. Bounded; past it the work is kept
    * whole on `ctoPendingSettledAction` (see `deferCtoSettledAction`).
+   * `yieldToWake`: background work wakes the thread for one more turn, and that
+   * turn's settle does the work; a refresh between the two would lose the wake.
+   * A job that just ended is waited for until its turn starts, or no longer can.
    */
-  const whenCtoThreadIdle = async (managed: M): Promise<boolean> => {
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      if (managed.closed || managed.deleted) return false;
-      if (!ctoThreadIsBusy(managed)) return true;
+  const whenCtoThreadIdle = async (managed: M, yieldToWake: boolean): Promise<"idle" | "busy" | "newer-turn"> => {
+    const turn = settledTurns.get(managed);
+    for (let attempt = 0; ; attempt += 1) {
+      if (managed.closed || managed.deleted) return "busy";
+      if (yieldToWake && settledTurns.get(managed) !== turn) return "newer-turn";
+      const wake = yieldToWake ? ctoWakeAhead(managed) : null;
+      if (wake === "job-runs") return "busy";
+      if (ctoThreadIsBusy(managed)) {
+        if (attempt >= 20) return "busy";
+      } else if (!wake) {
+        return "idle";
+      }
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
-    return !ctoThreadIsBusy(managed);
   };
-
   /**
    * The message of the turn that just failed, when the person wrote it. A
    * scheduled wake, a child report or ADE's own prompt is never re-sent: its
@@ -262,6 +280,7 @@ export function createCtoThreadSettle<M extends CtoSettleSession>(deps: CtoThrea
   ): void => {
     // Quick replies belong to the turn that got the mid-task message.
     managed.ctoMidTaskReplies = null;
+    settledTurns.set(managed, (settledTurns.get(managed) ?? 0) + 1);
     const thisTurnOverflowed = done.status === "failed"
       && managed.lastTurnFailure?.kind === "context_overflow"
       && (!done.turnId || managed.lastTurnFailure.turnId === done.turnId);
@@ -284,7 +303,9 @@ export function createCtoThreadSettle<M extends CtoSettleSession>(deps: CtoThrea
     const failedMessage = thisTurnOverflowed ? readCtoFailedPersonMessage(managed, failedTurnId) : null;
     const sequenceAtFailure = managed.lastUserMessageSequence ?? 0;
     void (async () => {
-      if (!(await whenCtoThreadIdle(managed))) {
+      const waited = await whenCtoThreadIdle(managed, !thisTurnOverflowed && !managed.ctoPendingSettledAction);
+      if (waited === "newer-turn") return;
+      if (waited === "busy") {
         if (thisTurnOverflowed) managed.ctoRefreshPending ??= "overflow";
         else if (dueForOccupancy) managed.ctoRefreshPending ??= "occupancy";
         if (thisTurnOverflowed) {

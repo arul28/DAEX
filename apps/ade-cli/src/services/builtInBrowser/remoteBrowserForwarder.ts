@@ -665,9 +665,10 @@ export function createRemoteBrowserForwarder(args: {
       }
     }
     const available = browsers.map(({ machine, tabCount }) => `${machine.name} (${tabCount} tabs)`).join(", ");
+    const nextStep = args.noDesktopNextStep?.("<url>");
     unavailable.message += available
       ? ` Available browsers: ${available}. Run \`daex browser status\` and name the tab with --tab.`
-      : ` No remote desktop answered. Open ${BRAND.NAME} Desktop on a connected machine.`;
+      : ` No remote desktop answered. ${nextStep ?? `Open ${BRAND.NAME} Desktop on a connected machine.`}`;
     throw unavailable;
   }
 
@@ -1013,6 +1014,9 @@ export function createRemoteBrowserForwarder(args: {
         ? `unavailable right now (this machine's ${BRAND.NAME} Desktop browser did not answer in time)`
         : `unavailable (no ${BRAND.NAME} Desktop browser is connected here; isolated tabs never fall back to another desktop or your normal browser)`;
       route.browser = others[0]?.machine ?? machine;
+      // An agent that reads only "unavailable" waits or gives up, though its own screen can show the page.
+      const nextStep = availability === "unavailable" && !others.length ? args.noDesktopNextStep?.("<url>") : null;
+      if (nextStep) route.reason += ` ${nextStep}`;
     }
     const merged = {
       ...status,

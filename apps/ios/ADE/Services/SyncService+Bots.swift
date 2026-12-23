@@ -765,6 +765,23 @@ enum BotRegistry {
     )
   }
 
+  /// The rows of a new read, with the newest status known. A home pushes a status at once and
+  /// writes the account row a little later, so a read in between still has the row before: it
+  /// never takes back what the home already said (`withNewestStatus` in botsStore.ts).
+  static func keepingNewestStatus(held: [BotRegistryRowInput], next: [BotRegistryRowInput]) -> [BotRegistryRowInput] {
+    let prefix = settingKey(.status, "")
+    var known: [String: BotRegistryRowInput] = [:]
+    for row in held where row.key.hasPrefix(prefix) { known[row.key] = row }
+    return next.map { row in
+      guard let heldRow = known[row.key], !row.deleted,
+            let heldStatus = statusValue(heldRow.value), let status = statusValue(row.value),
+            heldStatus.homeDeviceId == status.homeDeviceId,
+            let heldAt = parseISODate(heldStatus.updatedAt), let at = parseISODate(status.updatedAt),
+            heldAt > at else { return row }
+      return heldRow
+    }
+  }
+
   /// The scouts on the account, from its settings rows (`parseBotRows`).
   static func parse(_ rows: [BotRegistryRowInput]) -> BotRegistryParse {
     var newest: [String: BotRegistryRowInput] = [:]
@@ -1131,6 +1148,12 @@ struct BotHomeView: Equatable {
   var resting: Bool
   /// The home's account machine key, when known.
   var accountMachineKey: String?
+  /// `offline` here, but the account says the computer is on: only not connected.
+  var awake = false
+
+  /// Why an `offline` home can't be reached.
+  var offlineLine: String { awake ? "Not connected" : "Machine offline" }
+  var offlineSentence: String { awake ? "\(label) isn't connected" : "\(label) is offline" }
 
   static let none = BotHomeView(kind: .none, label: "No home yet", fleetKey: nil, live: false, offline: false, resting: false, accountMachineKey: nil)
 }
@@ -1144,7 +1167,8 @@ extension SyncService {
     case let .machine(deviceId, name, _, _):
       let fleetKey = HiddenMachineStore.fleetKey(deviceId: deviceId)
       let live = botFleetKeyIsLive(fleetKey)
-      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == focusedMachineKey ? focusedMachineDisplayName : name)
+      let account = AccountService.shared.machine(forFleetKey: fleetKey)
+      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == focusedMachineKey ? focusedMachineDisplayName : account?.displayName ?? name)
       return BotHomeView(
         kind: .machine,
         label: nonEmptyTrimmed(shownName) ?? name,
@@ -1152,7 +1176,8 @@ extension SyncService {
         live: live,
         offline: !live,
         resting: false,
-        accountMachineKey: AccountService.shared.machine(forFleetKey: fleetKey)?.machineKey
+        accountMachineKey: account?.machineKey,
+        awake: !live && account?.online == true
       )
     case let .cloud(_, deviceId, machineKey, _, _):
       let accountKey = nonEmptyTrimmed(machineKey)
@@ -1175,7 +1200,20 @@ extension SyncService {
   /// One machine's sentence when a scout's own computer can't be reached.
   func botOfflineMessage(_ bot: BotSummary) -> String {
     let view = botHomeView(bot)
-    return "\(view.label) is offline. \(bot.name) lives there, so it answers once that computer is back."
+    return "\(view.offlineSentence). \(bot.name) lives there, so it answers once that computer is \(view.awake ? "connected" : "back")."
+  }
+
+  /// A scout's computer this phone never connected to: pairs it from the account, as an open
+  /// project does for its copies, so the fleet can dial it. Answers why it could not, or nil
+  /// (paired, or there is nothing to pair).
+  func pairBotHomeIfNew(fleetKey: String) async -> String? {
+    guard fleetKey != focusedMachineKey, machineFleet?.connection(for: fleetKey) == nil,
+          let machine = AccountService.shared.machine(forFleetKey: fleetKey), machine.online,
+          let authorization = AccountService.shared.currentPairingAuthorization else { return nil }
+    switch await pairAccountMachineAlongsidePrimary(machine, authorization: authorization, keepConnected: false) {
+    case .success: return nil
+    case .failure(let failure): return failure.message
+    }
   }
 
   // MARK: bots.call
@@ -1619,7 +1657,7 @@ final class BotsStore: ObservableObject {
       do {
         let fresh = try await client.readAll()
         guard started == generation else { return }
-        apply(rows: fresh)
+        apply(rows: BotRegistry.keepingNewestStatus(held: rows, next: fresh))
         lastError = nil
       } catch {
         guard started == generation else { return }
@@ -2152,6 +2190,9 @@ extension SyncService {
 /// at a time per chat, so no row arrives twice. Nothing runs for a closed chat.
 @MainActor
 final class BotChatStreams {
+  /// One line for each change of mode, so a chat that stopped says where.
+  private static let log = Logger(subsystem: "com.ade.ios", category: "scout-chat")
+
   static let shared = BotChatStreams()
 
   enum Mode: Equatable {
@@ -2396,6 +2437,7 @@ final class BotChatStreams {
       return
     }
     stream.mode = .subscribing(link)
+    Self.log.info("subscribe sent chat=\(sessionId, privacy: .public) generation=\(link.generation, privacy: .public)")
     // On a first timeout, fall back to temporary polling rather than
     // permanently marking a slow relay host unsupported; a late snapshot still
     // upgrades straight to live, and only a second timeout marks unsupported.
@@ -2405,6 +2447,7 @@ final class BotChatStreams {
             var current = self.streams[sessionId],
             current.mode == .subscribing(link) else { return }
       current.task = nil
+      Self.log.notice("subscribe unanswered chat=\(sessionId, privacy: .public) again=\(current.resubscribeOnActivity, privacy: .public)")
       if current.resubscribeOnActivity {
         self.streams[sessionId] = current
         self.markScopeUnsupported(sessionId, link: link)
@@ -2466,6 +2509,12 @@ final class BotChatStreams {
       // A slow snapshot that arrived after the subscribe wait timed out into
       // temporary polling: upgrade straight back to live streaming.
       await receiveSnapshot(dict, sessionId: sessionId, link: link)
+    case ("chat_subscribe", .live(let link)) where link.machineKey == machineKey && link.generation == generation:
+      // The answer to a second subscribe (the first one's answer made it live).
+      // The home streams on from this snapshot, so rows between the two are
+      // only here. An empty or refused one changes nothing.
+      guard dict["unavailable"] == nil, (dict["events"] as? [Any])?.isEmpty == false else { return }
+      await receiveSnapshot(dict, sessionId: sessionId, link: link)
     case ("chat_event", .live(let link)) where link.machineKey == machineKey && link.generation == generation:
       await receiveEvent(dict, sessionId: sessionId, link: link)
     default:
@@ -2478,6 +2527,7 @@ final class BotChatStreams {
   private func receiveSnapshot(_ dict: [String: Any], sessionId: String, link: BotChatLink) async {
     guard let sync else { return }
     if dict["unavailable"] is [String: Any] {
+      Self.log.notice("subscribe refused chat=\(sessionId, privacy: .public)")
       markScopeUnsupported(sessionId, link: link)
       return
     }
@@ -2486,6 +2536,7 @@ final class BotChatStreams {
     }.value
     guard var stream = streams[sessionId],
           stream.mode == .subscribing(link)
+            || stream.mode == .live(link)
             || (stream.mode == .polling(link) && stream.resubscribeOnActivity) else { return }
     stream.task?.cancel()
     stream.task = nil
@@ -2495,6 +2546,7 @@ final class BotChatStreams {
       return
     }
     let emptyAnswer = decoded.events.isEmpty && decoded.pinnedEvents.isEmpty
+    Self.log.info("snapshot chat=\(sessionId, privacy: .public) rows=\(decoded.events.count, privacy: .public) resumed=\(decoded.resumed, privacy: .public)")
     // A resume with nothing new, or a scout that has not replied yet: the home
     // follows the chat (it keeps a subscription on a transcript that is not
     // written yet), so it streams from here with no polling — and still routes
@@ -2562,6 +2614,7 @@ final class BotChatStreams {
     guard var stream = streams[sessionId] else { return }
     stream.task?.cancel()
     stream.mode = .polling(link)
+    Self.log.notice("reads by poll chat=\(sessionId, privacy: .public) generation=\(link.generation, privacy: .public)")
     stream.paused = false
     stream.task = Task { @MainActor [weak self] in await self?.poll(sessionId, link: link) }
     streams[sessionId] = stream
@@ -2737,6 +2790,8 @@ struct BotComputerScreen: Decodable, Equatable {
   var projectId: String
   /// "Linux Desktop", "Mac Desktop" or "Windows Desktop".
   var product: String
+  /// Which screen it is (`windows-shared`: the PC's main desktop); nil from an older home.
+  var seat: String? = nil
   var width: Int
   var height: Int
   var windows: [Window]
@@ -2744,7 +2799,7 @@ struct BotComputerScreen: Decodable, Equatable {
   var streaming: Bool
   var recording: Bool
 
-  private enum CodingKeys: String, CodingKey { case ownerId, ownerKind, projectId, product, width, height, windows, streaming, recording }
+  private enum CodingKeys: String, CodingKey { case ownerId, ownerKind, projectId, product, seat, width, height, windows, streaming, recording }
 
   init(ownerId: String, ownerKind: String, projectId: String, product: String, width: Int, height: Int, windows: [Window], streaming: Bool, recording: Bool) {
     self.ownerId = ownerId
@@ -2764,6 +2819,7 @@ struct BotComputerScreen: Decodable, Equatable {
     ownerKind = (try? c.decode(String.self, forKey: .ownerKind)) ?? "bot"
     projectId = (try? c.decode(String.self, forKey: .projectId)) ?? ""
     product = (try? c.decode(String.self, forKey: .product)) ?? "Desktop"
+    seat = try? c.decodeIfPresent(String.self, forKey: .seat)
     width = (try? c.decode(Int.self, forKey: .width)) ?? 0
     height = (try? c.decode(Int.self, forKey: .height)) ?? 0
     windows = (try? c.decode([Window].self, forKey: .windows)) ?? []

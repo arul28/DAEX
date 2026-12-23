@@ -2346,6 +2346,10 @@ extension SyncService {
     let clock = ContinuousClock()
     let wakeWait = cloudWakeWait(fleetKey: fleetKey)
     let deadline = clock.now.advanced(by: wakeWait)
+    // The computer runs, so this phone's list is from before its wake: read it once.
+    if !waitsForStart, current()?.online != true, cloudServerInstance(fleetKey: fleetKey)?.isAwake == true {
+      await AccountService.shared.loadMachines()
+    }
     var lastFailure: String?
     var lastAttempt: (at: ContinuousClock.Instant, signal: CloudPairingSignal)?
     while !Task.isCancelled {

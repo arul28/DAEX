@@ -192,9 +192,6 @@
     "apps/desktop/src/main/services/builtInBrowser/builtInBrowserAgentDispatch.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
-    "apps/desktop/src/main/services/builtInBrowser/builtInBrowserService.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/builtInBrowser/desktopBridgeServer.ts": {
       "ade-ui/no-cross-app-relative-import": 11
     },
@@ -812,9 +809,6 @@
     "apps/desktop/src/renderer/components/lanes/laneCatchUp.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/lanes/laneContextMenuItems.tsx": {
-      "ade-ui/no-raw-lane-name": 1
-    },
     "apps/desktop/src/renderer/components/lanes/useLaneTemplateSetupChat.ts": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
@@ -906,12 +900,6 @@
     },
     "apps/desktop/src/renderer/components/terminals/CliAgentPane.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
-    },
-    "apps/desktop/src/renderer/components/terminals/ForeignLaneContextMenu.tsx": {
-      "ade-ui/no-raw-lane-name": 1
-    },
-    "apps/desktop/src/renderer/components/terminals/SessionContextMenu.tsx": {
-      "ade-ui/no-primary-lane-copy": 1
     },
     "apps/desktop/src/renderer/components/terminals/SessionSnoozeControl.tsx": {
       "ade-ui/no-fixed-overlay": 2,

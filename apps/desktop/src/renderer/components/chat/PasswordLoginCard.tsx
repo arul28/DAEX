@@ -9,14 +9,13 @@ import {
   type PasswordLoginRequestCard,
 } from "../../../shared/passwordLoginRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { requireChatPin } from "./chatMachinePin";
 import { SavedValueKeyButton, type SavedValuePick } from "./SavedValuePicker";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 
 /**
  * The secure sign-in card.
@@ -99,8 +98,7 @@ export function PasswordLoginRequestComposer({
   }, [scope]);
 
   const onKeyDown = cardEscapeHandler({ responding, onDecline });
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const { family: askerFamily, name: asker } = useCardAsker(request.source, chatProvider);
   const whereItGoes = PASSWORD_LOGIN_WHERE_IT_GOES(card.site);
   const shownError = missing && !password ? "Enter the password, or enter it yourself in the browser." : error;
 
@@ -222,7 +220,7 @@ export function PasswordLoginRequestReceipt({
   const accepted = resolution === "accepted";
   const text = !accepted
     ? resolution === "cancelled" ? "· closed before it was answered" : "· not now"
-    : choice === "self" ? "· you signed in in the browser" : "· saved to Passwords";
+    : choice === "self" ? "· you sign in yourself, in the browser" : "· saved to Passwords";
   return (
     <CardReceipt
       testId="password-login-receipt"

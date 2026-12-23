@@ -19383,6 +19383,7 @@ final class SyncService: ObservableObject {
   }
 
   func supportsChatRemoteAction(_ projectAction: String, sessionId: String) -> Bool {
+    if let answer = supportsBotToolHold(projectAction, sessionId: sessionId) { return answer }
     let action = chatActionName(projectAction, sessionId: sessionId)
     if let connection = remoteChatConnection(for: sessionId) {
       return connection.supportsAction(action)
@@ -23635,8 +23636,14 @@ final class SyncService: ObservableObject {
 
   /// What the machine that owns `laneId` advertises for `action`. A lane of
   /// another machine answers from that machine's connection, never from the
-  /// focused one, which knows nothing about that lane's tools.
+  /// focused one, which knows nothing about that lane's tools. A scout's own
+  /// tools (`botToolLaneId`) answer by the `bots.*` command that runs them.
   func laneCommandDescriptor(_ action: String, laneId: String) -> SyncRemoteCommandDescriptor? {
+    var action = action
+    if botToolTarget(laneId: laneId) != nil {
+      guard let wire = botToolWireAction(action) else { return nil }
+      action = wire
+    }
     guard let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey else {
       return commandDescriptor(for: action)
     }
@@ -23843,6 +23850,10 @@ final class SyncService: ObservableObject {
   /// with an error. Either half missing falls back to today's still image,
   /// which is the safe direction.
   func supportsMacDesktopStream(laneId: String) -> Bool {
+    // The home advertises a scout's stream only when it can send it.
+    if botToolTarget(laneId: laneId) != nil {
+      return isLaneMachineConnected(laneId: laneId) && laneCommandDescriptor("macDesktop.streamSubscribe", laneId: laneId)?.policy.allowsPhone == true
+    }
     if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
       guard let connection = machineFleet?.connection(for: remote.machineKey), connection.isLive else { return false }
       return connection.supportsMacDesktopStream && connection.commandDescriptor(for: "macDesktop.streamSubscribe")?.policy.allowsPhone == true
@@ -24371,6 +24382,9 @@ final class SyncService: ObservableObject {
   /// the TTL. The feature bit is the contract's support signal; a bit without
   /// the commands would show a button whose first RPC the host rejects.
   func supportsMacDesktopControl(laneId: String) -> Bool {
+    if botToolTarget(laneId: laneId) != nil {
+      return isLaneMachineConnected(laneId: laneId) && laneCommandDescriptor("macDesktop.takeControl", laneId: laneId)?.policy.allowsPhone == true
+    }
     let advertised: Bool
     if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
       guard let connection = machineFleet?.connection(for: remote.machineKey), connection.isLive else { return false }
@@ -32169,6 +32183,20 @@ final class SyncService: ObservableObject {
         queueWhenOffline: false
       )
     }
+    // A scout's browser or screen: its home finds it by the scout's id. Never queued.
+    if let route = try await botToolRoute(action: action, args: rawArgs, targetProjectId: rawTargetProjectId) {
+      return try await sendCommand(
+        action: route.action,
+        args: route.args,
+        disconnectOnTimeout: disconnectOnTimeout,
+        timeoutMessage: timeoutMessage,
+        timeoutNanoseconds: timeoutNanoseconds,
+        targetProjectId: route.targetProjectId,
+        attemptedLiveFailurePolicy: .preserveForManualRetry,
+        commandId: requestedCommandId,
+        queueWhenOffline: false
+      )
+    }
     let targetProjectId: String?
     let targetProjectRootPath: String?
     let args: [String: Any]
@@ -36304,6 +36332,13 @@ extension SyncService: ChatThreadTransport {
       AccountCloudStore.shared.loadSavedTranscript(key: key, accountMachineKey: accountKey, using: self)
       return
     }
+    // A scout's chat has its own stream. A subscribe from here would name a
+    // personal chat of the same id: the host has none, and its refusal ends
+    // the scout's live subscription on that socket.
+    if let botId = botChatId(for: key.sessionId) {
+      BotChatStreams.shared.open(sessionId: key.sessionId, botId: botId, sync: self, requestSnapshot: true)
+      return
+    }
     if let connection = fleetConnection(forThreadKey: key) {
       // A cloud chat opened while its computer had no fleet connection yet
       // wasn't registered in `connection.chatScopes`; subscribe it now so the
@@ -36881,10 +36916,11 @@ extension SyncService {
 
   /// A machine got its link after a chat of it opened (an ADE Cloud computer
   /// paired by that open): the open chats subscribe on it, with a snapshot.
+  /// A scout's chat does not: `BotChatStreams` follows its home's links.
   func subscribeOpenRemoteChats(onMachine machineKey: String) {
     guard let connection = machineFleet?.connection(for: machineKey) else { return }
     for (sessionId, remote) in remoteMachineChatsBySession
-    where remote.machineKey == machineKey && viewOwnedRemoteChatIds.contains(sessionId) {
+    where remote.machineKey == machineKey && viewOwnedRemoteChatIds.contains(sessionId) && botChatId(for: sessionId) == nil {
       _ = connection.subscribeChat(
         sessionId: sessionId,
         projectId: remote.projectId,

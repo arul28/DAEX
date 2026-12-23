@@ -19,7 +19,7 @@ One task stays on one machine: commands with `--tab` or `--browser-session` alwa
   daex browser emulate --tab <id> --width 1280 --height 800 --scale 2 --text
   daex browser emulate --tab <id> --off --text               # restore when done
   ```
-- **Headless / no DAEX Desktop attached:** To keep a loopback page on the lane screen, use `daex screen open http://localhost:5173 --text` directly. Otherwise, `open` falls back to the lane's own screen (`status: "opened_on_lane_screen"`, prints `opened: on this lane's own screen`). Drive that page with `daex screen observe/click/type` (**daex-computer-use**) — do not retry `daex browser` page actions there. (A Scout's `open` prints a `next:` hint instead of auto-starting its screen.)
+- **Headless / no DAEX Desktop attached:** To keep a loopback page on the lane screen, use `daex screen open http://localhost:5173 --text` directly. Otherwise, `open` falls back to the lane's own screen (`status: "opened_on_lane_screen"`, prints `opened: on this lane's own screen`). Drive that page with `daex screen observe/click/type` (**daex-computer-use**) — do not retry `daex browser` page actions there. The same is true for a Scout, which has its own screen. `browser status` says `unavailable`? Run `open` anyway: do not wait for DAEX Desktop and do not stop the task.
 
 ## 2. Scratch screenshots, proof & recording
 

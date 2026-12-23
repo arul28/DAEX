@@ -407,14 +407,17 @@ installation, under the existing `ade_feature_used` budget. The screen control
 mode is in `copilot_session`, which also counts a Scout's window that opens by
 itself.
 
-**Scouts.** The brain records two content-free facts as `ade_feature_used`
+**Scouts.** The brain records three content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready
-on this computer, deduped to one a day, and `scout_ask` (`completed`) when a
+on this computer, deduped to one a day; `scout_ask` (`completed`) when a
 scout's home accepts an ask (`acceptBotAsk`), `mode` `automatic` from an agent
-and `manual` from a terminal, one an hour per mode. Never the scout, its name,
-project or model, the question, the asker or the machine. At most 49 a day per
-installation, under the existing `ade_feature_used` budget.
+and `manual` from a terminal, one an hour per mode; and `scout_purchase` when a
+scout's "Buy this?" card ends (`purchaseQuestions.ts`): the person said yes
+(`approved`) or no (`declined`), or it closed with no answer (`timeout`,
+automatic), one per outcome every four hours. Never the scout, its name,
+project or model, the question, the asker, the button, the site, the total or
+the machine. At most 67 a day per installation, under the existing `ade_feature_used` budget.
 
 **Take over and hand back.** The brain records one content-free fact per
 change to its machine-wide hold table as `ade_feature_used` with `feature:

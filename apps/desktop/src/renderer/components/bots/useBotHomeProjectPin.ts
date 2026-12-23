@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { BotSummary } from "../../../shared/types/bots";
-import { BOTS_SCOPE_PROJECT_ID, botScreenPin, type BotComputerScreen } from "../../../shared/botScreen";
+import { BOTS_SCOPE_PROJECT_ID, botScreenPin, type BotComputerSeat } from "../../../shared/botScreen";
 import type { OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { normalizeGitRemoteIdentity, pickCtoCheckout } from "../../../shared/crossMachineHandoff";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
@@ -11,8 +11,8 @@ import type { BotHomeView } from "./botHome";
 /**
  * The home's pin for the scout's project, when its chat runs in that
  * project's runtime there (a project's CTO with a checkout on its home).
- * Other scouts run in their home's scouts space, which no pin addresses yet:
- * null, and the viewer says so rather than use the tab's machine.
+ * Null for other scouts: they run in their home's scouts space
+ * (`useBotsScopePin`), never on the tab's machine.
  */
 export function useBotHomeProjectPin(bot: BotSummary, home: BotHomeView): OpenProjectBinding | null {
   const origin = bot.kind === "cto" ? bot.project?.origin ?? null : null;
@@ -58,27 +58,14 @@ export function useBotHomeProjectPin(bot: BotSummary, home: BotHomeView): OpenPr
 }
 
 /**
- * The pin a scout's screen is watched through: the home's machine, the
- * runtime that holds the screen (`screen.projectId`). A CTO's lane screen is
- * its project's, so the project pin above when it names that runtime. A
- * scout's own screen is in its home's bots scope (`botScreenPin`): this
- * computer's by its local root, another computer's by its saved connection.
- * Never the tab's machine.
+ * The pin of the home's scouts space (`botScreenPin`), where a scout without a
+ * project runs: this computer's by its local root, another computer's by its
+ * saved connection. Null while the home is not live, or not wanted.
  */
-export function useBotScreenPin(
-  home: BotHomeView,
-  screen: BotComputerScreen | null,
-  homeProjectPin: OpenProjectBinding | null,
-): OpenProjectBinding | null {
-  const ownScreen = screen?.ownerKind === "bot";
-  const { snapshot } = useRemoteConnectionSnapshot(ownScreen && home.live && home.kind !== "this");
+export function useBotsScopePin(home: BotHomeView, wanted: boolean): OpenProjectBinding | null {
+  const { snapshot } = useRemoteConnectionSnapshot(wanted && home.live && home.kind !== "this");
   return useMemo(() => {
-    if (!screen || !home.live) return null;
-    if (screen.ownerKind === "lane") {
-      if (!homeProjectPin) return null;
-      return homeProjectPin.kind === "local" || homeProjectPin.projectId === screen.projectId ? homeProjectPin : null;
-    }
-    if (screen.projectId !== BOTS_SCOPE_PROJECT_ID) return null;
+    if (!wanted || !home.live) return null;
     if (home.kind === "this") return botScreenPin({ kind: "this", name: home.label });
     const targetId = home.target?.machineId ?? null;
     const connection = targetId ? snapshot?.connections.find((entry) => entry.target.id === targetId) ?? null : null;
@@ -89,5 +76,23 @@ export function useBotScreenPin(
       name: home.label,
       hostname: connection.target.hostname ?? null,
     });
-  }, [home.kind, home.label, home.live, home.target?.machineId, homeProjectPin, screen, snapshot?.connections]);
+  }, [home.kind, home.label, home.live, home.target?.machineId, snapshot?.connections, wanted]);
+}
+
+/**
+ * The pin a scout's tools are used through: the home's machine, and the
+ * runtime that holds them (`owner.projectId`). A CTO's are its project lane's,
+ * so the project pin above when it names that runtime; another scout's are in
+ * its home's scouts space. Never the tab's machine.
+ */
+export function useBotSeatPin(
+  home: BotHomeView,
+  owner: BotComputerSeat | null,
+  homeProjectPin: OpenProjectBinding | null,
+): OpenProjectBinding | null {
+  const scopePin = useBotsScopePin(home, owner?.ownerKind === "bot" && owner.projectId === BOTS_SCOPE_PROJECT_ID);
+  if (!owner || !home.live) return null;
+  if (owner.ownerKind === "bot") return scopePin;
+  if (!homeProjectPin) return null;
+  return homeProjectPin.kind === "local" || homeProjectPin.projectId === owner.projectId ? homeProjectPin : null;
 }

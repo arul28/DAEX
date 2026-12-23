@@ -576,8 +576,8 @@ changes where `localhost` points and which desktop answers.
   no desktop takes a chat's open, the brain opens the URL on that chat's
   lane's own screen (`openOnOwnScreen` in `remoteBrowserForwarder.ts`, then
   `openOnLaneScreen` in `macDesktopService.ts`, starting a private screen if
-  needed) and answers `opened_on_lane_screen`. A scout, a personal chat and a
-  caller with no chat (placed by its folder, which only `daex screen` sees)
+  needed) and answers `opened_on_lane_screen`; a scout's page goes to the
+  scout's own screen. A personal chat and a caller with no chat (placed by its folder, which only `daex screen` sees)
   keep the next step, `daex screen open <url>`. On Windows it starts only a
   private screen that can start now: with no saved password, a host that
   cannot open one, or host facts the helper did not report, it starts

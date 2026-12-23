@@ -4,7 +4,7 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
-import { BOTS_SCOPE_PROJECT_ID, botsScopePersonScreenRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
+import { BOTS_SCOPE_PROJECT_ID, PERSON_TOOL_EVENT_TYPES, chatSeatOwnerId, botsScopePersonToolRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
 import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../../desktop/src/main/services/adeActions/actionPolicy";
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
@@ -1029,6 +1029,7 @@ export async function readMachineUpdateImpact(args: BootedRuntimeSources & {
 const RUNTIME_METHODS = new Set([
   "chats.locate",
   "chats.foreignMachine",
+  "chats.browserHandoff",
   "machines.call",
   "machines.list",
   "machines.deliverWake",
@@ -3145,17 +3146,17 @@ export function createMultiProjectRpcRequestHandler(
   };
 
   /**
-   * A scout's screen events (`mac_desktop_event`) for the person's client
-   * watching it through the bots scope's pin, live only: nothing else the
-   * scope does (its chats) rides this feed, and no replay. Never boots the
-   * scope.
+   * The events of a scout's tools (`PERSON_TOOL_EVENT_TYPES`: its screen, a
+   * take-over) for the person's client showing them through the bots scope's
+   * pin, live only: nothing else the scope does (its chats) rides this feed,
+   * and no replay. Never boots the scope.
    */
-  const subscribeBotsScopeScreenEvents = async () => {
+  const subscribeBotsScopeToolEvents = async () => {
     const { runtime, person } = await botsScopeCaller();
     if (!person) {
       throw new JsonRpcError(
         JsonRpcErrorCode.policyDenied,
-        `Only your own ${BRAND.NAME} can watch a ${BRAND.BOT_NOUN}'s screen.`,
+        `Only your own ${BRAND.NAME} can use a ${BRAND.BOT_NOUN}'s tools.`,
         { kind: "session_scope_denied", method: "runtimeEvents.subscribe", callerSessionId: callerChatSessionId() },
       );
     }
@@ -3163,7 +3164,7 @@ export function createMultiProjectRpcRequestHandler(
     const eventEpoch = runtime.eventBuffer.epoch();
     const unsubscribe = runtime.eventBuffer.subscribe((event) => {
       const payload = event.payload && typeof event.payload === "object" ? event.payload as Record<string, unknown> : null;
-      if (payload?.type === "mac_desktop_event") emitRuntimeEvent(subscriptionId, BOTS_SCOPE_PROJECT_ID, event, eventEpoch);
+      if (PERSON_TOOL_EVENT_TYPES.has(payload?.type)) emitRuntimeEvent(subscriptionId, BOTS_SCOPE_PROJECT_ID, event, eventEpoch);
     });
     if (disposed) {
       unsubscribe();
@@ -3192,7 +3193,7 @@ export function createMultiProjectRpcRequestHandler(
         "runtimeEvents.subscribe requires projectId.",
       );
     }
-    if (projectId === BOTS_SCOPE_PROJECT_ID) return await subscribeBotsScopeScreenEvents();
+    if (projectId === BOTS_SCOPE_PROJECT_ID) return await subscribeBotsScopeToolEvents();
     const category =
       params.category == null ? null : readEventCategory(params.category);
     if (params.category != null && !category) {
@@ -3873,9 +3874,10 @@ export function createMultiProjectRpcRequestHandler(
   /**
    * Who is asking the bots scope: refuses another machine's agents and
    * brains, and a computer that hosts no scout (never boots it). `person` is
-   * the person's own client: no chat and the trusted role, on this computer
-   * or over one of their computers' paired links (the desktop watching a
-   * scout's screen from anywhere); it may only watch and stop a screen.
+   * the person's own app: no chat and the trusted role, on this computer or
+   * over one of their computers' paired links; it gets a scout's tools only
+   * (`botsScopePersonToolRefusal`). A shell with no chat may be an agent's, so
+   * it is not the person here.
    */
   const botsScopeCaller = async (): Promise<{ runtime: AdeRuntime; callerChat: string | null; scoutChat: boolean; person: boolean }> => {
     const clientName = callerClientName();
@@ -3888,7 +3890,10 @@ export function createMultiProjectRpcRequestHandler(
     }
     const callerChat = callerChatSessionId();
     const scoutChat = Boolean(callerChat && runtime.sessionService.get(callerChat));
-    const person = !callerChat && !callerIdentityIsAgent(callerIdentity()) && callerHasRoleAtLeast(callerRole(), "cto");
+    const person = !callerChat
+      && !callerIdentityIsAgent(callerIdentity())
+      && callerHasRoleAtLeast(callerRole(), "cto")
+      && isDesktopClientName(clientName);
     return { runtime, callerChat, scoutChat, person };
   };
 
@@ -3903,9 +3908,12 @@ export function createMultiProjectRpcRequestHandler(
       );
     }
     if (!scoutChat) {
-      // The person's client: a scout's screen to watch or stop, and nothing else here.
+      // The person's client: a scout's screen, browser and take-overs, and nothing else here.
       const envelope = method === "ade/actions/call" && params.name === "run_ade_action" ? safeParams(params.arguments) : null;
-      const refusal = botsScopePersonScreenRefusal(envelope, (botId) => options.botsScopeRuntime?.hostsScout(botId) === true);
+      const refusal = botsScopePersonToolRefusal(envelope, {
+        hostsScout: (botId) => options.botsScopeRuntime?.hostsScout(botId) === true,
+        hasChat: (sessionId) => Boolean(sessionId && runtime.sessionService.get(sessionId)),
+      });
       if (refusal) {
         throw new JsonRpcError(JsonRpcErrorCode.policyDenied, refusal, { kind: "session_scope_denied", method, callerSessionId: null });
       }
@@ -5575,7 +5583,7 @@ export function createMultiProjectRpcRequestHandler(
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
       if (callerChat && toolCall) {
-        const laneId = located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
+        const laneId = located ? chatSeatOwnerId(located.runtime, callerChat) : null;
         const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
         if (hold) {
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
@@ -5856,6 +5864,32 @@ export function createMultiProjectRpcRequestHandler(
         ...(summary?.archivedAt ? { archived: true } : {}),
         scope: { kind: "project", projectId: scope.projectId, name: record?.displayName ?? null, rootPath: record?.rootPath ?? null },
       };
+    }
+
+    // This computer's desktop holds the browser and this brain holds the
+    // chats: a tab handed to the person for a sign-in, and its hand-back, put
+    // the card and the raised hand in the chat that asked. Never boots a
+    // project: the chat that asked is running.
+    if (method === "chats.browserHandoff") {
+      // By client name too: a shell with no chat can be an agent's.
+      if (!callerHasRoleAtLeast(callerRole(), "cto") || callerIdentityIsAgent(callerIdentity())
+        || !isDesktopClientName(callerClientName()) || options.peerDeviceId) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidRequest, "Only the DAEX app reports a browser hand-off.");
+      }
+      const { createBuiltInBrowserHandoffSessionListener, readBuiltInBrowserHandoffEvent } =
+        await import("../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoffSession");
+      const event = readBuiltInBrowserHandoffEvent(params.event);
+      if (!event) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chats.browserHandoff requires a hand-off event.");
+      const located = await options.crossScopeChats?.locateChat(event.handoff.requestedByChatSessionId!, { boot: false }) ?? null;
+      if (!located) return { delivered: false };
+      createBuiltInBrowserHandoffSessionListener({
+        getLogger: () => machineProjectLogger,
+        resolveServices: () => ({
+          sessionService: located.runtime.sessionService,
+          agentChatService: located.runtime.agentChatService ?? null,
+        }),
+      })(event);
+      return { delivered: true };
     }
 
     // The account machine a `remote:<device>:<chat>` caller came from, as

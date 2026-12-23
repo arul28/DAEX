@@ -22,6 +22,12 @@
  *   the same pushes a lane's screen sends, so the phone and the web client
  *   play it with the player they have. What is open is `bots.call`
  *   `computerView`. Any other peer gets none of them.
+ * - `bots.toolCall`: `{botId, action, args}`, one of a lane's own screen,
+ *   browser and take-over commands (`BOT_TOOL_ACTIONS`) on this scout's: start
+ *   its screen, take over, click, type, hand back. The same handlers a lane's
+ *   commands run, so a scout's tools do what a chat's do. The person's own
+ *   devices only; the scout, its chat and its screen come from `botId`, never
+ *   from `args`.
  *
  * Who is "the person's own device" is the host's word from the pairing
  * record (`controller` in the context), never the wire's.
@@ -33,6 +39,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { SyncRemoteCommandAction, SyncRemoteCommandDescriptor } from "../../../../desktop/src/shared/types";
 import { BOTS_CALL_READ_METHODS, type BotsCallCaller } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { readBotRegistryChange } from "../../../../desktop/src/main/services/bots/botRegistryWrites";
+import { isBotToolAction, type BotToolAction } from "../../../../desktop/src/shared/botScreen";
 import { isBotId, type BotEvent, type BotId, type BotRegistryParse, type BotRegistryChange } from "../../../../desktop/src/shared/types/bots";
 import type { SyncMacDesktopStreamSubscribeResult } from "../../../../desktop/src/shared/types/sync";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
@@ -47,6 +54,13 @@ export type BotScreenSyncHost = {
     sink: MacDesktopSyncStreamSink;
   }): Promise<SyncMacDesktopStreamSubscribeResult>;
   stop(): Promise<unknown>;
+};
+
+/** A scout's screen, browser tabs and take-overs on this machine (`bots.toolCall`). */
+export type BotToolsSyncHost = {
+  /** The scout's own chat: whose tool a take-over is. */
+  chatSessionId: string;
+  run(action: BotToolAction, payload: Record<string, unknown>, context: { connectionId?: string; controller: true }): Promise<unknown>;
 };
 
 /** What sync needs from the brain's scouts host (`ScoutsLink`). */
@@ -67,9 +81,11 @@ export type BotsSyncHost = {
   chatTarget?(botId: BotId): { projectId: string } | null;
   /** A scout's own screen here, or null when this machine does not host it or holds no screen for it. Never boots anything. */
   screen?(botId: BotId): BotScreenSyncHost | null;
+  /** A scout's tools here, or null when this machine does not host it or its workspace is not up. Never boots anything. */
+  tools?(botId: BotId): Promise<BotToolsSyncHost | null>;
   /** Ends one viewer's stream; only the connection that subscribed may. */
   unsubscribeScreen?(subscriptionId: string, connectionId: string | null): { ok: boolean };
-  /** A sync socket closed: every scout screen stream it held ends. */
+  /** A sync socket closed: every scout screen stream it held ends, and every screen it was driving goes back to its scout. */
   releaseScreenConnection?(connectionId: string): void;
 };
 
@@ -106,7 +122,7 @@ export function botChatPayload(host: BotsSyncHost | null | undefined, payload: R
 }
 
 export const BOT_SCREEN_SYNC_ACTIONS = ["bots.screenSubscribe", "bots.screenUnsubscribe", "bots.screenStop"] as const satisfies readonly SyncRemoteCommandAction[];
-export const BOTS_SYNC_ACTIONS = ["bots.list", "bots.call", "bots.registryWrite", "bots.adoptChat", ...BOT_SCREEN_SYNC_ACTIONS] as const satisfies readonly SyncRemoteCommandAction[];
+export const BOTS_SYNC_ACTIONS = ["bots.list", "bots.call", "bots.registryWrite", "bots.adoptChat", "bots.toolCall", ...BOT_SCREEN_SYNC_ACTIONS] as const satisfies readonly SyncRemoteCommandAction[];
 export type BotsSyncAction = (typeof BOTS_SYNC_ACTIONS)[number];
 type BotScreenSyncAction = (typeof BOT_SCREEN_SYNC_ACTIONS)[number];
 
@@ -117,6 +133,11 @@ export function isBotsSyncAction(action: string): action is BotsSyncAction {
 /** The screen actions need the socket's stream sink (`bots.screenSubscribe`, `bots.screenUnsubscribe`). */
 export function isBotScreenStreamAction(action: string): boolean {
   return action === "bots.screenSubscribe" || action === "bots.screenUnsubscribe";
+}
+
+/** The actions that need the socket's id: a stream to end, or a screen control to give back, when it closes. */
+export function botActionNeedsConnection(action: string): boolean {
+  return isBotScreenStreamAction(action) || action === "bots.toolCall";
 }
 
 const EMPTY: BotRegistryParse = { bots: [], deleted: [], skipped: [] };
@@ -133,6 +154,8 @@ export type BotsRemoteCommandContext = {
   readOnly?: boolean;
   controller?: boolean;
   macDesktopStream?: MacDesktopSyncStreamSink;
+  /** The socket's id (`bots.toolCall`): a screen control taken over it is its own. */
+  connectionId?: string;
 };
 
 export function botsRemoteCommandDescriptors(): SyncRemoteCommandDescriptor[] {
@@ -145,6 +168,7 @@ export function botsRemoteCommandDescriptors(): SyncRemoteCommandDescriptor[] {
     { action: "bots.screenSubscribe", scope: "runtime", policy: OWN_DEVICES_ONLY },
     { action: "bots.screenUnsubscribe", scope: "runtime", policy: OWN_DEVICES_ONLY },
     { action: "bots.screenStop", scope: "runtime", policy: OWN_DEVICES_ONLY },
+    { action: "bots.toolCall", scope: "runtime", policy: OWN_DEVICES_ONLY },
   ];
 }
 
@@ -152,6 +176,41 @@ function requiredText(value: unknown, message: string): string {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text) throw new Error(message);
   return text;
+}
+
+/** True when the scout lives on this machine, whatever it has open. */
+function livesHere(host: BotsSyncHost, botId: BotId): boolean {
+  try {
+    return Boolean(host.chatTarget?.(botId));
+  } catch {
+    return false;
+  }
+}
+
+/** The `macDesktop.*` reads about the computer: they may name no screen. */
+const SCREEN_OWNER_FREE: ReadonlySet<BotToolAction> = new Set(["macDesktop.getStatus", "macDesktop.listWindows", "macDesktop.setup"]);
+
+async function runBotToolCall(
+  host: BotsSyncHost,
+  payload: Record<string, unknown>,
+  connectionId: string | undefined,
+): Promise<unknown> {
+  const botId = typeof payload.botId === "string" ? payload.botId.trim() : "";
+  if (!isBotId(botId)) throw new Error(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
+  const action = typeof payload.action === "string" ? payload.action.trim() : "";
+  if (!isBotToolAction(action)) throw new Error(`${action || "That"} isn't one of a ${BRAND.BOT_NOUN}'s tools.`);
+  const tools = await host.tools?.(botId) ?? null;
+  if (!tools) {
+    throw new Error(livesHere(host, botId)
+      ? `This ${BRAND.BOT_NOUN}'s tools aren't ready on this computer yet. Try again in a moment.`
+      : `This ${BRAND.BOT_NOUN} doesn't live on this computer.`);
+  }
+  const { laneId: askedLane, chatSessionId: _chat, ...args } = payload.args && typeof payload.args === "object" && !Array.isArray(payload.args)
+    ? payload.args as Record<string, unknown>
+    : {};
+  // Its screen, its tabs and its take-overs go by the scout's own id.
+  const owner = askedLane == null && SCREEN_OWNER_FREE.has(action) ? {} : { laneId: botId };
+  return await tools.run(action, { ...args, ...owner, chatSessionId: tools.chatSessionId }, { ...(connectionId ? { connectionId } : {}), controller: true });
 }
 
 async function runBotScreenCommand(
@@ -168,14 +227,7 @@ async function runBotScreenCommand(
   if (!isBotId(botId)) throw new Error(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
   const screen = host.screen?.(botId) ?? null;
   if (!screen) {
-    const here = (() => {
-      try {
-        return Boolean(host.chatTarget?.(botId));
-      } catch {
-        return false;
-      }
-    })();
-    throw new Error(here
+    throw new Error(livesHere(host, botId)
       ? `This ${BRAND.BOT_NOUN} has no screen open.`
       : `This ${BRAND.BOT_NOUN} doesn't live on this computer.`);
   }
@@ -207,6 +259,10 @@ export async function runBotsRemoteCommand(
   if ((BOT_SCREEN_SYNC_ACTIONS as readonly string[]).includes(action)) {
     if (!ownDevice) throw new Error(`Only your own devices can watch or stop a ${BRAND.BOT_NOUN}'s screen.`);
     return await runBotScreenCommand(host, action as BotScreenSyncAction, payload, context.macDesktopStream);
+  }
+  if (action === "bots.toolCall") {
+    if (!ownDevice) throw new Error(`Only your own devices can use a ${BRAND.BOT_NOUN}'s tools.`);
+    return await runBotToolCall(host, payload, context.connectionId);
   }
   if (action === "bots.call") {
     const method = typeof payload.method === "string" ? payload.method.trim() : "";

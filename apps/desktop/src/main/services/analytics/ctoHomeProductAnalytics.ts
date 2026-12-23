@@ -81,6 +81,27 @@ export function reportScoutHosted(
   });
 }
 
+/** One fact per outcome every four hours: whether people trust a scout to buy, not how often it does. */
+const SCOUT_PURCHASE_ANALYTICS_DEDUPE_MS = 4 * 60 * 60_000;
+
+/**
+ * How a scout's "Buy this?" card ended (`purchaseQuestions.ts`): the person
+ * said yes (`approved`) or no (`declined`), or it closed with no answer
+ * (`timeout`). Never the button, the site, the total, the words, or the scout.
+ */
+export function reportScoutPurchase(
+  service: Pick<ProductAnalyticsService, "captureInternal"> | null | undefined,
+  outcome: "approved" | "declined" | "timeout",
+): void {
+  service?.captureInternal({
+    event: "ade_feature_used",
+    surface: "api",
+    properties: { feature: "cto", action: "scout_purchase", outcome, mode: outcome === "timeout" ? "automatic" : "manual" },
+    dedupeKey: `scout_purchase:${outcome}`,
+    minimumIntervalMs: SCOUT_PURCHASE_ANALYTICS_DEDUPE_MS,
+  });
+}
+
 /** One fact an hour per kind of asker: the question is whether scouts are asked, not how often. */
 const SCOUT_ASK_ANALYTICS_DEDUPE_MS = 60 * 60_000;
 

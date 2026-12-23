@@ -144,7 +144,8 @@ import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desk
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
 import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
-import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
+import { BOTS_SCOPE_PROJECT_ID, chatSeatOwnerId } from "./services/bots/botsScopeRouting";
+import { guardScoutPress } from "./services/bots/purchaseQuestions";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
@@ -3181,15 +3182,10 @@ function resolveChatSessionLaneId(runtime: AdeRuntime, session: SessionState): s
   return laneId.length ? laneId : null;
 }
 
-/**
- * Whose screen a bound caller's chat acts on: its lane's on a project runtime;
- * in the bots scope its scout's (`seatOwnerOfChat`), never the one lane every
- * scout's chat shares there.
- */
+/** Whose screen a bound caller's chat acts on (`chatSeatOwnerId`). */
 function resolveChatSeatOwnerId(runtime: AdeRuntime, session: SessionState): string | null {
-  if (!runtime.seatOwnerOfChat) return resolveChatSessionLaneId(runtime, session);
   const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
-  return chatSessionId ? runtime.seatOwnerOfChat(chatSessionId) : null;
+  return chatSessionId ? chatSeatOwnerId(runtime, chatSessionId) : null;
 }
 
 function resolveLaneWorktreePath(runtime: AdeRuntime, laneId: string | null | undefined): string | null {
@@ -6989,6 +6985,13 @@ async function chatIsTrustedCtoThread(runtime: AdeRuntime, chatSessionId: string
   }
 }
 
+/** The caller's own chat when it is a scout's: one without a project, or a project's scout. */
+async function scoutChatOf(runtime: AdeRuntime, session: SessionState): Promise<string | null> {
+  const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  if (!chatSessionId) return null;
+  return runtime.seatOwnerOfChat?.(chatSessionId) || await chatIsTrustedCtoThread(runtime, chatSessionId) ? chatSessionId : null;
+}
+
 /**
  * Who the runtime says is calling, the one definition every chat stamp and CLI
  * launch reads: null for one of the user's own clients (nothing is stamped),
@@ -8340,10 +8343,12 @@ async function runTool(args: {
       }
       const { chatSessionId: _ignoredChat, sessionId: _ignoredSession, calledBy: _ignoredCaller, ...signinArgs } = rawObjectArgs;
       // The browser half acts as this caller, exactly like `ade browser fill`
-      // (its own chat's tabs, its lane): the same scoping stamps it. Who
-      // called is stamped for Activity.
+      // (its own chat's tabs, its lane, or the Chromium the chat is attached
+      // to): the same scoping stamps it. Who called is stamped for Activity.
+      const inAttachedBrowser = runtime.userBrowserAttachService
+        ?.routes(asOptionalTrimmedString(session.identity.chatSessionId), action) === true;
       scopedObjectArgs = {
-        ...scopeBuiltInBrowserAdeActionArgs(runtime, session, action, signinArgs),
+        ...(inAttachedBrowser ? scopeUserBrowserAdeActionArgs : scopeBuiltInBrowserAdeActionArgs)(runtime, session, action, signinArgs),
         calledBy: activityCaller(session),
       };
     }
@@ -9284,7 +9289,7 @@ async function runTool(args: {
       // chat to get past its own hold. The ones it names are checked too, so
       // driving another lane's device runs into that lane's hold.
       const ownChat = asOptionalTrimmedString(session.identity.chatSessionId);
-      const ownLane = ownChat ? resolveChatSessionLaneId(runtime, session) ?? null : null;
+      const ownLane = ownChat ? resolveChatSeatOwnerId(runtime, session) : null;
       const namedChat = asOptionalTrimmedString(record.chatSessionId);
       const namedLane = asOptionalTrimmedString(record.laneId);
       const blocking = (chatSessionId: string | null, laneId: string | null) =>
@@ -9365,7 +9370,17 @@ async function runTool(args: {
         };
         result = domain === "cloud"
           ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
-          : await invokeAction();
+          : await guardScoutPress({
+            domain,
+            action,
+            input: dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs,
+            scoutChat: () => scoutChatOf(runtime, session),
+            chats: runtime.agentChatService,
+            logger: runtime.logger,
+            analytics: runtime.productAnalyticsService,
+            signal: session.connectionSignal,
+            invoke: invokeAction,
+          });
       }
       if (
         laneCreateAdmission

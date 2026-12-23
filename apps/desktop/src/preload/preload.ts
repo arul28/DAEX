@@ -16292,6 +16292,7 @@ const adeBridge = {
     readBrowserTabFrame: async (
       args: {
         tabId: string;
+        laneId?: string | null;
         maxWidth?: number | null;
         viewport?: BuiltInBrowserRemoteViewport | null;
         ifNoneMatchCapturedAt?: string | null;
@@ -16307,7 +16308,7 @@ const adeBridge = {
     },
     /** A person's click, scroll or typing into that tab (Take control), or the answer to its HTTP sign-in. */
     sendBrowserTabInput: async (
-      args: { tabId: string; event: BuiltInBrowserRemoteInputEvent },
+      args: { tabId: string; laneId?: string | null; event: BuiltInBrowserRemoteInputEvent },
       pin?: OpenProjectBinding | null,
     ): Promise<{ ok: boolean }> => callPinnedOrBoundRuntimeActionOr<{ ok: boolean }>(
       pin,

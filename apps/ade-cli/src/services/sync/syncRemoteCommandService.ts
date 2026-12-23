@@ -530,6 +530,7 @@ import {
   runMachineUpdateRemoteCommand,
   type MachineUpdatePairing,
 } from "./machineUpdateRemoteCommands";
+import type { BotToolAction } from "../../../../desktop/src/shared/botScreen";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /** Loaded on use: an ask for one provider's models starts its missing agent (`askForModels`). */
@@ -4553,8 +4554,9 @@ type RemoteCommandRegistrar = (
   scope?: SyncRemoteCommandDescriptor["scope"],
 ) => void;
 
-type RemoteCommandRegistrationDeps = {
-  args: SyncRemoteCommandServiceArgs;
+/** What a group of commands registers with: the services it names (`K`), or all of them. */
+type RemoteCommandRegistrationDeps<K extends keyof SyncRemoteCommandServiceArgs = keyof SyncRemoteCommandServiceArgs> = {
+  args: Pick<SyncRemoteCommandServiceArgs, K>;
   register: RemoteCommandRegistrar;
 };
 
@@ -6989,7 +6991,7 @@ function registerSyncRemoteCommands({ args, register }: RemoteCommandRegistratio
  * cannot close another lane's tab by guessing its id; the page to open must be
  * one of the lane's own dev servers on this machine's loopback.
  */
-function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegistrationDeps<"workToolsStateService" | "builtInBrowserService">): void {
   const workToolsStateService = args.workToolsStateService;
   if (!workToolsStateService) return;
   const subscribe = workToolsStateService.subscribeShowRequests;
@@ -7133,6 +7135,37 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
   );
 }
 
+/** The lane's screen and browser commands over one runtime's services, for `bots.toolCall`. */
+export type ChatToolCommands = {
+  run(action: BotToolAction, payload: Record<string, unknown>, context: SyncRemoteCommandExecutionContext): Promise<unknown>;
+  /** A sync socket closed: the screens it was driving go back to the agent. */
+  releaseConnection(connectionId: string): void;
+};
+
+/**
+ * The same handlers a project host registers for a lane's screen, browser tabs
+ * and take-overs, over the services given: a scout's tools are a chat's tools.
+ * The caller says whose they are; policy (`own devices`) is `bots.toolCall`'s.
+ */
+export function createChatToolCommands(
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "workToolsStateService" | "builtInBrowserService" | "logger">,
+): ChatToolCommands {
+  const handlers = new Map<string, Parameters<RemoteCommandRegistrar>[2]>();
+  const register: RemoteCommandRegistrar = (action, _policy, handler) => { handlers.set(action, handler); };
+  const connectionLeases: MacDesktopConnectionLeases = new Map();
+  registerWorkToolsRemoteCommands({ args, register });
+  // The live picture has its own command here (`bots.screenSubscribe`).
+  registerMacDesktopRemoteCommands({ args: { macDesktopService: args.macDesktopService, logger: args.logger }, register, connectionLeases });
+  return {
+    async run(action, payload, context) {
+      const handler = handlers.get(action);
+      if (!handler) throw new Error(`${action} isn't available on this computer.`);
+      return await handler(payload, context);
+    },
+    releaseConnection: (connectionId) => returnMacDesktopConnectionLeases(connectionLeases, connectionId, args),
+  };
+}
+
 /**
  * Proof records for the hosted web client's citations and scene stills. Read-only
  * and project-scoped, because proof lives on the machine that owns the lane or
@@ -7249,6 +7282,25 @@ function forgetMacDesktopConnectionLease(
   if (!held) return;
   held.delete(laneId);
   if (held.size === 0) leases.delete(connectionId);
+}
+
+/** Gives back every lease a closed connection held. */
+function returnMacDesktopConnectionLeases(
+  leases: MacDesktopConnectionLeases,
+  connectionId: string,
+  args: Pick<SyncRemoteCommandServiceArgs, "macDesktopService" | "logger">,
+): void {
+  const held = leases.get(connectionId);
+  if (!held) return;
+  leases.delete(connectionId);
+  for (const [laneId, holderId] of held) {
+    void args.macDesktopService?.returnControl({ laneId, controllerId: holderId }).catch((error: unknown) => {
+      args.logger.warn("sync.mac_desktop_connection_release_failed", {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
 }
 
 function parseMacDesktopSyncInputCall(value: unknown): MacDesktopSyncInput {
@@ -7435,7 +7487,7 @@ function registerMacDesktopRemoteCommands({
   args,
   register,
   connectionLeases,
-}: RemoteCommandRegistrationDeps & { connectionLeases: MacDesktopConnectionLeases }): void {
+}: RemoteCommandRegistrationDeps<"macDesktopService" | "macDesktopSyncStream" | "logger"> & { connectionLeases: MacDesktopConnectionLeases }): void {
   const macDesktopService = args.macDesktopService;
   const macDesktopSyncStream = args.macDesktopSyncStream;
   if (macDesktopService) {
@@ -10550,19 +10602,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      const held = macDesktopConnectionLeases.get(connectionId);
-      if (!held) return;
-      macDesktopConnectionLeases.delete(connectionId);
-      const service = args.macDesktopService;
-      if (!service) return;
-      for (const [laneId, holderId] of held) {
-        void service.returnControl({ laneId, controllerId: holderId }).catch((error: unknown) => {
-          args.logger.warn("sync.mac_desktop_connection_release_failed", {
-            laneId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-      }
+      returnMacDesktopConnectionLeases(macDesktopConnectionLeases, connectionId, args);
     },
 
     async execute(

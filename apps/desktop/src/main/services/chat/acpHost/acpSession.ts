@@ -105,6 +105,9 @@ import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from ".
 
 /** A turn is bounded by the user, not by a timer. Cancel is the way out. */
 const ACP_PROMPT_NO_TIMEOUT = 0;
+
+/** A prompt the agent has not refused by then counts as taken, even when it has shown no work yet. */
+const ACP_PROMPT_TAKEN_AFTER_MS = 8_000;
 /**
  * How long after DAEX stops a background task a report turn for it is still
  * cancelled. Grok reported a killed task about 2 s after the kill (1.0.92,
@@ -356,6 +359,12 @@ export type AcpPromptArgs = {
    * never started, so the one resend is safe.
    */
   pathOnlyBlocks?: () => Promise<AcpContentBlock[]>;
+  /**
+   * The agent has the prompt, called once: at its first `session/update`, or
+   * when it refused nothing for `ACP_PROMPT_TAKEN_AFTER_MS`. `session/prompt`
+   * itself answers only when the turn ends.
+   */
+  onTaken?: () => void;
 };
 
 /**
@@ -569,6 +578,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
    * `prompt()` exits. `idle` otherwise, including after a failed prompt.
    */
   let turnPhase: "idle" | "preparing" | "prompting" | "answered" = "idle";
+  /** The running prompt's `onTaken`, until it is called. */
+  let notePromptTaken: (() => void) | null = null;
   const unsubscribers: Array<() => void> = [];
   const midTurn = createAcpMidTurnDelivery({
     dialect,
@@ -747,6 +758,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection.onSessionUpdate((notification) => {
       if (suppressUpdates) return;
       if (sessionId && notification.sessionId && notification.sessionId !== sessionId) return;
+      if (turnPhase === "prompting") notePromptTaken?.();
       if (stoppedTaskIds.size && dialect.backgroundReportTurn?.methods.includes(ACP_METHOD.sessionUpdate)) {
         cancelReportTurn(ACP_METHOD.sessionUpdate, notification.update);
       }
@@ -1103,7 +1115,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
     sendMidTurn: (message) => midTurn.send(message),
 
-    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks }) => {
+    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks, onTaken }) => {
+      let takenTimer: ReturnType<typeof setTimeout> | null = null;
+      const settlePromptTaken = (): void => {
+        if (takenTimer) clearTimeout(takenTimer);
+        takenTimer = null;
+        notePromptTaken = null;
+      };
       // DAEX's `/compact` under the agent's own name (`dialect.compactCommand`).
       const withAgentCommands = (prompt: AcpContentBlock[]): AcpContentBlock[] => {
         const lead = prompt[0];
@@ -1169,6 +1187,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
+            if (onTaken) {
+              notePromptTaken = () => {
+                settlePromptTaken();
+                onTaken();
+              };
+              takenTimer = setTimeout(notePromptTaken, ACP_PROMPT_TAKEN_AFTER_MS);
+              takenTimer.unref?.();
+            }
             try {
               response = await midTurn.followSteers(await sendPromptWithMediaFallback());
             } catch (primaryError) {
@@ -1191,6 +1217,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             interrupted = cancelRequested || response?.stopReason === "cancelled" || isInterrupted?.() === true;
           }
         } finally {
+          settlePromptTaken();
           if (turnPhase === "prompting") turnPhase = "idle";
           // Every open permission request belongs to the turn that just ended.
           permissionBridge.cancelAll("the turn ended");

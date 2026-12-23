@@ -113,7 +113,7 @@ import { BrowserProfilePanel } from "./browser/BrowserProfilePanel";
 import { BrowserStage, type BrowserLaunchpadGroup } from "./browser/BrowserStage";
 import { BrowserTabStrip } from "./browser/BrowserTabStrip";
 import { orderBrowserTabsByLane } from "./browser/browserTabGroups";
-import { browserTabVisibleInLane } from "./browser/browserTabOwnership";
+import { browserTabChatId, browserTabVisibleInLane } from "./browser/browserTabOwnership";
 import { BrowserToolbarRow } from "./browser/BrowserToolbarRow";
 import { RemoteMachineTabsButton, RemoteBrowserTabViewer, useRemoteBrowserTabs } from "./browser/RemoteBrowserTabs";
 import { useBrowserTabTunnels } from "./browser/useBrowserTabTunnels";
@@ -251,6 +251,11 @@ type ChatBuiltInBrowserPanelProps = {
    */
   groupLaneId?: string | null;
   /**
+   * Show only this chat's tabs and nobody's, and start on one of its own. For
+   * a scout: this computer's scouts share one tab collection and no lane.
+   */
+  onlyChatSessionId?: string | null;
+  /**
    * The host's own controls at the toolbar's far right, in place of the Work
    * pane's preview toggle and maximize. Those two only mean something inside
    * the Work tools pane; a host that is a page of its own (the Browser tab)
@@ -374,6 +379,7 @@ export function ChatBuiltInBrowserPanel({
   onAttachTab,
   runtimePin = null,
   groupLaneId = null,
+  onlyChatSessionId = null,
   toolbarEnd,
   toolbarEndControlCount = 1,
 }: ChatBuiltInBrowserPanelProps) {
@@ -692,7 +698,13 @@ export function ChatBuiltInBrowserPanel({
     return { ok: true, tunnel: localized.forward, reason: null };
   }, [ensureTunnelApproval]);
 
-  const browserTabs = useMemo(() => status?.tabs ?? [], [status?.tabs]);
+  const statusActiveTabId = status?.activeTabId ?? null;
+  const browserTabs = useMemo(() => {
+    const tabs = status?.tabs ?? [];
+    if (!onlyChatSessionId) return tabs;
+    // The tab on screen always has its chip, whoever opened it.
+    return tabs.filter((tab) => tab.id === statusActiveTabId || (browserTabChatId(tab) ?? onlyChatSessionId) === onlyChatSessionId);
+  }, [onlyChatSessionId, status?.tabs, statusActiveTabId]);
   /*
     The one lane toggle: in a lane, show that lane's tabs and your own, or
     every tab. Remembered on this computer, one answer for every lane.
@@ -715,7 +727,6 @@ export function ChatBuiltInBrowserPanel({
       return next;
     });
   }, []);
-  const statusActiveTabId = status?.activeTabId ?? null;
   const laneHiddenCount = useMemo(() => (
     activeGroupLaneId
       ? browserTabs.filter((tab) => tab.id !== statusActiveTabId && !browserTabVisibleInLane(tab, activeGroupLaneId)).length
@@ -1508,6 +1519,17 @@ export function ChatBuiltInBrowserPanel({
       await refreshStatus();
     });
   }, [refreshStatus, restoreLiveBrowserView, runBusy, showLocalPage, withBrowserScope]);
+
+  // Opened on another chat's tab: go to this chat's own, once, when it has one.
+  const ownTabShownForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!onlyChatSessionId || !status || ownTabShownForRef.current === onlyChatSessionId) return;
+    ownTabShownForRef.current = onlyChatSessionId;
+    const shown = browserTabs.find((tab) => tab.id === statusActiveTabId);
+    if (!shown || (browserTabChatId(shown) ?? onlyChatSessionId) === onlyChatSessionId) return;
+    const own = browserTabs.find((tab) => browserTabChatId(tab) === onlyChatSessionId);
+    if (own) handleSwitchTab(own.id);
+  }, [browserTabs, handleSwitchTab, onlyChatSessionId, status, statusActiveTabId]);
 
   const handleCloseTab = useCallback((tabId: string) => {
     void runBusy("close-tab", async () => {
@@ -2661,9 +2683,11 @@ export function ChatBuiltInBrowserPanel({
     ));
   }, []);
 
+  // The open tab is always in the row: an agent's page can open past its edge.
   useEffect(() => {
+    tabStripRef.current?.querySelector('[role="tab"][aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     syncTabStripFades();
-  }, [syncTabStripFades, tabIdsSignature]);
+  }, [syncTabStripFades, tabIdsSignature, activeTabId]);
 
   /**
    * Where this pane's recents are filed.
@@ -3386,6 +3410,8 @@ export function ChatBuiltInBrowserPanel({
             pin={remotePin}
             machineName={remoteMachineName}
             tabId={remoteViewTabId}
+            laneId={remoteLaneId}
+            yours={remoteTabs.watchedIsYours}
             onClose={() => watchRemoteTab(null)}
             onOpenHere={(url) => {
               watchRemoteTab(null);

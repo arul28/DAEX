@@ -88,6 +88,7 @@ extension DriverRuntime {
         displays.repositionVirtualDisplays()
         collect(displays.refreshMovedPlacements())
         pointerFence.refreshRoutes()
+        displays.endDisconnectedDisplays()
 
         for laneId in order {
             guard let move = changedByLane[laneId] else { continue }

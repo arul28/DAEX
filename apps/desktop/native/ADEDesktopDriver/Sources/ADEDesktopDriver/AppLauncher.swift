@@ -26,7 +26,14 @@ extension WindowControl {
     ///
     /// The window the app opens usually does not exist yet when this returns,
     /// which is why the pid is watched rather than the result being awaited.
-    func launch(laneId: String, target: String, arguments: [String], newInstance: Bool = false) throws -> LaunchResult {
+    /// `started` gets the pid as soon as the app is the lane's, before its first window.
+    func launch(
+        laneId: String,
+        target: String,
+        arguments: [String],
+        newInstance: Bool = false,
+        started: (pid_t) -> Void = { _ in }
+    ) throws -> LaunchResult {
         if let refusal = stopGate.refusal(laneId: laneId, action: "open an app") { throw refusal }
         guard placement(forLane: laneId) != nil else {
             throw DriverError(
@@ -202,6 +209,7 @@ extension WindowControl {
             log("launch of \"\(target)\" handed back pid \(pid), which was already running; only its new windows are parked, and stop does not quit it")
         }
         startWatching(pid: pid, laneId: laneId, launched: isLanes)
+        if isLanes { started(pid) }
         // Park whatever already exists; the watcher catches the rest. An
         // instance the user started keeps the windows it already had.
         var parked: [DesktopWindow] = []
