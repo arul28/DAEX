@@ -421,7 +421,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "kept_lane_move_preview", "kept_lane_move_status", "pending_approvals", "runner_status",
     ],
     write: [
-      "sleep", "wake", "resize", "delete", "invite_redeem", "phone_provider",
+      "sleep", "wake", "computer_sign_in", "resize", "delete", "invite_redeem", "phone_provider",
       "kept_lane_move",
       "update", "set_limits", "lane_launch", "lane_launch_cancel", "tier_request", "tier_request_answer", "respond_approval", "recommend",
       "runner_ensure", "runner_stop",
@@ -1042,6 +1042,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // grow_disk, kept_lane_move, tier_request_answer, cloud_sign_in_start/code still wake)
   "cloud.sleep",
   "cloud.wake",
+  "cloud.computer_sign_in",
   "cloud.resize",
   "cloud.delete",
   "cloud.invite_redeem",

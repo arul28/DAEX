@@ -1,6 +1,6 @@
 import path from "node:path";
 import { machineGitTokenClient, type DaexGitTokenClientDeps } from "../../../../desktop/src/main/services/codeHosts/daexGitTokenClient";
-import { getSignedInAccountAccessToken, type AccountAuthService } from "../account/accountAuthService";
+import { requireSignedInAccountAccessToken, type AccountAuthService } from "../account/accountAuthService";
 import { getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
 import { resolveAccountProjectIdByDaexSlug } from "../projects/accountProjectSync";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
@@ -13,7 +13,7 @@ export function cliGitTokenClient(auth: AccountAuthService, logger: DaexGitToken
       filePath: path.join(resolveMachineAdeLayout().secretsDir, "sync-cloud-relay.json"),
     }).getMachineIdentity().machineKey),
     resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(adeDir, auth.getStatus().userId, slug),
-    getAccountAccessToken: (options) => getSignedInAccountAccessToken(auth, options),
+    getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
     getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
     logger,
   });

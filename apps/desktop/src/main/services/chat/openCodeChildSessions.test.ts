@@ -12,7 +12,7 @@ import {
 import { openCodeTurnCostUsd } from "./openCodeTurnUsage";
 
 describe("OpenCode child sessions", () => {
-  it("keeps a restarted child's progress attached to its parent tool call", () => {
+  it("starts a continued child again under its parent tool call", () => {
     const state: OpenCodeChildSessions = {
       parentSessionId: "parent-session",
       subagents: new Map(),
@@ -36,7 +36,8 @@ describe("OpenCode child sessions", () => {
     } as OpenCodeEvent);
 
     expect(progress).toMatchObject([{
-      type: "subagent_progress",
+      type: "subagent_started",
+      resumed: true,
       taskId: "child-session",
       parentToolUseId: "tool-call-1",
     }]);

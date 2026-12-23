@@ -449,17 +449,28 @@ func botHomePartsLine(_ bot: BotSummary, home: BotHomeView) -> String? {
   return nil
 }
 
-/// A resting cloud home's parts: one tap wakes it (a call wakes it).
+/// A resting cloud home's parts: one tap wakes it (a call wakes it), or signs
+/// it in again when its computer lost its DAEX sign-in.
 struct BotWakeLine: View {
   let bot: BotSummary
   let onAwake: () async -> Void
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
   @State private var waking = false
   @State private var error: String?
 
+  private var signedOutComputer: CloudServerInstance? {
+    let sync = syncPublishes.service
+    return sync.cloudServerInstance(fleetKey: sync.botHomeView(bot).fleetKey).flatMap { $0.signedOut ? $0 : nil }
+  }
+
   var body: some View {
+    let signedOut = signedOutComputer
+    let signingIn = computerActions.isSigningIn(signedOut?.id)
     VStack(alignment: .leading, spacing: 10) {
-      Text("These live on its \(Brand.cloudName) computer, which is resting.")
+      Text(signedOut != nil
+        ? "These live on its \(Brand.cloudName) computer. \(CloudMacWords.signedOutDetail(signingIn: signingIn))"
+        : "These live on its \(Brand.cloudName) computer, which is resting.")
         .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -473,6 +484,9 @@ struct BotWakeLine: View {
             error = "\(bot.name)'s \(Brand.cloudName) computer is still starting. Try again in a minute."
             return
           }
+          if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
+            guard await signInCloudComputerAgain(instanceId: box.id, name: "\(bot.name)'s computer", sync: sync) else { return }
+          }
           let woke = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton)
           if woke || sync.botHomeView(bot).live {
             await onAwake()
@@ -482,12 +496,12 @@ struct BotWakeLine: View {
         }
       } label: {
         HStack(spacing: 6) {
-          if waking { ProgressView().controlSize(.small) }
-          Text(waking ? "Waking…" : "Wake to change")
+          if waking || signingIn { ProgressView().controlSize(.small) }
+          Text(signingIn ? "Signing in…" : waking ? "Waking…" : signedOut != nil ? CloudMacWords.signInLabel : "Wake to change")
         }
       }
       .buttonStyle(ADEKitButtonStyle())
-      .disabled(waking)
+      .disabled(waking || signingIn)
       if let error {
         ADESettingsNotice(message: error, tone: .crit)
       }

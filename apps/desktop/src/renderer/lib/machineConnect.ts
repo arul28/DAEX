@@ -10,11 +10,14 @@ import { pickMachineProject, type MachineProjectRef } from "../../shared/project
 import {
   MachineConnectError,
   projectPinOn,
+  sameMachineKey,
   type MachineAddress,
   type MachineConnectOptions,
 } from "../../shared/machineAddress";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import { WOKEN_MACHINE_STILL_STARTING } from "../../shared/wokenMachine";
+import { CLOUD_COMPUTER_SIGNED_OUT_CONNECT } from "../../shared/cloudMac";
+import { adeCloudCloudComputersNow } from "../state/adeCloudLaneIndex";
 
 /** A cloud computer can take 17 minutes to start after hours asleep; one connect waits `WOKEN_MACHINE_CONNECT_WAIT_MS`. */
 const SLOW_START_ROUNDS = 4;
@@ -24,6 +27,10 @@ export async function connectMachine(machineKey: string, options?: MachineConnec
   for (let round = 1; ; round += 1) {
     const result = await window.ade.machines.connect(machineKey, options);
     if (result.ok) return result.address;
+    // A cloud computer that lost its sign-in never answers: the reason, not "offline" or "still starting".
+    if (adeCloudCloudComputersNow().some((computer) => computer.signedOut && sameMachineKey(computer.machineKey, machineKey))) {
+      throw new MachineConnectError({ ...result, message: CLOUD_COMPUTER_SIGNED_OUT_CONNECT });
+    }
     // Still coming up: waited for again, not a failure yet.
     if (round >= SLOW_START_ROUNDS || !result.message.includes(WOKEN_MACHINE_STILL_STARTING)) throw new MachineConnectError(result);
   }

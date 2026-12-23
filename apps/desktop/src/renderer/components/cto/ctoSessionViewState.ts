@@ -4,6 +4,7 @@
  * open/closed state.
  */
 
+import { CLOUD_COMPUTER_SIGNED_OUT_LABEL } from "../../../shared/cloudMac";
 import type { CtoHomeState } from "./useCtoHome";
 
 export function resolveCtoPrimaryLaneId(lanes: Array<{ id: string; laneType?: string | null }>): string | null {
@@ -93,11 +94,14 @@ export function ctoPageStatusPhrase(input: {
   offline: boolean;
   awayCloud: boolean;
   awayCloudGone: boolean;
+  /** The DAEX Cloud home lost its DAEX sign-in: a wake would not bring it back. */
+  awayCloudSignedOut: boolean;
   identityLoaded: boolean;
   facts: CtoLiveFacts;
 }): string | null {
   if (input.offline && !input.awayCloud) return "Away";
   if (input.awayCloudGone) return "Gone";
+  if (input.offline && input.awayCloudSignedOut) return CLOUD_COMPUTER_SIGNED_OUT_LABEL;
   if (input.identityLoaded || input.offline) return ctoStatusPhrase(input.facts);
   return null;
 }

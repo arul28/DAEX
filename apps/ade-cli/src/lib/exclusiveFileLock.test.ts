@@ -10,7 +10,7 @@ import {
   tryClaimLockFile,
   type LockFileClaim,
 } from "../../../desktop/src/main/services/shared/lockFile";
-import { ExclusiveFileLockTimeoutError, withExclusiveFileLock } from "./exclusiveFileLock";
+import { ExclusiveFileLockTimeoutError, withExclusiveFileLock, withExclusiveFileLockSync } from "./exclusiveFileLock";
 
 const tempDirs: string[] = [];
 
@@ -71,6 +71,37 @@ describe("withExclusiveFileLock", () => {
 
     release();
     await holder;
+  });
+
+  it.each([
+    { refusal: "a lock that is being deleted", code: "EPERM", refusedForMs: 900, outcome: "ran" },
+    { refusal: "a real denial", code: "EACCES", refusedForMs: Infinity, outcome: "EACCES" },
+  ])("on Windows, waits a moment and no longer when `open` is refused: $refusal", ({ code, refusedForMs, outcome }) => {
+    const lockPath = tempLockPath();
+    const open = fs.openSync;
+    let clockMs = 0;
+    const mocks = [
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32"),
+      vi.spyOn(performance, "now").mockImplementation(() => clockMs),
+      vi.spyOn(fs, "openSync").mockImplementation((file, flags, mode) => {
+        if (file !== lockPath || clockMs >= refusedForMs) return open(file, flags, mode);
+        clockMs += 100;
+        throw Object.assign(new Error(`${code}: operation not permitted, open`), { code });
+      }),
+    ];
+    try {
+      const run = () => {
+        try {
+          return withExclusiveFileLockSync(lockPath, () => "ran", { waitMs: 60_000, label: "test lock" });
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code;
+        }
+      };
+      expect(run()).toBe(outcome);
+      expect(clockMs).toBeLessThan(1_500);
+    } finally {
+      for (const mock of mocks) mock.mockRestore();
+    }
   });
 });
 

@@ -13,6 +13,7 @@ import {
   type AgentLaneCreateReservation,
 } from "../../desktop/src/main/services/chat/agentSpawnGuard";
 import { BUILT_IN_BROWSER_MESSAGES_METHODS } from "../../desktop/src/shared/types/builtInBrowserRemote";
+import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../desktop/src/shared/questionOptions";
 import { CHAT_HAS_NO_PROOF_YET } from "../../desktop/src/shared/proofProvenance";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { DEMO_STEP_MAX_CHARS, RECORDING_MAX_MS, parseDemoStepFocus } from "../../desktop/src/shared/demoVideo/demoContract";
@@ -848,7 +849,7 @@ const TOOL_SPECS: ToolSpec[] = [
                     value: { type: "string", minLength: 1 },
                     description: { type: "string" },
                     recommended: { type: "boolean" },
-                    preview: { type: "string" },
+                    preview: { type: "string", description: OPTION_PREVIEW_TOOL_DESCRIPTION },
                     previewFormat: { type: "string", enum: ["markdown", "html"] }
                   }
                 }

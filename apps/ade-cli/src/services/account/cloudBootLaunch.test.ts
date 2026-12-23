@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
+import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../../desktop/src/shared/codedError";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
 import { waitForSignIn } from "./cloudLaunchSignInWait";
@@ -497,6 +498,51 @@ describe("runCloudBootLaunch: the clone's branches", () => {
     expect(started).toHaveLength(1);
     expect(started[0]!.startFetched === true).toBe(startFetched);
     expect(branchFetches).toEqual(fetched);
+  });
+
+  it.each([
+    { name: "asks again while the computer is not on the account yet", code: DAEX_COMPUTER_NOT_REGISTERED_CODE, copies: 3, sentence: null },
+    { name: "fails at once for another reason, and says it", code: DAEX_CREDENTIAL_REFUSED_CODE, copies: 1, sentence: "The new computer couldn't copy this project. No access." },
+  ])("the first copy of a DAEX project $name", async ({ code, copies, sentence }) => {
+    let asked = 0;
+    let starts = 0;
+    const reports: CloudLaunchStagesUpdate[] = [];
+    const request = {
+      launchId: LAUNCH, kind: "lane", sizeId: "small", lane: { id: "lane-cloud-1", name: "Fix it" },
+      project: { origin: "git.ade-app.dev/p/abcdefghijklmnopqrstuvwx" },
+    };
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatnew12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => ({ launchId: LAUNCH, kind: "lane", state: "joined", request, stages: [] }),
+        reportLaunchStages: async (_launchId: string, update: CloudLaunchStagesUpdate) => { reports.push(update); },
+      }) as unknown as CloudApiClient,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => {
+        asked += 1;
+        if (asked < 3) throw codedError("No access.", code);
+        return { projectId: "project-1", rootPath: dir, freshClone: true };
+      },
+      launches: async () => ({
+        start: async () => { starts += 1; return {} as never; },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    expect(asked).toBe(copies);
+    expect(starts).toBe(sentence ? 0 : 1);
+    expect(reports.find((report) => report.state === "failed")?.error ?? null).toBe(sentence);
   });
 });
 

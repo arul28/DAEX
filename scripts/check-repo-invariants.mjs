@@ -1202,6 +1202,54 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
   return errors;
 }
 
+/**
+ * iOS draws part of an SVG wrong when three or more arcs share one command and
+ * a flag touches what follows it ("a1 1 0 012-3 1 1 0 012-3 1 1 0 012-3").
+ * One or two arcs are read right, and so is every form with the flags apart.
+ * Browsers read them all, so nobody notices on desktop.
+ */
+export function checkIosSvgArcFlags(root = DEFAULT_ROOT) {
+  const errors = [];
+  const NUMBER = "[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?";
+  const SEP = "[\\s,]*";
+  // One arc: radii, rotation, the two flags, the end point.
+  const arc = new RegExp(
+    `^${SEP}${NUMBER}${SEP}${NUMBER}${SEP}${NUMBER}${SEP}[01](?<gap>${SEP})[01](?=(?<next>.))${SEP}${NUMBER}${SEP}${NUMBER}`,
+  );
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".svg")) continue;
+      const text = fs.readFileSync(full, "utf8");
+      const squeezed = [...text.matchAll(/\sd="([^"]*)"/g)].some(([, d]) =>
+        [...d.matchAll(/[aA]([^a-df-zA-DF-Z]*)/g)].some(([, args]) => {
+          let arcs = 0;
+          let touching = false;
+          let rest = args;
+          for (let hit = arc.exec(rest); hit; hit = arc.exec(rest)) {
+            arcs += 1;
+            // "0 1-3" is fine: the sign starts the next number.
+            touching ||= !hit.groups.gap || /[\d.]/.test(hit.groups.next);
+            rest = rest.slice(hit[0].length);
+          }
+          return arcs > 2 && touching;
+        }));
+      if (squeezed) {
+        errors.push(`${path.relative(root, full)}: put a space around each arc flag ("a4 4 0 0 1 2-3"); iOS draws chained arcs wrong without it.`);
+      }
+    }
+  };
+  for (const rel of IOS_APP_SOURCES_RELS) {
+    const dir = path.join(root, rel);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return errors;
+}
+
 const MACHINE_WIPE_DESKTOP_REL = "apps/desktop/src/shared/machineWipe.ts";
 const MACHINE_WIPE_IOS_REL = "apps/ios/ADE/Views/Settings/SettingsMachinePage.swift";
 
@@ -1304,6 +1352,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),
   ];

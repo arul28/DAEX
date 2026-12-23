@@ -157,10 +157,12 @@ export function createKimiSubagentTracker(): AcpSubagentTracker {
   /** Calls seen only by their bare tool name so far; `true` for a swarm. */
   const named = new Map<string, boolean>();
   const open = new Map<string, { background: boolean }>();
+  /** One call is one run: an update repeated after its end starts nothing. */
+  const ended = new Set<string>();
   return (update) => {
     if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return [];
     const toolCallId = update.toolCallId;
-    if (!toolCallId) return [];
+    if (!toolCallId || ended.has(toolCallId)) return [];
     const title = kimiText(update.title);
     const input = kimiRecord(update.rawInput);
     const status = update.status === "completed" ? "completed" : update.status === "failed" ? "failed" : null;
@@ -192,6 +194,7 @@ export function createKimiSubagentTracker(): AcpSubagentTracker {
     if (input?.run_in_background === true) row.background = true;
     if (status) {
       open.delete(toolCallId);
+      ended.add(toolCallId);
       signals.push({
         kind: "subagent_finished",
         agentId: toolCallId,

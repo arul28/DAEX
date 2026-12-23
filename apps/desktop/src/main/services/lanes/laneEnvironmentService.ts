@@ -104,6 +104,7 @@ import { mergeLaneEnvInitConfig } from "./laneEnvInitMerge";
 import { createLaneEnvInitProgressStore, snapshotLaneEnvInitProgress } from "./laneEnvInitProgressStore";
 import { assignBatchKeys, groupBatches, laneSetupGroupConcurrency, lastOutputLine } from "./laneSetupSteps";
 import { runWithConcurrency } from "../../../shared/concurrency";
+import { BRAND } from "../../../shared/brand";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
 import type { LaneHotSparePool } from "./hotSparePool";
@@ -188,6 +189,25 @@ async function secureCopyPath(
 function isDaexSettingsFile(projectRoot: string, source: string): boolean {
   const inProject = path.relative(projectRoot, path.resolve(projectRoot, source.replace(/\\/g, "/")));
   return /^\.(ade|daex)[\\/]local(\.secret)?\.yaml$/i.test(inProject);
+}
+
+/**
+ * A copy step's label once it ends: what it skipped, then what it was. File
+ * names come first because the iPhone's launch card cuts a label to one line.
+ */
+function copiedStepLabel(label: string, missingSources: string[]): string {
+  const sources = [...new Set(missingSources)];
+  if (sources.length === 0) return label;
+  const baseNames = sources.map((source) => path.basename(source));
+  // Two files with the same name are told apart by their paths.
+  const names = sources.map((source, index) =>
+    baseNames.filter((name) => name === baseNames[index]).length > 1 ? source : baseNames[index]!);
+  const shown = names.slice(0, 3);
+  const rest = names.length - shown.length;
+  const last = rest > 0 ? `${rest} more` : shown.length > 1 ? shown.pop()! : null;
+  const list = last ? `${shown.join(", ")} and ${last}` : shown[0]!;
+  const one = names.length === 1;
+  return `${list} ${one ? "isn't" : "aren't"} in this project folder, so ${BRAND.NAME} skipped ${one ? "it" : "them"}. ${label}`;
 }
 
 function escapeRegExp(value: string): string {
@@ -655,17 +675,21 @@ export function createLaneEnvironmentService({
     return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
+  /** Returns the sources the project folder doesn't have: skipped, never a reason to stop the setup. */
   async function copyEnvFiles(
     worktreePath: string,
     envFiles: LaneEnvFileConfig[],
     laneVars: Record<string, string>
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const missing: string[] = [];
     for (const file of envFiles) {
       if (isDaexSettingsFile(projectRoot, file.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
-        throw new Error("Needs you - " + path.basename(file.source) + " is missing. Add the file in the project folder and check again.");
+        logger.warn("lane_env_init.env_file_missing", { source: file.source });
+        missing.push(file.source);
+        continue;
       }
 
       let content = fs.readFileSync(sourcePath, "utf-8");
@@ -687,6 +711,7 @@ export function createLaneEnvironmentService({
       );
       logger.debug("lane_env_init.env_file_copied", { source: file.source, dest: file.dest });
     }
+    return missing;
   }
 
   async function startDocker(
@@ -945,11 +970,13 @@ export function createLaneEnvironmentService({
     }
   }
 
+  /** Returns the sources the project folder doesn't have, like `copyEnvFiles`. */
   async function setupCopyPaths(
     worktreePath: string,
     copyPaths: LaneCopyPathConfig[],
     laneId: string,
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const missing: string[] = [];
     const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
       if (isDaexSettingsFile(projectRoot, cp.source)) continue;
@@ -962,7 +989,9 @@ export function createLaneEnvironmentService({
       }
 
       if (!fs.existsSync(sourcePath)) {
-        throw new Error("Needs you - " + path.basename(cp.source) + " is missing. Restore it in the project folder and check again.");
+        logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
+        missing.push(cp.source);
+        continue;
       }
 
       await secureCopyPath(
@@ -995,6 +1024,7 @@ export function createLaneEnvironmentService({
         });
       });
     }
+    return missing;
   }
 
   /** The env setup commands run in: the lane's variables, and the primary checkout's path when asked for. */
@@ -1289,8 +1319,8 @@ export function createLaneEnvironmentService({
           id: "env-files",
           kind: "env-files",
           label: `Copy ${envFiles.length} env file(s)`,
-          run: async () => {
-            await copyEnvFiles(lane.worktreePath, envFiles, laneVars);
+          run: async (_progress, step) => {
+            step.label = copiedStepLabel(step.label, await copyEnvFiles(lane.worktreePath, envFiles, laneVars));
             return null;
           },
         });
@@ -1339,8 +1369,8 @@ export function createLaneEnvironmentService({
           id: "copy-paths",
           kind: "copy-paths",
           label: `Copy ${copyPaths.length} path(s)`,
-          run: async () => {
-            await setupCopyPaths(lane.worktreePath, copyPaths, lane.id);
+          run: async (_progress, step) => {
+            step.label = copiedStepLabel(step.label, await setupCopyPaths(lane.worktreePath, copyPaths, lane.id));
             return null;
           },
         });

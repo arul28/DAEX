@@ -70,7 +70,11 @@ the OAuth callback URL all live on the remote host.
 3. **`dependencies`**: run each install command directly (no shell) in its
    `cwd`, which must resolve inside the worktree.
 4. **`mount-points`**: runtime mount points for agent profiles and context.
-5. **`copy-paths`**: copy non-template files from the project root.
+5. **`copy-paths`**: copy non-template files from the project root. Here and in
+   `env-files`, a source the project folder doesn't have (a cloud computer never
+   has a git-ignored file) is skipped: the step ends `completed` and its label
+   names the file. A full disk, a refused read or a path outside the project
+   still fails the step.
 6. **`setup-script`**: last, and only when one is configured for this
    platform. Structured `setupScript.steps` become one step each.
 

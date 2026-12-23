@@ -46,7 +46,7 @@ import { CardError, CardReceipt } from "./composerCardParts";
 import { MachineAvatar, machineFormFactor } from "../remoteTargets/MachineIdentity";
 import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { BrandMark } from "../terminals/workToolBrandMarks";
-import { PromptCard, PromptCardFact, usePromptCardAsker } from "./PromptCard";
+import { PromptCard, PromptCardFact, PromptCardStop, usePromptCardAsker } from "./PromptCard";
 import { IphoneArt } from "./promptCardArt";
 import "./applePlanCard.css";
 
@@ -231,6 +231,7 @@ function RefreshPlan({ card, onDecline, responding }: {
           {state === "sent" ? "Refresh requested" : state === "asking" ? "Requesting…" : "Refresh options"}
         </button>
       ) : <span>Ask your agent to check availability again.</span>}
+      <PromptCardStop />
       {state === "failed" && <span role="alert">Couldn’t request new options. Try again.</span>}
     </div>
   );

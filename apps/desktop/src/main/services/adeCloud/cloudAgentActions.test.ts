@@ -58,6 +58,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     boxState?: "asleep" | "running" | "starting" | "stopped";
     boxOs?: "linux" | "mac";
     boxShape?: string;
+    /** The computer lost its DAEX sign-in. */
+    signedOut?: true;
     /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
     withExternalApprovals?: boolean;
   } = {}) {
@@ -86,6 +88,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       hoursRate: 1,
       state: options.boxState ?? "asleep",
       ...(options.boxOs ? { os: options.boxOs } : {}),
+      ...(options.signedOut ? { signedOut: true as const } : {}),
       lane: { laneId: "lane_1", laneName: "Fix login", projectOrigin: "github.com/acme/widgets" },
     };
     const accountState = options.macOffered
@@ -221,6 +224,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     ["the person's yes on that card deletes it", agent, { level: "full-auto", madeBy: "chat_other", answer: "yes" }, "delete", { machine: "inst_1" }, "delete", 1],
     ["an automation run may not delete a machine it didn't make", { by: "agent", chatSessionId: null, automation: true }, { madeBy: "chat_other" }, "delete", { machine: "inst_1" }, null, 0],
     ["a full-auto agent deletes the machine its chat made", agent, { level: "full-auto", madeBy: "chat_1" }, "delete", { machine: "inst_1" }, "delete", 0],
+    ["a full-auto chat asks the person on a card to sign in a resting computer, though it may wake one alone", agent, { level: "full-auto", signedOut: true }, "computer_sign_in", { machine: "inst_1" }, null, 1],
+    ["the person's yes on that card signs it in", agent, { level: "full-auto", signedOut: true, answer: "yes" }, "computer_sign_in", { machine: "inst_1" }, "sign-in", 1],
     ["plan mode changes nothing", agent, { level: "plan" }, "resize", { machine: "lane box", shape: "4x8" }, null, 0],
     ["a shell with no chat is refused", shell, {}, "delete", { machine: "inst_1" }, null, 0],
     ["an attended agent asks, and no stops it", agent, { level: "ask", answer: "no" }, "delete", { machine: "inst_1" }, null, 1],
