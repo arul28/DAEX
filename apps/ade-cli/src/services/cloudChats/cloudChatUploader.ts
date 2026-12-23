@@ -372,14 +372,18 @@ export function redactChatTranscriptLine(line: string, redact: (text: string) =>
   return JSON.stringify(redactValue(parsed, redact, 0, TRANSCRIPT_SHAPE));
 }
 
+/** A long history's redaction lets other work run this often. */
+const REDACT_SLICE_MS = 8;
+
 /**
  * One file of a provider's own history (a Claude session or subagent file, a
  * tool result, a Codex rollout, an OpenCode export), redacted before it
  * leaves the computer in a fork capsule. JSON stays JSON field by field (one
  * document, or one line at a time), so the provider still resumes from it;
- * anything else is redacted as text.
+ * anything else is redacted as text. Other work runs between the lines: in one
+ * go, a 16 MiB chat held the event loop for about 300 ms.
  */
-export function redactProviderHistoryFile(text: string, redact: (text: string) => string): string {
+export async function redactProviderHistoryFile(text: string, redact: (text: string) => string): Promise<string> {
   let changed = false;
   const mark = () => {
     changed = true;
@@ -420,7 +424,12 @@ export function redactProviderHistoryFile(text: string, redact: (text: string) =
     if (block.length) out.push(redact(block.join("\n")));
     block = [];
   };
+  let sliceStart = performance.now();
   for (const line of text.split("\n")) {
+    if (performance.now() - sliceStart >= REDACT_SLICE_MS) {
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      sliceStart = performance.now();
+    }
     const value = line.trim() ? parseObject(line) : null;
     if (!value) {
       block.push(line);

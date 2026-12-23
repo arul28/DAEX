@@ -40,8 +40,9 @@ const USE_REPORT_WAIT_MS = 5_000;
 /** The server's drain exec gets its answer by then; the drain goes on after it. */
 const DRAIN_ANSWER_MS = 25_000;
 /**
- * The idle step's save, lane backups first. Three idle minutes plus this stay
- * under the provider's own 5-minute sleep; a save it cuts short is not current.
+ * The idle step's save, lane backups first. The pings of the idle step hold the
+ * provider's own 5-minute sleep back while it runs (`CLOUD_REST_STEPS_PING_MS`);
+ * a save that sleep cuts short is not current.
  */
 const IDLE_SAVE_BUDGET_MS = 90_000;
 /** The cleanup's save: inside the server's 4-minute exec, with room for the brain's start. */
