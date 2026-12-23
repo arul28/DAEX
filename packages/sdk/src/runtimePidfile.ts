@@ -132,9 +132,9 @@ export type ReclaimOptions = {
 const START_BEFORE_RECORD_MS = 120_000;
 /**
  * How long after it. A process that got the pid later always started after the
- * record, so this only covers rounding and a small clock correction.
+ * record, so this only covers the rounding of a start time to one second.
  */
-const START_AFTER_RECORD_MS = 5_000;
+const START_AFTER_RECORD_MS = 2_000;
 
 const DEFAULT_TERMINATE_GRACE_MS = 3_000;
 
