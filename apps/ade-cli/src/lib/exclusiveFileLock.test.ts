@@ -138,23 +138,25 @@ describe("the owner of a lock file", () => {
 
   // Windows never removes a lock that is open, so there nobody can take it over meanwhile.
   it.skipIf(process.platform === "win32")("gives its claim up after a pause in which another process took the lock over", () => {
+    const pausedPath = path.join(dir, "paused.lock");
     const now = Date.now;
     let pausedMs = 0;
     const other = JSON.stringify({ id: "other", pid: process.ppid, startId: processStartId(process.ppid) });
     // The computer sleeps right after the file is made and before its owner is in it.
     const clock = vi.spyOn(Date, "now").mockImplementation(() => {
-      if (pausedMs === 0 && fs.existsSync(lockPath)) {
+      if (pausedMs === 0 && fs.existsSync(pausedPath)) {
         pausedMs = 60_000;
-        fs.unlinkSync(lockPath);
-        fs.writeFileSync(lockPath, other);
+        fs.unlinkSync(pausedPath);
+        fs.writeFileSync(pausedPath, other);
       }
       return now() + pausedMs;
     });
     try {
-      expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
-      expect(fs.readFileSync(lockPath, "utf8")).toBe(other);
+      expect(tryClaimLockFile(pausedPath, isExists)).toHaveProperty("heldError");
+      expect(fs.readFileSync(pausedPath, "utf8")).toBe(other);
     } finally {
       clock.mockRestore();
+      fs.rmSync(pausedPath, { force: true });
     }
   });
 });
