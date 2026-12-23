@@ -1422,7 +1422,7 @@ panes flush. A flush never overwrites a newer stored snapshot.
   import command. On Windows only Firefox and Helium import (Chrome App-Bound
   Encryption). Safari needs Full Disk Access (checked via `EPERM`).
 - **Link rules:** `browser.linkOpenMode` (`in-app` | `external`, in
-  `.ade/local.yaml`); Mod+Click always external, Shift+Click always in DAEX
+  `local.yaml`); Mod+Click always external, Shift+Click always in DAEX
   (`resolveLinkOpenTarget`, `openLinkFromUi`). In a chat, `useChatLinkOpener`
   sends a plain click on a pull request to the PR view and on an issue to the
   issue viewer; use it for every web link in a transcript. A terminal's links

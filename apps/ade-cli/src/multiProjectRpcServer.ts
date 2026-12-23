@@ -1206,7 +1206,7 @@ function readOptionalString(value: unknown): string | undefined {
 }
 
 /**
- * Icon writes go through `.ade/local.yaml`, which would recreate a project
+ * Icon writes go through `local.yaml`, which would recreate a project
  * folder that was moved, deleted or unplugged.
  */
 function assertProjectFolderPresent(rootPath: string): void {
@@ -1653,7 +1653,7 @@ function runProjectIconWorker(root: string, mode: RemoteProjectIconRecordMode, c
  * with it: measured, a dev brain answering a lane list every 3 s started 24
  * such processes a minute. An answer is reused while the same signature the
  * in-process resolver trusts still holds (the folders it scans, the project's
- * `.ade/local.yaml` icon setting, the icon file itself). Past its age limit
+ * `local.yaml` icon setting, the icon file itself). Past its age limit
  * an answer whose signature still holds is served while one worker re-checks
  * in the background, so a list never waits on a cold worker for an icon it
  * already has. The stats are async: a project on a dead network mount must

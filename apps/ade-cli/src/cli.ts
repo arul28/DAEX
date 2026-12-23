@@ -30253,7 +30253,7 @@ function hasProjectCredentialStoreValue(
 /**
  * Providers with a default key in this machine's API key store (the file the
  * runtime and the CLI share), by name. Keys that moved out of
- * `.ade/local.yaml` live here now, so readiness counts them too. Reads only the
+ * `local.yaml` live here now, so readiness counts them too. Reads only the
  * provider index, never a key.
  */
 function readStoredApiKeyProviders(secretsDir: string): string[] {

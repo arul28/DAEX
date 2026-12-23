@@ -719,7 +719,7 @@ export function createLaneEnvironmentService({
   }
 
   // Any command runs here, like the setup script beside it. Both come only
-  // from this machine's `.ade/local.yaml` (a lane template or the project's
+  // from this machine's `local.yaml` (a lane template or the project's
   // lane config), never from the repo, so an allowlist guarded nothing and
   // only stopped tools it did not list (uv, pod, mise, make, …).
   function classifyPureLockfileNodeInstallCommand(

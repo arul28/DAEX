@@ -560,7 +560,7 @@ const RESOURCE_MIME_JSON = "application/json";
 
 /** `create_lane` / `import_lane` inputs that choose how the new lane is set up. */
 const NEW_LANE_SETUP_TOOL_PROPERTIES = {
-  templateId: { type: "string", minLength: 1, description: "Lane template to set the lane up with. Default: the project's default template on this machine." },
+  templateId: { type: "string", minLength: 1, description: "Lane template to set the lane up with. Default: the project's default template." },
   skipSetup: { type: "boolean", description: "Leave the lane a plain git worktree: no template, no environment setup." },
 } as const;
 

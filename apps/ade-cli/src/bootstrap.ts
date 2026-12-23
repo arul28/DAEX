@@ -2047,7 +2047,6 @@ export async function createAdeRuntime(args: {
       computer: () => isAdeCloudComputer() ? DAEX_CLOUD_WHERE_KEY : readSyncDeviceId(),
     });
     const laneTemplateService = createLaneTemplateService({
-      projectConfigService,
       logger,
       newLaneSettings,
     });
@@ -2058,7 +2057,7 @@ export async function createAdeRuntime(args: {
 
     // Automation rules follow the account too: rows per rule under the
     // repository, each run only by its home computer. Rules already in
-    // `.ade/local.yaml` move once the store has synced (so another computer's
+    // `local.yaml` move once the store has synced (so another computer's
     // copy of the same rule is known) and again after a sign-in. After every
     // sync, rules re-homed here are claimed for this checkout and writes
     // another computer could have raced are confirmed.
@@ -2089,7 +2088,7 @@ export async function createAdeRuntime(args: {
               // (write-if-absent), and the old per-computer new-lane choices.
               projectConfigService.moveSettingsToAccount();
               newLaneSettings.adoptLegacySettings();
-              // The old spend cap in `.ade/local.yaml` moves to the account once.
+              // The old spend cap in `local.yaml` moves to the account once.
               spendCapServiceRef?.moveLocalCapToAccount();
             }
             const moved = projectConfigService.migrateAutomationRulesToAccount();
@@ -2124,7 +2123,7 @@ export async function createAdeRuntime(args: {
       });
       const readProjectOrigin = createCachedProjectOriginReader(projectRoot);
       // Small project settings follow the account under the repository
-      // (`projectConfigAccountLayer.ts`); `.ade/local.yaml` keeps a mirror.
+      // (`projectConfigAccountLayer.ts`); `local.yaml` keeps a mirror.
       projectConfigService.setAccountSettingsStore({
         backend: () => accountStoreForRules,
         accountUserId: () => accountAuthService.getStatus().userId ?? null,
@@ -5179,7 +5178,7 @@ export async function createAdeRuntime(args: {
     if (automationService) {
       // A rule edited, added, deleted or re-homed on another computer reaches
       // this one through the account store; reschedule and tell the editor.
-      // The account's rows and `.ade/local.yaml` together: a move that only
+      // The account's rows and `local.yaml` together: a move that only
       // drops a file copy changes which rules run here without touching the account.
       const automationRulesFingerprint = () =>
         `${projectConfigService.accountAutomationRulesFingerprint() ?? ""}|${projectConfigService.get().trust.localHash}`;
@@ -6073,7 +6072,7 @@ export async function createAdeRuntime(args: {
       projectRoot,
       // The account's cap (repository and all-projects rows) and its counted
       // dollars; signed out, or a folder with no GitHub origin, keeps this
-      // computer's cap in `.ade/local.yaml`.
+      // computer's cap in `local.yaml`.
       account: accountSettingsStore
         ? {
             readSetting: (scope, key) => accountSettingsStore.get(scope, key),

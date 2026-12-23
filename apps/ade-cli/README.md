@@ -187,7 +187,7 @@ projects.checkOpen { projectId | rootPath } -> { ok: true }   # or the project_f
 
 **Too-slow folders.** A project whose open froze the brain until the freeze guard killed it (a folder on a drive too slow for its database) gets a strike in `$ADE_HOME/runtime/project-open-strikes.json`; the guard's breadcrumb names the projects that were opening (`openingProjects`). Two strikes within 15 minutes and every open of that project fails at once with `project_folder_too_slow`. The refusal lasts 15 minutes and doubles on each new refusal (up to 24 hours); a successful open or `ade projects retry` resets it. `projects.checkOpen` (follows a moved id; the desktop sends the path) throws the same refusal for a client about to read the folder. Log events: `project.open_freeze_killed`, `project.open_blocked`, `brain.project_open_stalled`.
 
-**Icons.** `projects.list` adds `icon: { dataUrl, sourcePath, mimeType }` resolved on the host (`resolveRemoteProjectIcon`, `src/services/projects/projectIconResolver.ts`): a `.ade/local.yaml` override, conventional icon/logo files, or the `index.html` icon link, capped at 2 MB. A failure gives a null icon and is remembered for 60 s, so later lists skip the 750 ms icon budget.
+**Icons.** `projects.list` adds `icon: { dataUrl, sourcePath, mimeType }` resolved on the host (`resolveRemoteProjectIcon`, `src/services/projects/projectIconResolver.ts`): a `local.yaml` override, conventional icon/logo files, or the `index.html` icon link, capped at 2 MB. A failure gives a null icon and is remembered for 60 s, so later lists skip the 750 ms icon budget.
 
 Adding a project creates `<rootPath>/.ade/` and runs no onboarding. The first project-scoped call builds its `AdeRuntime` through `ProjectScopeRegistry`.
 

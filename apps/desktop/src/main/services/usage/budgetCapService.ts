@@ -254,7 +254,7 @@ export function createBudgetCapService({
       return { rules, source: rules.length ? "account" : "none", totals: "account", repoKey: keys.write };
     }
     // Signed out, no account store, or a folder with no GitHub repository:
-    // this computer's own cap, read from `.ade/local.yaml`.
+    // this computer's own cap, read from `local.yaml`.
     const local = spendCapFromLegacy(readConfig());
     const rules = held(local, "project", deviceTimeZone());
     return { rules, source: rules.length ? "computer" : "none", totals: "own", repoKey: null };
@@ -464,7 +464,7 @@ export function createBudgetCapService({
   // ------------------------------------------------------------------
 
   /**
-   * Moves this computer's old cap (`.ade/local.yaml`) to the account, once per
+   * Moves this computer's old cap (`local.yaml`) to the account, once per
    * computer, account and repository. Call after the account settings
    * synced, so another computer's row is known. The file keeps its cap
    * (older versions read it).
@@ -588,7 +588,7 @@ export function createBudgetCapService({
       return { totalTokens: 0, totalCostUsd: await weekDollars("all-projects", provider), weekKey: currentWeekKey(new Date(now())) };
     },
 
-    /** This computer's cap (`.ade/local.yaml`). */
+    /** This computer's cap (`local.yaml`). */
     getConfig(): BudgetCapConfig {
       return readConfig();
     },

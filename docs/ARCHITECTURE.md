@@ -621,8 +621,7 @@ a replicated column must exist in both iOS schema halves.
 ```
 <project-root>/.ade/
 +-- .gitignore                 # tracked: `*` plus the scaffold allowlist
-+-- local.yaml                 # machine-local project config (ignored)
-+-- local.secret.yaml          # secret integration config (ignored)
++-- project-keys/<key>         # empty; names the project's folder in DAEX's home (ignored)
 +-- ade.db                     # SQLite + cr-sqlite (ignored)
 +-- worktrees/<slug>-<uuid>/   # lane worktrees (ignored)
 +-- transcripts/               # PTY transcripts and logs/main.jsonl (ignored)
@@ -635,6 +634,7 @@ a replicated column must exist in both iOS schema halves.
 
 ~/.ade/                        # stable-channel home ($ADE_HOME; alpha uses ~/.ade-alpha)
 +-- projects.json              # machine project registry (+ projects.journal.jsonl)
++-- project-data/<key>/        # each project's settings (local.yaml, ...): configuration-schema.md
 +-- global-state.json          # recent projects
 +-- personal-chats/            # state/ and workspaces/
 +-- sock/                      # ade.sock, desktop-bridge.sock
@@ -648,8 +648,8 @@ machine-local state (worktrees, caches, secrets, sockets, personal chats) that
 never leaves the device. `initializeOrRepairAdeProject(projectRoot, { mode })`
 picks `shared`, `auto` (the `openProject` default: local-only until scaffold
 files exist, with `.ade/` in `.git/info/exclude`) or `local`. No config arrives
-from a repository: a committed `.ade/ade.yaml` is carried into `local.yaml` once
-and then deleted.
+from a repository: settings are in the account and in DAEX's home, never read
+from the project folder.
 
 The storage domain (`apps/desktop/src/main/services/storage/`) gates writes on
 disk pressure and runs the storage doctor; `storageLedger` declares a bounding
@@ -915,7 +915,7 @@ the brain itself. The main domains:
 | `capture/` | The global capture chord and its native helper. |
 | `chat/` | Agent chat for every provider: event vocabulary, delivery, drafts and scheduled sends, turn health, the ACP host. |
 | `computerUse/` | The proof artifact broker (section 12). |
-| `config/` | `.ade/local.yaml` and lane overlays. |
+| `config/` | `local.yaml` and lane overlays. |
 | `conflicts/` | Pairwise dry-merge simulation and proposals. |
 | `cto/` | CTO identity, notes, open work, and the Linear surface. |
 | `deeplinks/` | The `daex://` and `ade://` protocol handlers, the single-instance lock, cold-start URL buffering. |
@@ -1374,7 +1374,7 @@ secret; the QR is a v3 URL. Details:
 
 ### 13.4 Secret isolation
 
-- `.ade/local.secret.yaml`, sync site id, device id and bootstrap token never
+- `local.secret.yaml` (in DAEX's home), sync site id, device id and bootstrap token never
   sync.
 - Each device keeps its pairing secret in its OS keychain. Direct pairing
   secrets survive sign-out; Relay always needs a fresh account proof.

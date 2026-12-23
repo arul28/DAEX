@@ -176,7 +176,7 @@ a lane runs one setup script.
   with `unsupportedWindowsScriptPathError`, naming `windowsScriptPath` /
   `windowsCommands`.
 - **No trust gate.** Setup scripts come only from the machine-local config
-  (`.ade/local.yaml`) or a local template, never from the repo. A malformed
+  (`local.yaml` in DAEX's home) or a lane template, never from the repo. A malformed
   `local.yaml` fails the step.
 - **Order:** commands, then the script file (resolved against the project root
   with the symlink-aware check). **Cwd:** the worktree root.
@@ -230,11 +230,12 @@ init completes.
 ## Lane templates
 
 A template packages a `LaneEnvInitConfig`, overlay overrides and a setup
-script. Templates are stored per machine and do not sync. IPC:
+script. Templates follow the account per repository
+([New-lane defaults](./README.md#new-lane-defaults)). IPC:
 `ade.lanes.templates.list / get / getDefault / setDefault / apply`.
 
 CLI: `daex lanes templates list|show|save|default|apply|delete`;
-`--machine <name>` targets another machine. The agent tools `create_lane` and
+`--machine <name>` reads them through another machine. The agent tools `create_lane` and
 `import_lane` set the lane up like the dialog (`templateId`, else the default
 template, else the project config) and wait; `skipSetup: true` leaves a plain
 worktree. So `daex lanes create`, `create-from-linear`,

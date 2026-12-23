@@ -194,7 +194,7 @@ function realpathExisting(filePath: string): string {
  * a junction or symlink. The root and the resolved icon then name the same file
  * with different strings, and `path.relative` between them yields a `..`
  * traversal instead of a project-relative path — which `setProjectIconOverride`
- * would persist into the local `.ade/local.yaml` as the project's `iconPath`.
+ * would persist into the local `local.yaml` as the project's `iconPath`.
  *
  * Falls back to the lexical resolve when the root does not exist, so callers
  * that probe a stale project directory still get "no icon" rather than a throw.
@@ -1097,7 +1097,7 @@ export async function readProjectIconForUpload(filePath: string): Promise<Remote
 }
 
 /**
- * The file this machine's own icon setting (`.ade/local.yaml`
+ * The file this machine's own icon setting (`local.yaml`
  * `project.iconPath`) points at, or null when there is no such setting or its
  * file is gone. A detected icon is never returned.
  */

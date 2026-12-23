@@ -15,15 +15,15 @@ import {
 } from "./projectConfigAccountKeys";
 
 /**
- * Settings in `.ade/local.yaml` that follow the ADE account (account project
+ * Settings in `local.yaml` that follow the ADE account (account project
  * plan, slices Y2 to Y4; the list is in `projectConfigAccountKeys.ts`). Each
  * is one account row under the project's repository (`repo:<origin>`), so
  * every computer that opens the repository uses the same value.
  *
  * - Read: the account row, when there is one, replaces the file's value.
  * - Write: a value a person changed goes to the account; a value they
- *   cleared is deleted there. The file still gets the account's values for
- *   one release, so an older ADE process on this computer sees them too.
+ *   cleared is deleted there. The file gets the account's values too, so they
+ *   still apply on this computer when the person signs out.
  * - Move: once the account has synced, a value only the file has is written
  *   to the account (write-if-absent). A different value already in the
  *   account wins; this computer's value is kept in a notice the person can

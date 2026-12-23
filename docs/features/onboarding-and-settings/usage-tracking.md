@@ -533,7 +533,7 @@ account server's `/account/spend`
   the phone read and change them; a brain picks a change up on its next
   settings pull (the 30-second heartbeat). A folder with no GitHub repository,
   a signed-out computer, or a brain without the account store (`--no-sync`)
-  uses this computer's cap in `.ade/local.yaml` (`usage.spendCap`), which
+  uses this computer's cap in `local.yaml` (`usage.spendCap`), which
   counts this computer's own turns of the folder.
 - **Kinds.** Dollars a day or a week (pay-per-use turns: `account.kind ===
   "api_key"` or `routedAway`; a list-price figure counts and shows
@@ -559,7 +559,7 @@ account server's `/account/spend`
   this machine's turns the answer could not include. An unreachable server
   never blocks: the last totals plus own turns stand, else own turns alone.
   Two computers spending at once can pass a cap by the turns already running.
-- **The old cap** (`usage` in `.ade/local.yaml`, which earlier versions read
+- **The old cap** (`usage` in `local.yaml`, which earlier versions read
   but never saved) moves to the account once per account and repository, after
   the account settings synced. A second computer's different old cap joins a
   moved one, the stricter rule winning, and the cap says so; a cap a person

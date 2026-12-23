@@ -368,7 +368,7 @@ export type LaneHotSparesConfig = {
 
 // --- Lane Template types (Phase 5 W2) ---
 
-/** A reusable lane initialization recipe stored in project config (local.yaml / ade.yaml). */
+/** A reusable lane initialization recipe stored in the project's new-lane settings (`newLaneSettingsStore.ts`). */
 export type LaneTemplate = {
   id: string;
   name: string;
@@ -2440,7 +2440,7 @@ export type AiChatConfig = {
    * Suggest the next prompt in the empty composer for Claude (native SDK
    * `promptSuggestions`) and other non-Codex providers (helper model). Off
    * unless set to true: each finished turn adds a side model call. Lives in
-   * `.ade/local.yaml`, synced from the ADE account so one value applies across
+   * `local.yaml`, synced from the ADE account so one value applies across
    * projects and computers.
    */
   promptSuggestionsEnabled?: boolean;
@@ -2455,7 +2455,7 @@ export type AiChatConfig = {
    * "Smart decisions (Jev)": let ADE ask the Jev decision model small
    * questions (did a turn end on a question?) before its built-in rules. On
    * unless set to false. OpenCode's free Jev needs no sign-in; the ADE bonus
-   * takes over when its daily allowance is out. Lives in `.ade/local.yaml`.
+   * takes over when its daily allowance is out. Lives in `local.yaml`.
    */
   smartDecisionsEnabled?: boolean;
   /**
@@ -2588,9 +2588,7 @@ export type BrowserLinkOpenMode = "in-app" | "external";
  *
  * Machine-local by intent: which browser your links open in is a property of
  * the machine you are sitting at, not of the repository, so it belongs in
- * `.ade/local.yaml` rather than the committed `ade.yaml`. Writing it to the
- * shared file still works — the merge below honours it — but nothing in ADE
- * puts it there.
+ * `local.yaml`.
  */
 export type ProjectBrowserConfig = {
   /**
@@ -2668,7 +2666,7 @@ export type ProjectConfigCandidate = {
   local: ProjectConfigFile;
   /**
    * `trust.localHash` of the snapshot `local` was edited from. When set, the
-   * save is refused with `project_config_changed_on_disk` if `.ade/local.yaml`
+   * save is refused with `project_config_changed_on_disk` if `local.yaml`
    * changed since that read (an editor or an agent wrote it), instead of
    * writing the stale copy over the change. Left out, the save writes as is.
    */

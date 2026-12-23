@@ -133,7 +133,7 @@ struct SettingsLanesPage: View {
       let repo = scope.repo.map { $0.replacingOccurrences(of: "github.com/", with: "") }
       return uses + " Saved to your account" + (repo.map { " for \($0)" } ?? "") + "."
     }
-    return uses + " This project has no remote, so they're saved on \(machine) only."
+    return uses + " They're saved on \(machine) only: the project has no Git remote, or \(machine) isn't signed in."
   }
 
   @ViewBuilder
