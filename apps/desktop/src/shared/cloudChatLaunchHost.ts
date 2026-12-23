@@ -521,7 +521,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       }
       // Cancelled while the start was out: it may have landed after the cancel, so the server hears the cancel again.
       if (sent && record.snapshot.phase === "cancelled") {
-        const answer = await cancelOnServer(record, false);
+        const answer = await cancelOnServer(record, null);
         if (answer.result === "owed" && held.get(record.snapshot.launchId) === record && record.snapshot.phase === "cancelled") {
           close(record, { endNote: record.snapshot.cloud.endNote, owed: answer.sentence });
         }
@@ -1029,8 +1029,13 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     known.elsewhere = true;
     if (server.state === "done") {
       known.server = server;
-      // What still waits on the earlier computer stops.
+      // What still waits on the earlier computer stops, and one that another replaced gets no message any more.
       known.attempt = {};
+      const state = known.snapshot.cloud;
+      if (server.instanceId !== state.instanceId) {
+        state.handedOff = false;
+        state.binding = null;
+      }
       complete(known);
       return;
     }
