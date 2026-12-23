@@ -671,7 +671,10 @@ struct AppControlViewer: View {
       pageSize?.resized = preset != nil
       return hint.flash(done)
     }
+    // Until the video is back, its last picture may be of another window.
+    guard !control.isLive || live.isLive else { return hint.flash("Reconnecting. Try again in a moment.") }
     guard let target = begin("resize") else { return }
+    let window = windows.first(where: \.active)?.id
     Task {
       defer { working.remove("resize") }
       do {
@@ -679,6 +682,7 @@ struct AppControlViewer: View {
           laneId: target.session.laneId,
           subscriptionId: target.session.subscriptionId,
           sessionId: target.appSessionId,
+          targetId: window,
           size: preset?.size
         )
         guard stillControls(target) else { return }

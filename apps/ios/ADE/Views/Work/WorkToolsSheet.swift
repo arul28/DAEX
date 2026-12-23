@@ -1474,7 +1474,8 @@ struct WorkToolsSheet: View {
       guard lane == laneId, tabId == liveTabId, tabId == liveFrameTabId,
             scenePhase == .active, browserInControl, canControlBrowser else { return }
       if surface.showsLive, surface.canControl {
-        guard await surface.waitForControl(), tabId == liveTabId, browserInControl else { return }
+        guard await surface.waitForControl(),
+              tabId == liveTabId, scenePhase == .active, browserInControl else { return }
       }
       let accepted = try await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: lane, event: next)
       if !accepted, tabId == liveTabId, browserInControl, !Task.isCancelled {

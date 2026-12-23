@@ -7,6 +7,7 @@ import {
   type AppleStreamUpstream,
 } from "../../../../desktop/src/main/services/ios/appleStreamRelay";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import type { AppControlEventPayload, AppControlScreencastFrame, AppControlSession } from "../../../../desktop/src/shared/types/appControl";
 import { LIVE_VIDEO_BITRATE_KBPS } from "../../../../desktop/src/shared/types/liveVideoBridge";
 import {
@@ -52,6 +53,9 @@ const PREPARED_TTL_MS = 10_000;
 /** The relay refuses an expired ticket itself. Its viewer is forgotten a little later. */
 const TICKET_FORGET_MS = APPLE_STREAM_TICKET_TTL_MS + 5_000;
 
+/** A page that stopped answering must not keep control from the person who takes it. */
+const COMMAND_SETTLE_MS = 3_000;
+
 /** The relay and the input rules know a surface by one name. */
 const surfaceKey = (target: SurfaceStreamTarget): string =>
   target.surface === "browser" ? `browser:${target.tabId}` : appControlKey(target.laneId);
@@ -96,6 +100,8 @@ export function createSurfaceStreamService(deps: {
   const ticketViewers = new Map<string, { viewerId: string; peerId: string | null; timer: ReturnType<typeof setTimeout> }>();
   /** The viewers with an open socket, and the device each one is. */
   const openViewers = new Map<string, { peerId: string | null; socket: ViewerSocket }>();
+  /** The input commands each surface still runs, and the device each came from. */
+  const commands = new Map<string, Set<{ device: string | null; done: Promise<unknown> }>>();
   /** The newest open of each surface. One that finishes after it is nobody's. */
   const openTurns = new Map<string, number>();
   let lastTurn = 0;
@@ -465,6 +471,11 @@ export function createSurfaceStreamService(deps: {
     const granted = live.grant({ viewerId, key, target: driven, peerId, renew });
     feeds.get(key)?.ask({ driven: true });
     if (!renew) deps.onUse?.(target.surface, "took_control");
+    // No other device gets a command in from here on. What one had already sent
+    // lands before this viewer hears that it has control.
+    const device = peerDevice(peerId);
+    const earlier = [...commands.get(key) ?? []].filter((command) => command.device == null || command.device !== device);
+    if (earlier.length) await withTimeout(Promise.allSettled(earlier.map((command) => command.done)), COMMAND_SETTLE_MS);
     return granted;
   };
 
@@ -477,16 +488,26 @@ export function createSurfaceStreamService(deps: {
     grant,
 
     /**
-     * The commands that carry one input each (an older viewer, or one with no
-     * video) and those that change the app or the page under it: refused while
-     * another device has live control. With nobody in control they are as before.
+     * Runs a command that carries one input (an older viewer, or one with no
+     * video) or changes the app or the page under it. Refused while another
+     * device has live control. With nobody in control they are as before.
      */
-    assertNotDrivenByAnother(target: SurfaceStreamTarget, peerId: string | null): void {
-      const controller = live.controllerOf(surfaceKey(target));
-      if (!controller) return;
+    async runCommand<T>(target: SurfaceStreamTarget, peerId: string | null, run: () => Promise<T>): Promise<T> {
+      const key = surfaceKey(target);
       const device = peerDevice(peerId);
-      if (device != null && device === peerDevice(controller.peerId)) return;
-      throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
+      const controller = live.controllerOf(key);
+      if (controller && (device == null || device !== peerDevice(controller.peerId))) {
+        throw surfaceError(SURFACE_CONTROL_TAKEN_CODE, "Another device has control.");
+      }
+      const command = { device, done: run() };
+      const running = commands.get(key) ?? new Set();
+      commands.set(key, running.add(command));
+      try {
+        return await command.done;
+      } finally {
+        running.delete(command);
+        if (!running.size) commands.delete(key);
+      }
     },
 
     /** These devices are not paired any more: their passes and their open views end now. */

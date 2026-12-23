@@ -265,8 +265,9 @@ joiners and the tunnel route.
   drives at a time; the newest grant wins and the other viewer is told. While
   a device has the grant, the older per-input commands (`appControl.input`,
   `switchWindow`, `reload`, `resizeWindow`, `workTools.sendBrowserTabInput`)
-  refuse other devices with `SURFACE_CONTROL_TAKEN`. Forget device ends that
-  device's open views and passes at once.
+  refuse other devices with `SURFACE_CONTROL_TAKEN`. A command that was already
+  running finishes before the new controller hears that it has control. Forget
+  device ends that device's open views and passes at once.
   A held button lifts when the viewer hides or disconnects, or when the grant
   ends or the app changes. Movement is folded while the page is busy.
 - **Fallback.** A client that gets `SURFACE_STREAM_UNAVAILABLE`, or an older

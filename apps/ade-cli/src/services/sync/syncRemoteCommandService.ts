@@ -7857,11 +7857,10 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       context.appControlStream?.connectionId ?? null,
     ));
   /** One device drives the app at a time, whichever way its input comes. */
-  const assertNotDrivenByAnother = (payload: Record<string, unknown>, context: { attachmentOwner?: string }): void =>
-    args.surfaceStreams?.assertNotDrivenByAnother(
-      { surface: "app-control", laneId: requireString(payload.laneId, "App Control input requires laneId.") },
-      context.attachmentOwner ?? null,
-    );
+  const drive = <T>(laneId: string, context: { attachmentOwner?: string }, run: () => Promise<T>): Promise<T> =>
+    args.surfaceStreams
+      ? args.surfaceStreams.runCommand({ surface: "app-control", laneId }, context.attachmentOwner ?? null, run)
+      : run();
   register("appControl.input", {
     viewerAllowed: false,
     controllerAllowed: true,
@@ -7871,15 +7870,16 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     if (!sink || sink.isClosed?.() || context.controller !== true) {
       throw new Error("appControl.input requires a live connection from a paired controller.");
     }
-    assertNotDrivenByAnother(payload, context);
-    return await stream.input({
-      laneId: requireString(payload.laneId, "appControl.input requires laneId."),
+    const laneId = requireString(payload.laneId, "appControl.input requires laneId.");
+    const input = {
+      laneId,
       subscriptionId: requireString(payload.subscriptionId, "appControl.input requires subscriptionId."),
       sessionId: requireString(payload.sessionId, "appControl.input requires sessionId."),
       frameSeq: payload.frameSeq,
       event: payload.event,
       connectionId: sink.connectionId,
-    });
+    };
+    return await drive(laneId, context, () => stream.input(input));
   });
   // The watched app's windows: a read, for any caller with its own live
   // subscription on the lane (the stream checks that).
@@ -7913,24 +7913,25 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     };
   };
   register("appControl.switchWindow", controllerOnly, async (payload, context) => {
-    assertNotDrivenByAnother(payload, context);
-    return await stream.switchWindow({
+    const change = {
       ...controlArgs("appControl.switchWindow", payload, context),
       targetId: requireString(payload.targetId, "appControl.switchWindow requires targetId."),
-    });
+    };
+    return await drive(change.laneId, context, () => stream.switchWindow(change));
   });
   register("appControl.reload", controllerOnly, async (payload, context) => {
-    assertNotDrivenByAnother(payload, context);
-    return await stream.reload({ ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache });
+    const reload = { ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache };
+    return await drive(reload.laneId, context, () => stream.reload(reload));
   });
   register("appControl.resizeWindow", controllerOnly, async (payload, context) => {
-    assertNotDrivenByAnother(payload, context);
-    return await stream.resizeWindow({
+    const resize = {
       ...controlArgs("appControl.resizeWindow", payload, context),
+      targetId: payload.targetId,
       width: payload.width,
       height: payload.height,
       restore: payload.restore,
-    });
+    };
+    return await drive(resize.laneId, context, () => stream.resizeWindow(resize));
   });
   register("appControl.logs", controllerOnly, async (payload, context) =>
     await stream.logs(controlArgs("appControl.logs", payload, context)));

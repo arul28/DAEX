@@ -201,7 +201,7 @@ export type WorkToolsStateServiceArgs = {
   /** A person's input into one browser tab from another machine (Take control). */
   sendBrowserTabInput?: ((input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>) | null;
   /** Live video of browser tabs and apps. Absent on a runtime with neither. */
-  surfaceStreams?: Pick<SurfaceStreamService, "loopbackTicket" | "loopbackGrant" | "assertNotDrivenByAnother"> | null;
+  surfaceStreams?: Pick<SurfaceStreamService, "loopbackTicket" | "loopbackGrant" | "runCommand"> | null;
   /** The daemon's own App Control service, when it has one. */
   getAppControlStatus?: WorkToolsAppControlStatusReader | null;
   /**
@@ -1072,11 +1072,12 @@ export function createWorkToolsStateService(
       // A sign-in answer and a hand back name what they answer, so they are
       // nobody's driving and work from any device.
       const kind = (event as { type?: unknown }).type;
-      if (kind !== "httpAuth" && kind !== "handBack") {
-        args.surfaceStreams?.assertNotDrivenByAnother({ surface: "browser", tabId }, peerId ?? (input?.clientId == null ? null : desktopPeerId(input)));
-      }
+      const driving = kind !== "httpAuth" && kind !== "handBack";
+      const send = () => sender({ tabId, event: event as BuiltInBrowserRemoteInputEvent });
       try {
-        return await sender({ tabId, event: event as BuiltInBrowserRemoteInputEvent });
+        if (!args.surfaceStreams || !driving) return await send();
+        const asker = peerId ?? (input?.clientId == null ? null : desktopPeerId(input));
+        return await args.surfaceStreams.runCommand({ surface: "browser", tabId }, asker, send);
       } catch (error) {
         if (error instanceof DesktopBridgeUnavailableError) return { ok: false };
         throw error;

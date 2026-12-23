@@ -24280,14 +24280,17 @@ final class SyncService: ObservableObject {
   }
 
   /// Emulate the requested page size. Passing nil restores the page to the window’s size.
+  /// `targetId` is the window on screen: the host refuses a size meant for another one.
   func appControlResizeWindow(
     laneId: String,
     subscriptionId: String,
     sessionId: String,
+    targetId: String?,
     size: CGSize?
   ) async throws -> AppControlResizeWindowResult {
     try requireAppControlStreamAction("appControl.resizeWindow")
     var args: [String: Any] = ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId]
+    if let targetId { args["targetId"] = targetId }
     if let size {
       args["width"] = Int(size.width.rounded())
       args["height"] = Int(size.height.rounded())

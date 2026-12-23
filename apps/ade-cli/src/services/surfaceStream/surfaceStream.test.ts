@@ -201,15 +201,27 @@ describe("which devices reach a surface", () => {
       const phone = await attach(phonePass);
       const tablet = await attach(await service.ticket(TAB, { peerId: peer("project-1", "tablet") }));
       const unused = await service.ticket(TAB, { peerId: peer("project-1", "phone") });
-      const mayDrive = (peerId: string | null) => () => service.assertNotDrivenByAnother(TAB, peerId);
-      expect(mayDrive(peer("project-1", "tablet"))).not.toThrow();
+      const command = (peerId: string | null, done: Promise<void> = Promise.resolve()) => service.runCommand(TAB, peerId, () => done);
 
-      await service.grant(TAB, { viewerId: phonePass.viewerId, sessionId: null, renew: false, revoke: false }, peer("project-1", "phone"));
+      // The tablet's last command was in before the phone took control: it
+      // lands before the phone hears that it has it, and no later one gets in.
+      const order: string[] = [];
+      let land = () => {};
+      const reload = command(peer("project-1", "tablet"), new Promise((resolve) => {
+        land = resolve;
+      })).then(() => order.push("reload"));
+      const granted = service.grant(TAB, { viewerId: phonePass.viewerId, sessionId: null, renew: false, revoke: false }, peer("project-1", "phone"))
+        .then(() => order.push("granted"));
+      await settle();
       for (const other of [peer("project-1", "tablet"), "desktop:window-1", null]) {
-        expect(mayDrive(other)).toThrow(expect.objectContaining({ code: SURFACE_CONTROL_TAKEN_CODE }));
+        await expect(command(other)).rejects.toMatchObject({ code: SURFACE_CONTROL_TAKEN_CODE });
       }
+      expect(order).toEqual([]);
+      land();
+      await Promise.all([reload, granted]);
+      expect(order).toEqual(["reload", "granted"]);
       // The same phone, as another project's commands name it.
-      expect(mayDrive(peer("project-2", "phone"))).not.toThrow();
+      await command(peer("project-2", "phone"));
 
       const press = { t: "ptr", p: "down", x: 0.5, y: 0.5 };
       phone.send(press);
@@ -221,7 +233,7 @@ describe("which devices reach a surface", () => {
       expect(phone.closed).toEqual([4003]);
       expect(await attach(unused)).toMatchObject({ accepted: false, closed: [4401] });
       expect(tablet).toMatchObject({ accepted: true, closed: [] });
-      expect(mayDrive(peer("project-1", "tablet"))).not.toThrow();
+      await command(peer("project-1", "tablet"));
     } finally {
       service.dispose();
       desktop.closeAllConnections();

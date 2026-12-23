@@ -205,7 +205,8 @@ export type AppControlSyncInputArgs = AppControlSyncControlArgs & {
 
 export type AppControlSyncResizeArgs = AppControlSyncControlArgs & {
   sessionId: string;
-  /** Off the wire, checked here. */
+  /** Off the wire, checked here. `targetId`: the window the person saw, from a viewer whose subscription brings no pictures. */
+  targetId?: unknown;
   width?: unknown;
   height?: unknown;
   restore?: unknown;

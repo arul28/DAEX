@@ -170,6 +170,8 @@ export function createAppControlLiveDriver(deps: {
       // Asked at each press: a window can be minimized or restored at any time.
       if (events.some((event) => event.t === "ptr" && event.p === "down")) {
         await withTimeout(readHidden(connection), VISIBILITY_WAIT_MS);
+        // The app moved to another window meanwhile: these were meant for the one the person saw.
+        if (deps.endpointFor(laneId, sessionId) !== endpoint) return;
       }
       const answers: Array<Promise<unknown>> = [];
       const clickHidden = (at: Point): void => {
