@@ -1,5 +1,5 @@
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
-import { BRAND } from "../../../shared/brand";
+import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { EMPTY_TREE, startBranchAtFirstCommit, writeFirstCommit } from "../git/firstCommit";
 import { snapshotFolderTree } from "../git/folderSnapshot";
@@ -11,9 +11,6 @@ import type { LaneStartFolder } from "./laneStartResolver";
 const LOCAL_TIMEOUT_MS = 10_000;
 const REMOTE_LOOK_TIMEOUT_MS = 20_000;
 const FIRST_PUSH_TIMEOUT_MS = 60_000;
-
-const REMOTE_NOT_REACHED_NOTE =
-  `${BRAND.NAME} couldn't reach this project online, so the lane starts empty. If the project has files there, pull them when you're online.`;
 
 export type EmptyRepositoryStart =
   /** The remote has work, and it is fetched now: resolve the start again. */
@@ -69,15 +66,16 @@ export async function startEmptyRepository(projectRoot: string, primary: LaneSta
   const branch = head.exitCode === 0 ? head.stdout.trim() : "";
   if (!branch) return { kind: "no" };
 
-  const useRemoteWork = async (): Promise<EmptyRepositoryStart> => {
+  /** False for a remote with tags and no branch: nothing there to start from. */
+  const fetchedRemoteWork = async (): Promise<boolean> => {
     await runGitWithGithubAuthFallbackOrThrow(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], {
       cwd: projectRoot,
       timeoutMs: GIT_REMOTE_FETCH_TIMEOUT_MS,
     });
-    return { kind: "fetched" };
+    return Boolean((await git(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin"])).stdout.trim());
   };
   const remote = await lookAtRemote(projectRoot);
-  if (remote === "has_work") return await useRemoteWork();
+  if (remote === "has_work" && await fetchedRemoteWork()) return { kind: "fetched" };
 
   const files = primary ? await snapshotFolderTree(primary.worktreePath).catch(() => null) : EMPTY_TREE;
   if (files === null || !await writeFirstCommit(projectRoot)) return { kind: "no" };
@@ -86,7 +84,7 @@ export async function startEmptyRepository(projectRoot: string, primary: LaneSta
   if (remote === "empty" && isAdeCloudComputer()) {
     pushed = await pushFirstCommit(projectRoot, branch);
     // Refused because somebody was faster: their work is the start.
-    if (!pushed && await lookAtRemote(projectRoot) === "has_work") return await useRemoteWork();
+    if (!pushed && await lookAtRemote(projectRoot) === "has_work" && await fetchedRemoteWork()) return { kind: "fetched" };
   }
 
   if (!await startBranchAtFirstCommit(projectRoot, branch)) return { kind: "no" };
@@ -96,6 +94,6 @@ export async function startEmptyRepository(projectRoot: string, primary: LaneSta
     startRef: pushed ? `origin/${branch}` : branch,
     sha: FIRST_COMMIT.oid,
     copyFrom: files === EMPTY_TREE ? null : primary,
-    notes: remote === "not_reached" ? [REMOTE_NOT_REACHED_NOTE] : [],
+    notes: remote === "not_reached" ? [EMPTY_PROJECT_WORDS.startedEmptyOffline] : [],
   };
 }

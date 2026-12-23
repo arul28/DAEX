@@ -231,6 +231,7 @@ describe("gitOperationsService.pull", () => {
 
   it("serializes pulls for the same lane until the active pull completes", async () => {
     mockGit.getHeadSha.mockResolvedValue("abc123");
+    mockGit.runGit.mockResolvedValue({ exitCode: 0, stdout: "origin/feature", stderr: "" });
     let finishFirstPull = () => {};
     mockGit.runGitOrThrow
       .mockImplementationOnce(() => new Promise<void>((resolve) => {

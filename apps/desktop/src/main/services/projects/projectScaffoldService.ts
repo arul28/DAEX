@@ -31,6 +31,7 @@ import { readProjectStarterTemplate } from "../../../shared/projectStarterTempla
 import { scaffoldProjectTemplate } from "./templates/scaffoldProjectTemplate";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isFsAccessRefusal } from "../../../shared/fsAccessRefusal";
+import { startBranchAtFirstCommit } from "../git/firstCommit";
 import { GitTimeoutError, gitCommandError, isGitRemoteSignInFailure, runGit } from "../git/git";
 import { githubAuthHeaderGitEnv, githubHttpsRemoteOwner } from "../git/gitTransportAuth";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
@@ -46,12 +47,15 @@ import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
 import { BRAND } from "../../../shared/brand";
+import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
 import { GITHUB_NOT_CONNECTED_MESSAGE } from "../github/githubConnectMode";
 import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
 
 const REPO_LIST_CACHE_TTL_MS = 60_000;
+/** The wait before a new project's first upload is tried a second time. */
+const FIRST_UPLOAD_RETRY_MS = 2_000;
 
 const CLONE_TIMEOUT_MESSAGE =
   "The clone took longer than 5 minutes and was stopped. Try again on a faster connection, or clone it in a terminal and open the folder.";
@@ -411,25 +415,28 @@ export function createProjectScaffoldService({
         throw codedError("Could not create the initial commit.", "initial_commit_failed");
       }
       if (daexRef) {
-        const answer = await daexDriver.getGitCredential(daexRef, "write");
-        const { credential } = answer;
-        const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
-        const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], opts);
+        const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], { cwd: rootPath, timeoutMs: 10_000 });
         if (head.exitCode !== 0) throw codedError("The initial main branch is missing.", "initial_commit_failed");
         pushAttempted = true;
-        const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
-        const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
-        if (remote.exitCode !== 0 || remote.stdout.trim() !== head.stdout.trim() + "\trefs/heads/main") {
-          const reason = answer.credential ? null : answer.refusal ?? null;
+        for (let tries = 1; ; tries += 1) {
+          const answer = await daexDriver.getGitCredential(daexRef, "write");
+          const { credential } = answer;
+          const refusal = answer.credential ? undefined : answer.refusal;
+          const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
+          const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
+          const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
+          if (remote.exitCode === 0 && remote.stdout.trim() === head.stdout.trim() + "\trefs/heads/main") break;
           logger.warn("project_scaffold.initial_push_failed", {
+            tries,
             pushExitCode: push.exitCode,
             pushTimedOut: push.timedOut === true,
-            credential: credential ? "sent" : reason?.code ?? "none",
+            credential: credential ? "sent" : refusal?.code ?? "none",
             // Without the project's private address.
             error: redactGitOutput((push.exitCode === 0 ? remote : push).stderr.trim()).replace(/\/p\/[a-z0-9]{24}/g, "/p/…").slice(-240),
           });
-          throw codedError(push.exitCode === 0 ? "Checkout preserved. Open the folder and retry private sync to verify the initial push."
-            : `Checkout preserved. ${reason?.message ?? "Check your sign-in."} Then open the folder and retry private sync.`, "initial_push_failed");
+          // A lost connection or a sign-in that is a moment late: once more before anybody hears of it.
+          if (tries > 1 || refusal?.code === "signed_out") throw codedError(EMPTY_PROJECT_WORDS.firstUploadFailed, "initial_push_failed");
+          await new Promise((resolve) => setTimeout(resolve, FIRST_UPLOAD_RETRY_MS));
         }
       }
 

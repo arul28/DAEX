@@ -12,7 +12,7 @@ import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
 import { isGitWorktreeRoot } from "./gitWorktreeRoot";
 import { detectConflictKind } from "./gitConflictState";
-import { runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
+import { runGitWithGithubAuthFallback, runGitWithGithubAuthFallbackOrThrow } from "./gitTransportAuth";
 import { GIT_PULL_TIMEOUT_MS, GIT_REMOTE_FETCH_TIMEOUT_MS } from "./gitTimeouts";
 import type {
   GitActionResult,
@@ -65,6 +65,8 @@ import type { createOperationService } from "../history/operationService";
 import { isRecord, parseDiffNameOnly, parseDiffNameOnlySorted, safeJsonParse } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
+import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 
 type LaneInfo = {
   baseRef: string;
@@ -755,6 +757,44 @@ export function createGitOperationsService({
     }
   };
 
+  const hasUpstream = async (lane: LaneInfo): Promise<boolean> =>
+    (await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], { cwd: lane.worktreePath, timeoutMs: 10_000 })).exitCode === 0;
+
+  /**
+   * Origin's branch of the same name, for a lane whose branch was never
+   * uploaded and shares no commit with it: a project whose first upload
+   * failed, and another computer started it meanwhile. Reads what was fetched
+   * last. Null in every other case, also for a branch Git can't compare.
+   */
+  const otherWorkOnline = async (lane: LaneInfo): Promise<{ ref: string; sha: string } | null> => {
+    const branch = localBranchNameForConfig(lane.branchRef);
+    if (!branch || await hasUpstream(lane)) return null;
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    const ref = `refs/remotes/origin/${branch}`;
+    const sha = await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    if (sha.exitCode !== 0) return null;
+    // Exit code 1 is "no common commit"; anything else that fails is no answer.
+    const shared = await git(["merge-base", "HEAD", ref]);
+    return shared.exitCode === 1 && !shared.timedOut ? { ref, sha: sha.stdout.trim() } : null;
+  };
+
+  /**
+   * Puts the empty first commit that is online behind the lane's own commits,
+   * as a merge with no change: no file and no index entry is touched, and the
+   * next push goes through. False when it is not that commit, or Git refused.
+   */
+  const joinOnlineFirstCommit = async (lane: LaneInfo, online: { sha: string }): Promise<boolean> => {
+    if (online.sha !== FIRST_COMMIT.oid) return false;
+    const git = (args: string[]) => runGit(args, { cwd: lane.worktreePath, timeoutMs: 10_000 });
+    const head = (await git(["rev-parse", "--verify", "HEAD"])).stdout.trim();
+    const joined = await git([
+      "-c", "commit.gpgsign=false", "commit-tree", `${head}^{tree}`, "-p", head, "-p", FIRST_COMMIT.oid, "-m", "Join the project's first commit",
+    ]);
+    if (joined.exitCode !== 0) return false;
+    const moved = await git(["update-ref", "-m", "join the first commit", `refs/heads/${localBranchNameForConfig(lane.branchRef)}`, joined.stdout.trim(), head]);
+    return moved.exitCode === 0;
+  };
+
   const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {
     const dirty = await isWorktreeDirty(lane.worktreePath);
     if (dirty) {
@@ -775,7 +815,9 @@ export function createGitOperationsService({
       ], { cwd: lane.worktreePath, timeoutMs: 5_000 });
       if (counts.exitCode === 0 && !counts.timedOut) {
         const [localOnly, remoteOnly] = counts.stdout.trim().split(/\s+/).map(Number);
-        if (localOnly === 0 && remoteOnly > 0) baseRef = `refs/remotes/origin/${requestedBase}`;
+        // A branch pulled into itself means origin's copy of it.
+        const ownBranch = requestedBase === localBranchNameForConfig(lane.branchRef);
+        if ((localOnly === 0 || ownBranch) && remoteOnly > 0) baseRef = `refs/remotes/origin/${requestedBase}`;
       }
     }
 
@@ -807,7 +849,8 @@ export function createGitOperationsService({
       throw new Error((res.stderr || res.stdout).trim() || "Failed to rebase");
     }
 
-    const res = await runGit(["merge", "--no-edit", baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+    const separate = (await otherWorkOnline(lane))?.ref === baseRef;
+    const res = await runGit(["merge", "--no-edit", ...(separate ? ["--allow-unrelated-histories"] : []), baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
     if (res.exitCode === 0) return;
     if (await treatConflictAsSuccess("merge")) {
       logger.info("git.sync_merge_conflict", { laneRef: lane.branchRef, baseRef });
@@ -1860,7 +1903,19 @@ export function createGitOperationsService({
           reason: `pull_${mode.replace("-", "_")}`,
           metadata: { mode },
           fn: async (lane) => {
-            await runGitWithGithubAuthFallbackOrThrow(commandByMode[mode], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
+            const branch = localBranchNameForConfig(lane.branchRef);
+            const origin: string[] = [];
+            if (branch && !await hasUpstream(lane)) {
+              // Never uploaded from here: Pull means origin's branch of the same name, when there is one.
+              await runGitWithGithubAuthFallbackOrThrow(["fetch", "--prune", "origin"], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
+              if (mode !== "rebase" && await otherWorkOnline(lane)) {
+                await maybeFetchAndSync(lane, "merge", branch);
+                return;
+              }
+              const online = await runGit(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], { cwd: lane.worktreePath, timeoutMs: 5_000 });
+              if (online.exitCode === 0) origin.push("origin", branch);
+            }
+            await runGitWithGithubAuthFallbackOrThrow([...commandByMode[mode], ...origin], { cwd: lane.worktreePath, timeoutMs: deadline - Date.now() });
           }
         });
         return action;
@@ -1930,14 +1985,18 @@ export function createGitOperationsService({
         reason: forceWithLease ? "push_force_with_lease" : "push",
         metadata: { forceWithLease },
         fn: async (lane) => {
-          const upstreamRes = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], {
-            cwd: lane.worktreePath,
-            timeoutMs: 10_000
-          });
-
-          const cmd = upstreamRes.exitCode === 0 ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", lane.branchRef];
+          const uploaded = await hasUpstream(lane);
+          const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", lane.branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
-          const output = await runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: lane.branchRef });
+          const output = await push().catch(async (error: unknown) => {
+            if (uploaded) throw error;
+            await runGitWithGithubAuthFallback(["fetch", "origin"], { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS });
+            const online = await otherWorkOnline(lane);
+            if (!online) throw error;
+            if (await joinOnlineFirstCommit(lane, online)) return await push();
+            throw new AdeExpectedError(EMPTY_PROJECT_WORDS.otherWorkOnline, "user");
+          });
           // Porcelain reports actual destinations (including pushRemote and refspecs).
           // Never return the raw URL, which can carry credentials.
           const updates = [];
