@@ -2970,7 +2970,8 @@ async function readMachine(
     // Cancellation: a scope change or a newer snapshot bumped the generation
     // while this read was in flight, so its answer is about a different world.
     if (generation !== runtime.generation) return;
-    const sessions = withoutDeletesWaiting(targetId, decodeForeignSessions(sessionsAnswer.result), sessionsAnswer.full);
+    const listed = decodeForeignSessions(sessionsAnswer.result);
+    const sessions = withoutDeletesWaiting(targetId, listed, sessionsAnswer.full);
     if (sessionsAnswer.full) {
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }
@@ -3029,7 +3030,8 @@ async function readMachine(
     // Only a full page can say a launched chat is absent from it, and paging
     // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
-      noteForeignSessionPage(machineId, sessions, binding, machineName);
+      // The page as it was read: one hidden delete must not make a full page look like the last one.
+      noteForeignSessionPage(machineId, listed, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
     }
   } catch (error) {

@@ -34,7 +34,7 @@ import { deleteComputer, logCloud, ownedComputer, statusChangeStatements, takeFr
  *           push named, then deletes the computer. The next message on that
  *           lane makes a new computer on the same branch.
  *
- * Nothing is deleted until the work is on GitHub. A failure or a cancel
+ * Nothing is deleted until the work has been pushed. A failure or a cancel
  * before the delete leaves the computer as it was: a lane mark is taken back,
  * and a computer this free woke goes back to rest (`putBackToRest`), so a
  * failed free never leaves it on, using credits.
@@ -208,7 +208,7 @@ async function check(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepR
   if (work === "setup") return { kind: "fail", error: "This lane is still being set up. Finish signing in, or cancel the setup, then free the computer.", refused: true };
   if (work === "busy") return { kind: "fail", error: "The agent is still working. Stop it or wait, then free the computer.", refused: true };
   if (work === "unknown") return { kind: "fail", error: "DAEX couldn't tell whether the agent is still working, so the computer stays. Try again in a moment." };
-  return { kind: "next", step: "push", patch: { state: "pushing", message: `Pushing ${nameOf(job)}'s work to GitHub…` } };
+  return { kind: "next", step: "push", patch: { state: "pushing", message: `Pushing ${nameOf(job)}'s work...` } };
 }
 
 async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
@@ -244,7 +244,7 @@ async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepRe
     if (unpushed.length === 0) {
       return { kind: "fail", error: `DAEX couldn't read the work in${laneNamesOf(left)}, so nothing was deleted. Try again in a minute; if it fails again, open that lane to see why.` };
     }
-    return { kind: "fail", error: `DAEX couldn't push the work in${laneNamesOf(unpushed)} to GitHub, so the computer stays. Open it, push or discard that work, then try again.` };
+    return { kind: "fail", error: `DAEX couldn't push the work in${laneNamesOf(unpushed)}, so the computer stays. Open it, push or discard that work, then try again.` };
   }
   const facts = factsOf(job);
   const own = tally.lanes?.find((lane) => lane.laneId === facts.laneId) ?? tally.lanes?.find((lane) => !lane.primary) ?? null;
@@ -253,7 +253,7 @@ async function push(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepRe
     if (tally.lanes && !own) return { kind: "fail", error: LANE_NOT_ON_COMPUTER_MESSAGE, refused: true };
     return { kind: "fail", error: "DAEX couldn't tell which branch this lane is on, so the computer stays." };
   }
-  return { kind: "next", step: "recheck", patch: { facts_json: withFacts(job, { branchRef }), message: "Checking that everything is on GitHub…" } };
+  return { kind: "next", step: "recheck", patch: { facts_json: withFacts(job, { branchRef }), message: "Checking that all changes were pushed..." } };
 }
 
 async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
@@ -264,7 +264,7 @@ async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Ste
   // Read once more after the push: anything new or unknown keeps the computer.
   const ran = await tryExec(ctx, computer.instance_id, pushWorkCommand(true, { afterPush: true }), CHECK_EXEC_MS);
   const tally = ran && ran.exitCode === 0 ? readPushWorkTally(ran.stdout) : null;
-  if (!tally || !tally.lanes) return { kind: "fail", error: "DAEX couldn't confirm all work is on GitHub, so the computer stays. Try again." };
+  if (!tally || !tally.lanes) return { kind: "fail", error: "DAEX couldn't confirm all work was pushed, so the computer stays. Try again." };
   const github = githubFailure(tally.lanes);
   if (github) return github;
   if (tally.failed > 0) return { kind: "fail", error: "DAEX couldn't read every project on this computer, so it stays. Try again." };
@@ -315,8 +315,8 @@ async function confirmDelete(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
       source_deleted: 1,
       facts_json: withFacts(job, { laneKept }),
       message: laneKept
-        ? "The work is on GitHub and the computer is removed. The next message makes a new computer on the same branch."
-        : "The work is on GitHub and the computer is removed. Start a new lane on its branch to go on.",
+        ? "DAEX pushed the work and removed the computer. The next message makes a new computer on the same branch."
+        : "DAEX pushed the work and removed the computer. Start a new lane on its branch to go on.",
     },
   };
 }

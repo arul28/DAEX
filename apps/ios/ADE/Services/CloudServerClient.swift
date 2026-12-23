@@ -381,6 +381,26 @@ enum CloudSessionEdit: Encodable, Equatable {
   }
 }
 
+/// One change this phone made to a saved chat, as the chat's saved row shows it.
+struct CloudSavedChatChange {
+  let machineKey: String
+  let chatId: String
+  let edit: CloudSessionEdit
+  /// What a `.settled` edit left on the row.
+  let settledAt: String?
+
+  func apply(to row: inout CloudSavedChatRow) {
+    guard row.chatId == chatId, row.machineKey.lowercased() == machineKey.lowercased() else { return }
+    switch edit {
+    case .title(let title): row.title = title
+    case .pinned(let pinned): row.pinned = pinned
+    case .snoozedUntil(let until): row.snoozedUntil = until
+    case .settled: row.settledAt = settledAt
+    case .deleted: break
+    }
+  }
+}
+
 /// A lane color as a saved row carries it (`#rrggbb`, lower case), or nil.
 /// The server checks it too; the phone never paints with an unchecked value.
 func cloudLaneColor(_ value: String?) -> String? {

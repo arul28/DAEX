@@ -108,7 +108,7 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.js");
   }, 60_000);
 
-  it("runs fast delta catch-up on a snapshot-born lean checkout, seeds node_modules, and falls back on corrupt repo", async () => {
+  it.each(["main", "trunk"])("syncs a lean monorepo snapshot to %s, seeds node_modules and preserves dirty checkouts", async (branch) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-snap-delta-")));
     roots.push(root);
     const src = path.join(root, "src");
@@ -142,14 +142,19 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     const projectsDir = path.join(root, "Projects");
     const { rootPath } = await service.cloneRepository({ url: "https://github.com/o/demo.git", parentDir: projectsDir }, { partialClone: true });
 
-    // Simulate scrubbed snapshot state: no .ade/, no credential helper, harvested node_modules/.
+    // Simulate the scrubbed snapshot without local runtime state or credentials.
     const bakedSha = git(rootPath, "rev-parse", "HEAD");
     const bakedLock = computeRepoLockfileFingerprint(rootPath);
     expect(bakedLock).toMatch(/^[0-9a-f]{64}$/);
     fs.rmSync(path.join(rootPath, ".ade"), { recursive: true, force: true });
+    fs.rmSync(path.join(rootPath, ".daex"), { recursive: true, force: true });
     git(rootPath, "config", "--local", "--unset-all", "credential.https://github.com.helper");
     fs.mkdirSync(path.join(rootPath, "node_modules", "pkg"), { recursive: true });
     fs.writeFileSync(path.join(rootPath, "node_modules", "pkg", "index.js"), "module.exports = 'warm';\n");
+
+    fs.mkdirSync(path.join(rootPath, "apps/web/node_modules/pkg"), { recursive: true });
+    fs.writeFileSync(path.join(rootPath, "apps/web/node_modules/pkg/index.js"), "cached");
+    if (branch !== "main") git(src, "branch", "-m", "main", branch);
 
     // Advance upstream remote by 2 commits (including deleting OBSOLETE.txt and updating package-lock.json).
     fs.rmSync(path.join(src, "OBSOLETE.txt"));
@@ -160,6 +165,21 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     git(src, "add", "-A");
     git(src, "commit", "-qm", "v3");
     const latestSha = git(src, "rev-parse", "HEAD");
+
+    const originUrl = "https://github.com/o/demo.git";
+    const marker = path.join(rootPath, ".daex", "snapshot-provenance.json");
+    const reuse = () => service.cloneRepository({ url: originUrl, parentDir: projectsDir }, {
+      reuseExistingCheckout: true, partialClone: true, snapshotSync: { commitSha: bakedSha },
+    });
+    await expect(reuse()).rejects.toThrow(/preserved/);
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, JSON.stringify({ commitSha: bakedSha, originUrl }));
+    const local = path.join(rootPath, "OBSOLETE.txt");
+    fs.writeFileSync(local, "personal edit");
+    await expect(reuse()).rejects.toThrow(/preserved/);
+    expect(fs.readFileSync(local, "utf8")).toBe("personal edit");
+    expect(git(rootPath, "rev-parse", "HEAD")).toBe(bakedSha);
+    git(rootPath, "restore", "OBSOLETE.txt");
 
     const syncedDeltas: SnapshotDeltaSyncResult[] = [];
     await service.cloneRepository(
@@ -174,19 +194,22 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     const synced = syncedDeltas[0];
 
     expect(synced?.ok).toBe(true);
+    expect(synced?.defaultBranch).toBe(branch);
+    expect(git(rootPath, "branch", "--show-current")).toBe(branch);
+    expect(git(rootPath, "rev-parse", "--abbrev-ref", "@{u}")).toBe("origin/" + branch);
     expect(synced?.commitSha).toBe(latestSha);
     expect(synced?.commitsBehind).toBe(2);
     expect(synced?.lockfileChanged).toBe(true);
     expect(synced?.leanPrimary).toBe(true);
     expect(fs.existsSync(path.join(rootPath, "OBSOLETE.txt"))).toBe(false);
-    expect(fs.existsSync(path.join(rootPath, ".ade"))).toBe(true);
+    expect(fs.existsSync(path.join(rootPath, ".daex"))).toBe(true);
     expect(fs.existsSync(path.join(rootPath, "node_modules", "pkg", "index.js"))).toBe(true);
     expect(git(rootPath, "config", "--local", "--get-all", "credential.https://github.com.helper")).toContain("git credential");
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
 
     // Seeding node_modules into a lane worktree moves it in O(1) and marks worktree seeded.
     const worktree = path.join(root, "lane-wt");
-    git(rootPath, "worktree", "add", "-q", "-b", "ade/snap-lane", worktree, "origin/main");
+    git(rootPath, "worktree", "add", "-q", "-b", "ade/snap-lane", worktree, "origin/" + branch);
     expect(seedWorktreeNodeModulesFromSnapshot(rootPath, worktree, logger)).toBe(true);
     expect(wasWorktreeSeededFromSnapshot(worktree)).toBe(true);
     expect(fs.readFileSync(path.join(worktree, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 'warm';\n");
@@ -204,19 +227,9 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(isPureJsInstallCommand(["npm", "run", "build"])).toBe(false);
     expect(isPureJsInstallCommand(["pnpm", "--filter", "web", "install"])).toBe(false);
 
-    // Corrupt snapshot directory falls back transparently to a clean fresh clone.
+    expect(fs.existsSync(marker)).toBe(false);
     fs.rmSync(path.join(rootPath, ".git", "index"), { force: true });
-    let syncedCorrupt = false;
-    await service.cloneRepository(
-      { url: "https://github.com/o/demo.git", parentDir: projectsDir },
-      {
-        reuseExistingCheckout: true,
-        partialClone: true,
-        snapshotSync: { commitSha: bakedSha, lockfileFingerprint: bakedLock },
-        onSnapshotSync: () => { syncedCorrupt = true; },
-      },
-    );
-    expect(syncedCorrupt).toBe(false);
+    await expect(reuse()).rejects.toThrow(/preserved/);
     expect(git(rootPath, "rev-parse", "HEAD")).toBe(latestSha);
   }, 60_000);
 });

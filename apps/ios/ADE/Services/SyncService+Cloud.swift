@@ -616,6 +616,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
   let catalog: Catalog?
   let earnedHours: EarnedHours?
   let freePlan: FreePlan?
+  let freeGithubGate: String?
   let planCleanup: PlanCleanup?
   let planCleanupDone: PlanCleanupDone?
   let timedWakesCancelled: TimedWakesCancelled?
@@ -647,7 +648,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey {
     case plan, rules, planId, hours, extraHours, disk, computers, recentUse, billing, catalog
-    case earnedHours, freePlan, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
+    case earnedHours, freePlan, freeGithubGate, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
   }
 
   init(from decoder: Decoder) throws {
@@ -664,6 +665,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     catalog = c.lenient(Catalog.self, forKey: .catalog)
     earnedHours = c.lenient(EarnedHours.self, forKey: .earnedHours)
     freePlan = c.lenient(FreePlan.self, forKey: .freePlan)
+    freeGithubGate = c.lenient(String.self, forKey: .freeGithubGate)
     planCleanup = c.lenient(PlanCleanup.self, forKey: .planCleanup)
     planCleanupDone = c.lenient(PlanCleanupDone.self, forKey: .planCleanupDone)
     timedWakesCancelled = c.lenient(TimedWakesCancelled.self, forKey: .timedWakesCancelled)
@@ -1162,6 +1164,7 @@ extension SyncService {
     cloudServerInstances = []
     cloudSavedChats = []
     cloudDeletedLaneTicks = [:]
+    cloudSavedChatChanges = []
     cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
@@ -1270,9 +1273,7 @@ extension SyncService {
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
     if result.chatIds.contains(sessionId) {
-      for i in cloudSavedChats.indices where cloudSavedChats[i].chatId == sessionId && cloudSavedChats[i].machineKey.lowercased() == machineKey.lowercased() {
-        cloudSavedChats[i].settledAt = result.settledAt
-      }
+      showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
       objectWillChange.send()
       resolveCloudMachineKeys()
       return true
@@ -1319,12 +1320,20 @@ extension SyncService {
 
   /// The delete form of `editSavedCloudSession`. Every screen asks first when
   /// the session's computer is gone, since its saved copy is all there is.
-  func deleteSavedCloudSession(_ rowId: String) async throws -> Bool {
-    try await editSavedCloudSession(rowId, .deleted(permanent: cloudSessionRest(rowId) == .deleted))
+  /// `permanent`: the person was told it can't be undone and said yes. Without
+  /// it, a computer deleted in the meantime makes the account refuse.
+  func deleteSavedCloudSession(_ rowId: String, permanent: Bool) async throws -> Bool {
+    try await editSavedCloudSession(rowId, .deleted(permanent: permanent))
+  }
+
+  /// Shows a change the account took on this phone's saved chat now, and on a list read that is already on its way.
+  private func showOnSavedCloudChat(_ change: CloudSavedChatChange) {
+    cloudLaneDeleteTick &+= 1
+    cloudSavedChatChanges.append((cloudLaneDeleteTick, change))
+    for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
   }
 
   private func showSavedCloudSessionEdit(accountKey: String, sessionId: String, _ edit: CloudSessionEdit) {
-    let machine = accountKey.lowercased()
     let settledAt = edit == .settled(true) ? Self.cloudRosterISOFormatter.string(from: Date()) : nil
     if edit.isDelete {
       let gone = cloudSavedChatFamily(sessionId, chats: cloudSavedChats)
@@ -1332,16 +1341,7 @@ extension SyncService {
       for id in gone { CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: id) { _ in nil } }
       noteCloudLaneDeleted("", onlyChats: gone)
     } else {
-      for index in cloudSavedChats.indices
-      where cloudSavedChats[index].chatId == sessionId && cloudSavedChats[index].machineKey.lowercased() == machine {
-        switch edit {
-        case .title(let title): cloudSavedChats[index].title = title
-        case .pinned(let pinned): cloudSavedChats[index].pinned = pinned
-        case .snoozedUntil(let until): cloudSavedChats[index].snoozedUntil = until
-        case .settled: cloudSavedChats[index].settledAt = settledAt
-        case .deleted: break
-        }
-      }
+      showOnSavedCloudChat(CloudSavedChatChange(machineKey: accountKey, chatId: sessionId, edit: edit, settledAt: settledAt))
       CloudAtRestStore.shared.updateSession(machineKey: accountKey, sessionId: sessionId) { row in
         var row = row
         switch edit {
@@ -1417,7 +1417,7 @@ extension SyncService {
   private func readCloudServer(force: Bool) async {
     guard let client = await cloudServerClient(),
           let owner = AccountService.shared.currentPairingAuthorization else { return }
-    // Lanes deleted after this tick are newer than this read's answer.
+    // Lanes deleted and chats changed after this tick are newer than this read's answer.
     let startTick = cloudLaneDeleteTick
     let instancesReadStartedAt = Date()
     let seededInstances: [CloudServerInstance]?
@@ -1518,8 +1518,12 @@ extension SyncService {
         guard let tick = deletedTick(of: row) else { return true }
         return tick <= startTick
       }
-      // The deletes this read started after are the server's answer now.
+      // The deletes and changes this read started after are the server's answer now.
       cloudDeletedLaneTicks = cloudDeletedLaneTicks.filter { $0.value > startTick }
+      cloudSavedChatChanges = cloudSavedChatChanges.filter { $0.tick > startTick }
+      for (_, change) in cloudSavedChatChanges {
+        for index in cloudSavedChats.indices { change.apply(to: &cloudSavedChats[index]) }
+      }
     }
     guard instances != nil || chats != nil else { return }
     // Every computer that saves chats is an ADE Cloud computer: its work

@@ -22,6 +22,7 @@ describe("the saved copy of a cloud chat", () => {
     let title = "";
     let settings: CloudSavedChatRowInput["settings"] = { reasoningEffort: "high" };
     const puts: Array<{ url: string; text: string; title: string | null; settings?: unknown }> = [];
+    let duringPut: (() => void) | null = null;
     const uploader = createCloudChatUploader({
       env: { ADE_CLOUD_INSTANCE_ID: "inst1" },
       adeDir: path.join(root, ".ade"),
@@ -35,6 +36,7 @@ describe("the saved copy of a cloud chat", () => {
       fetch: (async (url: string, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as { text: string; row: { title: string | null; settings?: unknown } };
         puts.push({ url, text: body.text, title: body.row.title, settings: body.row.settings });
+        duringPut?.();
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }) as typeof fetch,
     });
@@ -63,6 +65,18 @@ describe("the saved copy of a cloud chat", () => {
     settings = null;
     await uploader.uploadPending(5_000);
     expect(puts).toHaveLength(3);
+
+    // A second rename while the save of the first is on its way: it is sent next, not lost with that save.
+    duringPut = () => {
+      duringPut = null;
+      title = "Newest name";
+      uploader.noteRowChanged(sessionId);
+    };
+    title = "Newer name";
+    uploader.noteRowChanged(sessionId);
+    await uploader.uploadPending(5_000);
+    await uploader.uploadPending(5_000);
+    expect(puts.slice(3).map((put) => put.title)).toEqual(["Newer name", "Newest name"]);
     uploader.dispose();
   });
 

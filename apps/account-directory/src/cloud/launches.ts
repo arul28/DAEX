@@ -1,3 +1,4 @@
+import { GIT_ORIGIN } from "../artifacts/contract";
 import { mintDeviceApprovalLink } from "../deviceAppApproval";
 import { expectCloudComputerSignIn } from "../newDeviceEmail";
 import { unsettledPhoneMilli } from "./credits";
@@ -68,9 +69,9 @@ import {
   cloudLaneColorOf,
   cloudRemoteSignInOf,
 } from "./contract";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, json, readJson, shortString } from "./http";
-export { githubOriginOf };
-import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
+import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, launchOriginOf, json, readJson, shortString } from "./http";
+export { githubOriginOf, launchOriginOf };
+import { cloneOriginOf, hostedRepoGuard, projectKeysOf } from "./repositoryAddresses";
 import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
@@ -391,7 +392,6 @@ export function parseAttachments(value: unknown): CloudLaunchAttachment[] | stri
 /** A parsed start: a chat always names its first message (the launch id when the client left it out). */
 export type ParsedLaunchRequest = CloudServerLaunchRequest & { chat?: NonNullable<CloudServerLaunchRequest["chat"]> & { messageId: string } };
 
-/** The start's body as a launch request, or the sentence that says what's wrong. */
 export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchRequest | string {
   const launchId = typeof body.launchId === "string" ? body.launchId.trim().toLowerCase() : "";
   if (!UUID.test(launchId)) return "A launch needs a launch id (a UUID).";
@@ -405,12 +405,14 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   if (body.os != null && body.os !== "linux" && body.os !== "mac") return "That size isn't one DAEX Cloud offers.";
   const os = body.os === "mac" ? "mac" as const : undefined;
   const project = body.project && typeof body.project === "object" ? body.project as Record<string, unknown> : null;
-  const origin = githubOriginOf(project?.origin);
-  if (!origin) return "Only GitHub repositories can start a lane on DAEX Cloud.";
+  const origin = launchOriginOf(project?.origin);
+  if (!origin) return "Choose a project available on DAEX Cloud or publish it to GitHub.";
+  const checkoutMode = body.checkoutMode;
+  if (checkoutMode !== undefined && checkoutMode !== "primary" && checkoutMode !== "new-lane") return "Choose a checkout mode.";
   const lane = body.lane && typeof body.lane === "object" ? body.lane as Record<string, unknown> : null;
   // The computer's launch reserves this id for its lane, which must be a UUID (`chatLaunchService.start`).
   // Left out (a new lane from the web or the phone): the launch id, so a retried start names the same lane.
-  const laneId = lane?.id == null ? launchId
+  const laneId = checkoutMode === "primary" || lane?.id == null ? launchId
     : typeof lane.id === "string" && UUID.test(lane.id.trim().toLowerCase()) ? lane.id.trim().toLowerCase() : null;
   // Left out: a name from the first message, which the computer renames with the AI name.
   const laneNameOmitted = lane?.name == null;
@@ -420,6 +422,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
   const existingBranch = lane?.existingBranch == null ? null
     : typeof lane.existingBranch === "string" && BRANCH.test(lane.existingBranch.trim()) ? lane.existingBranch.trim() : undefined;
   if (from === undefined || existingBranch === undefined) return "That branch name can't be used.";
+  if (checkoutMode === "primary" && (from || existingBranch || body.continueChat)) return "A main checkout cannot select another branch or lane.";
   if (from && existingBranch) return "A lane starts from a branch or works on one, not both.";
   // The app's pick for the lane's color; not a `#rrggbb` hex is left out (the computer picks one), never refused.
   const laneColor = cloudLaneColorOf(lane?.color);
@@ -489,6 +492,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     // A Mac has one size: nothing may move it.
     ...(os ? { sizeChoice: "picked" as const } : sizeChoice ? { sizeChoice } : {}),
     project: { origin },
+    ...(checkoutMode ? { checkoutMode } : {}),
     lane: {
       id: laneId,
       name: laneName,
@@ -975,23 +979,25 @@ async function ownLaunch(env: CloudEnv, userId: string, launchId: string): Promi
 }
 
 /**
- * `github.com/owner/name` of one of the account's projects (a merged one
- * names the project it became), or null: not the account's, removed, or not
- * on github.com.
+ * The clone identity of one of the account's projects (a merged one
+ * names the project it became), or null: not the account's, removed, or local-only.
  */
 async function accountProjectOrigin(env: CloudEnv, userId: string, raw: unknown): Promise<string | null> {
   if (typeof raw !== "string" || !raw.trim() || raw.length > 80) return null;
   let id = raw.trim();
   for (let hop = 0; hop < 3; hop += 1) {
-    const row = await env.DB.prepare("select host, owner, name, removed_at, merged_into from account_projects where user_id = ? and id = ?")
-      .bind(userId, id).first<{ host: string; owner: string; name: string; removed_at: number | null; merged_into: string | null }>();
+    const row = await env.DB.prepare("select host, repo_key, removed_at, merged_into from account_projects where user_id = ? and id = ?")
+      .bind(userId, id).first<{ host: string; repo_key: string; removed_at: number | null; merged_into: string | null }>();
     if (!row) return null;
     if (row.merged_into) {
       id = row.merged_into;
       continue;
     }
-    if (row.removed_at != null || row.host.toLowerCase() !== "github.com") return null;
-    return githubOriginOf(`github.com/${row.owner}/${row.name}`);
+    if (row.removed_at != null || !row.repo_key.startsWith("repo:")) return null;
+    // Direct publication can keep a display name different from the target repository.
+    const identity = row.repo_key.slice("repo:".length);
+    if (row.host === "daex") return GIT_ORIGIN.test(identity) ? identity : null;
+    return row.host.toLowerCase() === "github.com" ? githubOriginOf(identity) : null;
   }
   return null;
 }
@@ -1009,13 +1015,13 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (body.kind === "machine") return await handleMachineStart(env, userId, body, deps);
   if (body.kind === "bot") return await handleBotStart(env, userId, body, deps);
-  // One of the account's projects, named by id (the web, the phone): its GitHub origin.
+  // One of the account's projects, named by id (the web, the phone): its current clone origin.
   const project = body.project && typeof body.project === "object" ? body.project as Record<string, unknown> : null;
   if (project?.accountProjectId != null) {
     const origin = await accountProjectOrigin(env, userId, project.accountProjectId);
-    if (!origin) return badRequest("That project isn't one of your GitHub projects.");
+    if (!origin) return badRequest("This project isn't available on DAEX Cloud.");
     if (project.origin != null) {
-      const askedOrigin = githubOriginOf(project.origin);
+      const askedOrigin = launchOriginOf(project.origin);
       const known = await projectKeysOf(env.DB, userId, origin);
       if (!askedOrigin || !known.includes(askedOrigin)) return badRequest("The project and its origin don't match.");
     }
@@ -1024,11 +1030,12 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   const parsed = parseLaunchRequest(body);
   if (typeof parsed === "string") return badRequest(parsed);
   // A renamed repository's old remote URL (e.g. another machine's tab binding) still clones, loads
-  // templates for, and hits warm snapshots under its current canonical GitHub address.
+  // templates for, and hits warm snapshots under its current canonical address.
   const canonicalOrigin = await cloneOriginOf(env.DB, userId, parsed.project.origin);
   if (canonicalOrigin && canonicalOrigin !== parsed.project.origin) {
     parsed.project = { origin: canonicalOrigin };
   }
+  if (typeof project?.accountProjectId === "string") parsed.project.accountProjectId = project.accountProjectId.trim();
   // A person's chat on an ADE Free Model: the launch says they watch it until the chat reports itself (`freeModels.ts`).
   if (parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
     await noteFreeModelLaunch(env, userId, request, parsed.launchId, deps.now).catch((error: unknown) => {
@@ -1204,7 +1211,10 @@ export async function startServerLaunch(
   }
 
   // A private repository with no git credential that follows the account: refused before anything is made.
-  if (deps.gitCheck) {
+  const guard = hostedRepoGuard(env, userId, parsed.project.origin);
+  if (GIT_ORIGIN.test(parsed.project.origin)) {
+    if (!await env.DB.prepare(`select 1 where ${guard.sql}`).bind(...guard.binds).first()) return notFound();
+  } else if (deps.gitCheck) {
     const git = await deps.gitCheck(parsed.project.origin);
     if (!git.ok) {
       // A refusal a person can fix (install the App, connect GitHub), but one a
@@ -1234,6 +1244,17 @@ export async function startServerLaunch(
     }
   }
 
+  // The unique index protects an exact origin. A primary launch that started
+  // before publication or a rename still holds this project's checkout.
+  const primaryBusy = () => fail("primary_busy", "The main checkout is busy. Wait for it or start a new lane.", 409);
+  if (parsed.checkoutMode === "primary") {
+    const addresses = await projectKeysOf(env.DB, userId, parsed.project.origin);
+    if (addresses.length > 1 && await env.DB.prepare(`
+      select 1 from cloud_launches where user_id = ? and project_origin in (select value from json_each(?))
+        and launch_id <> ? and state not in ('failed','cancelled','done')
+        and json_valid(request_json) and json_extract(request_json, '$.checkoutMode') = 'primary' limit 1
+    `).bind(userId, JSON.stringify(addresses), launchId).first()) return primaryBusy();
+  }
   const requestJson = JSON.stringify(parsed);
   const expiresAt = now + CLOUD_LAUNCH_RECORD_TTL_MS;
   // A default-size Small of a repository whose setup needed Medium starts at Medium (the request keeps what was asked).
@@ -1253,7 +1274,7 @@ export async function startServerLaunch(
   const claim = async () => await env.DB.prepare(`
     insert into cloud_launches (launch_id, user_id, state, kind, size_id, auto_size, project_origin, lane_id, lane_name, request_json, join_salt, join_hash, created_at, updated_at, expires_at,
       continue_machine_key, continue_chat_id)
-    values (?, ?, 'making', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    select ?, ?, 'making', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${guard.sql}
     on conflict (launch_id) do update set state = 'making', kind = excluded.kind, size_id = excluded.size_id, auto_size = excluded.auto_size,
       project_origin = excluded.project_origin, lane_id = excluded.lane_id, lane_name = excluded.lane_name,
       request_json = excluded.request_json, join_salt = excluded.join_salt, join_hash = excluded.join_hash,
@@ -1262,12 +1283,15 @@ export async function startServerLaunch(
     where cloud_launches.user_id = excluded.user_id and cloud_launches.state = 'draft'
   `).bind(
     launchId, userId, parsed.kind, start.sizeId, autoSize, parsed.project.origin, parsed.lane.id, parsed.lane.name, requestJson, salt, await sha256Hex(joinCode), now, now, expiresAt,
-    parsed.continueChat?.machineKey ?? null, parsed.continueChat?.chatId ?? null,
+    parsed.continueChat?.machineKey ?? null, parsed.continueChat?.chatId ?? null, ...guard.binds,
   ).run();
   let claimed: D1Result;
   try {
     claimed = await claim();
   } catch (error) {
+    if (parsed.checkoutMode === "primary" && error instanceof Error && /UNIQUE.*project_origin/i.test(error.message)) {
+      return primaryBusy();
+    }
     // Two starts raced to continue the same chat: the unique index let one in, and this one answers it.
     if (parsed.continueChat && error instanceof Error && /UNIQUE/i.test(error.message)) {
       const running = await activeContinueLaunch(env, userId, parsed.lane.id, parsed.continueChat.chatId);
@@ -1278,6 +1302,7 @@ export async function startServerLaunch(
   const claimedDraft = existing?.state === "draft" && (claimed.meta?.changes ?? 0) === 1;
   if ((claimed.meta?.changes ?? 0) !== 1) {
     const row = await readLaunch(env, launchId);
+    if (GIT_ORIGIN.test(parsed.project.origin) && (!row || row.state === "draft")) return notFound();
     if (!row || row.user_id !== userId) return badRequest("That launch id can't be used.");
     // Not ours to make: another start holds it (or it's a retry of one that never got a computer).
     if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);
@@ -2029,6 +2054,12 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (row.state === "cancelled" || row.state === "draft" || row.state === "retrying" || !row.instance_id) return fail("launch_closed", "This launch isn't running.", 409);
   let state = body.state === undefined ? null : typeof body.state === "string" && COMPUTER_STATES.has(body.state) ? body.state : undefined;
+  const primary = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" })?.checkoutMode === "primary";
+  const primaryId = primary && typeof body.laneId === "string" && UUID.test(body.laneId) ? body.laneId : null;
+  if (primary && primaryId && row.lane_id !== row.launch_id && row.lane_id !== primaryId) return badRequest("The main checkout changed.");
+  if (primary && (state === "done" || state === "running") && !primaryId && row.lane_id === row.launch_id) {
+    return fail("primary_unsupported", "This computer did not confirm its main checkout. Choose a new lane or update the computer.", 409);
+  }
   const stages = parseStages(body.stages);
   const signIn = parseSignIn(body.signIn);
   if (state === undefined || (body.stages !== undefined && !stages) || signIn === undefined && body.signIn !== undefined) return badRequest(UNREADABLE_REQUEST_MESSAGE);
@@ -2055,9 +2086,9 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
   const reported = body.error === undefined ? undefined : clippedText(body.error, 400);
   // A released computer reports the sign-in timeout in its earlier words: stored in the current ones.
   const error = isSignInNeverFinished(reported) ? SIGN_IN_NEVER_FINISHED : reported;
-  const written = await env.DB.prepare(`
+  const report = env.DB.prepare(`
     update cloud_launches set
-      state = coalesce(?, state),
+      state = coalesce(?, state), lane_id = coalesce(?, lane_id),
       stages_json = coalesce(?, stages_json),
       session_id = case when ? then ? else session_id end,
       error = case when ? then ? else error end,
@@ -2065,18 +2096,26 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       sign_in_json = case when ? is not null then ? else sign_in_json end,
       updated_at = ?
     where launch_id = ? and instance_id = ? and state not in ('cancelled', 'retrying') and (state <> 'done' or ? = 'done')
+      and (? is null or lane_id = launch_id or lane_id = ?)
       and (state <> 'failed' or (coalesce(error, '') not in (?, ?, ?, ?, ?) and coalesce(error, '') not in (select value from json_each(?))
         and instr(coalesce(error, ''), ?) <> 1) or ? = 'failed')
   `).bind(
-    state, stages ? JSON.stringify(stages) : null,
+    state, primaryId, stages ? JSON.stringify(stages) : null,
     sessionId !== undefined ? 1 : 0, sessionId ?? null,
     error !== undefined ? 1 : 0, error ?? null,
     state,
     state, signInJson,
-    now, row.launch_id, row.instance_id, state,
+    now, row.launch_id, row.instance_id, state, primaryId, primaryId,
     JOIN_NEVER_FINISHED, SIGN_IN_NEVER_FINISHED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED,
     JSON.stringify(STOPPED_ENDINGS), CLOUD_LAUNCH_OUT_OF_CREDITS, state,
-  ).run();
+  );
+  // Bind both records in one transaction. A delayed stage from a different
+  // checkout cannot replace the first lane id the worker confirmed.
+  const written = primaryId ? (await env.DB.batch([
+    report,
+    env.DB.prepare("update cloud_computers set lane_id = ? where user_id = ? and instance_id = ? and changes() = 1")
+      .bind(primaryId, row.user_id, row.instance_id),
+  ]))[0] : await report.run();
   // Only the computer this report was checked against, and never into a Retry
   // that claimed the launch since this request read it.
   if ((written.meta?.changes ?? 0) !== 1) return fail("launch_closed", "This launch isn't running.", 409);
@@ -2734,6 +2773,12 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }
       const record = recordOf(current, deps.now);
+      if (record.request && record.projectOrigin) {
+        const id = record.request.project.accountProjectId;
+        const currentOrigin = id ? await accountProjectOrigin(env, userId, id) : await cloneOriginOf(env.DB, userId, record.projectOrigin);
+        if (currentOrigin) record.projectOrigin = record.request.project.origin = currentOrigin;
+      }
+      if (record.request?.checkoutMode === "primary" && record.laneId) record.request.lane.id = record.laneId;
       record.request = requestForReader(record.request, new URL(request.url).searchParams.get(CLOUD_KNOWN_FREE_MODELS_QUERY));
       await withSignInFacts(env, [{ row: current, answer: record }], deps);
       return json(await withMacFacts(env, record, userId));

@@ -831,9 +831,7 @@ html[data-motion="reduced"] .ade-gate *::after {
   .ade-glass-invite + .ade-glass-legal { margin-top: 6px; padding-top: 12px; }
 }
 
-/* ── Choose your projects: the account and the GitHub row on top ── */
-
-/* Who is signed in, at the header's right. */
+/* Who is signed in, at the right of the "Choose your projects" header. */
 .ade-fr-account {
   flex: 0 0 auto;
   min-width: 0;
@@ -875,14 +873,4 @@ html[data-motion="reduced"] .ade-gate *::after {
 
 @media (max-width: 560px) {
   .ade-fr-account { display: none; }
-}
-
-/* The footer's quiet exit while Connect GitHub is the card's primary. */
-.ade-glass-secondary.ade-fr-cta--quiet {
-  width: auto;
-  height: 36px;
-  margin-left: auto;
-  padding: 0 16px;
-  border-radius: 10px;
-  font-size: 13px;
 }

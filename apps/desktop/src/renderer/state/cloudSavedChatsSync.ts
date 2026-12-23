@@ -169,8 +169,19 @@ export function forgetCloudSavedChatsDeleted(chatIds: Iterable<string>, upTo: nu
   }
 }
 
-/** The account took a change to these saved chats: every row this window holds of them shows it. */
-export function patchCloudSavedChatRows(chatIds: ReadonlySet<string>, patch: Partial<CloudSavedChatRow>): void {
+/** What a client can change on a saved row, chat or CLI. */
+export type SavedRowPatch = Partial<Pick<CloudSavedChatRow, "title" | "pinned" | "snoozedUntil" | "settledAt">>;
+/** Changes this window made, each with its tick on the delete clock: a read that started before one still answers with the older values. */
+let patchedSince: Array<{ tick: number; sessionIds: ReadonlySet<string>; patch: SavedRowPatch }> = [];
+
+/** `row` as a read that started at `startTick` returned it, with this window's later changes on it. */
+function withLaterPatches<T extends SavedRowPatch>(startTick: number, sessionId: string, row: T): T {
+  return patchedSince.reduce((shown, change) => (change.tick > startTick && change.sessionIds.has(sessionId) ? { ...shown, ...change.patch } : shown), row);
+}
+
+/** The account took a change to these saved sessions: every row this window holds of them shows it, and a read already on its way can't take it back. */
+export function patchCloudSavedChatRows(chatIds: ReadonlySet<string>, patch: SavedRowPatch): void {
+  patchedSince.push({ tick: ++deleteTick, sessionIds: new Set(chatIds), patch });
   patchSavedChatLocations(chatIds, patch);
   for (const entry of hydratedSavedChatRows.values()) {
     if (!chatIds.has(entry.row.chatId)) continue;
@@ -186,9 +197,10 @@ function deletedAfter(startTick: number, laneId: string | null | undefined, chat
   return (lane != null && lane > startTick) || (chat != null && chat > startTick);
 }
 
-/** A read that started at `startTick` finished: the deletes it saw are the server's now. */
-function forgetDeletesBefore(startTick: number): void {
+/** A read that started at `startTick` finished: the deletes and changes it saw are the server's now. */
+function forgetChangesBefore(startTick: number): void {
   for (const [key, tick] of deletedSince) if (tick <= startTick) deletedSince.delete(key);
+  patchedSince = patchedSince.filter((change) => change.tick > startTick);
 }
 
 /** Reads the list soon, unless it was read in the last 30 seconds. `force` skips that wait. */
@@ -474,7 +486,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       && !scoutChats.has(row.chatId)
       && !isNativeSubagentCopy(row)
       && !deletedAfter(startTick, row.laneId, row.chatId),
-    );
+    ).map((row) => withLaterPatches(startTick, row.chatId, row));
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {
       const rows = byMachine.get(row.machineKey);
       if (rows) rows.push(row);
@@ -786,9 +798,10 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       if (!row.machineKey || deletedAfter(startTick, row.laneId, row.sessionId)) continue;
       // A copy that moved with its lane has no instance id; an ADE Cloud computer's copy always has one.
       if (!row.instanceId && notCloudMachineKeys.has(row.machineKey.toLowerCase())) continue;
+      const shown = withLaterPatches(startTick, row.sessionId, row);
       const rows = terminalsByMachine.get(row.machineKey);
-      if (rows) rows.push(row);
-      else terminalsByMachine.set(row.machineKey, [row]);
+      if (rows) rows.push(shown);
+      else terminalsByMachine.set(row.machineKey, [shown]);
     }
     for (const [machineKey, rows] of terminalsByMachine) {
       const lowerKey = machineKey.toLowerCase();
@@ -945,7 +958,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       });
     }
     if (emptied.length) store.dropCrossMachineLanes(emptied);
-    forgetDeletesBefore(startTick);
+    forgetChangesBefore(startTick);
   } catch (error) {
     // Keep what the list last showed; the next focus or connection change reads again.
     console.warn("[cloud] saved chats list failed", error instanceof Error ? error.message : String(error));

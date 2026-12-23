@@ -39,7 +39,7 @@ import { deleteAllAccountPrProof } from "./prProof";
 import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { editedSinceSave, inComputerLane, laneRowsSql, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -1141,6 +1141,11 @@ async function handleMove(request: Request, env: CloudEnv, userId: string, machi
       userId, toMachineKey, chatId, machineKey, userId, toMachineKey,
     ),
     moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId, instanceId: targetInstanceId, now }),
+    // Only a cloud computer reads them.
+    ...(targetInstanceId ? [movePendingEditsStatement(env, {
+      userId, fromMachineKey: machineKey, toMachineKey, sessionId: chatId,
+      onlyIf: { sql: "exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ? and forked_from_machine_key = ?)", binds: [userId, toMachineKey, chatId, machineKey] },
+    })] : []),
   ]);
   if ((moved[0]?.meta?.changes ?? 0) !== 1) return notFound();
   // Used now. A caller that keeps it reads it from the key the row moved from (`forkedFrom`) until its restore succeeds.

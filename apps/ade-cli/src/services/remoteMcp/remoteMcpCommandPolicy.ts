@@ -253,6 +253,9 @@ export function checkRemoteAdeCommand(
   // CLI's agent bridge: so `--machine`, and `--to` on `chat handoff|move`
   // (another machine, as the destination), are refused. The one exception is
   // a new ADE Cloud lane (`--machine cloud`), which reaches no existing machine.
+  if ((command === "projects" || command === "project") && (words[0] === "publish" || words[0] === "publish-github")) {
+    return { ok: false, reason: "Publishing to GitHub requires confirmation in a local DAEX chat." };
+  }
   const movesChat = (command === "chat" || command === "chats") && (words[0] === "handoff" || words[0] === "move");
   const namesMachine = args.some((word) => MACHINE_TARGET_FLAG.test(word) || (movesChat && MOVE_DESTINATION_FLAG.test(word)));
   if (namesMachine && !isCloudLaneMachineUse(command, args)) {
@@ -539,8 +542,9 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
     "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam", "setAllowLocalAscLogin",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
   ])],
-  // The connect card and the MCP server cards change what the account holds.
+  // The connect card, publish card, and MCP server cards change what the account holds.
   ["integration_connect", new Set(["request"])],
+  ["project_publish", new Set(["request"])],
   ["mcp_registry", new Set(["request", "remove"])],
   // Installing the ADE agent in Linear runs an OAuth consent and stores its token.
   ["linear_agent", new Set(["startInstall", "uninstall"])],

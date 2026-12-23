@@ -1333,7 +1333,7 @@ extension WorkRootListScreen {
     if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
     Task {
       do {
-        try await syncService.deleteChatSession(sessionId: session.id)
+        try await syncService.deleteChatSession(sessionId: session.id, permanent: confirmed)
         let localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
         let prunedLocal = localIds.subtracting([session.id])
         archivedSessionIdsStorage = prunedLocal.sorted().joined(separator: "\n")
@@ -1371,7 +1371,7 @@ extension WorkRootListScreen {
     if asksBeforeDeletingSavedCopy(session, confirmed: confirmed) { return }
     Task {
       do {
-        try await syncService.deleteWorkSession(sessionId: session.id)
+        try await syncService.deleteWorkSession(sessionId: session.id, permanent: confirmed)
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()

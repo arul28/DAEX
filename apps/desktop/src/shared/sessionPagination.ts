@@ -6,6 +6,7 @@ export type SettledRecencyRow = {
   lastActivityAt?: string | null;
   startedAt: string;
   rescuedSubagentParent?: boolean;
+  orchestrationParentSessionId?: string | null;
 };
 
 export type ResolvedSessionPageLimits = {
@@ -35,10 +36,19 @@ export function settledRoomFor(
     : Math.min(settledLimit, Math.max(0, effectiveLimit - unsettledCount));
 }
 
-/** A parent kept for its listed subagents stays before others when a page is cut. */
-const byPageRight = (left: SettledRecencyRow, right: SettledRecencyRow): number => (
-  (Number(right.rescuedSubagentParent === true) - Number(left.rescuedSubagentParent === true)) || compareSettledRecencyDesc(left, right)
-);
+/** What a cut page keeps before the rest: each parent kept for its listed subagents, and the newest of those, or the parent would be there for none. */
+function keptFirst(rows: readonly SettledRecencyRow[]): Set<string> {
+  const newestChild = new Map<string, SettledRecencyRow | null>();
+  for (const row of rows) if (row.rescuedSubagentParent) newestChild.set(row.id, null);
+  if (newestChild.size === 0) return new Set();
+  for (const row of rows) {
+    const parentId = row.orchestrationParentSessionId?.trim();
+    if (!parentId || !newestChild.has(parentId)) continue;
+    const newest = newestChild.get(parentId);
+    if (!newest || compareSettledRecencyDesc(row, newest) < 0) newestChild.set(parentId, row);
+  }
+  return new Set([...newestChild].flatMap(([parentId, child]) => (child ? [parentId, child.id] : [parentId])));
+}
 
 /**
  * One page out of several reads merged newest first, each already a page of
@@ -49,6 +59,10 @@ export function pageOfMergedSessions<T extends SettledRecencyRow>(
   args: Pick<ListSessionsArgs, "limit" | "settledLimit" | "settledOnly">,
 ): T[] {
   const { effectiveLimit, effectiveSettledLimit } = resolveSessionPageLimits(args);
+  const first = keptFirst(rows);
+  const byPageRight = (left: T, right: T): number => (
+    (Number(first.has(right.id)) - Number(first.has(left.id))) || compareSettledRecencyDesc(left, right)
+  );
   if (args.settledOnly) {
     const sorted = [...rows].sort(compareSettledRecencyDesc);
     const room = effectiveSettledLimit === null ? effectiveLimit : settledRoomFor(effectiveSettledLimit, effectiveLimit, 0);
@@ -56,7 +70,7 @@ export function pageOfMergedSessions<T extends SettledRecencyRow>(
   }
   if (effectiveSettledLimit === null) {
     if (effectiveLimit === null || rows.length <= effectiveLimit) return rows;
-    const kept = new Set([...rows.filter((row) => row.rescuedSubagentParent), ...rows.filter((row) => !row.rescuedSubagentParent)].slice(0, effectiveLimit));
+    const kept = new Set([...rows.filter((row) => first.has(row.id)), ...rows.filter((row) => !first.has(row.id))].slice(0, effectiveLimit));
     return rows.filter((row) => kept.has(row));
   }
   const unsettled = rows.filter((row) => !row.settledAt);

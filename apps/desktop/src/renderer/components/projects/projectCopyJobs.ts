@@ -1,5 +1,14 @@
 import { useCallback, useSyncExternalStore } from "react";
-import type { CloneProjectInput } from "../../../shared/types";
+import type { CopyRequest } from "../../../shared/projectCopyPlan";
+import {
+  CopyDestinationChangedError,
+  copyDestinationOf,
+  sameCopyDestination,
+  type CopyDestination,
+} from "./copyDestination";
+import { captureError } from "../../../shared/sentry/capture";
+import { arePathsEqual } from "../../lib/pathUtils";
+import { ensurePlannedCopy, type CopyRun } from "./useCopyPlan";
 import { showToast } from "../app/toast/toastStore";
 import {
   describeCopyFailure,
@@ -7,7 +16,7 @@ import {
   type CopyFailure,
   type CopyOpenTarget,
 } from "./projectCopies";
-import { BRAND } from "../../../shared/brand";
+
 
 /**
  * The clones that put a copy of a repository on a machine, one job per
@@ -45,6 +54,17 @@ export type CopyJob = {
   name: string;
   /** Parent folder on the machine; null lets the machine use its default. */
   parentDir: string | null;
+  planId?: string;
+  /** When the plan ends; past it the computer is asked again. */
+  planExpiresAt?: number | null;
+  /** What the plan was asked with, so a new one asks the same thing. */
+  request?: CopyRequest | null;
+  /** The folder the person agreed to. A new plan that names another one stops the job. */
+  destination?: CopyDestination | null;
+  /** The copy to `destination` started once already. */
+  tried?: boolean;
+  /** Exact existing checkout path picked from a `choose` plan. */
+  chosenMatch?: string | null;
   displayName: string;
   machine: CopyJobMachine;
   status: CopyJobStatus;
@@ -56,16 +76,20 @@ export type StartCopyJobInput = Omit<CopyJob, "key" | "status" | "failure" | "re
 
 type ReadyCallback = (target: CopyOpenTarget) => void;
 
+type JobRun = CopyRun & {
+  /** A surface asked for this copy for itself, so a send that joined it cannot cancel it. */
+  wanted: boolean;
+};
+
 const jobs = new Map<string, CopyJob>();
-/** Which run of a job is current, so a stale run's answer is ignored. */
-const runIds = new Map<string, number>();
+/** The current run of each job, so a stale run's answer is ignored. */
+const runs = new Map<string, JobRun>();
 const readyCallbacks = new Map<string, Set<ReadyCallback>>();
 const watchersByRepo = new Map<string, number>();
 const listeners = new Set<() => void>();
 const readyListeners = new Set<(job: CopyJob) => void>();
 const EMPTY: readonly CopyJob[] = Object.freeze([]);
 let listsByRepo = new Map<string, readonly CopyJob[]>();
-let nextRunId = 1;
 
 export function copyJobKey(repoKey: string, machineId: string): string {
   return `${repoKey}\u0000${machineId}`;
@@ -95,43 +119,55 @@ function isWatched(repoKey: string): boolean {
 
 function dropJob(key: string): void {
   jobs.delete(key);
-  runIds.delete(key);
+  runs.delete(key);
   readyCallbacks.delete(key);
 }
 
-async function cloneOnMachine(job: CopyJob): Promise<CopyOpenTarget> {
-  const input: CloneProjectInput = {
-    url: job.url,
-    parentDir: job.parentDir ?? "",
-    name: job.name,
-  };
+/** Stops a copy on its machine. The machine keeps one that another request joined. */
+function cancelOnMachine(machineJobId: string): void {
+  void window.ade?.projects?.cancelCopy?.(machineJobId).catch((error: unknown) => {
+    captureError(error, { fingerprint: ["project-copy", "cancel"], level: "warning", handled: true });
+  });
+}
+
+/** A cancelled run's job, named only after the cancel. A newer run that joined the same job keeps it. */
+function cancelLateJob(key: string, machineJobId: string): void {
+  if (runs.get(key)?.jobId !== machineJobId) cancelOnMachine(machineJobId);
+}
+
+async function cloneOnMachine(job: CopyJob, run: CopyRun): Promise<CopyOpenTarget> {
   const targetId = job.machine.targetId;
-  if (targetId) {
-    // The hosted web client clones over that machine's own session
-    // (`project_clone_request`); the desktop through its remote runtime.
-    const clone = window.ade?.remoteRuntime?.cloneProject;
-    if (typeof clone !== "function") throw new Error(`copy_unsupported: this ${BRAND.NAME} cannot clone on another machine.`);
-    const record = await clone(targetId, input);
-    if (record.githubSignInMissing) {
-      // The clone used this computer's GitHub sign-in once; nothing of it stays there.
-      showToast({
-        id: `project-copy-github:${job.key}`,
-        tone: "warning",
-        title: `${job.machine.name} has no GitHub sign-in of its own, so fetch and push there won't sign in until you connect GitHub on it.`,
-      });
+  const planCopy = window.ade?.projects?.planCopy;
+  let planId = job.planId && (job.planExpiresAt == null || Date.now() < job.planExpiresAt) ? job.planId : null;
+  let chosenMatch = job.chosenMatch ?? null;
+  if (!planId) {
+    if (!planCopy) throw new Error("Project copy is not available in this environment.");
+    const plan = await planCopy(job.request ?? {
+      targetId, source: { explicitCloneUrl: job.url }, reason: "copy", parentOverride: job.parentDir, projectName: job.name,
+    });
+    if (run.cancelled) throw new Error("The copy was cancelled.");
+    const picked = job.chosenMatch;
+    const match = picked ? plan.matches.find((path) => arePathsEqual(path, picked)) ?? null : null;
+    if (job.destination) {
+      if (plan.placement === "blocked") throw new Error(plan.reason ?? "Choose another folder.");
+      const next = copyDestinationOf(plan, match);
+      if (!next || !sameCopyDestination(job.destination, next, job.tried)) {
+        throw new CopyDestinationChangedError(next, job.machine.targetId ? job.machine.name : "this computer");
+      }
     }
-    return {
-      kind: "remote",
-      targetId,
-      projectId: record.projectId,
-      rootPath: record.rootPath,
-      displayName: record.displayName || job.displayName,
-    };
+    chosenMatch = plan.placement === "choose" ? match : null;
+    planId = plan.planId;
   }
-  const clone = window.ade?.project?.clone;
-  if (typeof clone !== "function") throw new Error("copy_web_unsupported: cloning needs the desktop app.");
-  const result = await clone(input);
-  return { kind: "local", rootPath: result.rootPath, displayName: job.displayName };
+  const result = await ensurePlannedCopy(
+    planId,
+    targetId,
+    chosenMatch,
+    run,
+    (machineJobId) => cancelLateJob(job.key, machineJobId),
+  );
+  const { rootPath, projectId } = result;
+  return targetId ? { kind: "remote", targetId, projectId, rootPath, displayName: job.displayName }
+    : { kind: "local", rootPath, displayName: job.displayName };
 }
 
 /** Whether the job's machine is still connected; asked once, when a clone fails. */
@@ -146,11 +182,11 @@ async function machineStillOnline(job: CopyJob): Promise<boolean> {
   }
 }
 
-function runJob(job: CopyJob): void {
-  const runId = nextRunId++;
-  runIds.set(job.key, runId);
-  const current = () => runIds.get(job.key) === runId;
-  void cloneOnMachine(job).then(
+function runJob(job: CopyJob, wanted: boolean): void {
+  const run: JobRun = { cancelled: false, jobId: null, wanted };
+  runs.set(job.key, run);
+  const current = () => !run.cancelled && runs.get(job.key) === run;
+  void cloneOnMachine(job, run).then(
     (result) => {
       if (!current()) return;
       const done: CopyJob = { ...job, status: "ready", result, failure: null };
@@ -169,11 +205,12 @@ function runJob(job: CopyJob): void {
       }
     },
     async (error: unknown) => {
+      if (!current()) return;
       const online = await machineStillOnline(job);
       if (!current()) return;
       const failure = describeCopyFailure(error, online);
       if (isWatched(job.repoKey)) {
-        jobs.set(job.key, { ...job, status: "failed", failure, result: null });
+        jobs.set(job.key, { ...afterFailedTry(job, error), status: "failed", failure, result: null });
       } else {
         dropJob(job.key);
         showToast({
@@ -193,25 +230,56 @@ function runJob(job: CopyJob): void {
 }
 
 /**
+ * What a job asks for on its next try. Its plan is spent. A changed folder is
+ * the one the failure names, so the Retry after it agrees to that folder.
+ */
+export function afterFailedTry<T extends StartCopyJobInput>(job: T, error: unknown): T {
+  const next: T = { ...job, planId: undefined, planExpiresAt: null };
+  if (!job.destination) return next;
+  if (error instanceof CopyDestinationChangedError) {
+    return error.destination ? { ...next, destination: error.destination, tried: false } : next;
+  }
+  return { ...next, tried: true };
+}
+
+/** Whether a job goes to another folder than `input` agreed to. A job with no agreed folder says nothing. */
+function goesElsewhere(job: CopyJob, input: StartCopyJobInput): boolean {
+  const path = job.result?.rootPath ?? job.destination?.path;
+  return Boolean(input.destination && path && !arePathsEqual(path, input.destination.path));
+}
+
+/**
  * Starts the clone of a repository on one machine, or joins the one that is
  * already running there. A finished copy is not cloned again; a failed one is
  * tried again. `onReady` runs once the copy is there (at once when it already is).
+ *
+ * A copy that runs into another folder than the one agreed to is not joined:
+ * the machine makes one copy of a repository at a time, so the running job
+ * comes back and `onReady` does not run for it.
  */
 export function startCopyJob(input: StartCopyJobInput, onReady?: ReadyCallback): CopyJob {
+  return startOrJoin(input, true, onReady);
+}
+
+function startOrJoin(input: StartCopyJobInput, wanted: boolean, onReady?: ReadyCallback): CopyJob {
   const key = copyJobKey(input.repoKey, input.machine.machineId);
   const existing = jobs.get(key);
   if (existing?.status === "cloning") {
-    if (onReady) addReadyCallback(key, onReady);
+    if (!goesElsewhere(existing, input)) {
+      if (onReady) addReadyCallback(key, onReady);
+      const run = runs.get(key);
+      if (run && wanted) run.wanted = true;
+    }
     return existing;
   }
-  if (existing?.status === "ready" && existing.result) {
+  if (existing?.status === "ready" && existing.result && !goesElsewhere(existing, input)) {
     onReady?.(existing.result);
     return existing;
   }
   const job: CopyJob = { ...input, key, status: "cloning", failure: null, result: null };
   jobs.set(key, job);
   if (onReady) addReadyCallback(key, onReady);
-  runJob(job);
+  runJob(job, wanted);
   emit();
   return job;
 }
@@ -225,14 +293,89 @@ export function retryCopyJob(key: string, change: { parentDir?: string | null } 
   if (!existing || existing.status !== "failed") return;
   const job: CopyJob = {
     ...existing,
-    ...(change.parentDir !== undefined ? { parentDir: change.parentDir } : {}),
+    // Another folder is a new choice: the plan and the folder agreed to before do not count for it.
+    ...(change.parentDir !== undefined && change.parentDir !== existing.parentDir
+      ? { parentDir: change.parentDir, request: null, destination: null, chosenMatch: null, tried: false }
+      : {}),
     status: "cloning",
     failure: null,
     result: null,
   };
   jobs.set(key, job);
-  runJob(job);
+  runJob(job, true);
   emit();
+}
+
+/**
+ * One copy as a promise, for a send that waits on it (the lane launch card's
+ * first step). It joins a copy that already runs for the same repository and
+ * machine, when that copy goes to the folder agreed to. A failure rejects with
+ * the plain reason and shows no toast: the launch card says it.
+ */
+export async function runCopyJob(input: StartCopyJobInput): Promise<CopyOpenTarget> {
+  const key = copyJobKey(input.repoKey, input.machine.machineId);
+  const agreed = input.destination ?? null;
+  const running = jobs.get(key);
+  if (running?.status === "cloning" && goesElsewhere(running, input)) {
+    throw new Error(`Another copy of this project is going to ${running.destination?.path}. Wait for it, then retry.`);
+  }
+  const release = watchCopyJobs(input.repoKey);
+  try {
+    const target = await new Promise<CopyOpenTarget>((resolve, reject) => {
+      const settle = (): boolean => {
+        const job = jobs.get(key);
+        if (job?.status === "cloning") return false;
+        unsubscribe();
+        if (job?.status === "ready" && job.result) resolve(job.result);
+        else if (job?.failure?.kind === "destination_changed" && job.destination && agreed && !sameCopyDestination(agreed, job.destination)) {
+          reject(new CopyDestinationChangedError(job.destination, input.machine.targetId ? input.machine.name : "this computer"));
+        } else reject(new Error(job?.failure?.reason ?? "The copy was cancelled."));
+        return true;
+      };
+      const unsubscribe = subscribe(() => void settle());
+      leaveBySend.set(input, () => {
+        unsubscribe();
+        release();
+        reject(new Error("The copy was cancelled."));
+      });
+      startOrJoin(input, false);
+      settle();
+    });
+    // A copy this send joined before its folder was known can end in another one.
+    if (agreed && !arePathsEqual(target.rootPath, agreed.path)) {
+      throw new CopyDestinationChangedError(
+        { placement: "registered", path: target.rootPath },
+        input.machine.targetId ? input.machine.name : "this computer",
+      );
+    }
+    return target;
+  } finally {
+    leaveBySend.delete(input);
+    release();
+  }
+}
+
+/** Ends the wait of a send on its copy, by the job input the send passed to `runCopyJob`. */
+const leaveBySend = new Map<StartCopyJobInput, () => void>();
+
+/**
+ * Stops the running copy of `input`, unless a surface asked for that copy too,
+ * something besides the caller still shows it, or it goes to another folder.
+ * A copy the machine has not named yet stops as soon as it does.
+ */
+export function cancelCopyJob(input: StartCopyJobInput): void {
+  const { repoKey } = input;
+  const key = copyJobKey(repoKey, input.machine.machineId);
+  // The caller stops waiting in every case, so it never counts as someone who still wants the copy.
+  leaveBySend.get(input)?.();
+  const running = jobs.get(key);
+  const run = runs.get(key);
+  if (running?.status !== "cloning" || !run || run.wanted
+    || goesElsewhere(running, input) || isWatched(repoKey)) return;
+  run.cancelled = true;
+  dropJob(key);
+  emit();
+  if (run.jobId) cancelOnMachine(run.jobId);
 }
 
 function addReadyCallback(key: string, callback: ReadyCallback): void {

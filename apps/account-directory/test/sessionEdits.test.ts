@@ -119,6 +119,28 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await box.ids()).toEqual(["peer", "stray"]);
   });
 
+  it("hands a waiting delete to the new computer when the chat moves there, so it is not left running", async () => {
+    const box = await sleepingComputer();
+    box.exec(
+      `insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "inst2", "user-1", "mk-2", "New box", "container", 2, 4, 20, 1000, "running", NOW, NOW,
+    );
+    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+    const url = new URL("https://dir.test/cloud/chats/mk-1/main/move");
+    const moved = await routeSavedChats(new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ toMachineKey: "mk-2", instanceId: "inst2" }),
+    }), url, url.pathname, box.env, "user-1", NOW);
+    expect(moved.status).toBe(200);
+    expect(await box.pending()).toEqual([]);
+    const edits = new URL("https://dir.test/cloud/chats/mk-2/edits");
+    const response = await routeSessionEdits(new Request(edits, { headers: { [CLOUD_INSTANCE_HEADER]: "inst2" } }), edits.pathname, box.env, "user-1", NOW + 1000, undefined, async () => {});
+    expect(await response!.json()).toMatchObject({ edits: [{ sessionId: "main", deleted: true }] });
+    expect(await box.ids()).toEqual(["peer", "stray"]);
+  });
+
   it("shows a new title, pin, snooze and settle while asleep and hands them to the computer", async () => {
     const box = await sleepingComputer();
     const until = new Date(NOW + DAY_MS).toISOString();
@@ -129,8 +151,11 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
     // Older changes to sessions the computer no longer has are never answered for, and never in the way.
     box.exec("insert into cloud_session_edits (user_id, machine_key, session_id, pinned, updated_at) with recursive n(i) as (select 1 union all select i + 1 from n where i < ?) select 'user-1', 'mk-1', 'gone-' || i, 1, i from n", CLOUD_PENDING_EDITS_MAX);
+    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
     const first = await box.pendingPage();
     expect(first.edits).toHaveLength(CLOUD_PENDING_EDITS_MAX);
+    // A delete on a page the computer has not read yet can still be undone.
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: ["main"] });
     expect(await box.pendingPage(first.nextCursor!)).toMatchObject({ edits: [{ sessionId: "peer" }], nextCursor: null });
   });
 

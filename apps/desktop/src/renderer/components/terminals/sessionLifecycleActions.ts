@@ -23,7 +23,6 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { machineErrorText } from "../../lib/machineErrorText";
 import {
   awakeSessionPin,
-  cloudComputerGone,
   cloudMachineKeyAtRest,
   sendWithCloudWakeMark,
 } from "../../state/cloudSavedChatsSync";
@@ -151,15 +150,16 @@ export type AtRestDelete = {
  * Deletes a session whose DAEX Cloud computer is not awake: it leaves every
  * list now, and the computer deletes its own at its next wake, into its
  * Recently deleted. Null when the session's machine is awake to do it itself.
+ * `permanent`: the person confirmed a delete that can't be undone. Without it,
+ * a computer deleted while the question was open makes the account refuse.
  */
-export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding): Promise<AtRestDelete | null> {
+export async function deleteAtRest(sessionId: string, pin: OpenProjectBinding, permanent: boolean): Promise<AtRestDelete | null> {
   const machineKey = cloudMachineKeyAtRest(pin);
   if (!machineKey) return null;
-  const recoverable = !cloudComputerGone(pin);
-  await editSavedCloudSessions(machineKey, [sessionId], { deleted: true, ...(recoverable ? {} : { permanent: true }) }, pin);
+  await editSavedCloudSessions(machineKey, [sessionId], { deleted: true, ...(permanent ? { permanent } : {}) }, pin);
   requestCloudSavedChatsRead();
   return {
-    recoverable,
+    recoverable: !permanent,
     takeBack: async () => {
       const restored = await editSavedCloudSessions(machineKey, [sessionId], { deleted: false }, pin);
       requestCloudSavedChatsRead();

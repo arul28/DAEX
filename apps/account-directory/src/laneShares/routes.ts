@@ -1,3 +1,4 @@
+import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
 import { authenticate } from "../callerToken";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { boundedDisplayText } from "../displayText";
@@ -206,6 +207,7 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
   const now = Date.now();
   switch (route.kind) {
     case "invite":
+      if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
       return handleInvite(request, env, userId, now, options);
     case "given":
       return handleGiven(env, userId, now);

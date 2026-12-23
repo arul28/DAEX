@@ -159,19 +159,20 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
   const own = await liveComputer(env, userId, machineKey);
   const moved = own ? new Map<string, string>() : await movedTo(env, userId, sessionIds);
   const here = sessionIds.filter((id) => !moved.has(id));
-  if (edit.deleted && !edit.permanent && !own && here.length) {
+  const targets: Array<{ computer: ComputerRow | null; key: string; ids: string[] }> = [{ computer: own, key: machineKey, ids: here }];
+  for (const key of new Set(moved.values())) {
+    targets.push({ computer: await liveComputer(env, userId, key), key, ids: sessionIds.filter((id) => moved.get(id) === key) });
+  }
+  // Asked of every target, the one a lane moved to as well: it can be deleted by now too.
+  if (edit.deleted && !edit.permanent && targets.some((target) => !target.computer && target.ids.length)) {
     return fail("computer_gone", "This chat's computer was deleted, so deleting the chat can't be undone. Delete it again to confirm.", 409);
   }
   const changed: string[] = [];
-  const changeOn = async (computer: ComputerRow | null, key: string, ids: string[]) => {
-    if (!ids.length) return;
+  for (const { computer, key, ids } of targets) {
+    if (!ids.length) continue;
     if (edit.deleted !== undefined) changed.push(...await editDelete(env, userId, computer, key, ids, edit.deleted, now));
     else changed.push(...await editValuesOf(env, keys!, userId, computer, key, ids, edit, now));
     if (computer && edit.deleted !== false) nudge(computer);
-  };
-  await changeOn(own, machineKey, here);
-  for (const key of new Set(moved.values())) {
-    await changeOn(await liveComputer(env, userId, key), key, sessionIds.filter((id) => moved.get(id) === key));
   }
   logCloud("cloud.sessions_edited", { userId, machineKey, fields: Object.keys(edit).join(","), requested: sessionIds.length, changed: changed.length, moved: moved.size });
   return json({ ok: true, sessionIds: changed } satisfies CloudSessionEditResponse);
@@ -243,14 +244,18 @@ async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, compu
 
 /** `GET /cloud/chats/:machine/edits`: what the computer has yet to do. A subagent goes with the chat it was deleted with. */
 async function handlePending(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string, after: string, now: number): Promise<Response> {
-  // The deletes it reads now are its own to do: an undo from here on is too late.
-  // One that comes between the two statements isn't taken, so it isn't handed out: the next read has it.
-  await env.DB.prepare("update cloud_session_edits set taken_at = ? where user_id = ? and machine_key = ? and session_id > ? and deleted_at is not null and taken_at is null")
-    .bind(now, userId, machineKey, after).run();
-  const rows = (await env.DB.prepare(`
-    select * from cloud_session_edits
-    where user_id = ? and machine_key = ? and session_id > ? and (deleted_at is null or (deleted_with is null and taken_at is not null)) order by session_id limit ?
-  `).bind(userId, machineKey, after, CLOUD_PENDING_EDITS_MAX).all<EditRow>()).results ?? [];
+  // The deletes of this page, their subagents with them, are the computer's to do: an undo from here on is too
+  // late. Those of a later page can still be undone. One transaction, so both statements see the same page.
+  const page = "from cloud_session_edits where user_id = ? and machine_key = ? and session_id > ? and (deleted_at is null or deleted_with is null) order by session_id limit ?";
+  const pageBinds = [userId, machineKey, after, CLOUD_PENDING_EDITS_MAX];
+  const [, read] = await env.DB.batch<EditRow>([
+    env.DB.prepare(`
+      update cloud_session_edits set taken_at = ? where user_id = ? and machine_key = ? and deleted_at is not null and taken_at is null
+        and coalesce(deleted_with, session_id) in (select session_id ${page})
+    `).bind(now, userId, machineKey, ...pageBinds),
+    env.DB.prepare(`select * ${page}`).bind(...pageBinds),
+  ]);
+  const rows = read?.results ?? [];
   const edits = await Promise.all(rows.map(async (row): Promise<CloudPendingSessionEdit> => {
     const base = { sessionId: row.session_id, updatedAt: row.updated_at };
     return row.deleted_at != null ? { ...base, deleted: true } : { ...base, ...await editValues(keys, row) };

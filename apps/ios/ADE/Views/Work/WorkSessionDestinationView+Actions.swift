@@ -1919,7 +1919,7 @@ extension WorkSessionDestinationContent {
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId)
+      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }

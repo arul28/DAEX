@@ -87,6 +87,22 @@ export async function editedSinceSave(env: Pick<CloudEnv, "DB">, keys: UserKeys,
   return row && row.updated_at !== editedAt ? await editValues(keys, row) : null;
 }
 
+/**
+ * A saved session got a new computer (a move of its copy): what clients did to
+ * it, and to subagents deleted with it, is that computer's to do now. Left
+ * under the old key it would hide the session everywhere while the new
+ * computer kept running it.
+ */
+export function movePendingEditsStatement(
+  env: Pick<CloudEnv, "DB">,
+  args: { userId: string; fromMachineKey: string; toMachineKey: string; sessionId: string; onlyIf: { sql: string; binds: Array<string | number> } },
+): D1PreparedStatement {
+  return env.DB.prepare(`
+    update or ignore cloud_session_edits set machine_key = ?
+    where user_id = ? and machine_key = ? and (session_id = ? or deleted_with = ?) and ${args.onlyIf.sql}
+  `).bind(args.toMachineKey, args.userId, args.fromMachineKey, args.sessionId, args.sessionId, ...args.onlyIf.binds);
+}
+
 /** Takes back a delete the computer has not read yet, the chat's subagents with it. False when there is none, or it is too late. */
 export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, root: string, now: number): Promise<boolean> {
   const [result] = await env.DB.batch([
@@ -135,7 +151,9 @@ const MAIN_CHECKOUT_LANE_NAME = "Primary";
  * clone that lane came from, and no list shows it. A chat started there before
  * the computer refused it is listed under the computer's lane, so a person
  * finds it and can delete it. The found lane is also written to its row, so a
- * lane's delete and its filters take the chat with the rest.
+ * lane's delete and its filters take the chat with the rest. A computer
+ * started in the main checkout itself (a new project's first message) has that
+ * as its lane, so its chats read by the name that lane was started with.
  */
 export async function inComputerLane<T extends { machineKey: string; laneId: string | null; laneName: string | null; laneColor?: string | null }>(
   env: Pick<CloudEnv, "DB">,

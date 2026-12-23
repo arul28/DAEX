@@ -37,6 +37,7 @@ import {
 import { handleCloudRequest } from "../src/cloud/routes";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { hostedCloudProject } from "./hostedCloudFixture";
 import { sqliteD1 } from "./sqliteD1";
 
 const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
@@ -339,6 +340,51 @@ async function snapshotJobDriver(h: Awaited<ReturnType<typeof setupHarness>>, la
 }
 
 describe("Agent37 per-repo cloud snapshots", () => {
+  it("builds an owner-only hosted snapshot and retires it atomically on direct publication", async () => {
+    const h = await setupHarness();
+    const project = await hostedCloudProject(h.env, OWNER_A, Date.now());
+    const launch = (userId: string, origin: string, accountProjectId?: string) =>
+      h.req(userId, "POST", CLOUD_PATHS.launches, h.launchBody(crypto.randomUUID(), { project: { origin, accountProjectId } }));
+    expect((await launch(OWNER_B, project.remote)).status).toBe(404);
+    expect((await launch(OWNER_A, project.remote.replace("git.", "git-dev."))).status).toBe(404);
+    expect((await launch(OWNER_A, project.remote.replace("git.", "other."))).status).toBe(400);
+    const cold = await launch(OWNER_A, project.remote, project.id);
+    expect(cold.status).toBe(201);
+    const { instanceId } = await cold.json() as CloudLaunchRecord;
+    const refresh = (userId: string, repoOrigin: string) => h.req(userId, "POST", CLOUD_PATHS.snapshots + "/refresh",
+      { instanceId, repoOrigin, lockfileChanged: true });
+    expect((await refresh(OWNER_B, project.remote)).status).toBe(404);
+    expect(await (await refresh(OWNER_A, project.published)).json()).toMatchObject({ queued: false });
+    const build = await refresh(OWNER_A, project.remote);
+    expect(build.status).toBe(202);
+    const { snapshotId } = await build.json() as { snapshotId: string };
+    let tick = Date.now();
+    for (let i = 0; i < 6; i++) {
+      for (const tpl of h.state.templates.values()) tpl.status = "ready";
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
+      tick += 60_000;
+    }
+    const snapshot = () => h.rows("select repo_key, status, snapshot_name from cloud_repo_snapshots where id = ?", snapshotId)[0];
+    expect(snapshot()).toMatchObject({ repo_key: project.origin, status: "ready" });
+    const template = snapshot()!.snapshot_name;
+    expect((await launch(OWNER_A, project.origin)).status).toBe(201);
+    expect(h.state.creates.at(-1)?.template).toBe(template);
+
+    // The same address on another account must survive both the switch and the sweep.
+    h.exec(`insert into cloud_repo_snapshots (id, user_id, repo_key, instance_type, snapshot_name, base_template_version,
+      disk_gb, status, last_used_at, created_at, updated_at)
+      values ('other', ?, ?, 'default', 'other-template', 'ade@170', 8, 'ready', ?, ?, ?)`, OWNER_B, project.published, tick, tick, tick);
+    await project.publish();
+    expect(snapshot()?.status).toBe("deleting");
+    expect(await (await refresh(OWNER_A, project.remote)).json()).toMatchObject({ queued: false });
+    const published = await launch(OWNER_A, project.remote, project.id);
+    expect(await published.json()).toMatchObject({ projectOrigin: project.published, snapshot: { used: false } });
+    expect(h.state.creates.at(-1)?.template).toBe("ade@170");
+    await sweepRepoSnapshots(h.env, h.provider, tick);
+    expect(h.state.deletedTemplates).toEqual([template]);
+    expect(h.rows("select user_id, status from cloud_repo_snapshots")).toEqual([{ user_id: OWNER_B, status: "ready" }]);
+  });
+
   it("enforces strict cross-account isolation and ignores client-supplied template names", async () => {
     const h = await setupHarness();
     const snapIdA = "aaaa1111-1111-4111-8111-111111111111";
@@ -720,6 +766,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
       fs.writeFileSync(entrypoint, `#!/bin/sh\n# supports ${SNAPSHOT_HOLD_MARKER}\n`);
       const script = buildSnapshotScrubScript({
+        expectedOrigin: "https://github.com/acme/webapp.git",
         homeDir: home,
         entrypointPath: entrypoint,
         gateWaitSeconds: 0,
@@ -732,6 +779,11 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(parsed.lockfileFingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(parsed.branch).toBe("main");
       expect(parsed.leanPrimary).toBe(true);
+      const marker = ".daex/snapshot-provenance.json";
+      expect(JSON.parse(fs.readFileSync(path.join(repo, marker), "utf8"))).toEqual({
+        commitSha: git("rev-parse", "HEAD").trim(), originUrl: "https://github.com/acme/webapp.git",
+      });
+      expect(git("status", "--porcelain", "--", marker)).toBe("");
 
       expect(fs.readdirSync(path.join(home, ".ade"))).toEqual([SNAPSHOT_HOLD_MARKER]);
       for (const secretPath of [

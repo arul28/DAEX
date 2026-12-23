@@ -27,8 +27,6 @@ import {
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 
-/** A server that keeps naming a next page never holds a pass open. */
-const EDIT_PAGES_PER_PASS = 20;
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
 const PART_HARD_LIMIT_BYTES = 7 * 1024 * 1024;
@@ -510,6 +508,19 @@ function readDelta(reader: Reader, offset: number, redact: (text: string) => str
   return { kind: "part", text: `${lines.join("\n")}\n`, nextOffset: position, more: position < reader.size };
 }
 
+const rowIsStale = (entry: Entry): boolean => entry.rowStale === true;
+
+/**
+ * Clears the mark before the row is read for an upload, so a change that comes
+ * while that upload is on its way marks it again and is sent next. The answer
+ * puts the mark back, for an upload that failed.
+ */
+function takeRowStale(entry: Entry): () => void {
+  const wasStale = rowIsStale(entry);
+  entry.rowStale = false;
+  return () => { if (wasStale) entry.rowStale = true; };
+}
+
 /** The offset just past the newline at or after `from`, or null when there is none yet. */
 function findLineEnd(reader: Reader, from: number): number | null {
   let position = from;
@@ -669,11 +680,15 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         if (delta.more) continue;
         return await sendStaleRow(sessionId, entry, base, machineKey, headers) || sent;
       }
+      const stillStale = takeRowStale(entry);
       const read = await deps.readChatRow(sessionId).catch((error: unknown) => {
         log?.warn("cloud.chat_upload_row_failed", { sessionId, error: error instanceof Error ? error.name : "unknown" });
         return null;
       });
-      if (!read) return sent;
+      if (!read) {
+        stillStale();
+        return sent;
+      }
       const row = withSavedLaneColor(read, entry);
       const seq = entry.seq + 1;
       let response: Response;
@@ -686,6 +701,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         });
       } catch (error) {
         log?.warn("cloud.chat_upload_failed", { sessionId, seq, error: error instanceof Error ? error.name : "unknown" });
+        stillStale();
         entry.dirty = true;
         persist();
         return sent;
@@ -700,16 +716,15 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         const code = await response.json().then((body: { error?: { code?: string } }) => body?.error?.code ?? null).catch(() => null);
         // The account cap gets its own line so it's easy to spot. Either way the next turn tries again.
         log?.warn(code === "account_full" ? "cloud.chat_upload_account_full" : "cloud.chat_upload_failed", { sessionId, seq, status: response.status, code });
+        stillStale();
         entry.dirty = true;
         persist();
         return sent;
       }
       entry.seq = seq;
       entry.offset = delta.nextOffset;
-      entry.dirty = delta.more;
+      entry.dirty = delta.more || rowIsStale(entry);
       entry.laneId = row.laneId;
-      // The row went with this part.
-      entry.rowStale = false;
       entry.settings = settingsKey(row);
       entry.marks = marksKey(row);
       entry.laneColor = row.laneColor ?? null;
@@ -733,8 +748,10 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       persist();
       return false;
     }
+    const stillStale = takeRowStale(entry);
     const read = await deps.readChatRow(sessionId).catch(() => null);
     if (!read) {
+      stillStale();
       entry.dirty = false;
       persist();
       return false;
@@ -752,13 +769,13 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     } catch (error) {
       // Stays stale and dirty: the next turn or the flush before a sleep tries again.
       log?.warn("cloud.chat_row_upload_failed", { sessionId, seq, error: error instanceof Error ? error.message : "unknown" });
+      stillStale();
       entry.dirty = true;
       persist();
       return false;
     }
     entry.seq = seq;
-    entry.rowStale = false;
-    entry.dirty = false;
+    entry.dirty = rowIsStale(entry);
     entry.laneId = row.laneId;
     entry.settings = settingsKey(row);
     entry.marks = marksKey(row);
@@ -859,15 +876,18 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     const edits: CloudPendingSessionEdit[] = [];
     try {
       let after: string | null = null;
-      for (let pages = 0; pages < EDIT_PAGES_PER_PASS && !disposed; pages += 1) {
+      while (!disposed) {
         const response = await fetcher(after ? `${url}?after=${encodeURIComponent(after)}` : url, { headers, signal: AbortSignal.timeout(SAVED_CHANGES_READ_TIMEOUT_MS) });
         // A server from before edits has none.
         if (response.status === 404) return { edits, whole: true };
         if (!response.ok) throw new Error(`status_${response.status}`);
         const page = await response.json() as CloudPendingSessionEdits;
         edits.push(...page.edits ?? []);
-        after = page.nextCursor || null;
-        if (!after) return { edits, whole: true };
+        const next = page.nextCursor || null;
+        if (!next) return { edits, whole: true };
+        // Each page starts past the last one, so every read ends; a server that breaks that never holds a pass open.
+        if (after !== null && next <= after) break;
+        after = next;
       }
     } catch (error) {
       log?.warn("cloud.session_edits_read_failed", { error: error instanceof Error ? error.message : "unknown" });
@@ -1108,14 +1128,12 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         let done = 0;
         do {
           changesAskedAgain = false;
-          const [settles, edits] = await Promise.all([
-            applySavedSettles().catch((error: unknown) => {
-              log?.warn("cloud.chat_settles_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
-              return 0;
-            }),
-            applySavedEdits(),
-          ]);
-          done += settles + edits;
+          // One after the other: the settles come from the saved rows, and a read of those from before an unsettle must not land after it.
+          done += await applySavedSettles().catch((error: unknown) => {
+            log?.warn("cloud.chat_settles_apply_failed", { error: error instanceof Error ? error.name : "unknown" });
+            return 0;
+          });
+          done += await applySavedEdits();
         } while (changesAskedAgain && !disposed);
         return done;
       })().finally(() => {
@@ -1176,6 +1194,8 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       // A copy it did not save here: proof marks of an earlier copy don't hold for it.
       state.chats[sessionId] = { offset: reader.size, seq, dirty: false, laneId, generation: (state.chats[sessionId]?.generation ?? 0) + 1 };
       persist();
+      // What a client did to it while it moved here came with it.
+      void uploader.applySavedChanges();
       return true;
     },
     async uploadSubagentCopy(parentSessionId, copy) {

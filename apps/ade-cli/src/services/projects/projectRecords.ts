@@ -1,5 +1,7 @@
 import path from "node:path";
+import type { ProjectMetadataClient } from "../../../../desktop/src/main/services/projects/accountProjectMetadata";
 import {
+  accountProjectIcon,
   decodeProjectRecordIcon,
   decideProjectRecordName,
   isSendableProjectRecordValue,
@@ -52,7 +54,7 @@ import type { RepositoryKeys } from "../../../../desktop/src/shared/repositoryAl
 
 type RecordLogger = { warn(event: string, data?: Record<string, unknown>): void };
 
-export type ProjectRecordTarget = { rootPath: string; gitOriginUrl?: string | null; projectId?: string };
+export type ProjectRecordTarget = { rootPath: string; gitOriginUrl?: string | null; projectId?: string; accountProjectId?: string; accountProjectUserId?: string };
 
 /** The account settings store, with the listing a snapshot needs. */
 export type ProjectRecordAccountStore = ProjectRecordStore & {
@@ -67,6 +69,7 @@ const MIGRATION_RETRY_MS = 10 * 60_000;
 const MIGRATION_MEMO_MAX = 256;
 
 export function createMachineProjectRecords(args: {
+  metadata?: ProjectMetadataClient;
   /** The machine's account settings store, or null when this brain has none (sync off). */
   accountStore: () => ProjectRecordAccountStore | null;
   /** Whether an ADE account is signed in (a refused write while signed out stays pending). */
@@ -221,12 +224,39 @@ export function createMachineProjectRecords(args: {
   };
 
   return {
+    linked: (project: ProjectRecordTarget) => args.metadata?.linked(project),
+    detect(project: ProjectRecordTarget, url: string | null) {
+      const row = args.metadata?.linked(project);
+      if (row && !row.iconSource && !args.folderRefused?.(project)) args.metadata?.detect(row, url);
+    },
+    async saveIcon(project: ProjectRecordTarget, url: string | null) {
+      const row = args.metadata?.linked(project);
+      if (!row || !args.metadata) return null;
+      if (!url?.startsWith("data:image/png;base64,")) throw new Error("Could not make a PNG thumbnail for this icon.");
+      return args.metadata.update(row, { iconSource: "custom", iconDataUrl: url });
+    },
+    async removeIcon(project: ProjectRecordTarget) {
+      const row = args.metadata?.linked(project);
+      if (row && args.metadata) await args.metadata.update(row, { iconSource: "none" });
+      else this.writeNoIcon(project);
+    },
+    async saveName(project: ProjectRecordTarget, name: ProjectRecordNameValue) {
+      const row = args.metadata?.linked(project);
+      if (row && args.metadata) await args.metadata.update(row, { displayName: "name" in name ? name.name : null });
+      else this.writeName(project, name);
+    },
     /** True when the project has an origin, so its name and icon follow the account. */
     isShared(project: ProjectRecordTarget): boolean {
-      return scopeOf(project) !== null;
+      return Boolean(args.metadata?.linked(project)) || scopeOf(project) !== null;
     },
 
     iconDecision(project: ProjectRecordTarget): ProjectRecordIconDecision {
+      const row = args.metadata?.linked(project);
+      if (row) {
+        const icon = accountProjectIcon(row);
+        if (icon) return { use: "record", icon };
+        return row.iconSource === "none" ? { use: "detected" } : { use: "local", migrate: false };
+      }
       const scope = scopeOf(project);
       return decideProjectRecordIcon(scope, scope ? read(project, scope, PROJECT_RECORD_ICON_KEY) : undefined);
     },
@@ -237,6 +267,8 @@ export function createMachineProjectRecords(args: {
      * the folder doesn't come back); null to keep the local one.
      */
     name(project: ProjectRecordTarget): string | null {
+      const row = args.metadata?.linked(project);
+      if (row) return row.displayName ?? row.name;
       const keys = nameKeysOf(project);
       if (!keys) return null;
       const decision = decideProjectRecordName(keys.read, (scope) => read(project, scope, PROJECT_RECORD_NAME_KEY));

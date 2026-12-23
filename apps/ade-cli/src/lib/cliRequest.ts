@@ -22,6 +22,12 @@ export function asString(value: unknown): string | null {
     : null;
 }
 
+/** CLI and MCP both reserve Apple's --project for an Xcode project. */
+export const MACHINE_PROJECT_ALIAS_PRIMARIES = new Set([
+  "chat", "chats", "work", "new", "lane", "lanes", "link", "shell", "terminal", "files",
+  "groups", "group", "drafts", "secrets", "android", "app-control",
+]);
+
 export function resolveCliPathArg(value: string): string {
   // The home the shell means by `~`: Git Bash on Windows sets HOME, which can
   // differ from the profile folder Node reads.

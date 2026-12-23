@@ -887,7 +887,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           snoozedUntil: row.snoozedUntil ?? null,
           settledAt: row.settledAt ?? null,
         };
+        // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
+        const deleted = () => !runtime.sessionService.get(row.id);
+        if (deleted()) return;
         await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
+        if (deleted()) {
+          await api.deleteSavedSession(machineKey, row.id);
+          return;
+        }
         state.sessions[row.id] = storedMark;
         report.sessions += 1;
       } catch (error) {

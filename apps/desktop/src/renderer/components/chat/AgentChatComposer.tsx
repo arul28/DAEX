@@ -256,6 +256,7 @@ import {
   type ChatAttachmentAnnotationHandlers,
 } from "./chatAttachmentAnnotationTypes";
 import { ComposerMachineChipPopover } from "./MachineChipCard";
+import { useChatLaunchCopyComputer } from "../../state/chatLaunchStore";
 import { ADE_CLOUD_NAME, CloudMark } from "../remoteTargets/cloudBrand";
 import { AdeCloudMachineChip, useComposerAdeCloudLane, type ComposerAdeCloudLane } from "./AdeCloudComposerParts";
 import { LaneMoveControl } from "../laneMove/LaneMoveControl";
@@ -292,6 +293,7 @@ import {
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { PublishProjectCard } from "./PublishProjectCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
@@ -7339,12 +7341,14 @@ function AgentChatComposerImpl({
      with no remote binding is running on this Mac. */
   // A chat on an ADE Cloud lane says "ADE Cloud", not its computer's name, also once its lane has no computer.
   const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId) && cursorRuntime !== "cloud");
+  const copyComputerName = useChatLaunchCopyComputer(sessionId);
   const composerMachineName = sessionId
     ? cursorRuntime === "cloud"
       ? cloudTargetLabel
       : adeCloudLane
         ? ADE_CLOUD_NAME
-        : composerMachineLabel
+        : copyComputerName
+        ?? composerMachineLabel
         ?? chatPaneScope?.machineName
         ?? (composerMachineBinding?.kind === "remote"
           ? composerMachineBinding.runtimeName
@@ -11385,6 +11389,22 @@ function AgentChatComposerImpl({
               chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
+            />
+          );
+        }
+
+        if (askQuestionRequest && nativeCard?.kind === "project-publish") {
+          return (
+            <PublishProjectCard
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              chatProvider={sessionProvider}
+              onAnswer={(decision, answers, note) =>
+                onApproval(decision, note ?? null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)
+              }
             />
           );
         }

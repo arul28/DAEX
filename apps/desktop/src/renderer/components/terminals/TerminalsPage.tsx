@@ -1070,6 +1070,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     ) => {
       const label = (session.goal ?? session.title).trim() || "this chat";
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      // What the question says is what is agreed to: read once, for both.
+      const permanent = cloudComputerGone(pin);
       const confirmed = await confirmDialog({
         title: "Delete chat?",
         // The chat's own title on one truncated line; the hint stays one line too.
@@ -1077,7 +1079,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           <>
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
             <span className="block whitespace-nowrap">
-              {cloudComputerGone(pin) ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
+              {permanent ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
             </span>
             <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
           </>
@@ -1116,7 +1118,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // resolves the owning machine the same way resume/continue/stop already
       // do, instead of defaulting to whichever machine the tab is bound to.
       const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null | void> => (
-        await deleteAtRest(session.id, chatPin) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
+        await deleteAtRest(session.id, chatPin, permanent) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
       ));
       void deletion
         .then(async (result) => {
@@ -1159,9 +1161,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       const label = (session.goal ?? session.title).trim() || "this session";
       const agentCli = isTrackedAgentCliSession(session);
       const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const recoverable = agentCli && !cloudComputerGone(pin);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
-        message: agentCli && !cloudComputerGone(pin)
+        message: recoverable
           ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
           : `This permanently removes the saved terminal session from ${BRAND.NAME}.`,
         confirmLabel: "Delete",
@@ -1173,7 +1176,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setDeletingSessionId(session.id);
       // Same ownership resolution as `handleDeleteChat` — see the note there.
       const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable: boolean; takeBack?: AtRestDelete["takeBack"] } | void> => {
-        const atRest = await deleteAtRest(session.id, chatPin);
+        const atRest = await deleteAtRest(session.id, chatPin, !recoverable);
         if (atRest) return atRest;
         return agentCli
           ? deleteAgentCliSession(session.id, chatPin)
@@ -1279,13 +1282,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // machines sent every id to whichever machine the tab happened to be bound
   // to — the same misrouting the single-row path had.
   const deleteSelectedSession = useCallback(
-    async (session: TerminalSessionSummary) => {
+    async (session: TerminalSessionSummary, permanent: boolean) => {
       const pin = resolveSessionRuntimePin(session);
       if (hasPendingChatLaunch(session.id)) {
         await cancelChatLaunch(session.id, { restorePrompt: false });
         return;
       }
-      if (pin && await deleteAtRest(session.id, pin)) {
+      if (pin && await deleteAtRest(session.id, pin, permanent)) {
         clearAgentChatSessionViewCacheForSessions([session.id]);
         releaseRetainedChatSession(session.id);
         return;
@@ -1353,7 +1356,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setSessionActionError("Nothing to delete: stop the selected running sessions first, or use Stop & delete.");
       return;
     }
-    const lost = deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).length;
+    const lostIds = new Set(deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).map((session) => session.id));
+    const lost = lostIds.size;
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
       message: lost
@@ -1372,7 +1376,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // Every row is routed to the machine that owns it, and each is settled
       // independently: one row that cannot be deleted must not take the rest of
       // the batch down with it.
-      (session) => deleteSelectedSession(session),
+      (session) => deleteSelectedSession(session, lostIds.has(session.id)),
     )
       .then(async (results) => {
         const failed = results.filter((result) => result.status === "rejected").length;
@@ -1447,7 +1451,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const results = await allSettledWithConcurrency(
           targets,
           BULK_SESSION_DELETE_CONCURRENCY,
-          (session) => deleteSelectedSession(session),
+          (session) => deleteSelectedSession(session, true),
         );
         const failed = results.filter((result) => result.status === "rejected").length;
         const succeededIds = targets

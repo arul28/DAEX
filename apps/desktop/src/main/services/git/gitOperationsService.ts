@@ -6,6 +6,7 @@ import { lookupOpenPrForBranch } from "./ghOpenPrLookup";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { runGitPushOrThrow } from "./gitPushFailure";
 import { branchNameFromHeadRef, getHeadSha, gitBranchRefsIdentity, gitStdoutOrThrow, parseNameStatusRecords, resolveGitCommit, runGit, runGitOrThrow, runGitRepoCached } from "./git";
+export { mergeTreeCommit, type OffWorktreeMergeCommitResult } from "../lanes/laneFinishService";
 import { readHeadSymbolicRefAndCommonDirViaFs, readHeadSymbolicRefViaFs, resolveGitDirViaFs } from "./gitHeadFs";
 import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
 import { pathKey } from "../shared/pathCompare";
@@ -1578,7 +1579,16 @@ export function createGitOperationsService({
         reason: "revert_commit",
         metadata: { commitSha },
         fn: async (lane) => {
-          await runGitOrThrow(["revert", "--no-edit", commitSha], { cwd: lane.worktreePath, timeoutMs: 60_000 });
+          const parentsRes = await runGit(["rev-list", "--parents", "-n", "1", commitSha], {
+            cwd: lane.worktreePath,
+            timeoutMs: 10_000,
+          });
+          const parentTokens = parentsRes.exitCode === 0 ? parentsRes.stdout.trim().split(/\s+/).filter(Boolean) : [];
+          // Merge commits have >1 parent (rev-list outputs `<commit> <p1> <p2> ...`).
+          const revertArgs = parentTokens.length > 2
+            ? ["revert", "-m", "1", "--no-edit", commitSha]
+            : ["revert", "--no-edit", commitSha];
+          await runGitOrThrow(revertArgs, { cwd: lane.worktreePath, timeoutMs: 60_000 });
         }
       });
       return action;

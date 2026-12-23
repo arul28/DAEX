@@ -1,3 +1,4 @@
+import type { HostedCreateRequest } from "../../../shared/projectCopyPlan";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 // Main-process bridge for the machine-owned ADE account (Clerk identity, #815).
 //
@@ -573,6 +574,8 @@ export type AccountBridge = {
    * Adds a GitHub repository to the account's project list, or removes a
    * project from it (S13), with this machine's token, here in main.
    */
+  projectRequest(path: "/account/projects/hosted", body: HostedCreateRequest): Promise<unknown>;
+  projectRequest(path: string, body: object): Promise<unknown>;
   addAccountProject(origin: string): Promise<AccountProjectChangeResult>;
   removeAccountProject(projectId: string): Promise<AccountProjectChangeResult>;
   directoryBaseUrl(): string | null;
@@ -1033,6 +1036,15 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
 
     laneShareGuest: () => laneShareGuestDirectory,
 
+    projectRequest: async (path, body) => {
+      if (!["/account/projects/hosted", "/account/surveys/offer", "/account/surveys/event"].includes(path)) throw new Error("Unknown account request.");
+      const answer = await sendLaneShareDirectoryRequest(laneShareDirectoryAccess, resolveLaneShareDirectoryBase(laneShareDirectoryAccess),
+        { method: "POST", path, body: { ...body } });
+      if (answer.status < 200 || answer.status >= 300) {
+        throw new Error((answer.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
+      }
+      return answer.body;
+    },
     addAccountProject: async (origin) => {
       const request = accountProjectAddRequestForOrigin(origin);
       if (!request) return { ok: false, code: "invalid_repository", message: "That is not a GitHub repository." };

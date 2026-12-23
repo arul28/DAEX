@@ -495,6 +495,8 @@ import {
   getSharedAccountDirectoryBaseUrl,
   registerAccountConfigProjectRoot,
 } from "./services/account/sharedAccountAuthService";
+import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
+import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
@@ -1889,6 +1891,15 @@ export async function createAdeRuntime(args: {
     const getAccountAccessToken = (
       options?: Parameters<typeof getSignedInAccountAccessToken>[1],
     ) => getSignedInAccountAccessToken(accountAuthService, options);
+    const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
+    const { resolveDeviceDisplayName } = await import("./services/sync/deviceRegistryService");
+    const cloudRelayFilePath = path.join(
+      syncRuntimeOptions?.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
+      "sync-cloud-relay.json",
+    );
+    const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
+    const getMachineKey = () => process.env.ADE_MACHINE_KEY?.trim() || cloudRelayStore.getMachineIdentity().machineKey;
+    cliGitTokenClient(accountAuthService, logger, accountStoreAdeDir, getMachineKey);
     // A dev brain runs with sync off, so it has no account stores and cannot
     // test anything saved to the account (MCP servers, the vault).
     // ADE_DEV_ACCOUNT_STORES=1 opens the two stores alone, in a folder of
@@ -3673,6 +3684,7 @@ export async function createAdeRuntime(args: {
     // Late-bound: the PR poller is built after the PR service it watches.
     let prPollingServiceForHotRefresh: { poke: () => void } | null = null;
     const headlessLinearServices = createHeadlessLinearServices({
+      getMachineKey,
       projectRoot,
       adeDir: paths.adeDir,
       paths,
@@ -4237,6 +4249,7 @@ export async function createAdeRuntime(args: {
         getLocalGitHubToken: () => headlessLinearServices.githubService.getGitTransportTokenOrThrowAsync(),
         onLinearIssueChatLinked: publishLinearChatLink,
         onEvent: (event) => {
+          noteGuestTurnForGitTokens(projectRoot, event.sessionId, event.event);
           feedDemoTrackFromChatEvent(event);
           noteCloudPhoneChatTurn(event);
           noteChatEventForMcp(mcpProjectId, event);
@@ -5654,16 +5667,8 @@ export async function createAdeRuntime(args: {
     // This is also the canonical account-directory identity used to route an
     // Attention click back to this exact machine, even when another machine has
     // a project at the same path.
-    const { createSyncCloudRelayStore } = await import("./services/sync/syncCloudRelayStore");
-    const { resolveDeviceDisplayName } = await import("./services/sync/deviceRegistryService");
-    const cloudRelayFilePath = path.join(
-      syncRuntimeOptions?.phonePairingStateDir ?? resolveMachineAdeLayout().secretsDir,
-      "sync-cloud-relay.json",
-    );
-    const cloudRelayStore = createSyncCloudRelayStore({ filePath: cloudRelayFilePath });
     // What a client did to this project's chats while the computer rested, before
     // their own rows could go up over it. A wake does the same (`cloudComputerRest.ts`).
-    // Not earlier: the account keeps it under this computer's key, read from the store above.
     void cloudChatUploader?.applySavedChanges().then((applied) => {
       if (applied > 0) logger.info("cloud.saved_changes_applied", { applied });
     }).catch((error: unknown) => {

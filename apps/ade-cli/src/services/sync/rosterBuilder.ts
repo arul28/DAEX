@@ -36,6 +36,7 @@ import {
   hasTable,
   openReadOnlyDatabase,
 } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { cloudComputerIsForMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerLaneHold";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import { readRosterDbOffThread } from "./rosterDiskReaderWorker";
@@ -1410,7 +1411,7 @@ async function buildRosterProject(
 
   // On a DAEX Cloud computer that holds one lane, a chat in the main checkout is
   // listed in that lane, as in every session list there (`filedInCloudLane`).
-  const mainCheckout = isAdeCloudComputer() ? visibleLanes.find((lane) => (lane.lane_type ?? "").trim() === "primary") : undefined;
+  const mainCheckout = isAdeCloudComputer() && !cloudComputerIsForMainCheckout() ? visibleLanes.find((lane) => (lane.lane_type ?? "").trim() === "primary") : undefined;
   // Counted before the missing folders go, as the computer itself counts (`getCloudComputerLane`).
   const ownLanes = mainCheckout ? disk.lanes.filter((lane) => (lane.lane_type ?? "").trim() !== "primary") : [];
   const listedLaneId = (laneId: string) => (ownLanes.length === 1 && visibleLaneIds.has(ownLanes[0]!.id) && laneId === mainCheckout?.id ? ownLanes[0]!.id : laneId);

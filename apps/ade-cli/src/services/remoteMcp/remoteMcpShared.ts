@@ -72,7 +72,8 @@ export function getSharedRemoteMcpService(logger?: RemoteMcpLogger): RemoteMcpSe
     // this computer last read (merges followed, removals told).
     accountProjects: () => {
       const state = readAccountProjectState(layout.adeDir);
-      return state.userId === null ? null : state.projects;
+      const status = accountAuth().getStatus();
+      return status.signedIn && state.userId && state.userId === status.userId ? state.projects : null;
     },
     // The same account, Clerk client and attestation the relay's phone hellos
     // use: an app may connect only after its person signs in as this account.

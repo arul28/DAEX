@@ -1,38 +1,65 @@
 /**
- * `ade git credential <get|store|erase>`: a git credential helper that answers
- * with ADE's GitHub token for https://github.com, read when git asks
- * (environment, then `gh`, then the token saved in ADE), never stored.
- *
- * Only a clone made on an ADE Cloud computer records it, in that clone's
- * local config (`projectScaffoldService.ts`), so a plain `git push` in a
- * terminal there signs in while no token sits in `.git/config`. On a
- * person's own computer no helper is recorded: ADE's own fetch and push pass
- * the token per command, and the person's own git setup works as in any
- * repository.
- *
- * The recorded entries are an empty `credential.https://github.com.helper`
- * first, which resets the list, then ADE's: git sends `store` to every helper
- * after a request succeeds, so a system or global helper (the image's, a
- * Keychain, Git Credential Manager) would otherwise save ADE's token for
- * every github.com repository. The helper names the launcher by an absolute,
- * sh-quoted path (git runs `!` helpers through `sh`), never a bare `ade`
- * that a terminal's PATH may not have.
- *
- * Git's protocol: key=value lines on stdin ending with a blank line; for
- * `get`, answer `username=` and `password=` lines, or nothing to let git try
- * its next helper. `store` and `erase` are ignored: ADE owns the token.
+ * Git reads GitHub or repository-scoped DAEX credentials on demand. Reset
+ * inherited helpers first so Git never sends the token to a credential store.
+ * Cloud computers configure both globally and repair moved checkouts locally.
+ * On personal computers only DAEX-hosted checkouts record a helper.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { GIT_TOKEN_DISCOVERY_FILE, type GitTokenDiscovery } from "../../../../desktop/src/main/services/git/gitTokenDiscovery";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { ADE_CLI_COMMAND_NAMES } from "../../../../desktop/src/shared/cliCommandNames";
+import { DAEX_GIT_HOSTS, DAEX_SLUG_PATTERN } from "../../../../desktop/src/shared/codeHost";
 import type { GitTransportMissingReason } from "../../../../desktop/src/shared/github/githubAppGrant";
+
+// Git requests credentials before disclosing whether this is a push or a fetch.
+export async function readHostedCredential(read: (scope: "write" | "read") => Promise<string | null>) {
+  return await read("write") ?? await read("read");
+}
 
 export const ADE_GIT_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper";
 const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const ADE_GIT_CREDENTIAL_HELPER_VALUE_PATTERN = /^!['"]?(.+?)['"]?\s+git\s+credential\s*$/;
+const DAEX_CREDENTIAL_PATH_PATTERN = /^\/?p\/([a-z0-9]{24})(?:\.git)?(?:\/.*)?$/i;
+
+/** Local `.git/config` keys required for DAEX-hosted repositories on all platforms. */
+export function daexGitCredentialConfigKeys(gitHost: string): {
+  useHttpPathKey: string;
+  interactiveKey: string;
+  helperKey: string;
+} {
+  const cleanHost = gitHost.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return {
+    useHttpPathKey: `credential.https://${cleanHost}.useHttpPath`,
+    interactiveKey: `credential.https://${cleanHost}.interactive`,
+    helperKey: `credential.https://${cleanHost}.helper`,
+  };
+}
+
+/**
+ * The CLI this process runs from, or null. Inside Electron (the app, or its
+ * brain under ELECTRON_RUN_AS_NODE) `process.execPath` is the app itself:
+ * `DAEX` matches the CLI name when case is ignored, but it opens a window and
+ * never answers Git.
+ */
+function runningCliExecutable(runningExecutable: string): string | null {
+  if ((process.versions as Record<string, string | undefined>).electron) return null;
+  const base = path.posix
+    .basename(runningExecutable.replace(/\\/g, "/"))
+    .replace(/\.(?:exe|cmd|ps1)$/i, "")
+    .toLowerCase();
+  return (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(base) ? runningExecutable : null;
+}
+
+/** Launchers named `names` in `dir`, in the order Windows or a POSIX system prefers them. */
+function launchersIn(dir: string, names: readonly string[], platform: NodeJS.Platform): string[] {
+  return platform === "win32"
+    ? [".exe", ".cmd"].flatMap((extension) => names.map((name) => path.win32.join(dir, `${name}${extension}`)))
+    : names.map((name) => path.posix.join(dir, name));
+}
 
 /**
  * The launcher an ADE Cloud computer's clone records. First the ADE this
@@ -46,26 +73,78 @@ export function cloudAdeLauncherPath(
   adeHome: string,
   isExecutable: (file: string) => boolean = isExecutableFile,
   runningExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
 ): string | null {
-  const running = (ADE_CLI_COMMAND_NAMES as readonly string[]).includes(path.posix.basename(runningExecutable)) ? runningExecutable : null;
-  for (const candidate of [running, path.posix.join(adeHome, "bin", "ade"), "/usr/local/bin/ade"]) {
-    if (candidate && isExecutable(candidate)) return candidate;
-  }
-  return null;
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  const candidates = [
+    runningCliExecutable(runningExecutable),
+    ...launchersIn(join(adeHome, "bin"), ADE_CLI_COMMAND_NAMES, platform),
+    ...(platform === "win32" ? [] : launchersIn("/usr/local/bin", ADE_CLI_COMMAND_NAMES, platform)),
+  ];
+  return candidates.find((candidate) => candidate !== null && isExecutable(candidate)) ?? null;
+}
+
+/**
+ * The `daex` / `ade` launcher a DAEX-hosted checkout records on any computer.
+ * After the places a cloud computer uses: where the app installs its command
+ * (`installTargetPath` in `adeCliService.ts`), then the command inside the
+ * installed app. Null when this computer has no command yet.
+ */
+export function resolveDaexCredentialLauncherPath(
+  adeHome: string,
+  isExecutable: (file: string) => boolean = isExecutableFile,
+  runningExecutable: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const home = (platform === "win32" ? env.USERPROFILE?.trim() || env.HOME?.trim() : env.HOME?.trim()) || os.homedir();
+  // Alpha keeps its own home and sign-in, so its own command comes first.
+  const alpha = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() === "alpha";
+  const names = [...(alpha ? ADE_CLI_COMMAND_NAMES.map((name) => `${name}-alpha`) : []), ...ADE_CLI_COMMAND_NAMES];
+  const installDir = platform === "win32"
+    ? paths.join(env.LOCALAPPDATA?.trim() || paths.join(home, "AppData", "Local"), "ADE", "bin")
+    : paths.join(home, ".local", "bin");
+  const installed = launchersIn(installDir, names, platform);
+  const packaged = packagedCliBinDir(runningExecutable, platform);
+  const candidates = [
+    ...(alpha ? installed.slice(0, 2) : []),
+    cloudAdeLauncherPath(adeHome, isExecutable, runningExecutable, platform),
+    ...installed,
+    ...(packaged ? launchersIn(packaged, names, platform) : []),
+  ];
+  return candidates.find((candidate) => candidate !== null && isExecutable(candidate)) ?? null;
+}
+
+/** `<resources>/ade-cli/bin` of the installed app this Electron process belongs to, or null. */
+function packagedCliBinDir(runningExecutable: string, platform: NodeJS.Platform): string | null {
+  if (!(process.versions as Record<string, string | undefined>).electron) return null;
+  // These copies of the app disappear (an AppImage mount, a macOS quarantine copy).
+  if (/\/(?:\.mount_[^/]*|AppTranslocation)\//.test(runningExecutable)) return null;
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const appDir = paths.dirname(runningExecutable);
+  return platform === "darwin"
+    ? paths.join(paths.dirname(appDir), "Resources", "ade-cli", "bin")
+    : paths.join(appDir, "resources", "ade-cli", "bin");
 }
 
 function isExecutableFile(file: string): boolean {
   try {
-    fs.accessSync(file, fs.constants.X_OK);
+    if (process.platform !== "win32") fs.accessSync(file, fs.constants.X_OK);
     return fs.statSync(file).isFile();
   } catch {
     return false;
   }
 }
 
-/** The helper value for a launcher: `!'<path>' git credential`, quoted for `sh`. */
+/**
+ * The helper value for a launcher: `!'<path>' git credential`, quoted for `sh`.
+ * On Windows, Git executes `!` helpers via bundled `sh.exe` (MSYS2/Git Bash), so
+ * backslashes are converted to forward slashes before single-quoting.
+ */
 export function adeGitCredentialHelperValue(launcher: string): string {
-  return `!'${launcher.replace(/'/g, `'\\''`)}' git credential`;
+  const normalized = launcher.replace(/\\/g, "/");
+  return `!'${normalized.replace(/'/g, `'\\''`)}' git credential`;
 }
 
 /**
@@ -96,6 +175,20 @@ function isGithubHttpsRequest(fields: Record<string, string>): boolean {
   return (fields.host ?? "").toLowerCase() === "github.com";
 }
 
+function isDaexHttpsRequest(fields: Record<string, string>): boolean {
+  if ((fields.protocol ?? "https") !== "https") return false;
+  const host = (fields.host ?? "").trim().toLowerCase().replace(/:\d+$/, "");
+  if (!host) return false;
+  return DAEX_GIT_HOSTS.has(host);
+}
+
+/** Extract the 24-character DAEX repository slug from git's `path=p/<slug>.git` field, or null. */
+export function daexSlugFromCredentialPath(credentialPath: string | undefined): string | null {
+  const match = DAEX_CREDENTIAL_PATH_PATTERN.exec((credentialPath ?? "").trim());
+  const slug = match?.[1]?.toLowerCase() ?? "";
+  return DAEX_SLUG_PATTERN.test(slug) ? slug : null;
+}
+
 /** GitHub owner from git's optional `path=owner/repo.git` credential field, or null. */
 export function githubOwnerFromCredentialPath(credentialPath: string | undefined): string | null {
   const first = (credentialPath ?? "").trim().replace(/^\/+/, "").split("/")[0] ?? "";
@@ -122,6 +215,80 @@ function writeAndFlush(stream: NodeJS.WritableStream, text: string): Promise<voi
   return new Promise((resolve, reject) => {
     stream.write(text, (error?: Error | null) => (error ? reject(error) : resolve()));
   });
+}
+
+/** The brain knows this session and refuses it. Asking another way would go around that. */
+export class GitTokenRefusedError extends Error {}
+
+/**
+ * Asks the running brain for a DAEX project's Git token, so every terminal and
+ * editor shares the brain's one token instead of making its own at each fetch.
+ * A session DAEX started sends the project key DAEX gave it; any other
+ * terminal uses the key in the discovery file, which only this user can read.
+ * Only a standalone terminal may mint its own token when the broker is unavailable.
+ */
+export function createBrainGitTokens(args: { env: NodeJS.ProcessEnv; sockDir: string; logger?: { warn(event: string): void } }) {
+  const sessionEndpoint = args.env.ADE_GITHUB_SHIM_ENDPOINT?.trim() || args.env.ADE_GH_TOKEN_ENDPOINT?.trim();
+  const required = args.env.ADE_GITHUB_SHIM_ENDPOINT !== undefined || args.env.ADE_GH_TOKEN_ENDPOINT !== undefined
+    || args.env.ADE_CHAT_SESSION_ID !== undefined;
+  const project = args.env.ADE_GH_SHIM_PROJECT?.trim();
+  const chat = encodeURIComponent(args.env.ADE_CHAT_SESSION_ID?.trim() ?? "");
+  let target: { endpoint: string; query: string } | null = null;
+  if (sessionEndpoint && project) {
+    target = { endpoint: sessionEndpoint, query: `project=${encodeURIComponent(project)}&chat=${chat}` };
+  } else if (!required) {
+    try {
+      const found = JSON.parse(fs.readFileSync(path.join(args.sockDir, GIT_TOKEN_DISCOVERY_FILE), "utf8")) as Partial<GitTokenDiscovery>;
+      if (typeof found.endpoint === "string" && typeof found.key === "string") {
+        target = { endpoint: found.endpoint, query: `key=${encodeURIComponent(found.key)}&chat=${chat}` };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") args.logger?.warn("git_credential.discovery_failed");
+    }
+  }
+
+  const ask = async (method: "GET" | "POST", query: string, body?: string): Promise<{ status: number; text: string } | null> => {
+    if (!target) return null;
+    const { endpoint } = target;
+    const answer = await new Promise<{ status: number; text: string } | null>((resolve) => {
+      const request = http.request({
+        socketPath: endpoint, path: `/v1/daex-git-token?${query}&${target!.query}`, method, agent: false, timeout: 5_000,
+      }, (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk: string) => { if (text.length < 4096) text += chunk; });
+        response.on("end", () => resolve({ status: response.statusCode ?? 0, text: text.trim() }));
+        response.on("error", () => resolve(null));
+      });
+      request.on("timeout", () => request.destroy());
+      request.on("error", () => resolve(null));
+      request.end(body);
+    });
+    // Gone or stuck: do not make Git wait for it again.
+    if (!answer) {
+      args.logger?.warn("git_credential.broker_unavailable");
+      target = null;
+    }
+    return answer;
+  };
+
+  return {
+    required,
+    async read(slug: string, scope: "read" | "write"): Promise<string | null> {
+      const answer = await ask("GET", `slug=${encodeURIComponent(slug)}&scope=${scope}`);
+      if (answer?.status === 403) {
+        throw new GitTokenRefusedError("a guest started this turn, so it cannot use the project owner's Git sign-in.");
+      }
+      if (answer?.status === 200 && /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/.test(answer.text)) return answer.text;
+      if (required && !(scope === "write" && answer?.status === 204)) {
+        throw new GitTokenRefusedError("DAEX could not authorize this session. Retry from the project owner's terminal.");
+      }
+      return null;
+    },
+    async forget(slug: string, token: string): Promise<void> {
+      await ask("POST", `slug=${encodeURIComponent(slug)}`, token);
+    },
+  };
 }
 
 export type GitCredentialMissingReason = GitTransportMissingReason;
@@ -157,6 +324,10 @@ export async function runGitCredentialHelper(
   deps: {
     /** ADE's GitHub token for https://github.com; throws when it has none or can't read it. */
     readToken: (context: { owner: string | null }) => Promise<string | null>;
+    /** Short-lived `daex_git_v1_` token reader for DAEX Git proxy hosts (`git.ade-app.dev`). */
+    readDaexToken?: (context: { slug: string; host: string }) => Promise<string | null>;
+    /** Git refused `token` for this repository (`erase`): forget it, so the next request gets a new one. */
+    forgetDaexToken?: (context: { slug: string; host: string; token: string }) => Promise<void>;
     /** Optional plain explanation of why no credential could answer (no secrets). */
     describeFailure?: (context: { owner: string | null; error: unknown }) => Promise<string | null> | string | null;
     stdin?: NodeJS.ReadableStream;
@@ -168,8 +339,40 @@ export async function runGitCredentialHelper(
   const stdout = deps.stdout ?? process.stdout;
   const stderr = deps.stderr ?? process.stderr;
   const request = await readAll(stdin);
-  if (operation !== "get") return 0;
+  if (operation !== "get" && operation !== "erase") return 0;
   const fields = parseGitCredentialRequest(request);
+  if (operation === "erase") {
+    const slug = isDaexHttpsRequest(fields) ? daexSlugFromCredentialPath(fields.path) : null;
+    const token = fields.password?.trim() ?? "";
+    // Git ignores a helper's failure here, and the refused token ends by itself.
+    if (slug && token) await deps.forgetDaexToken?.({ slug, host: fields.host ?? "", token }).catch(() =>
+      writeAndFlush(stderr, "daex git credential: could not invalidate the rejected credential.\n"));
+    return 0;
+  }
+
+  if (isDaexHttpsRequest(fields)) {
+    const host = (fields.host ?? "git.ade-app.dev").trim().toLowerCase();
+    const slug = daexSlugFromCredentialPath(fields.path);
+    if (!slug) {
+      await writeAndFlush(
+        stderr,
+        `daex git credential: missing repository path; run git config credential.https://${host}.useHttpPath true\n`,
+      );
+      return 0;
+    }
+    if (!deps.readDaexToken) return 0;
+    try {
+      const token = (await deps.readDaexToken({ slug, host }))?.trim() ?? "";
+      if (token) await writeAndFlush(stdout, `username=x\npassword=${token}\n`);
+    } catch (error) {
+      if (error instanceof GitTokenRefusedError) await writeAndFlush(stdout, "quit=true\n");
+      await writeAndFlush(stderr, error instanceof GitTokenRefusedError
+        ? `daex git credential: ${error.message}\n`
+        : `daex git credential: sign in to ${BRAND.NAME} to access this project.\n`);
+    }
+    return 0;
+  }
+
   if (!isGithubHttpsRequest(fields)) return 0;
   const owner = githubOwnerFromCredentialPath(fields.path);
   let token: string | null;
@@ -255,13 +458,65 @@ function entriesAreOnlyOurs(entries: readonly string[], recordedLauncher: string
   });
 }
 
-/**
- * Ensures a DAEX Cloud computer has `credential.https://github.com.helper`
- * pointing at its live `ade git credential` launcher in global git config,
- * without overwriting a helper a person set. Covers repos cloned outside
- * `projectScaffoldService` (a scout's workspace, manual clones, submodules,
- * and pre-update clones whose legacy header was cleaned up). Never throws.
- */
+const cloudCredentialHosts = [
+  { helperKey: ADE_GIT_CREDENTIAL_HELPER_KEY },
+  ...Array.from(DAEX_GIT_HOSTS, daexGitCredentialConfigKeys),
+];
+
+/** A local checkout without a helper inherits the global one. Only repair
+ * local overrides, so a drive move cannot shadow a person's global helper. */
+async function configureCloudCredentials(
+  cwd: string,
+  scope: "--global" | "--local",
+  launcher: string,
+  recordedLauncher: string | null,
+  isExecutable: (file: string) => boolean,
+) {
+  const target = adeGitCredentialHelperValue(launcher);
+  const read = await runGitConfig(["config", scope, "--null", "--get-regexp", "^credential\\.https://.*\\.(helper|usehttppath|interactive)$"], cwd);
+  if (read.exitCode !== 0 && read.exitCode !== 1) throw new Error(`git config ${scope} read failed (${read.exitCode})`);
+  const config = new Map<string, string[]>();
+  for (const item of read.stdout.split("\0")) {
+    const sep = item.indexOf("\n");
+    if (sep < 0) continue;
+    const key = item.slice(0, sep).toLowerCase();
+    config.set(key, [...(config.get(key) ?? []), item.slice(sep + 1)]);
+  }
+  let kept = false;
+  let changed = false;
+  const write = async (option: string, key: string, value: string) => {
+    const result = await runGitConfig(["config", scope, option, key, value], cwd);
+    if (result.exitCode !== 0) throw new Error(`git config ${scope} ${option} failed (${result.exitCode})`);
+    changed = true;
+  };
+  for (const host of cloudCredentialHosts) {
+    const entries = config.get(host.helperKey) ?? [];
+    if (!entriesAreOnlyOurs(entries, recordedLauncher)) {
+      kept = true;
+      continue;
+    }
+    if ("useHttpPathKey" in host) {
+      for (const [key, value] of [[host.useHttpPathKey, "true"], [host.interactiveKey, "false"]] as const) {
+        const current = config.get(key.toLowerCase());
+        if (scope === "--local" && !entries.length && !current) continue;
+        if (current?.length !== 1 || current[0] !== value) await write("--replace-all", key, value);
+      }
+    }
+    if (scope === "--local" && !entries.length) continue;
+    const live = scope === "--local" && entries[1] && parseAdeGitCredentialHelperLauncher(entries[1]);
+    if (entries.length === 2 && entries[0] === "" && (entries[1] === target || (live && isExecutable(live)))) continue;
+    await write("--replace-all", host.helperKey, "");
+    try {
+      await write("--add", host.helperKey, target);
+    } catch (error) {
+      // A lone reset would mask the global helper and look like a user override on the next boot.
+      await runGitConfig(["config", scope, "--unset-all", host.helperKey, "^$"], cwd);
+      throw error;
+    }
+  }
+  return { kept, changed };
+}
+
 export async function ensureCloudGitCredentialHelper(deps: {
   adeHome: string;
   launcher?: string | null;
@@ -272,46 +527,24 @@ export async function ensureCloudGitCredentialHelper(deps: {
     ? deps.launcher
     : cloudAdeLauncherPath(deps.adeHome, deps.isExecutable);
   if (!launcher) return { state: "skipped", reason: "no_launcher" };
-  const target = adeGitCredentialHelperValue(launcher);
   try {
-    const current = await runGitConfig(["config", "--global", "--get-all", ADE_GIT_CREDENTIAL_HELPER_KEY], os.homedir());
-    if (current.exitCode !== 0 && current.exitCode !== 1) {
-      throw new Error(`git config --global --get-all exited ${current.exitCode}`);
-    }
-    const entries = current.exitCode === 1 ? [] : current.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
     const recorded = readHelperState(deps.adeHome);
-    if (entries.length > 0 && !entriesAreOnlyOurs(entries, recorded?.launcher ?? null)) {
-      return { state: "kept" };
-    }
-    if (entries.length === 2 && entries[0] === "" && entries[1] === target) {
-      if (recorded?.launcher !== launcher) writeHelperState(deps.adeHome, { v: 1, launcher });
-      return { state: "current", launcher };
-    }
-    if (entries.length > 0) {
-      const unset = await runGitConfig(["config", "--global", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], os.homedir());
-      if (unset.exitCode !== 0 && unset.exitCode !== 5) {
-        throw new Error(`git config --global --unset-all exited ${unset.exitCode}`);
-      }
-    }
-    for (const [index, value] of ["", target].entries()) {
-      const add = await runGitConfig(["config", "--global", "--add", ADE_GIT_CREDENTIAL_HELPER_KEY, value], os.homedir());
-      if (add.exitCode !== 0) {
-        if (index > 0) await runGitConfig(["config", "--global", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], os.homedir());
-        throw new Error(`git config --global --add exited ${add.exitCode}`);
-      }
-    }
-    writeHelperState(deps.adeHome, { v: 1, launcher });
+    const { kept, changed } = await configureCloudCredentials(os.homedir(), "--global", launcher,
+      recorded?.launcher ?? null, deps.isExecutable ?? isExecutableFile);
+    if (kept) return { state: "kept" };
+    if (recorded?.launcher !== launcher) writeHelperState(deps.adeHome, { v: 1, launcher });
+    if (!changed) return { state: "current", launcher };
     deps.logger?.info("cloud.git_credential_helper_written", { launcher });
     return { state: "written", launcher };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    deps.logger?.warn("cloud.git_credential_helper_failed", { error: message });
+  } catch {
+    const message = "Git credential helper configuration failed.";
+    deps.logger?.warn("cloud.git_credential_helper_failed");
     return { state: "failed", error: message };
   }
 }
 
 /**
- * Repairs a clone's local `credential.https://github.com.helper` on a cloud
+ * Repairs a clone's local GitHub and DAEX helpers on a cloud
  * computer when it still names a DAEX launcher that no longer exists (for
  * example after moving a cloud computer whose `~/.ade/bin/ade` stayed behind).
  * Leaves any helper a person configured untouched. Never throws.
@@ -326,35 +559,12 @@ export async function repairCloudLocalCredentialHelper(
 ): Promise<"repaired" | "unchanged" | "failed"> {
   const isExec = deps.isExecutable ?? isExecutableFile;
   try {
-    const current = await runGitConfig(["config", "--local", "--get-all", ADE_GIT_CREDENTIAL_HELPER_KEY], rootPath);
-    if (current.exitCode === 1) return "unchanged";
-    if (current.exitCode !== 0) return "failed";
-    const entries = current.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
-    if (!entriesAreOnlyOurs(entries, null)) return "unchanged";
-    const nonEmpty = entries.filter((entry) => entry.length > 0);
-    if (nonEmpty.length === 0) return "unchanged";
-    const anyMissing = nonEmpty.some((entry) => {
-      const recordedLauncher = parseAdeGitCredentialHelperLauncher(entry);
-      return recordedLauncher !== null && !isExec(recordedLauncher);
-    });
-    if (!anyMissing) return "unchanged";
-    const target = adeGitCredentialHelperValue(deps.launcher);
-    const unset = await runGitConfig(["config", "--local", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], rootPath);
-    if (unset.exitCode !== 0 && unset.exitCode !== 5) return "failed";
-    for (const [index, value] of ["", target].entries()) {
-      const add = await runGitConfig(["config", "--local", "--add", ADE_GIT_CREDENTIAL_HELPER_KEY, value], rootPath);
-      if (add.exitCode !== 0) {
-        if (index > 0) await runGitConfig(["config", "--local", "--unset-all", ADE_GIT_CREDENTIAL_HELPER_KEY], rootPath);
-        return "failed";
-      }
-    }
+    const { changed } = await configureCloudCredentials(rootPath, "--local", deps.launcher, null, isExec);
+    if (!changed) return "unchanged";
     deps.logger?.info("cloud.git_local_credential_helper_repaired", { rootPath, launcher: deps.launcher });
     return "repaired";
-  } catch (error) {
-    deps.logger?.warn("cloud.git_local_credential_helper_repair_failed", {
-      rootPath,
-      error: error instanceof Error ? error.message : String(error),
-    });
+  } catch {
+    deps.logger?.warn("cloud.git_local_credential_helper_repair_failed");
     return "failed";
   }
 }

@@ -173,7 +173,7 @@ export async function editSavedCloudSessions(
         ...patch,
         ...(settledAt !== undefined ? settledRow(session, settledAt) : {}),
       })));
-      patchCloudSavedChatRows(changed, { ...patch, ...(settledAt !== undefined ? { settledAt } : {}) });
+      patchCloudSavedChatRows(new Set(roots.map((root) => root.sessionId)), { ...patch, ...(settledAt !== undefined ? { settledAt } : {}) });
     }
   }
   return changedOrThrow([...changed], failed, error);
@@ -302,6 +302,9 @@ async function settleSavedChatRows(
     settledAt = result.settledAt;
     return result.chatIds;
   });
-  if (changed.size > 0) patchSavedRows(machineKey, (sessions) => patchRows(sessions, changed, (session) => ({ ...session, ...settledRow(session, settledAt) })));
+  if (changed.size > 0) {
+    patchSavedRows(machineKey, (sessions) => patchRows(sessions, changed, (session) => ({ ...session, ...settledRow(session, settledAt) })));
+    patchCloudSavedChatRows(changed, { settledAt });
+  }
   return changedOrThrow([...changed], failed, error);
 }

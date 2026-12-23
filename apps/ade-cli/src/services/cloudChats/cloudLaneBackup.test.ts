@@ -381,9 +381,9 @@ describe("lane backups", () => {
       git(source, "push", "-q", "origin", BRANCH);
       write(path.join(source, "sub"), "lib.ts", "export const lib = 2;\n");
     }, "inside a submodule"],
-    ["GitHub out of reach", (source) => {
+    ["Repository out of reach", (source) => {
       git(source, "remote", "set-url", "origin", path.join(root, "gone.git"));
-    }, "couldn't reach GitHub"],
+    }, "couldn't reach the repository"],
   ])("%s: the report isn't current and the lane's backup stays", async (_label, change, reason) => {
     const { source, origin } = seedOrigin();
     write(source, "local.ts", "export const local = 1;\n");
