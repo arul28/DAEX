@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
 import { openProjectHome, relocateProjectHome } from "./projectHome";
 
 // Upgrade and safety contract: settings an older DAEX kept in a project come
@@ -88,6 +89,12 @@ describe("a project's settings in DAEX's home", () => {
     // Nor does a file that arrives later.
     write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: pulled.png\n");
     expect(settings(open())).toBeNull();
+  });
+
+  it("come over on a new cloud computer when the old one slept through the update", () => {
+    usedProject();
+    write(path.join(machineDir, "project-data", MOVED_PROJECTS_FILE), `/home/node/other\n${root}\n`);
+    expect(settings(open(root, null))).toContain("mine.png");
   });
 
   it("belong to the repository at a path, not to the path", () => {
