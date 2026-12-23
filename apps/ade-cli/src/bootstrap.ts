@@ -4071,6 +4071,7 @@ export async function createAdeRuntime(args: {
     let linearAgentRuntime: LinearAgentRuntime | null = null;
     if (resolvedArgs.chatRuntime === "agent") {
       agentChatService = createAgentChatService({
+        projectHomeDir: resolvedArgs.ownFolderInMachineHome ? null : settingsDir,
         mcpHubProjectId: mcpProjectId,
         sessionToolUse,
         listActivePrWatches: () => headlessLinearServices.prService.chatWatchStore.activeBySession(),

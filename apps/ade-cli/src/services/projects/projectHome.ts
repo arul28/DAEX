@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { TIMER_NOTES_COMPLETE_FILE } from "../../../../desktop/src/main/services/chat/timersStartedHere";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { isAtOwnPlace, pathKeyAcrossDataFolderMove, resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
@@ -16,6 +17,7 @@ import { realpathIfExists } from "./projectRoots";
  *   <DAEX home>/project-data/<key>/        `key`: 32 random hex digits
  *     project.json                         which folder on this computer it belongs to
  *     local.yaml, local.secret.yaml, …     the names they had in the project's data folder
+ *     timers/                              which timers of its chats run on this computer (`timersStartedHere.ts`)
  *   <DAEX home>/project-data/<path>.home   the key of the project at one path (a hash of it)
  *   <project>/.daex/project-keys/<key>     empty; goes along when the project folder is copied
  *
@@ -33,7 +35,11 @@ import { realpathIfExists } from "./projectRoots";
  * Settings an older DAEX kept in the project come over once, at the first open
  * of a project this computer already had (`settingsFromProjectFolder`). The old
  * files stay for that older DAEX. A project that is new here takes nothing.
+ * The timers of its chats go the same way: they run on here, or wait for Resume.
  */
+
+/** In the folder of a project that is new here: the timers that came with it wait for Resume. */
+const NEW_HERE: readonly [string, Buffer] = [TIMER_NOTES_COMPLETE_FILE, Buffer.alloc(0)];
 
 /** What an older DAEX kept in a project's data folder and now lives here, by the same names. `ade.yaml` is older still (`projectConfigCarryOver.ts`). */
 const FILES_FROM_PROJECT_FOLDER = [
@@ -257,14 +263,15 @@ function writeKeyInProject(root: string, key: string, replaced: string | null, l
  */
 function settingsFromProjectFolder(root: string, logger: Logger | null): Map<string, Buffer> {
   const dir = resolveProjectAdeDir(root);
+  const isThatProject = isFile(path.join(dir, "ade.db"));
   // That DAEX took the settings of an `ade.yaml` it left in place already; a person can have removed some since.
   const tookAdeYaml = isFile(path.join(dir, "ade-yaml-imported"));
-  const names = isFile(path.join(dir, "ade.db"))
+  const names = isThatProject
     ? FILES_FROM_PROJECT_FOLDER.filter((name) => isFile(path.join(dir, name)) && !(name === "ade.yaml" && tookAdeYaml))
     : [];
-  const files = new Map(names.map((name) => [name, fs.readFileSync(path.join(dir, name))]));
+  const files = new Map<string, Buffer>(names.map((name) => [name, fs.readFileSync(path.join(dir, name))]));
   logger?.info("project_home.imported", { root, files: names });
-  return files;
+  return isThatProject ? files : new Map([NEW_HERE]);
 }
 
 /** Everything in a project's folder here but `project.json`. */
@@ -320,7 +327,10 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
   const keys = keysInProject(machineDir, root);
   const key = keys.find((candidate) => candidate === atPath?.key) ?? keys[0] ?? null;
   const known = options.known || cameWithComputer(machineDir, root);
-  const files = !atPath && !key && known ? settingsFromProjectFolder(root, logger) : new Map<string, Buffer>();
+  const files: Map<string, Buffer> = !atPath && !key && known
+    ? settingsFromProjectFolder(root, logger)
+    // A copy gets what the folder it is a copy of has.
+    : new Map(key ? [] : [NEW_HERE]);
 
   return withHomesLock(machineDir, logger, () => {
     // Another process of DAEX opened the project meanwhile.

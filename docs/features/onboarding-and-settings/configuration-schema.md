@@ -16,6 +16,7 @@ project has a folder in DAEX's home (`apps/ade-cli/src/services/projects/project
 |   +-- project.json           # which folder on this computer it belongs to
 |   +-- local.yaml, local.secret.yaml, new-lane-settings.json, project-record.json,
 |       account-settings-move.state.json, automation-rules.state.json, secrets/
+|   +-- timers/                # which chat timers run on this computer: ../chat/README.md
 +-- <hash of the path>.home    # the key of the project at a path
 <project>/.ade/project-keys/<key>   # empty and ignored by git; goes along with a copy
 ```

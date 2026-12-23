@@ -7233,6 +7233,7 @@ app.whenReady().then(async () => {
     // ADE Free Models: one relay for every in-process project runtime.
     const { freeModelsRelayDepsFor, processFreeModelsRelay } = await import("./services/freeModels/freeModelsRelay");
     const agentChatService = createAgentChatService({
+      projectHomeDir: settingsDir,
       listActivePrWatches: () => prService.chatWatchStore.activeBySession(),
       museQuota,
       freeModelsRelay: processFreeModelsRelay(() => freeModelsRelayDepsFor({

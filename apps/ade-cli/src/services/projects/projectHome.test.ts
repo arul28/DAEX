@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadNodeSqlite } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
+import { TIMER_NOTES_COMPLETE_FILE } from "../../../../desktop/src/main/services/chat/timersStartedHere";
 import { MOVED_PROJECTS_FILE } from "../../../../account-directory/src/cloud/computerCommands";
 import { findProjectHome, openProjectHome, relocateProjectHome } from "./projectHome";
 
@@ -42,6 +43,8 @@ function usedProject(): void {
 }
 
 const open = (at = root, known = true, home = machineDir) => openProjectHome(at, { known, machineDir: home });
+/** The timers of its chats run on here; with this file, those without a note wait for Resume. */
+const takesTimers = (dir: string) => !fs.existsSync(path.join(dir, TIMER_NOTES_COMPLETE_FILE));
 const settings = (dir: string) => {
   try {
     return fs.readFileSync(path.join(dir, "local.yaml"), "utf8");
@@ -59,6 +62,7 @@ describe("a project's settings in DAEX's home", () => {
     const home = open();
     expect(settings(home)).toContain("mine.png");
     expect(fs.existsSync(path.join(home, "ade.yaml"))).toBe(false);
+    expect(takesTimers(home)).toBe(true);
     expect(fs.existsSync(path.join(root, ".ade", "local.yaml"))).toBe(true);
 
     write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: later.png\n");
@@ -77,6 +81,7 @@ describe("a project's settings in DAEX's home", () => {
     usedProject();
     const home = open(root, prepare());
     expect(settings(home)).toBeNull();
+    expect(takesTimers(home)).toBe(false);
     // Nor does a file that arrives later.
     write(path.join(root, ".ade", "local.yaml"), "version: 1\nproject:\n  iconPath: pulled.png\n");
     expect(settings(open())).toBeNull();
@@ -85,7 +90,9 @@ describe("a project's settings in DAEX's home", () => {
   it("come over on a new cloud computer when the old one slept through the update", () => {
     usedProject();
     write(path.join(machineDir, "project-data", MOVED_PROJECTS_FILE), `/home/node/other\n${root}\n`);
-    expect(settings(open(root, false))).toContain("mine.png");
+    const home = open(root, false);
+    expect(settings(home)).toContain("mine.png");
+    expect(takesTimers(home)).toBe(true);
   });
 
   it.each([
