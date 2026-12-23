@@ -106,11 +106,11 @@ describe("machine state migration", () => {
     expect(add).toHaveBeenCalledWith(projectA, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
     expect(add).toHaveBeenCalledWith(projectB, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
     expect(add).not.toHaveBeenCalledWith(missingAdeProject);
     expect(projectRegistry.listRecent()).toEqual([
       expect.objectContaining({
@@ -171,11 +171,11 @@ describe("machine state migration", () => {
     expect(add).toHaveBeenCalledWith(projectA, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
     expect(add).toHaveBeenCalledWith(projectB, {
       catalogVisibility: "recent",
       registrationSource: "desktop",
-    });
+    }, { hadBefore: true });
   });
 
   it("exposes machine registry projects as startup recents", () => {

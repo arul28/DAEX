@@ -156,8 +156,8 @@ export function createProjectNewLaneSettings(args: {
     if (taken.length > 0) file.replaceRows({ ...rest, ...Object.fromEntries(taken) });
   };
 
-  /** The file's rows are for `userId` from now on; another account's wait under its name until it signs in again. */
-  const useRowsOf = (userId: string): void => {
+  /** The file's rows are for `userId` from now on; those of another account wait under its name until it signs in again. */
+  const giveRowsTo = (userId: string): void => {
     const rows = file.rows();
     const owner = rows[OWNER];
     if (owner === userId) return;
@@ -179,7 +179,7 @@ export function createProjectNewLaneSettings(args: {
   const inUse = (): NewLaneSettingsStore => {
     const place = accountHasPlace();
     try {
-      if (place) useRowsOf(signedInAccount()!);
+      if (place) giveRowsTo(signedInAccount()!);
       else takeOlderRows();
     } catch (error) {
       logger.warn("lanes.new_lane_settings.file_failed", { error: error instanceof Error ? error.name : "unknown" });
