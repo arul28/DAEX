@@ -44,7 +44,6 @@ struct WorkQuestionBanner<Tabs: View>: View {
             Text(question)
               .font(.headline)
               .foregroundStyle(.white)
-              .lineLimit(isTight ? 2 : nil)
               .fixedSize(horizontal: false, vertical: true)
               .accessibilityAddTraits(.isHeader)
           }

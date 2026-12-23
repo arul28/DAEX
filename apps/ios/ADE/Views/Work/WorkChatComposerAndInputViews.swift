@@ -1430,8 +1430,11 @@ struct WorkStructuredQuestionCard: View {
   private var isTight: Bool { freeformFocused || (maxCardHeight > 0 && maxCardHeight < 320) }
 
   /// The question is on the banner, where it is read first, unless it is too
-  /// long to be pinned: then it opens the scrolling part.
-  private var asksOnBanner: Bool { activeQuestion.question.count <= 140 && !dynamicTypeSize.isAccessibilitySize }
+  /// long to be pinned (past about two lines where there is little room): then
+  /// it opens the scrolling part. It is never cut.
+  private var asksOnBanner: Bool {
+    activeQuestion.question.count <= (isTight ? 64 : 140) && !dynamicTypeSize.isAccessibilitySize
+  }
 
   private func openCloudLimits() {
     if let onOpenCloudLimits {
@@ -1804,6 +1807,8 @@ struct WorkStructuredQuestionCard: View {
           onTap: { tapOption($0, in: q) },
           onLookCloser: { lookingAt = $0 }
         )
+        // The next question starts afresh: its own pictures, heights and place in the row.
+        .id(q.questionId)
         .disabled(busy)
       }
     }

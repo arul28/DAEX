@@ -55,6 +55,8 @@ struct WorkOptionPictureView: View {
       // A page rounds its own corners: SwiftUI rounds a web view wrong once a scroll view cuts it.
       if case .html(let html) = picture {
         WorkMockupPage(html: html, width: width, cap: cap, onHeight: onHeight)
+          // A page loads once, so another one is another view.
+          .id(html)
           .frame(width: width, height: height)
           .background(ADEColor.pageBackground, in: paper)
       } else {

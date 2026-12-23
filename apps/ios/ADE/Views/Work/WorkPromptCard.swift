@@ -580,6 +580,9 @@ struct WorkPromptCardsFixture: View {
         option("Stacked cards (Recommended)", "One scrolling column.", preview: Self.mockups[0]),
         option("Sidebar sections", "Left navigation switches between billing sections.", preview: Self.mockups[1]),
         option("Summary + history", "Everything at a glance.", preview: Self.mockups[2]),
+      ]), question("r", "Invoices", "Which page should the invoice list copy, so moving between the two still feels like one place?", [
+        option("The history table", "Rows with a status.", preview: Self.mockups[2]),
+        option("The stacked cards", "One card for each month.", preview: Self.mockups[0]),
       ])])]
     case "agent-sketch":
       return [ask("a", "claude", [question("q", "Layout", layout, [
