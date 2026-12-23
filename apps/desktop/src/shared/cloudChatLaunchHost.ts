@@ -179,8 +179,8 @@ type HeldLaunch = {
   waiting: WaitingMessage[];
   delivering: boolean;
   deleteTries: number;
-  /** The person's yes to delete a computer someone used, for the tries after the first. */
-  deleteComputer: boolean;
+  /** The computer the person said yes to delete although someone used it, for the tries after the first. */
+  deleteYesFor: string | null;
   unfollow: (() => void) | null;
   timers: Set<ReturnType<typeof setTimeout>>;
   expiry: ReturnType<typeof setTimeout> | null;
@@ -340,7 +340,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       waiting: [],
       delivering: false,
       deleteTries: 0,
-      deleteComputer: false,
+      deleteYesFor: null,
       unfollow: null,
       timers: new Set(),
       expiry: null,
@@ -420,9 +420,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
 
   type CancelAnswer = { result: "cancelled" | "kept" | "started" | "unreached" } | { result: "owed"; sentence: string };
 
-  const cancelOnServer = async (record: HeldLaunch, deleteComputer: boolean): Promise<CancelAnswer & { endNote: string | null }> => {
+  /** `yesFor`: the computer that was on the card when the person said yes. A Retry can have replaced it by now. */
+  const cancelOnServer = async (record: HeldLaunch, yesFor: string | null): Promise<CancelAnswer & { endNote: string | null }> => {
     try {
-      const answer = await cloud().cancelLaunch(record.snapshot.launchId, { deleteComputer, computerId: record.snapshot.cloud.instanceId });
+      const answer = await cloud().cancelLaunch(record.snapshot.launchId, { deleteComputer: yesFor != null, computerId: yesFor });
       return { result: answer?.keptComputerId ? "kept" : "cancelled", endNote: answer?.endNote ?? null };
     } catch (error) {
       if (!(error instanceof CloudApiError) || error.status === 0) return { result: "unreached", endNote: null };
@@ -437,7 +438,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   /** The cancelled launch's computer is still there: the server is asked once more. */
   const deleteLeft = async (record: HeldLaunch): Promise<void> => {
     const { attempt } = record;
-    const answer = await cancelOnServer(record, record.deleteComputer);
+    const answer = await cancelOnServer(record, record.deleteYesFor);
     const state = record.snapshot.cloud;
     if (!isCurrent(record, attempt) || state.computerLeft !== true) return;
     if (answer.result === "owed" || answer.result === "unreached") {
@@ -905,7 +906,11 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
               continue;
             }
           }
-          entry.staged ??= await launchFiles.stage(message.attachments ?? [], { sources: entry.sources, pin: record.pin }, binding);
+          if (!entry.staged) {
+            const staged = await launchFiles.stage(message.attachments ?? [], { sources: entry.sources, pin: record.pin }, binding);
+            if (!isCurrent(record, attempt)) return;
+            entry.staged = staged;
+          }
           const brain = await deps.brain.queueMessage({
             launchId: record.snapshot.launchId,
             text: message.text,
@@ -1024,6 +1029,8 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     known.elsewhere = true;
     if (server.state === "done") {
       known.server = server;
+      // What still waits on the earlier computer stops.
+      known.attempt = {};
       complete(known);
       return;
     }
@@ -1156,17 +1163,17 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         return answerFor(record);
       }
       if (snapshot.agentStarted || snapshot.phase === "completed") throw alreadyStarted(record);
-      const deleteComputer = args.deleteComputer === true;
+      const yesFor = args.deleteComputer === true ? state.instanceId : null;
       const onBrain = state.handedOff && state.computerGone !== true;
       // The brain refuses once its agent runs; then nothing is deleted.
       if (onBrain && !(await deps.brain.cancel({ launchId: args.launchId }, state.binding!))) throw alreadyStarted(record);
-      const answer = await cancelOnServer(record, deleteComputer);
+      const answer = await cancelOnServer(record, yesFor);
       if (held.get(args.launchId) !== record) return null;
       if (!onBrain && state.computerGone !== true) {
         if (answer.result === "started") throw alreadyStarted(record);
         if (answer.result === "unreached") throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to cancel this launch. Try again in a moment.`);
       }
-      record.deleteComputer = deleteComputer;
+      record.deleteYesFor = yesFor;
       close(record, {
         endNote: answer.endNote,
         kept: answer.result === "kept" || (onBrain && answer.result === "started"),
