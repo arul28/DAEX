@@ -500,6 +500,8 @@ export function createProjectScaffoldService({
         if (options.reuseExistingCheckout) {
           if (await isCompleteCheckoutOf(target.rootPath, target, logger)) {
             if (options.snapshotSync && isAdeCloudComputer()) {
+              // The sync below runs once only, so a computer that isn't registered yet is told apart before it.
+              if (target.codeHostRef.kind === "daex") await daexReadCredential(target.codeHostRef);
               const delta = await syncSnapshotCheckout(target.rootPath, {
                 expectedOrigin: target.url,
                 prepareCredentials: async () => {
@@ -616,6 +618,15 @@ export function createProjectScaffoldService({
     return true;
   };
 
+  /** A DAEX project is always private: with no sign-in Git could only fail, and not say why. */
+  const daexReadCredential = async (ref: CodeHostRef) => {
+    const answer = await daexDriver.getGitCredential(ref, "read");
+    if (answer.credential) return answer.credential;
+    const refusal = answer.refusal ?? daexGitTokenRefusal("refused");
+    logger.warn("project_scaffold.daex_credential_refused", { code: refusal.code });
+    throw daexCredentialError(refusal);
+  };
+
   /**
    * For DAEX-hosted repositories on ALL platforms (macOS, Windows, Linux, Cloud):
    * record `useHttpPath = true`, `interactive = false`, empty reset `helper =`,
@@ -707,14 +718,7 @@ export function createProjectScaffoldService({
     let cloneEnv: NodeJS.ProcessEnv = {};
 
     if (isDaexTarget) {
-      // A DAEX project is always private: with no sign-in Git could only fail, and not say why.
-      const answer = await daexDriver.getGitCredential(target.codeHostRef, "read");
-      if (!answer.credential) {
-        const refusal = answer.refusal ?? daexGitTokenRefusal("refused");
-        logger.warn("project_scaffold.daex_credential_refused", { code: refusal.code });
-        throw daexCredentialError(refusal);
-      }
-      cloneEnv = codeHostCredentialGitEnv(answer.credential);
+      cloneEnv = codeHostCredentialGitEnv(await daexReadCredential(target.codeHostRef));
     } else {
       if (!authHeader) {
         try {

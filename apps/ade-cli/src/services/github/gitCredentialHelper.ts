@@ -252,7 +252,8 @@ export function createBrainGitTokens(args: { env: NodeJS.ProcessEnv; sockDir: st
     const { endpoint } = target;
     const answer = await new Promise<{ status: number; text: string } | null>((resolve) => {
       const request = http.request({
-        socketPath: endpoint, path: `/v1/daex-git-token?${query}&${target!.query}`, method, agent: false, timeout: 5_000,
+        // The account server can take 7 s: it waits for a computer that is new on the account.
+        socketPath: endpoint, path: `/v1/daex-git-token?${query}&${target!.query}`, method, agent: false, timeout: 12_000,
       }, (response) => {
         let text = "";
         response.setEncoding("utf8");
