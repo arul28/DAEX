@@ -140,6 +140,38 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
     expect(requests).toEqual([`${DEVELOPMENT_ADE_ACCOUNT_DIRECTORY_URL}/device/code`]);
   });
 
+  it("reports a sign-in it could not save as failed, not as signed in", async () => {
+    // Reports success and keeps nothing: only reading it back can tell.
+    const save = vi.spyOn(EncryptedFileCredentialStore.prototype, "setSync").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => Response.json(String(input).endsWith("/device/code")
+      ? { device_code: "device-code", user_code: "ABCD-EFGH", verification_uri: `${DEFAULT_ADE_ACCOUNT_DIRECTORY_URL}/device`, expires_in: 600, interval: 5 }
+      : {
+          access_token: `e30.${Buffer.from(JSON.stringify({ sub: "device-user" })).toString("base64url")}.x`,
+          refresh_token: "device-refresh-token",
+          token_type: "Bearer",
+          expires_in: 3600,
+          pairing_grant: "grant",
+        })));
+    const service = getSharedAccountAuthService({ secretsDir: uniqueSecretsDir(), projectRoots: () => [], env: {} as NodeJS.ProcessEnv });
+    activeServices.push(service);
+    const onSignedIn = vi.fn();
+    service.onSignedIn(onSignedIn);
+
+    try {
+      const { sessionId } = await service.startDeviceLogin();
+      await expect(service.pollDeviceLogin(sessionId)).resolves.toMatchObject({
+        status: "error",
+        message: expect.stringContaining("could not save your sign-in"),
+        authStatus: { signedIn: false },
+      });
+      expect(save).toHaveBeenCalled();
+      expect(onSignedIn).not.toHaveBeenCalled();
+      expect(service.consumePairingGrant()).toBeNull();
+    } finally {
+      save.mockRestore();
+    }
+  });
+
   it("does not combine an issuer from one project with a clientId from another", async () => {
     const issuerRoot = makeProjectRoot({ CLERK_ISSUER: "https://issuer-a.example.test" });
     const clientRoot = makeProjectRoot({ CLERK_OAUTH_CLIENT_ID: "client-from-b" });

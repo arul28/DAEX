@@ -582,16 +582,16 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         const minorFaults = faultsMeaningful ? Math.max(0, usage.minor - usageAtHeartbeat.minor) : null;
         const cpuMs = Math.max(0, usage.cpuMs - usageAtHeartbeat.cpuMs);
         const inPostWakeGrace = postWakeGraceUntilMonotonicMs !== null && nowMonotonicMs < postWakeGraceUntilMonotonicMs;
-        const cause = inPostWakeGrace
-          ? "memory"
-          : brainLoopFreezeCause({
-              majorFaults,
-              minorFaults,
-              cpuMs,
-              windowMs: evaluation.blockedMs,
-              syncFsCallBlockedMs: blockedFsCall ? blockedFsCall.blockedMs : null,
-            }, BRAIN_LOOP_FREEZE_LIMITS);
-        if (cause !== "self" && evaluation.blockedMs < BRAIN_LOOP_MACHINE_WAIT_CEILING_MS) {
+        // The grace only makes the wait longer. The cause stays what was
+        // measured: a wait for a lock right after a wake is not low memory.
+        const cause = brainLoopFreezeCause({
+          majorFaults,
+          minorFaults,
+          cpuMs,
+          windowMs: evaluation.blockedMs,
+          syncFsCallBlockedMs: blockedFsCall ? blockedFsCall.blockedMs : null,
+        }, BRAIN_LOOP_FREEZE_LIMITS);
+        if ((cause !== "self" || inPostWakeGrace) && evaluation.blockedMs < BRAIN_LOOP_MACHINE_WAIT_CEILING_MS) {
           if (!machineWait) {
             machineWait = { cause, heartbeatWallMs: lastHeartbeatWallMs, evidenceAtMs: null };
             try {
@@ -599,6 +599,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
                 pid: process.pid,
                 lastCommand,
                 cause,
+                afterWake: inPostWakeGrace,
                 blockedMs: evaluation.blockedMs,
                 majorFaults,
                 minorFaults,

@@ -126,10 +126,10 @@ export type ReclaimOptions = {
 };
 
 /**
- * How much earlier than the pidfile timestamp a genuine runtime may have
- * started. Our runtime starts a beat BEFORE its pidfile is written (the file
- * lands only after a successful connect), so a small negative skew is normal;
- * minutes of it are not.
+ * How far from the pidfile timestamp a genuine runtime may have started. Our
+ * runtime starts a beat BEFORE its pidfile is written (the file lands only
+ * after a successful connect), and a clock can be corrected in between, so a
+ * small skew is normal; minutes of it are not.
  */
 const START_TIME_TOLERANCE_MS = 120_000;
 
@@ -179,9 +179,12 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
   if (!record) return { action: "none", reason: "no pidfile" };
 
   if (record.pid === process.pid) {
-    // Only reachable if a host reuses a home its own previous incarnation
-    // wrote. Killing ourselves would be a spectacular own goal.
-    return { action: "left", pid: record.pid, reason: "pidfile names this process" };
+    // The runtime is always a child process, so its pid cannot be ours while it
+    // runs: it is gone and the OS gave us its pid. A container that starts the
+    // same processes each time does that on every start, so leaving the record
+    // would refuse this home for good.
+    await removeRuntimePidfile(home);
+    return { action: "none", reason: "the recorded pid now belongs to this process" };
   }
 
   if (endpointComparisonKey(record.socketPath) !== endpointComparisonKey(socketPath)) {
@@ -237,8 +240,8 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
   // home), the process is alive, and nothing answers the socket — every check
   // above passes and we SIGTERM, then SIGKILL, an innocent process. Silently.
   //
-  // A process that started before our record was written cannot be the process
-  // our record describes. If the start time cannot be read at all we decline to
+  // A process that started long before our record was written, or any time after
+  // it, cannot be the process our record describes. If the start time cannot be read at all we decline to
   // kill: an unverified pid stays alive, because a leaked runtime is recoverable
   // and killing the wrong process is not.
   const startedAt = Date.parse(record.startedAt);
@@ -250,12 +253,12 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
       reason: "could not read the process start time to confirm the pid was not recycled",
     };
   }
-  if (Number.isFinite(startedAt) && processStart.getTime() < startedAt - START_TIME_TOLERANCE_MS) {
+  if (Number.isFinite(startedAt) && Math.abs(processStart.getTime() - startedAt) > START_TIME_TOLERANCE_MS) {
     await removeRuntimePidfile(home);
     return {
       action: "left",
       pid: record.pid,
-      reason: `pid ${record.pid} predates the pidfile (started ${processStart.toISOString()}, recorded ${record.startedAt}) — it was recycled to another process`,
+      reason: `pid ${record.pid} does not match the pidfile (started ${processStart.toISOString()}, recorded ${record.startedAt}) — it was recycled to another process`,
     };
   }
 

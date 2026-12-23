@@ -70,6 +70,7 @@ export function createRoutedCredentialStore(args: {
     updateKeySync: (key, mutator) => {
       updateCredentialKeySync(storeFor(key), key, mutator);
     },
+    waitUntilWritable: async (key) => await storeFor(key).waitUntilWritable?.(key) ?? true,
     credentialStoreIdentity: () => args.fileStore.credentialStoreIdentity?.()
       ?? args.primary.credentialStoreIdentity?.()
       ?? "ade.routed-credential-store",
@@ -177,6 +178,7 @@ export function createLazyCredentialStore(build: () => SyncCredentialStore): Syn
     updateKeySync: (key, mutator) => {
       updateCredentialKeySync(resolve(), key, mutator);
     },
+    waitUntilWritable: async (key) => await resolve().waitUntilWritable?.(key) ?? true,
     // Not built by a question about the last read: before the first call,
     // there was no read.
     getLastReadState: () => store?.getLastReadState?.() ?? (buildFailed ? "unreadable" : "missing"),

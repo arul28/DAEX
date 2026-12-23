@@ -27,6 +27,7 @@ import {
   type AccountAuthService,
   type AccountSessionRecord,
 } from "./accountAuthService";
+import { createUnsavedSessionSpare } from "./accountUnsavedSession";
 
 /** ADE's production Clerk app signs in on ADE Web's page, with Clerk's authorize URL in `?continue=`. */
 function clerkAuthorizeUrl(signInUrl: string): URL {
@@ -3784,6 +3785,49 @@ describe("AccountAuthService when the credential store cannot be written", () =>
     await service.getAccessToken();
     await overlapping;
     expect(JSON.parse(store.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY)!)).toMatchObject({ refreshToken: "refresh-4" });
+  });
+
+  it("hands a refreshed session it could not save to the next process, which never sends the spent token", async () => {
+    let nowMs = Date.parse("2026-07-14T12:00:00.000Z");
+    const refusing = { on: true };
+    const store = createStoreRefusingTheSessionWrite(refusing);
+    const spareStore = new MemoryCredentialStore();
+    store.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify(storedSession({ accessToken: jwt({ sub: "user_old", exp: 1 }) })));
+    const sent: (string | null)[] = [];
+    const fetchImpl = async (input: string, init?: RequestInit) => {
+      if (input.endsWith("/oauth/userinfo")) return jsonResponse({});
+      sent.push(new URLSearchParams(String(init?.body)).get("refresh_token"));
+      const accessToken = jwt({ sub: "user_old", exp: Math.floor(nowMs / 1000) + 3_600 });
+      return jsonResponse({ access_token: accessToken, refresh_token: `refresh-${sent.length}`, expires_in: 3_600 });
+    };
+    const getOAuthConfig = () => ({ issuer: "https://clerk.example.test", clientId: "client-public" });
+    const startProcess = () => {
+      const unsavedSessionSpare = createUnsavedSessionSpare(spareStore);
+      const service = createAccountAuthService({ credentialStore: store, unsavedSessionSpare, getOAuthConfig, fetchImpl, refreshRotationWaitMs: 0, now: () => nowMs });
+      activeServices.push(service);
+      return service;
+    };
+
+    const token = await startProcess().getAccessToken();
+    // The process ends here, with the new session still not saved.
+    await expect(startProcess().getAccessToken()).resolves.toBe(token);
+    nowMs += 3_600_000;
+    refusing.on = false;
+    await startProcess().getAccessToken();
+    expect(sent).toEqual(["refresh-old", "refresh-1"]);
+    expect(JSON.parse(store.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY)!)).toMatchObject({ refreshToken: "refresh-2" });
+    expect(spareStore.values.size).toBe(0);
+  });
+
+  it("does not spend the refresh token while another process holds the credential file", async () => {
+    const store = Object.assign(new MemoryCredentialStore(), { waitUntilWritable: async () => false });
+    store.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify(storedSession({ accessToken: jwt({ sub: "user_old", exp: 1 }) })));
+    const fetchImpl = vi.fn(async () => jsonResponse({}));
+    const getOAuthConfig = () => ({ issuer: "https://clerk.example.test", clientId: "client-public" });
+    const service = createAccountAuthService({ credentialStore: store, getOAuthConfig, fetchImpl });
+    activeServices.push(service);
+    await expect(service.getAccessToken()).rejects.toBeInstanceOf(AccountRefreshUnavailableError);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

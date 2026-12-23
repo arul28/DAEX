@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
 import { safeJsonParse } from "../../../../desktop/src/main/services/shared/utils";
+import { isExclusiveFileLockContention } from "../../lib/exclusiveFileLock";
+import { releaseLockFile, tryClaimLockFile, type LockFileClaim } from "../../../../desktop/src/main/services/shared/lockFile";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { DEFAULT_ADE_TUNNEL_RELAY_URL } from "../../../../desktop/src/shared/accountDirectory";
 import { FileStampedMemo, readTextIfExists } from "../../lib/fileStampedMemo";
@@ -27,8 +29,6 @@ export type SyncRelayPreference = {
   changedAt: string | null;
 };
 
-const IDENTITY_ROTATION_LOCK_STALE_MS = 30_000;
-const IDENTITY_ROTATION_LOCK_VERSION = 1;
 const IDENTITY_CONFIG_LOCK_WAIT_MS = 2_000;
 const IDENTITY_CONFIG_LOCK_RETRY_MS = 10;
 
@@ -162,18 +162,6 @@ type IdentityFileRead = {
 type SyncCloudRelayStoreLogger = {
   info?: (event: string, data?: Record<string, unknown>) => void;
   warn?: (event: string, data?: Record<string, unknown>) => void;
-};
-
-type RotationLockOwner = {
-  version: typeof IDENTITY_ROTATION_LOCK_VERSION;
-  pid: number;
-  token: string;
-  createdAt: string;
-};
-
-type RotationLockLease = {
-  fd: number;
-  owner: RotationLockOwner;
 };
 
 /** Default relay base URL: env override wins, else the deployed worker. */
@@ -614,102 +602,14 @@ export function createSyncCloudRelayStore(args: {
     };
   };
 
-  const readRotationLock = (): { owner: RotationLockOwner | null; text: string; ageMs: number } | null => {
-    try {
-      const text = fs.readFileSync(rotationLockPath, "utf8");
-      const raw = safeJsonParse<Partial<RotationLockOwner>>(text, {});
-      const owner = raw.version === IDENTITY_ROTATION_LOCK_VERSION
-        && typeof raw.pid === "number" && Number.isInteger(raw.pid) && raw.pid > 0
-        && typeof raw.token === "string" && raw.token.length >= 16
-        && typeof raw.createdAt === "string"
-        ? raw as RotationLockOwner
-        : null;
-      return {
-        owner,
-        text,
-        ageMs: Math.max(0, Date.now() - fs.statSync(rotationLockPath).mtimeMs),
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const isPidAlive = (pid: number): boolean => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code !== "ESRCH";
-    }
-  };
-
-  const acquireRotationLock = (): RotationLockLease | null => {
-    const owner: RotationLockOwner = {
-      version: IDENTITY_ROTATION_LOCK_VERSION,
-      pid: process.pid,
-      token: randomBytes(16).toString("hex"),
-      createdAt: new Date().toISOString(),
-    };
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        const fd = fs.openSync(rotationLockPath, "wx", 0o600);
-        try {
-          fs.writeFileSync(fd, `${JSON.stringify(owner)}\n`, "utf8");
-          fs.fsyncSync(fd);
-          return { fd, owner };
-        } catch (error) {
-          fs.closeSync(fd);
-          try {
-            fs.unlinkSync(rotationLockPath);
-          } catch {
-            // Preserve the original lock-write failure.
-          }
-          throw error;
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        if (attempt > 0) return null;
-        const existing = readRotationLock();
-        if (!existing) continue;
-        if (existing.owner && isPidAlive(existing.owner.pid)) return null;
-        if (!existing.owner && existing.ageMs < IDENTITY_ROTATION_LOCK_STALE_MS) return null;
-        const latest = readRotationLock();
-        if (!latest || latest.text !== existing.text) return null;
-        try {
-          fs.unlinkSync(rotationLockPath);
-        } catch (unlinkError) {
-          if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") return null;
-        }
-      }
-    }
-    return null;
-  };
-
-  const acquireRotationLockWithWait = (waitMs: number): RotationLockLease | null => {
+  const acquireRotationLockWithWait = (waitMs: number): LockFileClaim | null => {
     const deadline = Date.now() + Math.max(0, waitMs);
     while (true) {
-      const lease = acquireRotationLock();
-      if (lease) return lease;
+      const attempt = tryClaimLockFile(rotationLockPath, isExclusiveFileLockContention, { heldBriefly: true });
+      if (!("heldError" in attempt)) return attempt;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) return null;
       Atomics.wait(lockWaiter, 0, 0, Math.min(IDENTITY_CONFIG_LOCK_RETRY_MS, remainingMs));
-    }
-  };
-
-  const releaseRotationLock = (lease: RotationLockLease): void => {
-    try {
-      fs.closeSync(lease.fd);
-    } finally {
-      const current = readRotationLock();
-      if (current?.owner?.token === lease.owner.token) {
-        try {
-          fs.unlinkSync(rotationLockPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            // Cleanup is best effort; a later owner can reap this dead PID lock.
-          }
-        }
-      }
     }
   };
 
@@ -823,7 +723,7 @@ export function createSyncCloudRelayStore(args: {
       identityMemo.remember(identityKey, outcome.state);
       return { state: outcome.state, result: outcome.result };
     } finally {
-      releaseRotationLock(lease);
+      releaseLockFile(lease);
     }
   };
 

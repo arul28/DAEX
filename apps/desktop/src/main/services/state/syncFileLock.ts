@@ -93,7 +93,10 @@ function snapshotLock(lockPath: string): { raw: string; mtimeMs: number } | null
 function isStale(snapshot: { raw: string; mtimeMs: number }, host: string): boolean {
   if (Date.now() - snapshot.mtimeMs > LOCK_CEILING_MS) return true;
   const owner = readLockOwner(snapshot.raw);
-  return owner?.pid != null && owner.host === host && !processAlive(owner.pid);
+  if (owner?.pid == null || owner.host !== host) return false;
+  // The lock is held within one synchronous call, so one under this process's
+  // own id is from an earlier process that had the same id.
+  return owner.pid === process.pid || !processAlive(owner.pid);
 }
 
 function sleepSync(ms: number): void {

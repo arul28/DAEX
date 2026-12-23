@@ -680,7 +680,10 @@ export class CliProxyApiSupervisor {
       ) this.markStateHealthy(pid);
     }).catch(() => {
       // Keep the previous timestamp. The resolver will reject this state once
-      // it ages out, even if a stale PID is still present.
+      // it ages out, even if a stale PID is still present. An adopted pid may
+      // be another process that reused it, so the next `ensureRunning` checks
+      // it again instead of trusting it for good.
+      if (child === null && this.adoptedPid === pid) this.adoptedPid = null;
     }).finally(() => {
       this.healthCheckPromise = null;
     });

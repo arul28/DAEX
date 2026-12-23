@@ -17,7 +17,9 @@
  * a live peer's in-flight exchange is waited out, not raced.
  */
 
+import { CredentialFileLockTimeoutError } from "../credentials/credentialFileIo";
 import type { SyncCredentialStore } from "../credentials/credentialStore";
+import { lockOwnerIsGone } from "../../../../desktop/src/main/services/shared/lockFile";
 import {
   supportsAtomicCredentialUpdate,
   updateCredentialKeySync,
@@ -54,7 +56,9 @@ export type RotationJournalEntry = {
 
 export type RotationJournalBeginResult =
   | { kind: "acquired"; takeover: boolean }
-  | { kind: "peer_in_flight"; entry: RotationJournalEntry };
+  | { kind: "peer_in_flight"; entry: RotationJournalEntry }
+  /** Another process holds the store, so the new token could not be saved either. */
+  | { kind: "store_busy" };
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -92,18 +96,6 @@ function describeJournalPeer(entry: RotationJournalEntry): string {
   return `started_at:${entry.startedAt} pid:${entry.pid} source:${entry.source ?? "unknown"}`;
 }
 
-function defaultPidAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the process exists; this caller just cannot signal it. Treat it
-    // as live so we do not steal a refresh that is still in flight.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
 export type RotationJournalArgs = {
   credentialStore: SyncCredentialStore;
   /** Clock, so tests can pin `startedAt`. */
@@ -132,7 +124,9 @@ export type RotationJournal = {
    * Compare-and-swap begin. A live peer's journal for this (or any) generation
    * is left untouched and reported as `peer_in_flight` so the caller waits
    * instead of burning the rotating grant at Clerk. A dead peer's journal is
-   * taken over and treated as an interrupted rotation.
+   * taken over and treated as an interrupted rotation. `store_busy` means the
+   * caller must not spend the token now: the journal goes through the same
+   * lock as the token that would replace it.
    */
   tryBegin: (entry: {
     oldRefreshTokenHash: string;
@@ -154,7 +148,9 @@ type BeginDecision =
   | { kind: "peer_in_flight"; entry: RotationJournalEntry };
 
 export function createRotationJournal(args: RotationJournalArgs): RotationJournal {
-  const pidAlive = args.pidAlive ?? defaultPidAlive;
+  const ownerRuns = (entry: RotationJournalEntry): boolean => args.pidAlive
+    ? args.pidAlive(entry.pid)
+    : entry.pid > 0 && !lockOwnerIsGone({ id: null, pid: entry.pid, startId: null, createdAtMs: Date.parse(entry.startedAt) });
 
   const read = (): RotationJournalEntry | null => {
     try {
@@ -190,7 +186,7 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
     const peerFresh = Number.isFinite(peerAgeMs)
       && peerAgeMs >= 0
       && peerAgeMs < ROTATION_JOURNAL_PEER_MAX_AGE_MS;
-    if (existing.pid !== args.pid && pidAlive(existing.pid) && peerFresh) {
+    if (existing.pid !== args.pid && peerFresh && ownerRuns(existing)) {
       return { kind: "peer_in_flight", entry: existing };
     }
     return {
@@ -295,7 +291,8 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
       return finalizeBegin(decision, entry, {
         alreadyPersisted: decision.kind === "write",
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof CredentialFileLockTimeoutError) return { kind: "store_busy" };
       return { kind: "acquired", takeover: false };
     }
   };

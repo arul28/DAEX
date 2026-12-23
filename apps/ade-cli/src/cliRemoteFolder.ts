@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { lockOwnerIsGone } from "../../desktop/src/main/services/shared/lockFile";
 import { pathComparisonKey } from "../../desktop/src/main/services/shared/pathCompare";
 import { pathIsWithinRoot } from "../../desktop/src/shared/pathContainment";
 import { findProjectRoots, getGitRemote, isRecord, type JsonObject } from "./cli";
@@ -344,8 +345,9 @@ const FOLLOW_LOCK_STALE_MS = 5 * 60_000;
 function lockHolder(lock: string): number | null {
   try {
     if (Date.now() - fs.statSync(lock).mtimeMs > FOLLOW_LOCK_STALE_MS) return null;
-    const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };
-    return typeof held.pid === "number" && held.pid !== process.pid && processAlive(held.pid) ? held.pid : null;
+    const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown; startedAt?: unknown };
+    if (typeof held.pid !== "number" || held.pid === process.pid) return null;
+    return lockOwnerIsGone({ id: null, pid: held.pid, startId: null, createdAtMs: Date.parse(String(held.startedAt)) }) ? null : held.pid;
   } catch {
     return null;
   }

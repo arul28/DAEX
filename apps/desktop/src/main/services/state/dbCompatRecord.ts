@@ -286,6 +286,9 @@ const SNAPSHOT_HEADROOM_BYTES = 256 * 1024 * 1024;
 /** Pages copied per step; small steps keep the event loop free on big files. */
 const SNAPSHOT_PAGES_PER_STEP = 256;
 
+/** The copies this process is writing now. */
+const snapshotTempsInUse = new Set<string>();
+
 /**
  * Removes half-written snapshots left by a process that was killed mid-copy.
  * Each is as big as the database, so left in place one eats the room the next
@@ -303,12 +306,15 @@ function sweepAbandonedSnapshotTemps(dbPath: string): void {
   for (const name of names) {
     if (!name.startsWith(prefix)) continue;
     const pid = Number(/\.(\d+)\.tmp$/.exec(name)?.[1]);
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
-    try {
-      process.kill(pid, 0);
-      continue; // Still copying.
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "EPERM") continue;
+    if (!Number.isInteger(pid) || pid <= 0 || snapshotTempsInUse.has(path.join(directory, name))) continue;
+    // Any other under this process's pid is from an earlier process that had it.
+    if (pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+        continue; // Still copying.
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "EPERM") continue;
+      }
     }
     try { fs.rmSync(path.join(directory, name), { force: true }); } catch { /* best effort */ }
   }
@@ -391,6 +397,7 @@ export async function snapshotDatabaseBeforeVersionChange(args: {
   if (fs.existsSync(destination)) return null;
   const temporary = `${destination}.${process.pid}.tmp`;
   const startedAt = Date.now();
+  snapshotTempsInUse.add(temporary);
   try {
     await fsp.rm(temporary, { force: true });
     await backup(db, temporary, { rate: SNAPSHOT_PAGES_PER_STEP });
@@ -402,6 +409,8 @@ export async function snapshotDatabaseBeforeVersionChange(args: {
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
+  } finally {
+    snapshotTempsInUse.delete(temporary);
   }
   logger.info("db.snapshot_written", {
     dbPath,

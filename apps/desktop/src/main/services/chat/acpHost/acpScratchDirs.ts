@@ -27,14 +27,18 @@ export function acpScratchRoot(): string {
   return path.join(os.tmpdir(), SCRATCH_ROOT_NAME);
 }
 
-/** A fresh path for one launch. Pure: nothing is created until the spawn. */
+/** The directories this process handed out. Any other under its pid is from an earlier process with the same pid. */
+const ownDirNames = new Set<string>();
+
+/** A fresh path for one launch. Nothing is created until the spawn. */
 export function allocateAcpScratchDir(provider: string): string {
   const safeProvider = provider.toLowerCase().replace(/[^a-z0-9]/g, "") || "agent";
-  return path.join(acpScratchRoot(), `${process.pid}-${safeProvider}-${randomBytes(4).toString("hex")}`);
+  const name = `${process.pid}-${safeProvider}-${randomBytes(4).toString("hex")}`;
+  ownDirNames.add(name);
+  return path.join(acpScratchRoot(), name);
 }
 
 function processIsAlive(pid: number): boolean {
-  if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
     return true;
@@ -62,7 +66,8 @@ export async function sweepStaleAcpScratchDirs(root: string = acpScratchRoot()):
     const match = OWNER_PATTERN.exec(name);
     if (!match) continue;
     const owner = Number(match[1]);
-    if (!Number.isSafeInteger(owner) || owner <= 0 || processIsAlive(owner)) continue;
+    if (!Number.isSafeInteger(owner) || owner <= 0) continue;
+    if (owner === process.pid ? ownDirNames.has(name) : processIsAlive(owner)) continue;
     try {
       await fs.promises.rm(path.join(root, name), { recursive: true, force: true, maxRetries: 3 });
       removed += 1;

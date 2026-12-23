@@ -1,8 +1,15 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  lockOwnerIsGone,
+  processStartId,
+  releaseLockFile,
+  tryClaimLockFile,
+  type LockFileClaim,
+} from "../../../desktop/src/main/services/shared/lockFile";
 import { ExclusiveFileLockTimeoutError, withExclusiveFileLock } from "./exclusiveFileLock";
 
 const tempDirs: string[] = [];
@@ -81,5 +88,65 @@ describe("withExclusiveFileLock", () => {
 
     release();
     await holder;
+  });
+});
+
+describe("the owner of a lock file", () => {
+  const HOUR_MS = 3_600_000;
+  const isExists = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "EEXIST";
+  let dir = "";
+  let lockPath = "";
+  let peer: ChildProcess;
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-lock-file-"));
+    lockPath = path.join(dir, "peer.lock");
+    // A live process that holds the lock, as an older build writes it.
+    peer = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const fd = fs.openSync(process.argv[1], "wx");
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+      process.stdout.write("held");
+      setInterval(() => fd, 1000);
+    `, lockPath], { stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise((resolve, reject) => {
+      peer.stdout!.once("data", resolve);
+      peer.once("exit", reject);
+    });
+  });
+
+  afterAll(async () => {
+    if (peer.exitCode === null && peer.signalCode === null) {
+      peer.kill();
+      await new Promise((resolve) => peer.once("exit", resolve));
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("tells a live holder from a later process with the same id", () => {
+    const pid = peer.pid!;
+    const startId = processStartId(pid);
+    // Held for hours by a process that still runs: never taken, whatever its age.
+    expect(lockOwnerIsGone({ id: "a", pid, startId, createdAtMs: Date.now() - 14 * HOUR_MS })).toBe(false);
+    if (process.platform === "win32") return;
+    expect(startId).not.toBeNull();
+    expect(lockOwnerIsGone({ id: "a", pid, startId: `${startId}0`, createdAtMs: Date.now() - 14 * HOUR_MS })).toBe(true);
+    // An older build's lock names no start: written before this process began, so not by it.
+    expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() - 14 * HOUR_MS })).toBe(true);
+    expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() + HOUR_MS })).toBe(false);
+  });
+
+  it("leaves a live holder's lock alone, takes it once that process is killed, and keeps it against itself", async () => {
+    expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
+
+    peer.kill("SIGKILL");
+    await new Promise((resolve) => peer.once("exit", resolve));
+
+    const claim = tryClaimLockFile(lockPath, isExists) as LockFileClaim;
+    expect(claim).toHaveProperty("id");
+    // This process's own id is on the lock, and here that does mean held.
+    expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
+    releaseLockFile(claim);
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });

@@ -12,6 +12,7 @@ import {
   writeFileFsyncSync,
   type WindowsLockRetryOptions,
 } from "./layerFileIo";
+import { lockOwnerIsGone, ownProcessStartId } from "../lockFile";
 import {
   hasConfiguredPublicKeys,
   parseAndVerifyLayerManifest,
@@ -86,36 +87,13 @@ function approxOsBootTimeMs(nowMs = Date.now()): number {
   return Number.isFinite(uptimeMs) && uptimeMs >= 0 ? Math.floor(nowMs - uptimeMs) : 0;
 }
 
-/**
- * On Linux, reads `/proc/<pid>/stat` field 22 (`starttime` in 100 Hz ticks since
- * boot) synchronously with zero subprocesses to detect same-boot PID recycling.
- * Returns `null` on non-Linux or if unreadable.
- */
-function readLinuxProcessStartTimeMs(pid: number, currentBootMs: number): number | null {
-  if (process.platform !== "linux" || currentBootMs <= 0) return null;
-  try {
-    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const closeParen = raw.lastIndexOf(")");
-    if (closeParen < 0) return null;
-    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
-    // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
-    const startTicks = Number(fields[19]);
-    if (!Number.isFinite(startTicks) || startTicks < 0) return null;
-    // Linux USER_HZ is 100 ticks/sec (10 ms/tick) across standard x86_64/arm64 kernels.
-    return currentBootMs + startTicks * 10;
-  } catch {
-    return null;
-  }
-}
-
-function isLockHolderPidAlive(pid: number): boolean {
+function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // Only ESRCH confirms the owner is dead; EPERM or any other error means
-    // ownership is inconclusive and the lock must NOT be reclaimed.
+    // Only ESRCH confirms the process is dead; EPERM or any other error is inconclusive.
     return errorCodeOf(error) !== "ESRCH";
   }
 }
@@ -143,32 +121,28 @@ function inspectStaleLock(lockPath: string, currentRealMs: number): { stale: boo
   const lines = trimmed.split(/\r?\n/);
   const holderPid = Number(lines[0]);
   const stampedMs = Number(lines[1]);
+  const startId = lines[4]?.trim() || null;
   const bootMs = approxOsBootTimeMs(currentRealMs);
   // A lock created before the current OS boot cannot belong to a live owner
-  // (even if the PID was recycled after reboot).
-  const predatesCurrentBoot = Number.isFinite(stampedMs)
+  // (even if the PID was recycled after reboot). A start id says so exactly;
+  // this sum is for locks without one (Windows, older builds).
+  const predatesCurrentBoot = !startId
+    && Number.isFinite(stampedMs)
     && stampedMs > 0
     && bootMs > 0
     && stampedMs < bootMs - OS_BOOT_TOLERANCE_MS;
   if (predatesCurrentBoot) {
     return { stale: true, content: raw };
   }
-  // Never reap a lock owned by the current process or any still-live PID whose
-  // process start time is consistent with the lock timestamp.
-  if (!Number.isInteger(holderPid) || holderPid <= 0 || holderPid === process.pid) {
-    return { stale: false, content: raw };
-  }
-  if (!isLockHolderPidAlive(holderPid)) {
-    return { stale: true, content: raw };
-  }
-  // Same-boot PID recycle check on Linux via `/proc/<pid>/stat` starttime.
-  if (Number.isFinite(stampedMs) && stampedMs > 0) {
-    const procStartMs = readLinuxProcessStartTimeMs(holderPid, bootMs);
-    if (procStartMs !== null && procStartMs > stampedMs + OS_BOOT_TOLERANCE_MS) {
-      return { stale: true, content: raw };
-    }
-  }
-  return { stale: false, content: raw };
+  if (!Number.isInteger(holderPid) || holderPid <= 0) return { stale: false, content: raw };
+  // The lock is held within one synchronous call, so one under this process's
+  // own id is only its own when it carries this process's nonce. Any other is
+  // from an earlier process that had the same id.
+  if (holderPid === process.pid) return { stale: !raw.includes(`\n${PROCESS_REAP_NONCE}\n`), content: raw };
+  return {
+    stale: lockOwnerIsGone({ id: null, pid: holderPid, startId, createdAtMs: stampedMs > 0 ? stampedMs : Number.NaN }),
+    content: raw,
+  };
 }
 
 /**
@@ -613,7 +587,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       try {
         fd = fs.openSync(stateLockPath, "wx", 0o600);
         createdClaim = true;
-        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n${PROCESS_REAP_NONCE}\n`, "utf8");
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n${PROCESS_REAP_NONCE}\n${ownProcessStartId() ?? ""}\n`, "utf8");
         fs.closeSync(fd);
         fd = null;
         // Verify our claim was not reaped as an empty file during a pause
@@ -1576,7 +1550,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         const pidMatch = STAGING_WRITER_PID_RE.exec(entry.name);
         if (pidMatch) {
           const writerPid = Number(pidMatch[1]);
-          if (writerPid === process.pid || isLockHolderPidAlive(writerPid)) {
+          if (writerPid === process.pid || isPidAlive(writerPid)) {
             continue;
           }
         }
