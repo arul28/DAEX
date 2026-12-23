@@ -28,16 +28,16 @@ type Target = { kind: DeviceKind; laneId: string; pin: OpenProjectBinding; useKe
 async function readProbe(kind: DeviceKind, laneId: string, pin: OpenProjectBinding): Promise<boolean> {
   switch (kind) {
     case "ios": {
-      const listed = await window.ade?.iosSimulator?.deviceList?.({ laneId, installed: true }, pin);
+      const listed = await window.ade?.iosSimulator?.deviceList?.({ laneId, installed: true, known: true }, pin);
       return laneDeviceBooted(listed ?? null);
     }
     case "android": {
-      const status = await window.ade?.androidEmulator?.getStatus?.({ laneId }, pin);
+      const status = await window.ade?.androidEmulator?.getStatus?.({ laneId, known: true }, pin);
       const state = status?.lane?.state;
       return state === "booted" || state === "starting";
     }
     case "screen": {
-      const status = await window.ade?.macDesktop?.getStatus?.({ laneId }, pin);
+      const status = await window.ade?.macDesktop?.getStatus?.({ laneId, startDriver: false }, pin);
       return Boolean(status?.display);
     }
     case "app": {

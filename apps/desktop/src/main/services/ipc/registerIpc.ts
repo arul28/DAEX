@@ -11528,7 +11528,7 @@ export function registerIpc({
     },
   );
 
-  handle(IPC.iosSimulatorGetStatus, async () => ensureIosSimulator().getStatus());
+  handle(IPC.iosSimulatorGetStatus, async (_event, arg = {}) => ensureIosSimulator().getStatus(arg ?? {}));
 
   handle(IPC.iosSimulatorListDevices, async () => ensureIosSimulator().listDevices());
 

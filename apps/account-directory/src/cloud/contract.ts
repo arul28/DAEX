@@ -2934,6 +2934,8 @@ export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
+/** Most lanes one backup report names; the server refuses a longer one. */
+export const CLOUD_BACKUP_MAX_REPORT_LANES = 200;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */
 export const CLOUD_BACKUP_TOO_LARGE_SENTENCE = `This lane's unpushed work is over ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, so DAEX can't save it. Push it to the repository, or remove large files that git doesn't ignore. The computer is kept until then.`;
 /** Said when the account's backups are over `CLOUD_BACKUP_MAX_ACCOUNT_BYTES`. */

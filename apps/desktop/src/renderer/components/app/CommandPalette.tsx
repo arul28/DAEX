@@ -756,7 +756,7 @@ function CommandPaletteBody({
     // keying on the tab alone read the simulator status on every switch.
     if (!open || !tabCopyPin) return undefined;
     let cancelled = false;
-    void window.ade?.iosSimulator?.getStatus(tabCopyPin)?.then((status) => {
+    void window.ade?.iosSimulator?.getStatus(tabCopyPin, { known: true })?.then((status) => {
       if (!cancelled && typeof status.supported === "boolean") {
         setSupportsIosSimulator(status.supported);
       }
