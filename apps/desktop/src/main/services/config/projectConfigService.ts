@@ -87,6 +87,7 @@ import {
   collectSkippedConfigPaths,
   hasConfigKeyValue,
   sanitizeCarryOverAiConfig,
+  sanitizeCarryOverUiConfig,
 } from "./projectConfigCarryOver";
 import { initializeOrRepairAdeProject } from "../projects/adeProjectService";
 import { writeFileAtomic as durableWriteFileAtomic } from "../state/durableFile";
@@ -3432,6 +3433,14 @@ export function createProjectConfigService({
       if (hasConfigKeyValue(local, key)) continue;
       if (key === "ai") {
         const sanitized = sanitizeCarryOverAiConfig(legacy.ai);
+        skippedExecutableKeys.push(...sanitized.skipped);
+        if (!sanitized.value) continue;
+        (merged as Record<string, unknown>)[key] = sanitized.value;
+        importedKeys.push(key);
+        continue;
+      }
+      if (key === "ui") {
+        const sanitized = sanitizeCarryOverUiConfig(legacy.ui);
         skippedExecutableKeys.push(...sanitized.skipped);
         if (!sanitized.value) continue;
         (merged as Record<string, unknown>)[key] = sanitized.value;

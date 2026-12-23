@@ -4,8 +4,11 @@ import { isRecord } from "../shared/utils";
 /**
  * The keys a legacy committed `.ade/ade.yaml` may hand to local config.
  *
- * These are display and preference data only. They cannot start a process or
- * an agent session when carried into local config.
+ * They cannot start a process or an agent session when carried into local
+ * config. Two of them are not display and preference data throughout, so they
+ * are filtered by field: `ai` can hold credentials, permissions and endpoints
+ * (`sanitizeCarryOverAiConfig`), and `ui` holds the public webhook gateway URL
+ * (`sanitizeCarryOverUiConfig`).
  */
 export const CARRY_OVER_IMPORTABLE_KEYS = [
   "project",
@@ -67,6 +70,19 @@ export function collectSkippedConfigPaths(value: unknown, prefix: string, skippe
       skipped.push(childPrefix);
     }
   }
+}
+
+/**
+ * `ui` carries the public webhook gateway base URL. Webhook addresses, with
+ * their secret token, are built on that host, so a repository may not choose it.
+ */
+export function sanitizeCarryOverUiConfig(value: unknown): { value: Record<string, unknown> | undefined; skipped: string[] } {
+  if (!isRecord(value)) return { value: undefined, skipped: ["ui"] };
+  const { webhookGatewayPublicUrl, ...rest } = value;
+  return {
+    value: Object.keys(rest).length ? rest : undefined,
+    skipped: webhookGatewayPublicUrl === undefined ? [] : ["ui.webhookGatewayPublicUrl"],
+  };
 }
 
 export function sanitizeCarryOverAiConfig(value: unknown): CarryOverAiResult {
