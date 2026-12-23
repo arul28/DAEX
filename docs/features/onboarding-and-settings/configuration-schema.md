@@ -89,14 +89,15 @@ list of shared names is private to a computer.
   counts as the repository's when its text is exactly what git writes for a
   commit that was there to be pulled when the file was written: one the followed
   branch or a remote's main branch stood at then, or the one that was fetched
-  last. A pull that merges can put lines of the person's own in such a file, so
-  the text is compared with git's own merge of the two as well (git 2.38 or
-  later). A file the person took out of git (`git rm --cached`) stays theirs:
-  HEAD's log shows git had named it after it was written. The error names up to
-  20 of the files. The person moves or deletes them and opens the project again.
+  last. A pull that merges can put lines of the person's own in such a file, or
+  move it along with a folder that was renamed, so the file is compared with
+  git's own merge of the two as well (git 2.38 or later). A file the person took
+  out of git (`git rm --cached`) stays theirs: HEAD had it after it was written,
+  and either still contains that commit or had it before the remote did. The
+  error names up to 20 of the files. The person moves or deletes them and opens
+  the project again.
 - **Too much to look through** is refused too: more names than git can list in
-  64 MB, more than 200 comparisons, or new files with more than a million names
-  over all the versions of the folder.
+  64 MB, or more than 200 comparisons.
 - **The person's own files in the repository** are fine. A project this computer
   used before the check existed keeps every name its repository has. The project
   list says so (`projectRegistry.databaseUse`: the database there is the one this

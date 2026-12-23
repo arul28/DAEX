@@ -429,6 +429,26 @@ function* check(projectRoot: string, usedHere: UsedHere, thorough = false): Aski
   return git.working ? { kind: "busy" } : outcome;
 }
 
+/** Whether one of the files in this folder is such a file. With very many of them: it can be. */
+function hasFile(folder: string, isSuch: (name: string) => boolean): boolean {
+  let seen = 0;
+  const looksIn = (name: string): boolean => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(folder, name), { withFileTypes: true });
+    } catch (error) {
+      // Not there. One that can't be read can have anything in it.
+      return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+    }
+    seen += entries.length;
+    return seen > 10_000 || entries.some((entry) => {
+      const inner = name ? `${name}/${entry.name}` : entry.name;
+      return entry.isDirectory() ? looksIn(inner) : isSuch(inner);
+    });
+  };
+  return looksIn("");
+}
+
 type Look = { folder: string; checkout: Checkout; before: Known | null; known: Known; hasIndex: boolean; allIsHere: boolean };
 
 function* lookThrough({ folder, checkout, before, known, hasIndex, allIsHere }: Look): Asking<Outcome> {
@@ -487,7 +507,14 @@ function* lookThrough({ folder, checkout, before, known, hasIndex, allIsHere }: 
     const isPersons = accepted.has(shape === "link" ? `${entry.name}@` : entry.name) || wasHere(entry);
     return isPersons && !holdsMemory(entry.name) ? null : { entry, stat };
   };
-  const left = (yield* leftByGit(root, specs, newFile, clockBehind.get(folder) ?? 0)).filter((entry) => {
+  const clockIsBehind = clockBehind.get(folder) ?? 0;
+  const since = before ? before.checkedAt + clockIsBehind : -Infinity;
+  // Before the first check here is little on disk, and there can be years of work in git.
+  const isNew = (name: string): boolean => newFile(`${checkout.prefix}${name}`) !== null;
+  const canBeLeft = before || allIsHere || ADE_DIR_NAMES.some((folderName) =>
+    isNew(folderName) || hasFile(path.join(path.dirname(folder), folderName), (name) => isNew(`${folderName}/${name}`)));
+  const found = canBeLeft ? yield* leftByGit(checkout, specs, newFile, { since, clockIsBehind, allIsHere }) : [];
+  const left = found.filter((entry) => {
     if (!isLeftToRepository(entry, shapeOf(root, entry))) return true;
     repository.add(fold(entry.name));
     return false;
@@ -825,7 +852,9 @@ export function watchDataFolder(
       }
     } catch (error) {
       // A later look tries again, whether it was the disk or git that did not answer.
-      if (isReported || error instanceof Unanswered) return;
+      if (error instanceof Unanswered) return;
+      askAgainAt = Date.now() + ASK_AGAIN_MS;
+      if (isReported) return;
       isReported = true;
       captureError(error, { handled: true, fingerprint: ["data-folder-check", "look-failed"] });
     } finally {

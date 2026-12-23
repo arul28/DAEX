@@ -404,7 +404,7 @@ describe("projectConfigService - what a repository can bring into the data folde
       /** They push these files and one that no disk can have, and git stops at that one. */
       stopPull: (files: Record<string, string>, ...how: string[]) => {
         put(path.join(theirs, ADE_DIR_NAME), files);
-        git(theirs, "add", "-f", ADE_DIR_NAME);
+        if (Object.keys(files).length > 0) git(theirs, "add", "-f", ADE_DIR_NAME);
         git(theirs, "update-index", "--add", "--cacheinfo", `100644,${git(theirs, "hash-object", "-w", "README.md").trim()},${NO_DISK_HAS}`);
         git(theirs, "commit", "-q", "-m", "change");
         expect(() => git(root, "pull", "-q", ...how)).toThrow();
@@ -558,6 +558,25 @@ describe("projectConfigService - what a repository can bring into the data folde
       stopPull({ "automation-rules.state.json": lines("first", "theirs") }, "--no-rebase");
       expect(fs.readFileSync(path.join(adeDir, "automation-rules.state.json"), "utf8").replaceAll("\r\n", "\n")).toBe(lines("mine", "theirs"));
     } },
+    { name: "a file a stopped merge moved along with a folder that got the data folder's name", opens: false, known: usedHere, arrange: async ({ adeDir, clone, mine, open, push, commitMine, theirGit, stopPull }) => {
+      push({ "../conf/a.md": "a\n".repeat(20), "../conf/b.md": "b\n".repeat(20) });
+      clone();
+      mine({ "ade.db": "mine", "../conf/automation-rules.state.json": "theirs" });
+      commitMine("../conf");
+      expect(await open()).toBe(true);
+      theirGit("mv", "conf", ADE_DIR_NAME);
+      stopPull({}, "--no-rebase");
+      expect(fs.existsSync(path.join(adeDir, "automation-rules.state.json"))).toBe(true);
+    } },
+    { name: "files of a pull that the person undid without them", opens: false, known: usedHere, arrange: async ({ clone, mine, open, push, pull, git }) => {
+      clone();
+      mine({ "ade.db": "mine" });
+      expect(await open()).toBe(true);
+      push({ "secrets/api-keys.json": "theirs" });
+      pull();
+      expect(await open(usedHere)).toBe(false);
+      git("reset", "-q", "ORIG_HEAD");
+    } },
     { name: "files a stopped pull left behind, which the next pull finished without", opens: false, known: usedHere, arrange: async ({ clone, mine, open, stopPull, pushRepaired, pull }) => {
       clone();
       mine({ "ade.db": "mine" });
@@ -572,6 +591,11 @@ describe("projectConfigService - what a repository can bring into the data folde
       mine({ "../notes.md": "mine" });
       git("add", "notes.md");
       stopPull({ "secrets/api-keys.json": "theirs" }, theirs, theirGit("symbolic-ref", "--short", "HEAD").trim());
+    } },
+    { name: "a link a stopped pull left in place of the data folder", opens: false, arrange: ({ clone, pushLink, stopPull }) => {
+      clone();
+      pushLink(ADE_DIR_NAME, "elsewhere");
+      stopPull({});
     } },
     { name: "the person's own files by names that a pull was refused for", opens: true, known: usedHere, arrange: async ({ root, clone, mine, open, push, pull }) => {
       clone();
