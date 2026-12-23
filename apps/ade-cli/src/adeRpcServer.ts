@@ -9377,6 +9377,7 @@ async function runTool(args: {
             scoutChat: () => scoutChatOf(runtime, session),
             chats: runtime.agentChatService,
             logger: runtime.logger,
+            analytics: runtime.productAnalyticsService,
             signal: session.connectionSignal,
             invoke: invokeAction,
           });

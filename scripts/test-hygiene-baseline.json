@@ -99,16 +99,8 @@
     "apps/ade-cli/src/services/account/removedAccountCleanup.test.ts": {
       "no-splinter-test-file": 1
     },
-    "apps/ade-cli/src/services/bots/botComputerRelease.test.ts": {
-      "no-wall-clock-sleep": 2,
-      "no-splinter-test-file": 1
-    },
     "apps/ade-cli/src/services/bots/botHostRouter.test.ts": {
       "no-wall-clock-sleep": 1
-    },
-    "apps/ade-cli/src/services/bots/cloudBootBot.test.ts": {
-      "no-wall-clock-sleep": 2,
-      "no-splinter-test-file": 1
     },
     "apps/ade-cli/src/services/cloudChats/cloudChatRestore.test.ts": {
       "no-splinter-test-file": 1

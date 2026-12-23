@@ -9,6 +9,7 @@
  * command waits any more is kept for a short time, and the scout is told to
  * run its command again.
  */
+import { reportScoutPurchase } from "../../../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import type { CardRequestChatInput } from "../../../../desktop/src/main/services/chat/chatCardRequest";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
@@ -30,6 +31,8 @@ export type PurchaseQuestionsDeps = {
     Promise<Awaited<ReturnType<CardRequestChatInput>> & { byPerson?: boolean }>;
   wakeChat: (input: { sessionId: string; text: string }) => Promise<unknown>;
   logger: { info(event: string, data?: Record<string, unknown>): void; warn(event: string, data?: Record<string, unknown>): void };
+  /** Told once per card how it ended. */
+  onAnswered?: (outcome: "approved" | "declined" | "timeout") => void;
   now?: () => number;
   waitMs?: number;
 };
@@ -92,6 +95,8 @@ export function createPurchaseQuestions(deps: PurchaseQuestionsDeps) {
       })().then((answer) => {
         cards.delete(id);
         deps.logger.info("bots.purchase_answered", { answer: answer.kind, waited: card.waiting > 0 });
+        if (answer.kind !== "no") deps.onAnswered?.(answer.kind === "yes" ? "approved" : "timeout");
+        else if (!answer.byAgent) deps.onAnswered?.("declined");
         if (answer.kind === "yes") keepApprovals(chat, new Map([[step.key, now()]]));
         if (!card.waiting && answer.kind !== "unanswered") {
           void deps.wakeChat({ sessionId: chat, text: wakeText(step, answer) })
@@ -194,9 +199,23 @@ type ScoutPressChats = {
   messageSession: (input: { sessionId: string; text: string; kind: "wake" }, options: { wakeChain: "person" }) => Promise<unknown>;
 };
 
+type ScoutPress = {
+  domain: string;
+  action: string;
+  /** The object the action is called with: the guard is stamped on it. */
+  input: unknown;
+  /** The calling chat when it is a scout's. */
+  scoutChat: () => Promise<string | null>;
+  chats: ScoutPressChats | null | undefined;
+  logger: PurchaseQuestionsDeps["logger"];
+  analytics: Parameters<typeof reportScoutPurchase>[0];
+  signal?: AbortSignal | null;
+  invoke: () => Promise<unknown>;
+};
+
 /** One per runtime's chats: its open purchase cards and the person's unused yes answers. */
 const questionsByChats = new WeakMap<object, PurchaseQuestions>();
-function questionsOf(chats: ScoutPressChats | null | undefined, logger: PurchaseQuestionsDeps["logger"]): PurchaseQuestions | null {
+function questionsOf({ chats, logger, analytics }: Pick<ScoutPress, "chats" | "logger" | "analytics">): PurchaseQuestions | null {
   if (!chats?.requestChatInput) return null;
   let questions = questionsByChats.get(chats);
   if (!questions) {
@@ -204,6 +223,7 @@ function questionsOf(chats: ScoutPressChats | null | undefined, logger: Purchase
       requestChatInput: (input) => chats.requestChatInput!(input),
       // The person's own answer: never held back as one wake too many.
       wakeChat: (input) => chats.messageSession({ ...input, kind: "wake" }, { wakeChain: "person" }),
+      onAnswered: (outcome) => reportScoutPurchase(analytics, outcome),
       logger,
     });
     questionsByChats.set(chats, questions);
@@ -221,24 +241,13 @@ const PURCHASE_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
  * Runs one action, and asks the person first when it is a scout's press that
  * buys something. The guard is the brain's alone: a caller's own copy is dropped.
  */
-export async function guardScoutPress(args: {
-  domain: string;
-  action: string;
-  /** The object the action is called with: the guard is stamped on it. */
-  input: unknown;
-  /** The calling chat when it is a scout's. */
-  scoutChat: () => Promise<string | null>;
-  chats: ScoutPressChats | null | undefined;
-  logger: PurchaseQuestionsDeps["logger"];
-  signal?: AbortSignal | null;
-  invoke: () => Promise<unknown>;
-}): Promise<unknown> {
+export async function guardScoutPress(args: ScoutPress): Promise<unknown> {
   const input = args.input && typeof args.input === "object" ? args.input as Record<string, unknown> : null;
   const canPress = Object.hasOwn(PURCHASE_ACTIONS, args.domain) && PURCHASE_ACTIONS[args.domain]!.has(args.action);
   if (!canPress || !input) return await args.invoke();
   delete input[PURCHASE_GUARD_PARAM];
   const chatSessionId = await args.scoutChat();
-  const questions = chatSessionId ? questionsOf(args.chats, args.logger) : null;
+  const questions = chatSessionId ? questionsOf(args) : null;
   if (!chatSessionId || !questions) return await args.invoke();
   return await questions.run({
     chatSessionId,

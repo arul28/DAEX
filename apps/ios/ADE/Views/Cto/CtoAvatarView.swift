@@ -552,7 +552,7 @@ struct CtoAvatarStepSchedule: TimelineSchedule {
 /// `ctoStateOnBotAvatar`'s inputs). `cloudHome` keeps it from ever reading
 /// as offline: a DAEX Cloud home has no asleep look.
 struct CtoBotAvatarContext: Equatable {
-  /// The scout's name, which its chat's cards say asks (desktop `useCardAskerName`).
+  /// The scout's name, which its chat's cards say asks (desktop `useCardAsker`).
   var name: String? = nil
   var look: BotLook
   var cloudHome: Bool

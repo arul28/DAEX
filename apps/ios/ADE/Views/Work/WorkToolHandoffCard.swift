@@ -438,7 +438,7 @@ struct WorkToolHandoffCard: View {
   @ViewBuilder
   private func heldActions(_ facts: WorkToolHoldFacts, working: Bool) -> some View {
     if opensHere(facts) {
-      actionButton("Open \(facts.noun)", fill: ADEColor.textPrimary.opacity(0.08), ink: ADEColor.textPrimary) {
+      actionButton("Open \(facts.noun)", short: "Open", fill: ADEColor.textPrimary.opacity(0.08), ink: ADEColor.textPrimary) {
         Task { await open(facts) }
       }
     }
@@ -463,9 +463,13 @@ struct WorkToolHandoffCard: View {
     }
   }
 
-  private func actionButton(_ title: String, fill: Color, ink: Color, action: @escaping () -> Void) -> some View {
+  /// `short`: what it says where the whole title would be cut (the card's title names the tool).
+  private func actionButton(_ title: String, short: String? = nil, fill: Color, ink: Color, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Text(title)
+      ViewThatFits(in: .horizontal) {
+        Text(title)
+        if let short { Text(short) }
+      }
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(ink)
         .lineLimit(1)
@@ -475,6 +479,7 @@ struct WorkToolHandoffCard: View {
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .accessibilityLabel(title)
   }
 
   private func elapsedText(from start: Date, to now: Date) -> String {
