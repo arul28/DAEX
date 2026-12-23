@@ -2184,6 +2184,7 @@ struct WorkStructuredQuestionCard: View {
             Image(systemName: showsCheckbox
               ? (selected ? "checkmark.square.fill" : "square")
               : (selected ? "largecircle.fill.circle" : "circle"))
+              .font(.subheadline.weight(.semibold))
               .foregroundStyle(selected ? accent : ADEColor.textSecondary)
             VStack(alignment: .leading, spacing: 4) {
               HStack(spacing: 6) {
