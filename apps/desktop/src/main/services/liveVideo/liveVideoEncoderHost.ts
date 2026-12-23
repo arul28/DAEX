@@ -8,7 +8,7 @@ import {
   type LiveVideoEncoderEvent,
   type LiveVideoTabLayout,
 } from "../../../shared/liveVideoEncoderProtocol";
-import type { LiveVideoBridgeOpen, LiveVideoBridgeStream } from "../../../shared/types/liveVideoBridge";
+import type { LiveVideoBridgeOpen, LiveVideoBridgeStream, LiveVideoRate } from "../../../shared/types/liveVideoBridge";
 import {
   VIDEO_RECORD_HEADER_BYTES,
   VIDEO_RECORD_TYPE_CONFIG,
@@ -418,10 +418,12 @@ export function createLiveVideoEncoderHost(deps: { logger: Pick<Logger, "info" |
       if (stream) send(stream, { t: "keyframe" });
       return stream != null;
     },
-    setBitrate(streamId: string, kbps: number): boolean {
+    setRate(streamId: string, rate: LiveVideoRate): boolean {
       const stream = streams.get(streamId);
-      if (stream) send(stream, { t: "bitrate", kbps });
-      return stream != null;
+      if (!stream) return false;
+      stream.feed?.setMaxFps(rate.maxFps);
+      send(stream, { t: "rate", ...rate });
+      return true;
     },
     close(streamId: string): void {
       const stream = streams.get(streamId);

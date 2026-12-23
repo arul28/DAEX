@@ -22,8 +22,12 @@ const METHOD_PREFIX_BYTES = 64;
 const FRAME_METHOD = "Page.screencastFrame";
 
 export type CdpScreencastFeed = {
-  /** The app has drawn (or dropped) this frame: Chromium may send another. */
-  ack(frameId: number): void;
+  /**
+   * The app has drawn (or dropped) this frame: Chromium may send another.
+   * `gapMs` is what the next one waits when that is longer than `maxFps` asks.
+   */
+  ack(frameId: number, gapMs?: number): void;
+  setMaxFps(maxFps: number): void;
   close(): void;
 };
 
@@ -58,7 +62,7 @@ export async function openCdpScreencastFeed(args: {
   onEnd: (error?: Error) => void;
 }): Promise<CdpScreencastFeed> {
   if (!isLoopbackCdpUrl(args.cdpUrl)) throw new Error("App Control live video needs a loopback DevTools address.");
-  const minAckGapMs = 1000 / args.maxFps;
+  let minAckGapMs = 1000 / args.maxFps;
   const ws = new WebSocket(args.cdpUrl, { handshakeTimeout: CONNECT_TIMEOUT_MS, perMessageDeflate: false });
   const pending = new Map<number, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   const ackTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -142,11 +146,14 @@ export async function openCdpScreencastFeed(args: {
   }
 
   return {
-    ack(frameId) {
+    setMaxFps(maxFps) {
+      minAckGapMs = 1000 / maxFps;
+    },
+    ack(frameId, gapMs = 0) {
       if (closed) return;
       const now = Date.now();
       const waitMs = Math.max(0, nextAckAt - now);
-      nextAckAt = Math.max(now, nextAckAt) + minAckGapMs;
+      nextAckAt = Math.max(now, nextAckAt) + Math.max(minAckGapMs, gapMs);
       if (waitMs < 2) {
         post("Page.screencastFrameAck", { sessionId: frameId });
         return;

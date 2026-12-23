@@ -168,7 +168,7 @@ describe("a surface's video across captures", () => {
         handlers = next;
       },
       requestKeyframe: () => {},
-      setBitrate: () => true,
+      setDemand: () => {},
       close: () => {
         video.closed = true;
       },

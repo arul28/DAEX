@@ -4,6 +4,8 @@
  * MessagePort per stream.
  */
 
+import type { LiveVideoRate } from "./types/liveVideoBridge";
+
 export const LIVE_VIDEO_ENCODER_PORT_CHANNEL = "ade.liveVideo.encoderPort";
 
 /**
@@ -16,7 +18,7 @@ export const LIVE_VIDEO_ENCODER_PORT_CHANNEL = "ade.liveVideo.encoderPort";
  */
 export type LiveVideoTabLayout = { maxWidth: number; maxHeight: number; drawnScale: number };
 
-type StartOptions = { t: "start"; maxFps: number; maxLongEdge: number; bitrateKbps: number };
+type StartOptions = LiveVideoRate & { t: "start"; maxLongEdge: number };
 /** This page's own `getDisplayMedia`, which main has armed. */
 export type LiveVideoTabStart = StartOptions & { source: "tab"; layout: LiveVideoTabLayout };
 /** The pictures come as `frame` messages. */
@@ -28,7 +30,7 @@ export type LiveVideoEncoderCommand =
   | { t: "frame"; message: Uint8Array }
   | { t: "layout"; layout: LiveVideoTabLayout }
   | { t: "keyframe" }
-  | { t: "bitrate"; kbps: number }
+  | (LiveVideoRate & { t: "rate" })
   | { t: "stop" };
 
 /** What a raw `Page.screencastFrame` message says. `data` is the JPEG in base64. */

@@ -5,7 +5,7 @@
  */
 
 export const LIVE_VIDEO_BRIDGE_PREFIX = "live_video.";
-export const LIVE_VIDEO_BRIDGE_METHODS = ["open", "keyframe", "bitrate", "close", "input", "endInput"] as const;
+export const LIVE_VIDEO_BRIDGE_METHODS = ["open", "keyframe", "rate", "close", "input", "endInput"] as const;
 export type LiveVideoBridgeMethod = (typeof LIVE_VIDEO_BRIDGE_METHODS)[number];
 
 export function isLiveVideoBridgeMethod(name: string): name is LiveVideoBridgeMethod {
@@ -14,6 +14,11 @@ export function isLiveVideoBridgeMethod(name: string): name is LiveVideoBridgeMe
 
 /** What a live view is encoded at. The relay's pacing lowers the bitrate on a slow link. */
 export const LIVE_VIDEO_MAX_FPS = 60;
+/**
+ * A screencast makes the watched app encode every frame as a JPEG itself: at 60
+ * a second, two thirds of a core. It runs at that only while somebody drives it.
+ */
+export const LIVE_VIDEO_WATCHED_APP_FPS = 30;
 export const LIVE_VIDEO_MAX_LONG_EDGE = 1_600;
 /** Text stays sharp at this for a picture that size. */
 export const LIVE_VIDEO_BITRATE_KBPS = 6_000;
@@ -32,5 +37,7 @@ export type LiveVideoBridgeOpen = {
   maxLongEdge: number;
   bitrateKbps: number;
 };
+/** What a running stream is held to. */
+export type LiveVideoRate = Pick<LiveVideoBridgeOpen, "maxFps" | "bitrateKbps">;
 /** A loopback HTTP body of video records, read with a bearer token. */
 export type LiveVideoBridgeStream = { streamId: string; url: string; token: string };

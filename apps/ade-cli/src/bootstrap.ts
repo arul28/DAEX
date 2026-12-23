@@ -3603,8 +3603,8 @@ export async function createAdeRuntime(args: {
         browserTabOpen: async (tabId) =>
           (await builtInBrowserBridge?.getStatusForRuntime())?.tabs.some((tab) => tab.id === tabId) ?? false,
         noteAppControlUse: (laneId) => macDesktopService?.noteLaneScreenUse?.(laneId),
-        onTicketIssued: (surface, codec) =>
-          captureLiveSurfaceAnalytics({ analytics: productAnalyticsService, surface, codec }),
+        onUse: (surface, outcome) =>
+          captureLiveSurfaceAnalytics({ analytics: productAnalyticsService, surface, outcome }),
       })
       : null;
     if (surfaceStreams) {

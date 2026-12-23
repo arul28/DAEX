@@ -1224,9 +1224,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // being created; these two are an agent driving it and a recording filed
     // as proof. A fourth spelling is dropped, not widened.
     "agent_drove", "recorded",
-    // A live view of App Control or a browser tab: encoded video, or the
-    // picture fallback where no encoder runs.
-    "viewed_video", "viewed_pictures",
+    // A live view of App Control or a browser tab: encoded video, the picture
+    // fallback where no encoder runs, and somebody taking control in it.
+    "viewed_video", "viewed_pictures", "took_control",
     // The Apple panel's facts (`apple_device`), closed in
     // `APPLE_DEVICE_ANALYTICS_OUTCOMES`.
     ...APPLE_DEVICE_ANALYTICS_OUTCOMES,

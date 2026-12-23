@@ -283,6 +283,9 @@ export function createSurfaceLiveInput(deps: SurfaceLiveInputDeps) {
       return { ok: true, expiresInMs: SURFACE_CONTROL_GRANT_TTL_MS };
     },
 
+    /** Whether somebody has control of the surface. */
+    controlled: (key: string): boolean => surfaces.get(key)?.controller != null,
+
     /** Ends the grant. A viewer that is gone has none, so that is a success too. */
     revoke(args: { viewerId: string; key: string; peerId: string | null }): SurfaceControlGrant {
       const viewer = find(args);

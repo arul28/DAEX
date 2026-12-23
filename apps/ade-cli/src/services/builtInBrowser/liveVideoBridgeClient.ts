@@ -4,6 +4,7 @@ import {
   type LiveVideoBridgeMethod,
   type LiveVideoBridgeOpen,
   type LiveVideoBridgeStream,
+  type LiveVideoRate,
 } from "../../../../desktop/src/shared/types/liveVideoBridge";
 import type { SurfaceInputEvent } from "../../../../desktop/src/shared/types/surfaceStream";
 import { createDesktopBridgeConnection } from "./desktopBridgeConnection";
@@ -38,7 +39,7 @@ export function createLiveVideoBridgeClient(args: { socketPath: string }) {
   return {
     open: (params: LiveVideoBridgeOpen) => call<LiveVideoBridgeStream>("open", params, OPEN_TIMEOUT_MS),
     keyframe: (streamId: string) => call<{ ok: boolean }>("keyframe", { streamId }),
-    bitrate: (streamId: string, kbps: number) => call<{ ok: boolean }>("bitrate", { streamId, kbps }),
+    rate: (streamId: string, rate: LiveVideoRate) => call<{ ok: boolean }>("rate", { streamId, ...rate }),
     close: (streamId: string) => call<{ ok: boolean }>("close", { streamId }),
     /** Resolves once the page took the events, so the caller can fold what waits meanwhile. */
     input: (tabId: string, events: readonly SurfaceInputEvent[]) =>

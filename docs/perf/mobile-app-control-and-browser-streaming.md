@@ -136,6 +136,55 @@ Note: `primaryWireKbps2ndHalf` in deterministic runs includes competing 500 ms c
 | `live_browser_poll_static_conditional_1000kbps` (**After**) | **3.5** (0.0 unique) | **7 / 7 (0 redundant)** | **9.3 / 9.3 (-98.7%)** | **1 / 6 (`0 / 1`)** | **1 / 3 (`0 / 1`)** |
 | `live_browser_poll_active_conditional_1000kbps` (**After**) | 1.5 (1.5 unique) | 0 | 725.2 / 725.2 | 423 / 427 (`421 / 423`) | 138 / 245 (`131 / 236`) |
 
+## Live video (H.264 on one socket)
+
+Phones, the web client and other desktops now open App Control apps and browser
+tabs as live video
+([how it works](../features/computer-use/app-control.md#live-video-and-input)).
+The JPEG paths above are what an older host or client falls back to.
+
+Measured on December 22, 2026: Windows 11, Ryzen 9 7950X3D, RTX 4090, 1280×800,
+the real encoder window, service and web viewer over loopback. The page moves on
+every frame. "Press to picture" runs from the press on the viewer to the changed
+picture on its canvas (20 or 30 presses).
+
+| Path | fps | Mbps | Press to picture, p50 / p90 |
+| --- | ---: | ---: | ---: |
+| Browser, before (JPEG poll) | 4.0 | 1.5 | 464 / 668 ms |
+| Browser, live video | 60 | 1.5 | 36 / 47 ms |
+| Browser, live JPEG (no H.264 encoder) | 15 | 4.2 | 74 / 104 ms |
+| App Control, before (JPEG in JSON) | 9.9 | 3.6 | 79 / 122 ms |
+| App Control, live video | 60 | 2.3 | 44 / 69 ms |
+| App Control, live JPEG (no desktop app) | 15 | 4.3 | 51 / 90 ms |
+
+On a slow link (1 Mbps, 60 ms round trip):
+
+| Path | fps | Press to picture, p50 / p90 |
+| --- | ---: | ---: |
+| Browser, live video | 21 | 126 / 144 ms |
+| App Control, live video | 18 | 137 / 197 ms |
+| App Control, live JPEG | 2.3 | 542 / 616 ms |
+
+**Cost.** Nobody watching, or a page that stands still: no measurable CPU. A
+second viewer shares the first one's encoder and joins in about 20 ms. The
+encoder window closes 20 s after the last viewer.
+
+What these numbers rest on:
+
+- **Windows encodes at a constant bit rate.** In `variable` mode Media
+  Foundation keeps the rate it started with: asked to go from 6,000 to
+  600 kbps, it stayed above 7,000. Constant mode follows the change, and on
+  moving pages it looked the same (within 0.1 dB) or stayed above 48 dB.
+- **A bit rate below the full one also limits frames**
+  (`shared/liveVideoFrameBudget.ts`). The encoder alone does not get under about
+  1,800 kbps at 60 fps. Before this, half the presses on the slow link had no
+  picture within 2.5 s.
+- **A watched app is captured at 30 fps, and at 60 while somebody drives it.**
+  The app encodes each screencast frame as a JPEG itself. At 60 that is two
+  thirds of a core inside the app.
+- **`toDataURL`, not `toBlob`, in the encoder window.** A window that is never
+  shown gets an idle moment once a second, and `toBlob` waits for one.
+
 ## Trade-Offs & Coordinated Follow-Ups (Protocol / Other-Owner Files)
 
 1. **Kernel `SO_SNDBUF` & relay hop backlog on `appControl.streamFrame` (Resolved):** Implemented opt-in `appControl.streamAck` end-to-end across `shared/types/sync.ts`, `syncRemoteCommandService.ts`, `syncHostService.ts`, `brainProjectActionsSyncHandler.ts`, `sharedSyncListener.ts`, `appControlSyncStream.ts`, web `client.ts` + `adapter/appControl.ts`, and iOS `RemoteModels.swift` + `SyncService.swift` (zero edits to `AppControl*.swift`). Cuts live 1 Mbps loopback latency from `3.8-5.1 s` to **`333-677 ms` (-82% to -93%)**, cuts `appControl.input` RTT from `4.3 s` to **`167-391 ms` (-91% to -96%)**, and eliminates the `10-13 MiB` relay backlog (`78 / 39 KiB` peak, `-99.4%`).

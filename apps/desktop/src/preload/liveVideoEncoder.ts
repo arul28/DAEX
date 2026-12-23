@@ -8,7 +8,13 @@ import {
   type LiveVideoTabLayout,
   type LiveVideoTabStart,
 } from "../shared/liveVideoEncoderProtocol";
-import { LIVE_VIDEO_JPEG_MAX_FPS } from "../shared/types/liveVideoBridge";
+import { createFrameBudget } from "../shared/liveVideoFrameBudget";
+import {
+  LIVE_VIDEO_BITRATE_KBPS,
+  LIVE_VIDEO_JPEG_MAX_FPS,
+  LIVE_VIDEO_MAX_FPS,
+  type LiveVideoRate,
+} from "../shared/types/liveVideoBridge";
 import { SURFACE_STREAM_JPEG_CODEC } from "../shared/types/surfaceStream";
 import {
   allocateVideoRecord,
@@ -33,6 +39,14 @@ import {
 
 /** Frames waiting in the encoder before a new one is dropped. */
 const MAX_QUEUED_FRAMES = 2;
+/**
+ * Media Foundation keeps the bit rate it started with in `variable` mode,
+ * whatever `configure` asks for later. VideoToolbox follows it.
+ */
+const BITRATE_MODES: VideoEncoderBitrateMode[] = process.platform === "win32" ? ["constant", "variable"] : ["variable"];
+/** What a frame of a moving page needs to stay readable. A low bit rate is spent on fewer frames, not on blur. */
+const KBITS_PER_FRAME = 20;
+const LOWEST_FPS = 10;
 /** Where this machine has no H.264 encoder: whole JPEG pictures. */
 const JPEG_QUALITY = 0.8;
 /**
@@ -66,6 +80,14 @@ function codecCandidates(width: number, height: number, fps: number): string[] {
   return [`avc1.6400${level}`, `avc1.4d00${level}`, `avc1.4200${level}`];
 }
 
+/** The rate as the encoder is told it: it shares the bits out over this many frames. */
+function encoderRate({ bitrateKbps, maxFps }: LiveVideoRate): Pick<VideoEncoderConfig, "bitrate" | "framerate"> {
+  return {
+    bitrate: bitrateKbps * 1000,
+    framerate: Math.min(maxFps, Math.max(LOWEST_FPS, Math.round(bitrateKbps / KBITS_PER_FRAME))),
+  };
+}
+
 function tabConstraints(maxFps: number, layout: LiveVideoTabLayout): MediaTrackConstraints {
   return {
     frameRate: { ideal: maxFps, max: maxFps },
@@ -91,15 +113,21 @@ function drawnPart(frame: VideoFrame, drawnScale: number): VideoFrame {
   return part;
 }
 
+/** The full rate is a ceiling that the encoder keeps to by itself. Anything lower is what a link can carry. */
+function limitFor({ bitrateKbps }: LiveVideoRate): number | null {
+  return bitrateKbps < LIVE_VIDEO_BITRATE_KBPS ? bitrateKbps : null;
+}
+
 function runEncoder(port: MessagePort): void {
   let settings: LiveVideoEncoderStart | null = null;
   let encoder: VideoEncoder | null = null;
   let config: PictureConfig | null = null;
   let encoderConfig: VideoEncoderConfig | null = null;
-  let jpegCanvas: OffscreenCanvas | null = null;
-  let jpegBusy = false;
-  let jpegTimer: ReturnType<typeof setTimeout> | null = null;
+  const budget = createFrameBudget(() => performance.now());
+  let jpegCanvas: HTMLCanvasElement | null = null;
   let lastJpegAt = 0;
+  /** The newest picture goes out when this ends. */
+  let heldTimer: ReturnType<typeof setTimeout> | null = null;
   let geometry: Geometry | null = null;
   let announced = "";
   let wantsKeyframe = true;
@@ -124,7 +152,7 @@ function runEncoder(port: MessagePort): void {
     if (ended) return;
     ended = true;
     if (refineTimer) clearTimeout(refineTimer);
-    if (jpegTimer) clearTimeout(jpegTimer);
+    if (heldTimer) clearTimeout(heldTimer);
     stopCapture?.();
     lastFrame?.close();
     lastFrame = null;
@@ -146,18 +174,25 @@ function runEncoder(port: MessagePort): void {
     post({ t: "record", bytes: encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, new TextEncoder().encode(text)) });
   };
 
+  const postChunk = (chunk: EncodedVideoChunk): void => {
+    const bytes = allocateVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, chunk.byteLength, { keyframe: chunk.type === "key" });
+    chunk.copyTo(bytes.subarray(VIDEO_RECORD_HEADER_BYTES));
+    budget.spent(bytes.byteLength);
+    post({ t: "record", bytes });
+  };
+
   const configure = async (width: number, height: number): Promise<void> => {
     if (!settings) return;
     announced = "";
     wantsKeyframe = true;
-    for (const codec of codecCandidates(width, height, settings.maxFps)) {
+    const codecs = codecCandidates(width, height, LIVE_VIDEO_MAX_FPS);
+    for (const { codec, bitrateMode } of BITRATE_MODES.flatMap((mode) => codecs.map((name) => ({ codec: name, bitrateMode: mode })))) {
       const candidate: VideoEncoderConfig = {
         codec,
         width,
         height,
-        bitrate: settings.bitrateKbps * 1000,
-        framerate: settings.maxFps,
-        bitrateMode: "variable",
+        ...encoderRate(settings),
+        bitrateMode,
         latencyMode: "realtime",
         hardwareAcceleration: "no-preference",
         avc: { format: "annexb" },
@@ -170,10 +205,7 @@ function runEncoder(port: MessagePort): void {
       // replaced has another size and must not reach the viewers.
       const next: VideoEncoder = new VideoEncoder({
         output: (chunk) => {
-          if (encoder !== next) return;
-          const bytes = allocateVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, chunk.byteLength, { keyframe: chunk.type === "key" });
-          chunk.copyTo(bytes.subarray(VIDEO_RECORD_HEADER_BYTES));
-          post({ t: "record", bytes });
+          if (encoder === next) postChunk(chunk);
         },
         error: (error) => {
           if (encoder === next) fail(error);
@@ -191,34 +223,35 @@ function runEncoder(port: MessagePort): void {
     config = { codec: SURFACE_STREAM_JPEG_CODEC, width, height };
   };
 
-  /** Sends the newest picture as a JPEG, now or when the rate allows. */
-  const encodeJpeg = async (): Promise<void> => {
-    if (jpegBusy || jpegTimer || !lastFrame || !config) return;
-    const waitMs = lastJpegAt + 1000 / LIVE_VIDEO_JPEG_MAX_FPS - performance.now();
-    if (waitMs > 1) {
-      jpegTimer = setTimeout(() => {
-        jpegTimer = null;
-        void encodeJpeg();
-      }, waitMs);
-      return;
-    }
-    jpegBusy = true;
+  /** True when the newest picture has to wait. It goes out by itself then. */
+  const held = (waitMs: number): boolean => {
+    if (waitMs <= 1) return false;
+    heldTimer ??= setTimeout(() => {
+      heldTimer = null;
+      try {
+        encodeAgain();
+      } catch (error) {
+        fail(error);
+      }
+    }, waitMs);
+    return true;
+  };
+
+  const encodeJpeg = (): void => {
+    if (!lastFrame || !config) return;
+    if (held(Math.max(lastJpegAt + 1000 / LIVE_VIDEO_JPEG_MAX_FPS - performance.now(), budget.waitMs()))) return;
     lastJpegAt = performance.now();
-    const drawn = lastFrame;
-    try {
-      const { width, height } = config;
-      if (!jpegCanvas || jpegCanvas.width !== width || jpegCanvas.height !== height) jpegCanvas = new OffscreenCanvas(width, height);
-      jpegCanvas.getContext("2d")?.drawImage(drawn, 0, 0, width, height);
-      const blob = await jpegCanvas.convertToBlob({ type: "image/jpeg", quality: JPEG_QUALITY });
-      const jpeg = new Uint8Array(await blob.arrayBuffer());
-      announce();
-      post({ t: "record", bytes: encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, jpeg, { keyframe: true }) });
-    } catch (error) {
-      fail(error);
-    } finally {
-      jpegBusy = false;
-    }
-    if (!ended && lastFrame !== drawn) void encodeJpeg();
+    const { width, height } = config;
+    jpegCanvas ??= document.createElement("canvas");
+    if (jpegCanvas.width !== width || jpegCanvas.height !== height) Object.assign(jpegCanvas, { width, height });
+    jpegCanvas.getContext("2d")?.drawImage(lastFrame, 0, 0, width, height);
+    // `toBlob` and `convertToBlob` wait for an idle moment, which a window that
+    // is never shown gets once a second. This takes a few milliseconds.
+    const dataUrl = jpegCanvas.toDataURL("image/jpeg", JPEG_QUALITY);
+    const bytes = encodeVideoRecord(VIDEO_RECORD_TYPE_ACCESS_UNIT, bytesFromBase64(dataUrl.slice(dataUrl.indexOf(",") + 1)), { keyframe: true });
+    budget.spent(bytes.byteLength);
+    announce();
+    post({ t: "record", bytes });
   };
 
   const encodeNow = (frame: VideoFrame): void => {
@@ -227,15 +260,17 @@ function runEncoder(port: MessagePort): void {
     encoder.encode(frame, { keyFrame: wantsKeyframe });
     wantsKeyframe = false;
   };
+  /** A keyframe never waits: a viewer has no picture without it. */
+  const waitsForRate = (): boolean => !wantsKeyframe && held(budget.waitMs());
 
-  /** Encode the picture on screen again, for a new viewer or for sharper text. */
+  /** Encode the picture on screen again: for a new viewer, for sharper text, or because it had to wait. */
   const encodeAgain = (): void => {
     if (!lastFrame) return;
     if (config?.codec === SURFACE_STREAM_JPEG_CODEC) {
-      void encodeJpeg();
+      encodeJpeg();
       return;
     }
-    if (!encoder || encoder.encodeQueueSize > 0) return;
+    if (!encoder || encoder.encodeQueueSize > 0 || waitsForRate()) return;
     lastTimestamp = Math.max(lastTimestamp + 1, Math.round(performance.now() * 1000));
     const again = new VideoFrame(lastFrame, { timestamp: lastTimestamp });
     encodeNow(again);
@@ -268,10 +303,10 @@ function runEncoder(port: MessagePort): void {
       lastFrame?.close();
       lastFrame = frame.clone();
       if (config?.codec === SURFACE_STREAM_JPEG_CODEC) {
-        void encodeJpeg();
+        encodeJpeg();
         return;
       }
-      if (encoder && encoder.encodeQueueSize <= MAX_QUEUED_FRAMES) encodeNow(frame);
+      if (encoder && encoder.encodeQueueSize <= MAX_QUEUED_FRAMES && !waitsForRate()) encodeNow(frame);
       scheduleRefine();
     } catch (error) {
       fail(error);
@@ -350,6 +385,7 @@ function runEncoder(port: MessagePort): void {
       case "start":
         if (settings) return;
         settings = command;
+        budget.limit(limitFor(command));
         if (typeof VideoEncoder !== "function") fail(new Error("This Chromium has no video encoder."));
         else if (command.source === "tab") void startTabCapture(command).catch(fail);
         return;
@@ -365,13 +401,17 @@ function runEncoder(port: MessagePort): void {
         wantsKeyframe = true;
         encodeAgain();
         return;
-      case "bitrate":
-        if (settings) settings.bitrateKbps = command.kbps;
+      case "rate": {
+        if (!settings) return;
+        const { bitrateKbps, maxFps } = command;
+        settings = { ...settings, bitrateKbps, maxFps };
+        budget.limit(limitFor(command));
         if (encoder?.state === "configured" && encoderConfig) {
-          encoderConfig = { ...encoderConfig, bitrate: command.kbps * 1000 };
+          encoderConfig = { ...encoderConfig, ...encoderRate(command) };
           encoder.configure(encoderConfig);
         }
         return;
+      }
     }
   };
 }

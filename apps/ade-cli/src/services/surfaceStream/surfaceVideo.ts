@@ -12,7 +12,9 @@ import {
   LIVE_VIDEO_JPEG_MAX_FPS,
   LIVE_VIDEO_MAX_FPS,
   LIVE_VIDEO_MAX_LONG_EDGE,
+  LIVE_VIDEO_WATCHED_APP_FPS,
   type LiveVideoBridgeSource,
+  type LiveVideoRate,
 } from "../../../../desktop/src/shared/types/liveVideoBridge";
 import {
   SURFACE_STREAM_JPEG_CODEC,
@@ -27,13 +29,20 @@ import {
 } from "../../../../desktop/src/shared/types/videoRecords";
 import type { LiveVideoBridgeClient } from "../builtInBrowser/liveVideoBridgeClient";
 
+/** What the viewers ask of a surface's video right now. */
+export type SurfaceDemand = {
+  /** The most their link carries. Null for the full rate. */
+  bitrateKbps: number | null;
+  /** Somebody controls the surface. */
+  driven: boolean;
+};
+
 /** One opened picture source: whole records, a keyframe on demand, and an end. */
 export type SurfaceVideo = {
   codec: SurfaceStreamCodec;
   start(handlers: { onRecord: (record: AppleStreamRecord) => void; onEnd: (error?: Error) => void }): void;
   requestKeyframe(): void;
-  /** False when this source has no encoder to cap. */
-  setBitrate(kbps: number): boolean;
+  setDemand(demand: SurfaceDemand): void;
   close(): void;
 };
 
@@ -61,16 +70,14 @@ export function jpegRecords(jpeg: Uint8Array, config: SurfaceStreamConfig): Appl
 export async function openDesktopVideo(args: {
   bridge: LiveVideoBridgeClient;
   source: LiveVideoBridgeSource;
-  /** Null for the full rate. */
-  bitrateKbps: number | null;
+  demand: SurfaceDemand;
 }): Promise<SurfaceVideo> {
-  const { bridge } = args;
-  const stream = await bridge.open({
-    source: args.source,
-    maxFps: LIVE_VIDEO_MAX_FPS,
-    maxLongEdge: LIVE_VIDEO_MAX_LONG_EDGE,
-    bitrateKbps: args.bitrateKbps ?? LIVE_VIDEO_BITRATE_KBPS,
+  const { bridge, source } = args;
+  const rateFor = ({ bitrateKbps, driven }: SurfaceDemand): LiveVideoRate => ({
+    maxFps: source.kind === "tab" || driven ? LIVE_VIDEO_MAX_FPS : LIVE_VIDEO_WATCHED_APP_FPS,
+    bitrateKbps: bitrateKbps ?? LIVE_VIDEO_BITRATE_KBPS,
   });
+  const stream = await bridge.open({ source, maxLongEdge: LIVE_VIDEO_MAX_LONG_EDGE, ...rateFor(args.demand) });
   let upstream: AppleStreamUpstream | null = null;
   let closed = false;
   return {
@@ -97,9 +104,8 @@ export async function openDesktopVideo(args: {
     requestKeyframe() {
       void bridge.keyframe(stream.streamId).catch(() => {});
     },
-    setBitrate(kbps) {
-      void bridge.bitrate(stream.streamId, kbps).catch(() => {});
-      return true;
+    setDemand(demand) {
+      void bridge.rate(stream.streamId, rateFor(demand)).catch(() => {});
     },
     close() {
       if (closed) return;
@@ -115,13 +121,16 @@ export async function openDesktopVideo(args: {
  * attached (a headless or cloud machine), or its GPU has no H.264 encoder.
  * Binary, so a picture costs a third less than the same one in base64 JSON.
  */
-export async function openJpegVideo(cdpUrl: string): Promise<SurfaceVideo> {
+export async function openJpegVideo(cdpUrl: string, demand: SurfaceDemand): Promise<SurfaceVideo> {
   type Handlers = Parameters<SurfaceVideo["start"]>[0];
   let handlers: Handlers | null = null;
   let last: AppleStreamRecord | null = null;
   let config: AppleStreamRecord | null = null;
   let configKey = "";
   let ended: { error?: Error } | null = null;
+  let { bitrateKbps } = demand;
+  /** The next picture waits until a slow link has carried this one. */
+  const gapMs = (jpeg: Uint8Array): number => (bitrateKbps ? (jpeg.byteLength * 8) / bitrateKbps : 0);
   // The first picture can come in with the answer that opens the feed.
   let feed: CdpScreencastFeed | null = null;
   const unacked: number[] = [];
@@ -132,9 +141,9 @@ export async function openJpegVideo(cdpUrl: string): Promise<SurfaceVideo> {
     onFrame: (message) => {
       const picture = readScreencastFrame(message.toString("latin1"));
       if (!picture) return;
-      if (feed) feed.ack(picture.frameId);
-      else unacked.push(picture.frameId);
       const jpeg = Buffer.from(picture.data, "base64");
+      if (feed) feed.ack(picture.frameId, gapMs(jpeg));
+      else unacked.push(picture.frameId);
       const size = jpegDimensions(jpeg);
       if (!size) return;
       const viewportWidth = picture.viewportWidth || size.width;
@@ -166,7 +175,9 @@ export async function openJpegVideo(cdpUrl: string): Promise<SurfaceVideo> {
     requestKeyframe() {
       if (last) handlers?.onRecord(last);
     },
-    setBitrate: () => false,
+    setDemand(next) {
+      bitrateKbps = next.bitrateKbps;
+    },
     close() {
       handlers = null;
       feed?.close();

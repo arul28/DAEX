@@ -255,6 +255,10 @@ joiners and the tunnel route.
   codec from the config record, never from the ticket. An app that reloads or
   opens another window keeps its viewers: `surfaceFeed.ts` starts the next
   capture on the same socket and the last picture stays up.
+- **Rate.** A slow link lowers the bit rate, and below the full rate the encoder
+  also sends fewer frames. A watched app is captured at 30 fps, and at 60 while
+  somebody drives it.
+  [Measured numbers](../../perf/mobile-app-control-and-browser-streaming.md#live-video-h264-on-one-socket).
 - **Input.** A socket alone never drives anything. A grant names one viewer,
   lasts 30 s and is renewed while control is on. `surfaceLiveInput.ts` checks
   it, the asking device and the app session for every message. One viewer

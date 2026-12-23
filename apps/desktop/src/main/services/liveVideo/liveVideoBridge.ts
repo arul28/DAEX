@@ -5,6 +5,7 @@ import {
   LIVE_VIDEO_MAX_FPS,
   LIVE_VIDEO_MAX_LONG_EDGE,
   type LiveVideoBridgeStream,
+  type LiveVideoRate,
 } from "../../../shared/types/liveVideoBridge";
 import { readSurfaceInputEvent, type SurfaceInputEvent } from "../../../shared/types/surfaceStream";
 import type { BuiltInBrowserService } from "../builtInBrowser/builtInBrowserService";
@@ -28,7 +29,10 @@ function clamped(value: unknown, min: number, max: number): number {
   const number = typeof value === "number" && Number.isFinite(value) ? value : max;
   return Math.round(Math.min(max, Math.max(min, number)));
 }
-const bitrate = (value: unknown): number => clamped(value, 200, LIVE_VIDEO_BITRATE_KBPS);
+const readRate = (params: Record<string, unknown>): LiveVideoRate => ({
+  maxFps: clamped(params.maxFps, 1, LIVE_VIDEO_MAX_FPS),
+  bitrateKbps: clamped(params.bitrateKbps, 200, LIVE_VIDEO_BITRATE_KBPS),
+});
 
 export function createLiveVideoBridgeSession(deps: {
   host: LiveVideoEncoderHost;
@@ -54,9 +58,8 @@ export function createLiveVideoBridgeSession(deps: {
   const open = async (params: Record<string, unknown>): Promise<LiveVideoBridgeStream> => {
     const source = isRecord(params.source) ? params.source : {};
     const options: LiveVideoOpenOptions = {
-      maxFps: clamped(params.maxFps, 1, LIVE_VIDEO_MAX_FPS),
+      ...readRate(params),
       maxLongEdge: clamped(params.maxLongEdge, 320, LIVE_VIDEO_MAX_LONG_EDGE),
-      bitrateKbps: bitrate(params.bitrateKbps),
     };
     let stream: LiveVideoBridgeStream;
     if (source.kind === "tab") {
@@ -99,7 +102,7 @@ export function createLiveVideoBridgeSession(deps: {
       const streamId = ownStream(params);
       if (!streamId) return { ok: false };
       if (name === "keyframe") return { ok: host.requestKeyframe(streamId) };
-      if (name === "bitrate") return { ok: host.setBitrate(streamId, bitrate(params.kbps)) };
+      if (name === "rate") return { ok: host.setRate(streamId, readRate(params)) };
       streamIds.delete(streamId);
       host.close(streamId);
       return { ok: true };

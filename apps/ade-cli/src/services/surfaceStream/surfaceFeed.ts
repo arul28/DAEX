@@ -2,7 +2,7 @@ import type { AppleStreamRecord, AppleStreamUpstream } from "../../../../desktop
 import type { SurfaceStreamCodec } from "../../../../desktop/src/shared/types/surfaceStream";
 import { VIDEO_RECORD_TYPE_CONFIG } from "../../../../desktop/src/shared/types/videoRecords";
 import { codeOf, messageOf } from "./surfaceStreamErrors";
-import type { SurfaceVideo } from "./surfaceVideo";
+import type { SurfaceDemand, SurfaceVideo } from "./surfaceVideo";
 
 /**
  * One surface's video as the relay reads it: a single upstream that outlives
@@ -22,11 +22,15 @@ const REOPEN_WINDOW_MS = 60_000;
 /** A window that draws nothing (minimized) sends no picture. After this a still one is asked for. */
 const STILL_PICTURE_AFTER_MS = 1_200;
 
+/** What a surface is asked for until a viewer says more. */
+export const WATCHED: SurfaceDemand = { bitrateKbps: null, driven: false };
+
 export type SurfaceFeed = AppleStreamUpstream & {
   readonly key: string;
   readonly codec: SurfaceStreamCodec;
   requestKeyframe(): void;
-  setBitrate(kbps: number): boolean;
+  /** What a viewer asks for now. It also holds for the captures that follow. */
+  ask(demand: Partial<SurfaceDemand>): void;
   /** The surface moved to another capture: open that one now. */
   retarget(): void;
   /** The surface is gone for good. */
@@ -36,8 +40,8 @@ export type SurfaceFeed = AppleStreamUpstream & {
 export function createSurfaceFeed(deps: {
   key: string;
   video: SurfaceVideo;
-  /** Opens the surface as it is now, at the feed's current bitrate. */
-  open: (bitrateKbps: number | null) => Promise<SurfaceVideo>;
+  /** Opens the surface as it is now. */
+  open: (demand: SurfaceDemand) => Promise<SurfaceVideo>;
   /** A picture for a surface that draws none, or null. */
   stillPicture: () => Promise<AppleStreamRecord[] | null>;
   onClosed: () => void;
@@ -54,7 +58,7 @@ export function createSurfaceFeed(deps: {
   let reopening = false;
   /** The surface moved again while a capture was opening, so that one is of the old place. */
   let movedAgain = false;
-  let bitrateKbps: number | null = null;
+  let demand = WATCHED;
   let reopens: number[] = [];
   let stillTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -137,7 +141,8 @@ export function createSurfaceFeed(deps: {
       if (closed) return;
       try {
         movedAgain = false;
-        const next = await deps.open(bitrateKbps);
+        const asked = demand;
+        const next = await deps.open(asked);
         if (closed) {
           next.close();
           return;
@@ -149,6 +154,7 @@ export function createSurfaceFeed(deps: {
         }
         reopening = false;
         run(next);
+        if (demand !== asked) next.setDemand(demand);
         return;
       } catch (error) {
         last = error;
@@ -175,9 +181,11 @@ export function createSurfaceFeed(deps: {
       close();
     },
     requestKeyframe: () => video?.requestKeyframe(),
-    setBitrate(kbps) {
-      bitrateKbps = kbps;
-      return video?.setBitrate(kbps) ?? codec === "h264";
+    ask(next) {
+      const { bitrateKbps, driven } = { ...demand, ...next };
+      if (bitrateKbps === demand.bitrateKbps && driven === demand.driven) return;
+      demand = { bitrateKbps, driven };
+      video?.setDemand(demand);
     },
     retarget() {
       movedAgain = true;

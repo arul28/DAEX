@@ -28,6 +28,8 @@ type PointSession = { sessionId: string; point: Point };
 
 /** A page that stops answering costs one event this much, never the rest of the queue. */
 const EVENT_TIMEOUT_MS = 2_000;
+/** After this long the rest of a batch is old: only its lifts still go. With their time it stays under the caller's own 10 s. */
+const BATCH_TIMEOUT_MS = 5_000;
 
 export type BuiltInBrowserLiveTab = {
   webContents: WebContents;
@@ -37,6 +39,8 @@ export type BuiltInBrowserLiveTab = {
 
 /** One event on its way. `over`: its time ran out, so whatever it still waits for must not reach the page. */
 type Attempt = { over: boolean };
+/** One person's drive of a tab. `over`: they stopped, so what they still had waiting is nobody's. */
+type Drive = { over: boolean };
 
 type Gesture = SurfaceGesture & {
   moved: boolean;
@@ -74,7 +78,7 @@ export function createBuiltInBrowserLiveView(deps: {
 }) {
   const gestures = new Map<string, Gesture>();
   /** The tabs somebody drives. */
-  const driven = new Set<string>();
+  const driven = new Map<string, Drive>();
   /** Where each tab's pointer was last, for a release that names no point. */
   const lastPoint = new Map<string, Point>();
 
@@ -313,11 +317,15 @@ export function createBuiltInBrowserLiveView(deps: {
 
     /** Puts allowed events into the page, in order. */
     input(tabId: string, events: readonly SurfaceInputEvent[]): Promise<{ ok: boolean }> {
+      const drive = driven.get(tabId) ?? { over: false };
+      driven.set(tabId, drive);
       return deps.queueInput(tabId, async () => {
+        const giveUpAt = Date.now() + BATCH_TIMEOUT_MS;
         for (const event of events) {
           const tab = deps.tabById(tabId);
-          if (!tab) return { ok: false };
-          driven.add(tabId);
+          if (!tab || drive.over) return { ok: false };
+          const lifts = event.t === "ptr" && (event.p === "up" || event.p === "cancel");
+          if (Date.now() > giveUpAt && !lifts) continue;
           const attempt: Attempt = { over: false };
           try {
             await withDeadline(dispatch(tab, event, attempt), EVENT_TIMEOUT_MS);
@@ -335,8 +343,11 @@ export function createBuiltInBrowserLiveView(deps: {
 
     /** Nobody drives the tab any more, or it closed: lift what is held and let the debugger go. */
     endInput(tabId: string): Promise<void> {
+      // Now, and not in turn: a stopped page can hold a batch for seconds.
+      const drive = driven.get(tabId);
+      if (drive) drive.over = true;
+      driven.delete(tabId);
       return deps.queueInput(tabId, async () => {
-        driven.delete(tabId);
         const tab = deps.tabById(tabId);
         if (tab) await withDeadline(cancel(tab), EVENT_TIMEOUT_MS).catch(() => {});
         lastPoint.delete(tabId);

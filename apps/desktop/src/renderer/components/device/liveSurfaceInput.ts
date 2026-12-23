@@ -1,4 +1,5 @@
 import type { SurfaceInputButton, SurfaceInputEvent, SurfaceInputModifier } from "../../../shared/types/surfaceStream";
+import { listenForComposedText } from "./composedText";
 
 /**
  * A person's mouse, touch, wheel and keyboard on a live picture, as the events
@@ -13,8 +14,8 @@ const MULTI_CLICK_PX = 5;
 /** A finger that moves further than this scrolls instead of pressing. */
 const TOUCH_SLOP_PX = 8;
 const WHEEL_LINE_PX = 16;
-/** Characters one paste message carries, under the host's own limit even for emoji. */
-const PASTE_CHUNK = 800;
+/** Characters one text message carries, under the host's own limit even for emoji. */
+const TEXT_CHUNK = 800;
 
 const NAMED_KEYS: Readonly<Record<string, string>> = {
   Enter: "Enter", Backspace: "Backspace", Tab: "Tab", Delete: "Delete", Escape: "Escape",
@@ -114,7 +115,10 @@ export function attachLiveSurfaceInput(node: HTMLElement, deps: LiveSurfaceInput
     const rect = box();
     if (!deps.enabled() || press || !button || !rect || !inside(event, rect)) return;
     event.preventDefault();
+    // A finger's press is not a wish to type: no on-screen keyboard over the picture.
+    node.inputMode = event.pointerType === "touch" ? "none" : "";
     node.focus({ preventScroll: true });
+    composed.moveTo({ x: event.clientX, y: event.clientY });
     typing = true;
     try {
       node.setPointerCapture(event.pointerId);
@@ -221,14 +225,21 @@ export function attachLiveSurfaceInput(node: HTMLElement, deps: LiveSurfaceInput
     typing = false;
   };
 
+  const sendText = (text: string): void => {
+    const characters = [...text.replace(/\r\n?/g, "\n")];
+    for (let start = 0; start < characters.length; start += TEXT_CHUNK) {
+      deps.send({ t: "text", s: characters.slice(start, start + TEXT_CHUNK).join("") });
+    }
+  };
+  const composed = listenForComposedText(node, (text) => {
+    if (deps.enabled() && (typing || deps.keysOnFocus)) sendText(text);
+  });
+
   const onPaste = (event: ClipboardEvent): void => {
-    const text = event.clipboardData?.getData("text/plain").replace(/\r\n?/g, "\n");
+    const text = event.clipboardData?.getData("text/plain");
     if (!deps.enabled() || !text) return;
     event.preventDefault();
-    const characters = [...text];
-    for (let start = 0; start < characters.length; start += PASTE_CHUNK) {
-      deps.send({ t: "text", s: characters.slice(start, start + PASTE_CHUNK).join("") });
-    }
+    sendText(text);
   };
 
   const onContextMenu = (event: MouseEvent): void => {
@@ -252,6 +263,8 @@ export function attachLiveSurfaceInput(node: HTMLElement, deps: LiveSurfaceInput
     if (wheelFrame != null) window.cancelAnimationFrame(wheelFrame);
     if (press && !press.touch) deps.send({ t: "ptr", p: "cancel" });
     press = null;
+    composed.detach();
+    node.inputMode = "";
     node.style.touchAction = touchAction;
     node.removeEventListener("pointerdown", onPointerDown);
     node.removeEventListener("pointermove", onPointerMove);

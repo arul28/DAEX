@@ -169,6 +169,11 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
   /** The person asked just now, so control may be taken from another device. A renewal may not. */
   let mayTake = false;
   let asking = false;
+  /**
+   * The socket the host granted control on. After a drop control stays on, and
+   * input waits until the new socket has it too: the host ignores it before.
+   */
+  let grantedLink: Link | null = null;
   /** The app session the grant is for. Null for a tab, and without a grant. */
   let controlledApp: string | null = null;
   let failedRenewals = 0;
@@ -204,6 +209,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     if (renewTimer) clearTimeout(renewTimer);
     renewTimer = null;
     pending = [];
+    grantedLink = null;
     controlledApp = null;
     update({ controlling: false });
   };
@@ -245,6 +251,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       }
       mayTake = false;
       failedRenewals = 0;
+      grantedLink = asked;
       controlledApp = asked.ticket?.sessionId ?? null;
       update({ controlling: true, controlRefused: false });
       again(RENEW_EVERY_MS);
@@ -599,7 +606,7 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
     send(event) {
       if (stopped || paused || state.phase !== "live" || state.controlRefused) return false;
       const bareMove = event.t === "ptr" && event.p === "move";
-      if (state.controlling) {
+      if (state.controlling && grantedLink === link) {
         if (!bareMove) lastInputAt = Date.now();
         return post(event);
       }
@@ -610,8 +617,9 @@ export function createLiveSurfaceSession(options: LiveSurfaceSessionOptions): Li
       lastInputAt = Date.now();
       if (pending.length < PENDING_INPUT_MAX || (event.t === "ptr" && event.p !== "move")) pending.push({ event, at: lastInputAt });
       if (!asking) {
+        // Control that only lost its socket is asked for again, and not taken from another device.
+        if (!state.controlling) mayTake = true;
         wantsControl = true;
-        mayTake = true;
         askControl();
       }
       return true;

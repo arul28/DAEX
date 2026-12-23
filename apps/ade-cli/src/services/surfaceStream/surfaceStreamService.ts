@@ -1,3 +1,4 @@
+import type { LiveSurfaceUse } from "../../../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
 import {
   APPLE_STREAM_TICKET_TTL_MS,
   createAppleStreamRelay,
@@ -27,12 +28,12 @@ import { laneSession } from "../sync/appControlSyncStreamSessions";
 import type { AppControlSyncSource } from "../sync/appControlSyncStreamTypes";
 import type { AppleStreamSocketRouter } from "../sync/appleStreamListenerRoute";
 import { createAppControlLiveDriver } from "./appControlLiveDriver";
-import { createSurfaceFeed, type SurfaceFeed } from "./surfaceFeed";
+import { createSurfaceFeed, WATCHED, type SurfaceFeed } from "./surfaceFeed";
 import { createSurfaceLiveInput } from "./surfaceLiveInput";
 import { createSurfaceLoopbackSocket } from "./surfaceLoopbackSocket";
 import { messageOf, surfaceError, surfaceNotRunning, surfaceUnavailable, withSurfaceCodeInMessage } from "./surfaceStreamErrors";
 import { readSurfaceGrantRequest, readSurfaceTarget, requiredText, type SurfaceGrantRequest } from "./surfaceStreamRequests";
-import { jpegRecords, openDesktopVideo, openJpegVideo, type SurfaceVideo } from "./surfaceVideo";
+import { jpegRecords, openDesktopVideo, openJpegVideo, type SurfaceDemand, type SurfaceVideo } from "./surfaceVideo";
 
 /**
  * Live video of App Control apps and browser tabs for a phone, the web client
@@ -78,7 +79,7 @@ export function createSurfaceStreamService(deps: {
   /** A person drives the lane's app: the lane's own screen, if it is on one, is in use. */
   noteAppControlUse?: (laneId: string) => void;
   /** A viewer was given a ticket for a video that runs. */
-  onTicketIssued?: (surface: SurfaceStreamKind, codec: SurfaceStreamCodec) => void;
+  onUse?: (surface: SurfaceStreamKind, use: LiveSurfaceUse) => void;
 }) {
   const { logger, bridge } = deps;
   /** Each lane's connected app, kept current by App Control's own events. */
@@ -149,7 +150,7 @@ export function createSurfaceStreamService(deps: {
 
   /* ── Opening a surface's video ────────────────────────────────────────── */
 
-  const openTabVideo = async (tabId: string, bitrateKbps: number | null): Promise<SurfaceVideo> => {
+  const openTabVideo = async (tabId: string, demand: SurfaceDemand): Promise<SurfaceVideo> => {
     let open: boolean;
     try {
       open = await deps.browserTabOpen(tabId);
@@ -159,7 +160,7 @@ export function createSurfaceStreamService(deps: {
     }
     if (!open) throw surfaceNotRunning("That browser tab is not open.");
     try {
-      return await openDesktopVideo({ bridge, source: { kind: "tab", tabId }, bitrateKbps });
+      return await openDesktopVideo({ bridge, source: { kind: "tab", tabId }, demand });
     } catch (error) {
       logger.warn("surface_stream.browser_open_failed", { tabId, error: messageOf(error) });
       // An older desktop never will. Anything else is this moment's, and the viewer asks again.
@@ -168,21 +169,21 @@ export function createSurfaceStreamService(deps: {
     }
   };
 
-  const openVideo = async (key: string, bitrateKbps: number | null): Promise<SurfaceVideo> => {
+  const openVideo = async (key: string, demand: SurfaceDemand): Promise<SurfaceVideo> => {
     const laneId = laneOf(key);
-    if (laneId == null) return await openTabVideo(tabOf(key), bitrateKbps);
+    if (laneId == null) return await openTabVideo(tabOf(key), demand);
     const app = await readApp(laneId);
     if (!app) throw surfaceNotRunning("No app is connected in this lane.");
     let video: SurfaceVideo | null = null;
     if (deps.desktopAttached()) {
       try {
-        video = await openDesktopVideo({ bridge, source: { kind: "screencast", cdpUrl: app.endpoint }, bitrateKbps });
+        video = await openDesktopVideo({ bridge, source: { kind: "screencast", cdpUrl: app.endpoint }, demand });
       } catch (error) {
         // An older desktop, or one that just quit. The app's own pictures still work.
         logger.warn("surface_stream.encoder_unavailable", { laneId, error: messageOf(error) });
       }
     }
-    video ??= await openJpegVideo(app.endpoint);
+    video ??= await openJpegVideo(app.endpoint, demand);
     videoEndpoints.set(video, app.endpoint);
     return video;
   };
@@ -210,7 +211,7 @@ export function createSurfaceStreamService(deps: {
     if (running) return running.codec;
     let entry = prepared.get(key);
     if (!entry) {
-      const video = openVideo(key, null);
+      const video = openVideo(key, WATCHED);
       const timer = setTimeout(() => {
         void takePrepared(key)?.then((opened) => opened.close(), () => {});
       }, PREPARED_TTL_MS);
@@ -242,10 +243,10 @@ export function createSurfaceStreamService(deps: {
     lastTurn += 1;
     const turn = lastTurn;
     openTurns.set(key, turn);
-    let video = await (takePrepared(key) ?? openVideo(key, null));
+    let video = await (takePrepared(key) ?? openVideo(key, WATCHED));
     while (!disposed && openTurns.get(key) === turn && !showsCurrentWindow(key, video)) {
       video.close();
-      video = await openVideo(key, null);
+      video = await openVideo(key, WATCHED);
     }
     if (disposed || openTurns.get(key) !== turn) {
       video.close();
@@ -256,7 +257,7 @@ export function createSurfaceStreamService(deps: {
       key,
       video,
       now: Date.now,
-      open: (bitrateKbps) => openVideo(key, bitrateKbps),
+      open: (demand) => openVideo(key, demand),
       stillPicture: () => stillPicture(key),
       onClosed: () => {
         if (feeds.get(key) !== feed) return;
@@ -267,6 +268,8 @@ export function createSurfaceStreamService(deps: {
     });
     feeds.get(key)?.end();
     feeds.set(key, feed);
+    // A viewer that reconnects can take control before its video is open.
+    feed.ask({ driven: live.controlled(key) });
     const app = apps.get(laneOf(key) ?? "");
     if (app) shownApps.set(key, app.sessionId);
     nextFeedId += 1;
@@ -296,8 +299,11 @@ export function createSurfaceStreamService(deps: {
       return { applied: true };
     },
     bitrateCapKbps: () => LIVE_VIDEO_BITRATE_KBPS,
-    applyBitrateCap: ({ laneId: key, bitrateKbps }) =>
-      feeds.get(key)?.setBitrate(bitrateKbps) ? { status: "applied", bitrateKbps } : { status: "noop" },
+    applyBitrateCap: ({ laneId: key, bitrateKbps }) => {
+      const feed = feeds.get(key);
+      feed?.ask({ bitrateKbps: bitrateKbps < LIVE_VIDEO_BITRATE_KBPS ? bitrateKbps : null });
+      return feed ? { status: "applied", bitrateKbps } : { status: "noop" };
+    },
     logger,
   });
 
@@ -330,6 +336,7 @@ export function createSurfaceStreamService(deps: {
       await appDriver.send(laneId, target, events, picture);
     },
     controlEnded: (key, target) => {
+      feeds.get(key)?.ask({ driven: false });
       const laneId = laneOf(key);
       if (laneId != null) appDriver.end(laneId);
       else void bridge.endInput(target).catch(() => {});
@@ -420,7 +427,7 @@ export function createSurfaceStreamService(deps: {
     }, TICKET_FORGET_MS);
     timer.unref?.();
     ticketViewers.set(issued.ticket, { viewerId: issued.viewerId, timer });
-    deps.onTicketIssued?.(target.surface, codec);
+    deps.onUse?.(target.surface, codec === "h264" ? "viewed_video" : "viewed_pictures");
     return {
       url: port == null ? issued.url : `ws://127.0.0.1:${port}${issued.path}?token=${issued.token}`,
       path: issued.path,
@@ -438,10 +445,13 @@ export function createSurfaceStreamService(deps: {
     const { viewerId, renew } = request;
     const key = surfaceKey(target);
     if (request.revoke) return live.revoke({ viewerId, key, peerId });
-    if (target.surface === "browser") return live.grant({ viewerId, key, target: target.tabId, peerId, renew });
-    const app = await readApp(target.laneId);
-    if (!app || app.sessionId !== request.sessionId) throw surfaceNotRunning("That app is not connected any more.");
-    return live.grant({ viewerId, key, target: app.sessionId, peerId, renew });
+    const app = target.surface === "app-control" ? await readApp(target.laneId) : null;
+    const driven = target.surface === "browser" ? target.tabId : app?.sessionId;
+    if (!driven || (app && app.sessionId !== request.sessionId)) throw surfaceNotRunning("That app is not connected any more.");
+    const granted = live.grant({ viewerId, key, target: driven, peerId, renew });
+    feeds.get(key)?.ask({ driven: true });
+    if (!renew) deps.onUse?.(target.surface, "took_control");
+    return granted;
   };
 
   /** Tells one desktop window's viewer from another's, so a renewal never takes control back from it. */
