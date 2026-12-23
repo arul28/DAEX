@@ -295,8 +295,8 @@ type PendingContinue = {
 const TERMINAL_REPORT_ATTEMPTS = 4;
 const TERMINAL_REPORT_FIRST_DELAY_MS = 2_000;
 
-/** How often the first copy asks for its Git sign-in. The server holds each ask for up to 7 s, so this is about a minute. */
-const REGISTRATION_TRIES = 8;
+/** How long the first copy waits for its computer's registration, and how often it asks for its Git sign-in. */
+const REGISTRATION_WAIT_MS = 60_000;
 const REGISTRATION_RETRY_MS = 1_500;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
 /** What the server records for the brain's own phase; every other phase is `running`. */
@@ -638,11 +638,12 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
   // The copy starts right after the sign-in, beside this computer's own registration. DAEX's
   // server gives no Git sign-in for a project it keeps before that lands, so the copy asks again.
   const setUpProject: CloudBootLaunchDeps["setUpProject"] = async (originUrl, options) => {
+    const giveUpAt = Date.now() + REGISTRATION_WAIT_MS;
     for (let tries = 1; ; tries += 1) {
       try {
         return await deps.setUpProject(originUrl, options);
       } catch (error) {
-        if (tries >= REGISTRATION_TRIES || !isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE)) throw error;
+        if (Date.now() >= giveUpAt || !isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE)) throw error;
         logger.info("cloud_boot_launch.clone_waits_for_registration", { launchId, tries });
         await sleep(REGISTRATION_RETRY_MS);
       }

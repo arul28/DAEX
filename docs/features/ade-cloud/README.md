@@ -49,7 +49,7 @@ Local-only folders have no cloud clone source.
   deletes repositories without a grace period.
 - A computer gets a Git token (`git-token`) only once it is on the account.
   A new cloud computer copies its project beside its own registration, so
-  the first copy asks again for up to about a minute (`cloudBootLaunch.ts`). No
+  the first copy asks again for up to a minute (`cloudBootLaunch.ts`). No
   other Git command waits. A refusal keeps its reason: a copy without a
   token stops before Git runs and says why, and a push or fetch adds the
   reason to Git's own output (`gitTransportAuth.ts`).
