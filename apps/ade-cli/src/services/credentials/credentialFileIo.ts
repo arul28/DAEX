@@ -168,8 +168,8 @@ function removeQuietly(filePath: string): void {
 }
 
 /** Writes and flushes a file, or throws the first error and leaves no file. */
-function writeFlushed(filePath: string, contents: string | Buffer, flags: "w" | "wx"): void {
-  const fd = fs.openSync(filePath, flags, 0o600);
+function writeFlushed(filePath: string, contents: string | Buffer): void {
+  const fd = fs.openSync(filePath, "w", 0o600);
   try {
     fs.writeFileSync(fd, contents);
     syncFileData(fd);
@@ -194,7 +194,7 @@ export function writeFileAtomic(
 ): void {
   ensureDirMode700(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFlushed(tmpPath, contents, "w");
+  writeFlushed(tmpPath, contents);
   try {
     if (options.retryOnWindows === false) {
       fs.renameSync(tmpPath, filePath);
@@ -224,14 +224,15 @@ export function createFileDurable(filePath: string, contents: string): void {
   const dirPath = path.dirname(filePath);
   ensureDirMode700(dirPath);
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  writeFlushed(tmpPath, contents, "wx");
+  writeFlushed(tmpPath, contents);
   try {
     // A rename would go over another process's file; a link never does.
     retryWindowsSyncLock(() => fs.linkSync(tmpPath, filePath));
   } catch (error) {
     if (!NO_HARD_LINKS_CODES.has(errorCodeOf(error))) throw error;
     // Not whole at once. A rename would be, but it can replace the key that another process uses.
-    writeFlushed(filePath, contents, "wx");
+    // A flush of the copy that fails could only delete a key that is in use, so there is none.
+    fs.copyFileSync(tmpPath, filePath, fs.constants.COPYFILE_EXCL);
   } finally {
     removeQuietly(tmpPath);
   }
