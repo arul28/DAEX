@@ -620,6 +620,14 @@ export type CloudInstance = {
    * and never as asleep. Absent from an older server: null.
    */
   botId?: string | null;
+  /**
+   * The local chat this computer is a borrowed DAEX Cloud runner for
+   * (`CloudRunnerLaunchRequest`); null for any other computer. Shown in that
+   * chat's header card and Settings › DAEX Cloud, never as a lane.
+   */
+  runnerChatId?: string | null;
+  /** Optional repository origin cloned into this borrowed runner at boot. */
+  runnerProjectOrigin?: string | null;
 };
 
 /* ---- The DAEX Cloud Mac ---- */
@@ -3480,6 +3488,8 @@ export const CLOUD_INSTANCE_HEADER = "x-ade-instance";
 /** The computer's metadata names the launch that made it. */
 export const CLOUD_LAUNCH_METADATA = { launchId: "ade_launch_id" } as const;
 export const CLOUD_LAUNCH_JOIN_TTL_MS = 30 * 60_000;
+/** Extra join window for a DAEX Cloud Mac, which may wait in line for a free Mac up to an hour before booting. */
+export const CLOUD_MAC_QUEUE_JOIN_GRACE_MS = 60 * 60_000;
 /** A started launch's record stays this long; a draft (files, no start) one day. */
 export const CLOUD_LAUNCH_RECORD_TTL_MS = 7 * 24 * 60 * 60_000;
 export const CLOUD_LAUNCH_DRAFT_TTL_MS = 24 * 60 * 60_000;
@@ -3501,7 +3511,7 @@ export const CLOUD_LAUNCH_MAX_PROMPT_CHARS = 100_000;
  * `launch.kind`: a server or computer that predates it runs the lane alone
  * instead of refusing the launch.
  */
-export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot";
+export type CloudLaunchKind = "chat" | "lane" | "machine" | "bot" | "runner";
 /**
  * The most an ADE app's full launch args (`CloudServerLaunchRequest.launch`)
  * may weigh, as JSON. The whole start is one request body of at most 256 KB,
@@ -3781,6 +3791,8 @@ export type CloudLaunchRecord = {
   machine?: CloudMachineLaunchFacts | null;
   /** A `bot` launch's bot; null for any other kind. Absent from an older server. */
   bot?: CloudBotLaunchFacts | null;
+  /** A `runner` launch's owning chat & spec; null for any other kind. Absent from an older server. */
+  runner?: CloudRunnerLaunchFacts | null;
   /**
    * Someone used this launch's computer before its chat started (a terminal,
    * another chat, an outside agent's turn). The server never deletes it for
@@ -3908,6 +3920,54 @@ export const CLOUD_BOT_COMPUTER_GONE_CODE = "bot_computer_gone";
  */
 export const CLOUD_BOT_HAS_COMPUTER_CODE = "bot_has_computer";
 export const CLOUD_BOT_HOME_ENV = "ADE_BOT_HOME_ID";
+
+/* ---- A borrowed DAEX Cloud runner for a local chat (`kind: "runner"`) ---- */
+
+/**
+ * `POST /cloud/launches` with `kind: "runner"`: a private DAEX Cloud computer
+ * (Linux in any tier, or Mac) borrowed by an existing local chat to offload
+ * App Control, screens, shells, or emulators while the agent stays local.
+ * Counts toward the account's plan computer limit per tier (no 1-per-account cap).
+ */
+export type CloudRunnerLaunchRequest = {
+  launchId: string;
+  kind: "runner";
+  /** The local chat session id that owns this borrowed runner. */
+  chatSessionId: string;
+  /** `"linux"` (default) or `"mac"` (when Cloud Mac is offered to the account). */
+  os?: CloudComputerOs;
+  /** Linux tier size (`small`, `medium`, `large`, `xlarge`); defaults to `small`. Ignored for Mac. */
+  sizeId?: CloudTierId;
+  /** Optional GitHub origin (`github.com/owner/repo`) to warm-clone from a per-repo snapshot at boot. */
+  projectOrigin?: string | null;
+  /** Optional display label (e.g. chat title or project name). */
+  name?: string | null;
+  channel?: CloudUpdateChannel;
+  /** Optional Pricing v3 proof from the user's message that asked for this runner. */
+  adProof?: { chatId: string; messageId: string };
+  /** Recorded on the created computer's metadata so daily agent limits and delete ownership stay accurate across restarts. */
+  madeBy?:
+    | { kind: "person" }
+    | { kind: "agent"; agent: "chat" | "mcp" | "automation"; chatSessionId?: string | null };
+};
+
+/** What a `runner` launch made (returned on `CloudLaunchRecord.runner`). */
+export type CloudRunnerLaunchFacts = {
+  chatSessionId: string;
+  os: CloudComputerOs;
+  sizeId: CloudTierId | null;
+  projectOrigin: string | null;
+  name: string;
+};
+
+/** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
+export const CLOUD_RUNNER_METADATA = {
+  chatId: "ade_runner_chat_id",
+  projectOrigin: "ade_runner_project_origin",
+} as const;
+export const CLOUD_RUNNER_ENV = { chatId: "ADE_CLOUD_RUNNER_CHAT_ID" } as const;
+/** 409 on a create that would give a chat a second live runner for the same OS. */
+export const CLOUD_RUNNER_HAS_COMPUTER_CODE = "runner_has_computer";
 
 /* ---- A computer moved to the other kind, run by the server ---- */
 
@@ -6099,6 +6159,8 @@ export type CloudSponsoredSidebarContext = {
   instanceId: string | null;
   phoneId?: string | null;
   laneName: string | null;
+  /** Non-null when this background computer is a borrowed chat runner. */
+  runnerChatId?: string | null;
   /** Total background computers/phones due. */
   count?: number;
 };

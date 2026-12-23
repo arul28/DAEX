@@ -15307,7 +15307,7 @@ export function createAgentChatService(args: {
    */
   accountMachineMentions?: Pick<
     ChatMentionServiceDeps,
-    "listAccountMachines" | "getAccountActivity" | "listSavedCloudChats" | "getLocalMachineKey"
+    "listAccountMachines" | "getAccountActivity" | "listSavedCloudChats" | "listCloudMachineKeys" | "getLocalMachineKey"
   > | null;
   /**
    * Content-free hook for the one product question a handoff replay raises: did
@@ -108909,6 +108909,7 @@ ${schedule.prompt}`
     listBots: readBotRegistry,
     getAccountActivity: accountMachineMentions?.getAccountActivity ?? null,
     listSavedCloudChats: accountMachineMentions?.listSavedCloudChats ?? null,
+    listCloudMachineKeys: accountMachineMentions?.listCloudMachineKeys ?? null,
     getLocalMachineKey: accountMachineMentions?.getLocalMachineKey ?? null,
     listMcpServers: () => {
       if (mcpMentionRowsCache && Date.now() - mcpMentionRowsCache.at < 1500) return mcpMentionRowsCache.rows;
@@ -109258,7 +109259,7 @@ ${schedule.prompt}`
       next[kind] = chosen;
     } else {
       throw new Error(source?.kind === "cloud"
-        ? `Only the iPhone has a ${BRAND.CLOUD_NAME} source (ios@cloud).`
+        ? `Invalid ${BRAND.CLOUD_NAME} source.`
         : "source must be { kind: \"here\" }, { kind: \"machine\", machineKey, machineName } or { kind: \"cloud\" }.");
     }
     managed.deviceSources = Object.keys(next).length ? next : null;

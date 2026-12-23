@@ -19,7 +19,7 @@ Use these, and only these, in help, skills, errors and UI.
 |---|---|---|
 | **machine** | One of the person's computers on their DAEX account, or DAEX Cloud (one machine; its per-lane cloud computers are never named). | "computer" in commands, "host", "brain", "runtime" |
 | **device** | What an agent drives and watches: an **iPhone** (simulator or the cloud iPhone), an **Android** emulator, a **screen** (Mac, Windows or Linux Desktop), an **app** (App Control). | "device" for a machine |
-| **source** | Where a device is: **here**, **another machine** by name, or **cloud** (DAEX Cloud iPhone). | |
+| **source** | Where a device is: **here**, **another machine** by name, or **cloud** (DAEX Cloud iPhone for `ios@cloud`, or a private per-chat DAEX Cloud runner for `app@cloud`, `screen@cloud`, `android@cloud`, and `ios@cloud --os mac`). | |
 | **lane** | A branch with its own folder on a machine. | "worktree" in agent text |
 | **your code there** | The copy of this chat's code DAEX keeps on another machine (internally the "work copy"). | "work copy" in agent text |
 
@@ -41,7 +41,9 @@ row is the chat's lane's own simulator there (`daex apple start` makes one, or
 attaches an installed one with `--udid`).
 
 A device id is `<kind>@<source>`: `ios@here`, `ios@MacBook Pro`,
-`android@Windows PC`, `screen@build-box`, `ios@cloud`.
+`android@Windows PC`, `screen@build-box`, `ios@cloud`, `app@cloud`,
+`screen@cloud`, `android@cloud`. Per-lane DAEX Cloud computers are never listed
+in `daex devices` and are refused as `--machine` targets for remote borrowing.
 
 ### Pick a device once per chat
 
@@ -98,7 +100,10 @@ daex chat move --to "Mac Studio" <session>
 ```
 
 `--machine` is a hidden alias on these two. A move onto DAEX Cloud is not built;
-`--machine cloud` on other commands starts a new lane on DAEX Cloud.
+`--machine cloud` on `chat create`/`lanes create` starts a new cloud lane, while
+`--machine cloud [--os linux|mac] [--size ...]` on `app-control`, `screen`,
+`android`, `shell`, and `apple --os mac` runs that tool on a private per-chat
+DAEX Cloud runner owned by the local chat (`daex cloud runner status|stop|delete`).
 
 ## Over MCP
 

@@ -56,9 +56,9 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `cloudVaultItems.ts` - reaching DAEX's server.
 - `registerCloudIpc.ts`, `adeCloudReadIpc.ts` - desktop IPC (no pin).
 - `cloudMachines.ts`, `cloudMachineCreator.ts`, `cloudApprovalWindow.ts`,
-  `cloudPendingCreates.ts`, `cloudMachineCopy.ts`, `cloudReconnect.ts`,
-  `cloudInstanceOps.ts` - the machine list, create/join, copy, reconnect.
-- `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` - sleep, wake for
+  `cloudPendingCreates.ts`, `cloudMachineCopy.ts`,
+  `cloudInstanceOps.ts` — the machine list, lane create/join, tier move.
+- `cloudSleep.ts`, `cloudSleepWatch.ts`, `cloudBrainAccess.ts` — sleep, wake for
   use, agent limits.
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
@@ -67,7 +67,7 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
-- `cloudAgentActions.ts`, `cloudBrainMaker.ts`, `cloudDesktopActions.ts`,
+- `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
   `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
   native out-of-chat approval cards via `CloudExternalApprovalHost.tsx` and
@@ -119,16 +119,18 @@ Server (`apps/account-directory/src/cloud/`): `routes.ts`, `bootstrap.ts`, `stor
 `planCleanup.ts`, `updates.ts`, `computerStatus.ts`, `automations.ts`,
 `eventWakes.ts`, `limits.ts`, `integrations.ts`, `ctoCopy.ts`, `referrals.ts`,
 `freePlan.ts`, `safety.ts`, `blocks.ts`, `costReport.ts`, `gravity.ts`,
-`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts` and the `sponsored*.ts` files.
+`gravityCards.ts`, `adPrice.ts`, `adProof.ts`, `gravityAd.ts`, `runnerComputers.ts`, and the `sponsored*.ts` files.
 
 Shared: `apps/desktop/src/shared/adeCloud.ts`, `adeCloud/` (binding, chat queue,
 account calls), `cloudApiClient.ts` (typed fetch client), `cloudTiers.ts`,
+`cloudMentions.ts` (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`),
 `cloudLaneLaunch.ts`, `cloudSignIns.ts`, `cloudDiskGrowRules.ts`,
 `cloudTierRequest.ts`.
 
 UI: `renderer/components/settings/cloudDashboard/*`,
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
 `CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `CloudLaneSavedWork.tsx`),
+`renderer/components/chat/composerCloudChip.ts`, `CloudChipSegmentMenu.tsx`,
 `renderer/components/chat/sponsored/*` (`SponsoredReplySlot.tsx`,
 `SponsoredRoutedSlot.tsx`, `SponsoredSidebarCard.tsx`, `SponsoredCards.tsx`,
 `SponsoredWhyModal.tsx`, `sponsoredPrefetch.ts`, `sponsoredView.ts`),
@@ -2269,6 +2271,15 @@ phase lines on stderr, reports the brain before and after, maps a refused wake
 into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
 
+### Borrowed DAEX Cloud runners (local agent + cloud tools)
+
+A local chat can keep its agent running on the person's own machine while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a private DAEX Cloud runner owned by that chat (at most one Linux runner and one Mac runner per chat):
+
+- **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
+- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
+- **Server & D1:** `POST /cloud/launches` with `kind: "runner"` creates (or reuses) a per-chat runner atomically per `(chat, OS)` via the `cloud_chat_runners` side table (`migrations/0144_cloud_chat_runners.sql`, `runnerComputers.ts`). It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
+- **UI & Pricing v3 ads:** The borrowing local chat renders one chat-header DAEX Cloud pill + `CloudMachineCard` per live runner (`CloudLaneHeaderButton` via `useCloudRunnersForChat`), streams live tools inside the Work tools pane (`workToolCatalog.ts`), and receives Pricing v3 in-chat ad proofs (`adProof.ts` + `useActiveCloudRunnerForChat`) and bottom-left sidebar renewals (`sponsoredCards.ts`) only while a runner is awake/starting.
+
 ### A new lane
 
 - `daex chat create --machine cloud [--size small|medium|large|xlarge] --prompt
@@ -2293,8 +2304,8 @@ into the report, and exits 1 if the computer is still unavailable at the deadlin
 - **Automations** with `execution.cloud` run each run as a launch under the agent
   limits.
 - **Asking first**: `lane_launch`, `wake` (when the computer is asleep/stopped),
-  and `cloud_phone` (once per session start) ask with the same `approve()` as
-  `cloud.create`: a card in an attended chat, the agent limits (daily count,
+  and `cloud_phone` (once per session start) ask with the same `approve()` gate:
+  a card in an attended chat, the agent limits (daily count,
   largest size, credits) in a full-auto chat or automation. When a full-auto
   chat (or scout) hits a limit or has unattended spending off, DAEX shows the
   approval card in that chat; when nobody is watching (an automation run, a
@@ -2329,9 +2340,6 @@ into the report, and exits 1 if the computer is still unavailable at the deadlin
   the CLI as `daex cloud limits --allow-mac-start on|off`. `PUT /cloud/limits`
   keeps both `allowMacStart` and `alwaysAllow` through a save of any other
   field, and the `saveLimits` account call passes them on.
-- **A computer with no lane** (`create`, `copy`, `move`) carries `makesComputer`:
-  always a card in the agent's chat, refused when nobody can answer
-  (`CLOUD_AGENT_NO_COMPUTER_MESSAGE`).
 - **A chatless terminal** is refused (it cannot prove a person;
   `mayUseUserOnlyActions`).
 - **DAEX MCP** with write access is an unattended agent; resize, delete, move,

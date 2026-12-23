@@ -38,6 +38,7 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
+import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
 import { handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
@@ -80,6 +81,8 @@ import {
   CLOUD_COMPUTER_LIMIT_CODE,
   CLOUD_BOT_HAS_COMPUTER_CODE,
   CLOUD_BOT_METADATA,
+  CLOUD_RUNNER_HAS_COMPUTER_CODE,
+  CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
@@ -524,8 +527,14 @@ function stringMap(value: unknown, maxEntries: number): Record<string, string> |
   return out;
 }
 
-/** Metadata only the server writes: its environment tag, and which bot a computer is home to (a `bot` launch's). */
-const SERVER_METADATA_KEYS: readonly string[] = [CLOUD_ENV_METADATA, CLOUD_BOT_METADATA.botId, CLOUD_BOT_METADATA.projectOrigin];
+/** Metadata only the server writes: its environment tag, bot home, and borrowed chat runner ownership. */
+const SERVER_METADATA_KEYS: readonly string[] = [
+  CLOUD_ENV_METADATA,
+  CLOUD_BOT_METADATA.botId,
+  CLOUD_BOT_METADATA.projectOrigin,
+  CLOUD_RUNNER_METADATA.chatId,
+  CLOUD_RUNNER_METADATA.projectOrigin,
+];
 
 /**
  * A client's metadata. The server's own entries (`SERVER_METADATA_KEYS`) are
@@ -876,6 +885,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
    * already has a live computer; a CTO home an older desktop makes is not, and records no bot then.
    */
   bot?: CloudBotFacts | null;
+  /** The local chat borrowing this runner computer (`runnerComputers.ts`), if any. */
+  runner?: CloudRunnerFacts | null;
   /**
    * Pricing v3: the create's gate priced it at the ad price for a person's first message: it runs at
    * those rates from its first minute, and keeps the message until it counts (`countStoredFirstProof`).
@@ -905,6 +916,13 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const botId = args.bot?.botId ?? null;
   const liveBot = botId ? { sql: LIVE_BOT_COMPUTER_SQL, binds: liveBotComputerBinds(account.user_id, botId, args.moveFromInstanceId, args.now) } : null;
   const botGuard = liveBot && !args.bot?.legacyCto ? { sql: `and not ${liveBot.sql}`, binds: liveBot.binds } : { sql: "", binds: [] };
+  // One live runner computer per (chat, OS), in this same write (a move leaves its source out).
+  const runnerChatId = args.runner?.chatId ?? null;
+  const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
+  const liveRunner = runnerChatId
+    ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
+    : null;
+  const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -915,6 +933,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
       ${botGuard.sql}
+      ${runnerGuard.sql}
       ${proofGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
@@ -927,16 +946,24 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
     ...botGuard.binds,
+    ...runnerGuard.binds,
     ...proofGuard.binds,
   );
-  // Its bot link, in the same batch (`cloud_bot_computers`: `cloud_computers` is at D1's column cap): only when the
-  // insert above made the row, and only while no other live computer holds the bot. A bot's own create was refused
-  // above in that case; a legacy CTO home's goes ahead and records no bot.
-  const link = liveBot && botId ? env.DB.prepare(`
-    insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
-    select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
-  `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds) : null;
-  const [result] = link ? await env.DB.batch([insert, link]) : [await insert.run()];
+  // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
+  const batchStatements: D1PreparedStatement[] = [insert];
+  if (liveBot && botId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_bot_computers (instance_id, user_id, bot_id, bot_project_origin, launched, created_at)
+      select ?, ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveBot.sql}
+    `).bind(pendingId, account.user_id, botId, args.bot?.projectOrigin ?? null, args.bot?.launched ? 1 : 0, args.now, pendingId, account.user_id, ...liveBot.binds));
+  }
+  if (liveRunner && runnerChatId) {
+    batchStatements.push(env.DB.prepare(`
+      insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
+      select ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
+    `).bind(pendingId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+  }
+  const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
   // A twin request with this id got its row in first (D1 runs one write at a
   // time, so only one insert can pass the check): answer as a repeat. A
@@ -952,6 +979,10 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
+  }
+  if (runnerGuard.sql && liveRunner) {
+    const held = await env.DB.prepare(`select ${liveRunner.sql} as held`).bind(...liveRunner.binds).first<{ held: number }>();
+    if (held?.held) return { ok: false, response: fail(CLOUD_RUNNER_HAS_COMPUTER_CODE, RUNNER_HAS_COMPUTER_MESSAGE, 409), refusal: null };
   }
   if (adPriceRefused && taken && room) {
     // Why the ad price went: the message was taken, or the account's room for a window-opening message was
@@ -985,6 +1016,7 @@ async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("delete from cloud_computers where instance_id = ?").bind(pendingId),
     env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(pendingId),
+    env.DB.prepare("delete from cloud_chat_runners where instance_id = ?").bind(pendingId),
   ]);
 }
 
@@ -1263,8 +1295,8 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
   const name = computerName(body.name) ?? "DAEX computer";
   const sentMetadata = clientMetadataOf(body.metadata);
-  // The bot a computer is home to comes from the `bot` launch only, never a client's metadata.
-  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot) } : null;
+  // Bot and runner ownership come from the server launcher only, never client metadata.
+  const clientMetadata = sentMetadata ? { ...sentMetadata, ...botMetadataOf(extras.bot), ...runnerMetadataOf(extras.runner) } : null;
   const requestedEnv = stringMap(body.env, MAX_ENV_ENTRIES);
   const publicPorts = onlyWakePorts(body.publicPorts);
   if (!clientMetadata || !requestedEnv || !publicPorts) return refused(badRequest(UNREADABLE_REQUEST_MESSAGE));
@@ -1372,6 +1404,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
+  let runner: CloudRunnerFacts | null = extras.runner ?? null;
   if (isMove) {
     const source = typeof body.moveFromInstanceId === "string" ? await ownedComputer(env, userId, body.moveFromInstanceId) : null;
     if (!source) return refused(notFound());
@@ -1388,12 +1421,13 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
     if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+    if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
     const tooBig = tierRefusal(size, diskGb, true);
     if (tooBig) return refused(refuse(tooBig));
   }
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, adPrice, now });
+  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -2740,6 +2774,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const metadata: Record<string, string> = {
       ...sent,
       ...botMetadataOf(computer.bot_id ? { botId: computer.bot_id, projectOrigin: computer.bot_project_origin ?? null } : null),
+      ...runnerMetadataOf(computer.runner_chat_id ? { chatId: computer.runner_chat_id, projectOrigin: computer.runner_project_origin ?? null } : null),
       [CLOUD_ENV_METADATA]: cloudEnvironmentOf(env),
     };
     await provider.setInstanceMetadata(computer.instance_id, metadata);
