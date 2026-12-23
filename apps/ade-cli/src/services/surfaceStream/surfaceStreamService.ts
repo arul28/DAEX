@@ -261,7 +261,6 @@ export function createSurfaceStreamService(deps: {
     bitrateCapKbps: () => BITRATE_KBPS,
     applyBitrateCap: ({ laneId: key, bitrateKbps }) =>
       feeds.get(key)?.setBitrate(bitrateKbps) ? { status: "applied", bitrateKbps } : { status: "noop" },
-    softBitrateSteps: true,
     logger,
     now,
   });
