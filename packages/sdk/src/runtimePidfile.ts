@@ -249,11 +249,13 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
   // recoverable and killing the wrong process is not.
   const startedAt = Date.parse(record.startedAt);
   const processStart = await readProcessStart(record.pid, options.processStartedAt);
-  if (!processStart) {
+  if (!processStart || !Number.isFinite(startedAt)) {
     return {
       action: "left",
       pid: record.pid,
-      reason: "could not read the process start time to confirm the pid was not recycled",
+      reason: processStart
+        ? "the pidfile has no valid start time to confirm the pid was not recycled"
+        : "could not read the process start time to confirm the pid was not recycled",
     };
   }
   const startedAfterRecordMs = processStart.getTime() - startedAt;
