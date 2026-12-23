@@ -2081,6 +2081,14 @@ export function cloudChatProofKindOf(bytes: Uint8Array): CloudChatProofKind | nu
   return null;
 }
 
+/**
+ * The `spawnKind` of a saved row that is no chat of its own: the transcript of
+ * a subagent inside a chat (Claude's Agent tool, a workflow). An awake computer
+ * lists no such row, so no chat list shows one; the parent chat's subagent view
+ * reads it, and it moves and is deleted with the parent chat.
+ */
+export const CLOUD_NATIVE_SUBAGENT_SPAWN_KIND = "native_subagent";
+
 /** What the computer sends with a part: the chat's row in the list. */
 export type CloudChatRowInput = {
   title: string | null;
@@ -2102,7 +2110,7 @@ export type CloudChatRowInput = {
    * it. Older computers leave it out.
    */
   parentChatId?: string | null;
-  /** How the chat came from its parent: `subagent`, `cto_child`, `fork` or another short word. */
+  /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
@@ -2330,7 +2338,9 @@ export type CloudPendingSessionEdit = {
   updatedAt: number;
 };
 
+/** `GET /cloud/chats/:machine/edits`: at most `CLOUD_PENDING_EDITS_MAX`; the rest come once these are answered for. */
 export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[] };
+export const CLOUD_PENDING_EDITS_MAX = 500;
 
 /** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
 export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
@@ -2351,6 +2361,9 @@ export type CloudChatTranscriptPage = {
  * session and name itself with `instanceId` in the body or `x-ade-instance`):
  *
  *   GET    /cloud/projects/overview?origin=          CloudProjectOverview   (never wakes)
+ *   POST   /cloud/chats/:m/edits                     CloudSessionEditResponse   (never wakes: CloudSessionEditRequest)
+ *   GET    /cloud/chats/:m/edits                     CloudPendingSessionEdits   (from the computer)
+ *   POST   /cloud/chats/:m/edits/applied             { ok: true }   (from the computer: CloudSessionEditsAppliedRequest)
  *   POST   /cloud/chats/:m/:c/messages               CloudChatMessageAddResult   (201 new, 200 the same id again)
  *   GET    /cloud/chats/:m/:c/messages               { messages: CloudChatQueuedMessage[] }
  *   DELETE /cloud/chats/:m/:c/messages/:msg          CloudChatQueuedMessage   (cancel while queued; 409 `message_taken`)
@@ -2829,11 +2842,12 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * (`POST /cloud/instances/:id/booted` `features`). `chat_queue`: it drains
  * the chat message queue. `chat_controls`: it applies a queued message's
  * `settings.controls` before sending it, and never sends one whose required
- * controls it could not apply. A computer that reported no list is an older
+ * controls it could not apply. `session_edits`: it does what a client did to
+ * its chats while it rested. A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";

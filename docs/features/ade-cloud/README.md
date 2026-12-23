@@ -447,6 +447,11 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   chat. A picture quoted from another chat is read from that chat's copy
   (same account and project). Clients show it instead of "asleep" without waking; a video offers
   **Wake to play**.
+- **Subagents of a saved chat** (`spawnKind: "native_subagent"`, id
+  `<chat>:sub:<agent>`): each transcript is a row of its own under its chat, read
+  only by the chat's subagent view. Every list, count and restore of chats skips
+  it (`isNativeSubagentCopy`; Swift `CloudSavedChatRow.isNativeSubagentCopy`). It
+  moves and is deleted with its chat.
 - **Settle with no computer** (`POST /cloud/chats/:machine/settle`): a resting
   or deleted computer's saved chats settle or unsettle on the server
   (`cloud_chat_copies.settled_at`, migration `0104`), so desktop, web and the
@@ -464,7 +469,10 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
   `/edits/applied`; an edit made meanwhile stays for the next read. A delete
   there is a normal delete: the chat and its subagents go to that computer's
-  Recently deleted for 30 days. With the computer deleted, the saved copy itself
+  Recently deleted for 30 days. Until then the edit has the last word over the
+  rows that computer saves. A computer on a DAEX without `session_edits`
+  (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
+  once the chat is used there again. With the computer deleted, the saved copy itself
   is changed, or deleted for good (clients ask first). `cron.ts` finishes edits
   whose computer is gone for a day.
 
@@ -2613,7 +2621,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   sleep usually keeps the card in memory: the saved row reads Needs you (status
   `waiting`), the saved copy shows the card, and the answer wakes the computer.
   An agent that works on past its open card (`daex secrets request` in the
-  background) is busy, not waiting (`worksPastOpenCard`).
+  background) is busy, not waiting (`worksPastOpenCard`). So is a chat whose
+  subagents, workflows or background shells still run while the main agent waits
+  on its card (`worksBehindOpenCard`); the card still holds back a disk grow or an
+  update. The keep-awake of an ordinary computer follows the same rule
+  (`hasKeepAwakeWorkloads`).
 - **Closing a card** hides it at once and shows the chat at work while the
   computer wakes; a failed answer brings it back (`closingPendingInputs.ts`).
 - **A card whose session died with its computer** (a Mac that stopped, a crash, a
@@ -2745,7 +2757,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   Copy and Open in web happen at once; Delete, Rename, Pin and Snooze go through
   the account's session edits; Restart and Hand off wake the computer first.
   Desktop: `useCloudLaneMenu.ts`, `sessionLifecycleActions.ts`,
-  `state/cloudSavedChatsSync.ts`. Phone: `editSavedCloudSession` and
+  `state/cloudSavedSessionEdits.ts`. Phone: `editSavedCloudSession` and
   `cloudSessionRest` in `SyncService+Cloud.swift`. A chat deleted at rest stays
   hidden for the first minute its computer is back, while it does the delete.
 - **Deleting a resting cloud lane** checks the account's resting backups first

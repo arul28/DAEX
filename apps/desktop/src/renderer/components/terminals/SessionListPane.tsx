@@ -46,7 +46,8 @@ import {
 } from "../../state/crossMachineLanes";
 import { SupersededLifecycleWriteError, withOptimisticLifecycle } from "../../state/sessionLifecycleOptimism";
 import { settleLifecyclePatch, unsettleLifecyclePatch } from "../../lib/sessionLifecycleOverlay";
-import { cloudMachineKeyAtRest, PartialSavedChatsSettleError, settleSavedCloudChats } from "../../state/cloudSavedChatsSync";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { PartialSavedChatsSettleError, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { resolveLaneAccentColor } from "../../../shared/laneColorPalette";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { LaneCloudMarker } from "./LaneMachineMarker";
@@ -360,9 +361,9 @@ function bucketByTime(sessions: TerminalSessionSummary[]) {
   const today: TerminalSessionSummary[] = [];
   const yesterday: TerminalSessionSummary[] = [];
   const older: TerminalSessionSummary[] = [];
-  const sorted = [...sessions].sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
-  for (const s of sorted) {
-    const t = new Date(s.startedAt).getTime();
+  const stamped = sessions.map((s) => ({ s, t: new Date(s.startedAt).getTime() }));
+  stamped.sort((a, b) => b.t - a.t);
+  for (const { s, t } of stamped) {
     if (t >= todayStart) today.push(s);
     else if (t >= yesterdayStart) yesterday.push(s);
     else older.push(s);

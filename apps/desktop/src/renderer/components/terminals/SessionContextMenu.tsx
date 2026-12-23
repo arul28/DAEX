@@ -729,7 +729,7 @@ function SessionContextMenuPanel({
               type="button"
               className={`${MENU_ITEM_CLASS}${action.laneNameOnly ? " disabled:cursor-not-allowed disabled:text-muted-fg/45" : ""}${action.emphasis ? " font-medium" : ""}`}
               disabled={disabled}
-              title={action.laneNameOnly && isPrimaryLane ? "The primary lane keeps its name" : undefined}
+              title={action.laneNameOnly && isPrimaryLane ? "The main checkout keeps its name" : undefined}
               onClick={() => { regenerateMetadata(session, fields, binding); onClose(); }}
             >
               <MenuRowIcon icon={Sparkle} />
@@ -1016,16 +1016,7 @@ function SessionContextMenuPanel({
             Remove from grid
           </button>
         ) : null}
-        {onOpenSessionInWeb ? (
-          <button
-            type="button"
-            className={MENU_ITEM_CLASS}
-            onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
-          >
-            <MenuRowIcon icon={Globe} />
-            Open in web
-          </button>
-        ) : null}
+        {openInWebItem}
         {hasTopItems ? <MenuSeparator /> : null}
         <button
           type="button"

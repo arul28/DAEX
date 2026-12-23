@@ -1,4 +1,5 @@
 import {
+  CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_CHAT_MAX_ACCOUNT_BYTES,
   CLOUD_CHAT_MAX_PAGE_PARTS,
   CLOUD_CHAT_MAX_PART_BYTES,
@@ -38,7 +39,7 @@ import { deleteAllAccountPrProof } from "./prProof";
 import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { inComputerLane, notDeletedSql, sessionDeleted } from "./sessionEditRows";
+import { inComputerLane, notDeletedSql, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -327,6 +328,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     lastSeq: Math.max(seq, lastSeq),
     updatedAt: now,
   };
+  const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
+  const { settledAt: _ownColumn, ...edited } = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs }, now);
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -341,8 +344,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(row.laneColor ? { laneColor: row.laneColor } : {}),
     ...(rowInput.pinned ? { pinned: true } : {}),
     ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
+    ...edited,
   })));
-  const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
   const hasSettledAt = rowInput.settledAt !== undefined;
   const settledAtMs = rowInput.settledAt ? Date.parse(rowInput.settledAt) : null;
   // The row this part was read against, and only it: a copy deleted or made again since takes
@@ -628,17 +631,17 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** What a client changed on a chat that its saved row's sealed summary carries. */
-export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null };
-
 /**
  * Writes a client's change into a saved chat's row, so every client reads it
- * while the computer rests. A row saved again meanwhile is read again; the
- * list's order stays, since the chat itself did not move on.
+ * while the computer rests. A row saved again meanwhile is read again, and
+ * `patchOf` with it; the list's order stays, since the chat itself did not
+ * move on. A chat's settle has its own column.
  */
-export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyRow, patch: SummaryPatch): Promise<void> {
+export async function patchChatSummary(env: CloudEnv, keys: UserKeys, row: CopyRow, patchOf: () => Promise<SummaryPatch>): Promise<void> {
   let current: CopyRow | null = row;
   for (let attempt = 0; attempt < 3 && current; attempt += 1) {
+    const { settledAt: _ownColumn, ...patch } = await patchOf();
+    if (!Object.keys(patch).length) return;
     const summary = await openSummary(keys, current) ?? {};
     const sealed = await sealText(keys.aes, summaryAad(current.user_id, sealKeyOf(current), current.chat_id), encoder.encode(JSON.stringify({ ...summary, ...patch })));
     const written = await env.DB.prepare("update cloud_chat_copies set summary_sealed = ? where user_id = ? and machine_key = ? and chat_id = ? and summary_sealed is ?")
@@ -978,10 +981,25 @@ async function deleteObjectsUnder(bucket: R2Bucket, prefix: string): Promise<num
 }
 
 /**
+ * Deletes the transcripts a deleted chat's subagents saved beside it: rows of
+ * their own that no list shows (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`). Only once
+ * the account has no copy of the chat: a move that ran meanwhile keeps both.
+ */
+async function deleteOrphanedSubagentCopies(env: CloudEnv, userId: string, parentChatId: string): Promise<void> {
+  const rows = await env.DB.prepare(`
+    select machine_key, chat_id from cloud_chat_copies
+    where user_id = ? and parent_chat_id = ? and spawn_kind = ?
+      and not exists (select 1 from cloud_chat_copies where user_id = ? and chat_id = ?)
+  `).bind(userId, parentChatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, userId, parentChatId).all<{ machine_key: string; chat_id: string }>();
+  for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false });
+}
+
+/**
  * Deletes one saved chat. A chat the account doesn't have is already deleted.
  * A client that still names the old machine key of a moved chat deletes it
- * where it is now, as its read does (`handleGetChat`); a lane's cleanup
- * (`followMove: false`) deletes only the row under the key it listed.
+ * where it is now, as its read does (`handleGetChat`), and its subagents'
+ * transcripts with it; a lane's cleanup (`followMove: false`) deletes only the
+ * row under the key it listed.
  */
 export async function deleteSavedChat(
   env: CloudEnv,
@@ -994,7 +1012,11 @@ export async function deleteSavedChat(
   if (!bucket && !options.allowMissingBucket) throw new Error("cloud_chats_bucket_missing");
   const row = await copyRow(env, userId, namedMachineKey, chatId)
     ?? (options.followMove === false ? null : await movedRow(env, userId, namedMachineKey, chatId));
-  if (!row) return false;
+  if (!row) {
+    // Deleted already; a delete that failed part way leaves its subagents' transcripts to this one.
+    if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
+    return false;
+  }
   const machineKey = row.machine_key;
   // The exact row's delete is the claim, before its parts go: a move that took the row since
   // keeps it under its new key, and its parts with it (a move leaves the parts where they are).
@@ -1020,6 +1042,7 @@ export async function deleteSavedChat(
   await deleteCapsule(env, userId, machineKey, chatId);
   if (row.forked_from_machine_key && row.forked_from_machine_key !== machineKey) await deleteCapsule(env, userId, row.forked_from_machine_key, chatId);
   await sweep(env, [{ key: row.r2_key, exact: false }]);
+  if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
   logCloud("cloud.chat_deleted", { userId, machineKey, chatId });
   return true;
 }
@@ -1029,9 +1052,10 @@ export async function deleteSavedChat(
  * re-keys the saved chat to the new computer's machine key with its full
  * history. The parts stay where they are, sealed under the first key
  * (`aad_machine_key`), so nothing is uploaded again and the chat lists once.
- * Its queued messages follow it (`moveQueuedMessagesStatement`); its
- * capsule, now used, goes, unless the caller keeps it (`keepCapsule`) and
- * deletes it after its restore. The same move again answers the moved row.
+ * Its queued messages (`moveQueuedMessagesStatement`) and its subagents'
+ * transcripts follow it; its capsule, now used, goes, unless the caller keeps
+ * it (`keepCapsule`) and deletes it after its restore. The same move again
+ * answers the moved row.
  *
  * With no `instanceId`, the person's own signed-in machine takes the chat
  * (a kept lane moved to it): only from a deleted computer's key, only to one
@@ -1084,6 +1108,18 @@ async function handleMove(request: Request, env: CloudEnv, userId: string, machi
         aad_machine_key = coalesce(aad_machine_key, machine_key), updated_at = ?
       where user_id = ? and machine_key = ? and chat_id = ?
     `).bind(toMachineKey, targetInstanceId, machineKey, chatId, now, userId, machineKey, chatId),
+    // Its subagents' transcripts go with it, only when it moved: they are read under the chat's key, and a
+    // lane's cleanup deletes what stays under the old one. A transcript saved under the new key already wins.
+    env.DB.prepare(`
+      update cloud_chat_copies set machine_key = ?, instance_id = ?, forked_from_machine_key = ?, forked_from_chat_id = chat_id,
+        aad_machine_key = coalesce(aad_machine_key, machine_key), updated_at = ?
+      where user_id = ? and machine_key = ? and parent_chat_id = ? and spawn_kind = ?
+        and exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ? and forked_from_machine_key = ?)
+        and chat_id not in (select chat_id from cloud_chat_copies where user_id = ? and machine_key = ?)
+    `).bind(
+      toMachineKey, targetInstanceId, machineKey, now, userId, machineKey, chatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
+      userId, toMachineKey, chatId, machineKey, userId, toMachineKey,
+    ),
     moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId, instanceId: targetInstanceId, now }),
   ]);
   if ((moved[0]?.meta?.changes ?? 0) !== 1) return notFound();

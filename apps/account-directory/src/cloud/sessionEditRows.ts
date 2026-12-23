@@ -1,11 +1,97 @@
-import type { CloudEnv } from "./store";
+import type { CloudComputerFeature } from "./contract";
+import { openJson, type UserKeys } from "./seal";
+import { logCloud, namesFeature, type CloudEnv, type ComputerRow } from "./store";
 
 /**
- * The rows of `cloud_session_edits` as the saved lists read them: a session a
+ * The rows of `cloud_session_edits` as the saved copies read them: a session a
  * client deleted while its computer was not awake is in no saved list, though
- * the computer still holds it until it wakes. The edits themselves are in
- * `sessionEdits.ts`.
+ * the computer still holds it until it wakes, and what a client set on one
+ * stays on its saved row. The edits themselves are in `sessionEdits.ts`.
  */
+
+export type EditRow = {
+  user_id: string;
+  machine_key: string;
+  session_id: string;
+  title_sealed: string | null;
+  pinned: number | null;
+  snoozed_until: number | null;
+  settled_at: number | null;
+  deleted_at: number | null;
+  deleted_with: string | null;
+  applied_at: number | null;
+  updated_at: number;
+};
+
+/** What a client set on a session, as its saved row's sealed summary carries it. */
+export type SummaryPatch = { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null };
+
+const SESSION_EDITS_FEATURE: CloudComputerFeature = "session_edits";
+
+export const editTitleAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
+const isoOrNull = (ms: number): string | null => (ms > 0 ? new Date(ms).toISOString() : null);
+
+/** What an edit sets; a key left out is no change. */
+export async function editValues(keys: UserKeys, row: EditRow): Promise<SummaryPatch> {
+  const title = row.title_sealed ? await openJson(keys, editTitleAad(row.user_id, row.session_id), row.title_sealed) : undefined;
+  return {
+    ...(typeof title === "string" ? { title } : {}),
+    ...(row.pinned != null ? { pinned: row.pinned === 1 } : {}),
+    ...(row.snoozed_until != null ? { snoozedUntil: isoOrNull(row.snoozed_until) } : {}),
+    ...(row.settled_at != null ? { settledAt: isoOrNull(row.settled_at) } : {}),
+  };
+}
+
+async function pendingEdit(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, sessionId: string): Promise<EditRow | null> {
+  return await env.DB.prepare("select * from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ?")
+    .bind(userId, machineKey, sessionId).first<EditRow>();
+}
+
+/** What clients set on this session that its computer has yet to do: the newest word of all of them. */
+export async function pendingValues(env: Pick<CloudEnv, "DB">, keys: UserKeys, userId: string, machineKey: string, sessionId: string): Promise<SummaryPatch> {
+  const row = await pendingEdit(env, userId, machineKey, sessionId);
+  return row ? await editValues(keys, row) : {};
+}
+
+/**
+ * The same, for the row a computer saves now, whose own values would take
+ * them back. A computer on an older DAEX never does an edit: a delete waiting
+ * for it ends once the session is used there again, or it would take that
+ * later work the day the computer updates.
+ */
+export async function pendingValuesAtSave(
+  env: Pick<CloudEnv, "DB">,
+  keys: UserKeys,
+  computer: Pick<ComputerRow, "ade_version_at" | "ade_features">,
+  saved: { userId: string; machineKey: string; sessionId: string; lastActivityMs: number | null },
+  now: number,
+): Promise<SummaryPatch> {
+  const { userId, machineKey, sessionId } = saved;
+  const row = await pendingEdit(env, userId, machineKey, sessionId);
+  if (!row) return {};
+  const olderDaex = computer.ade_version_at != null && !namesFeature(computer.ade_features, SESSION_EDITS_FEATURE);
+  if (olderDaex && row.deleted_at != null && (saved.lastActivityMs ?? 0) > row.deleted_at) {
+    await takeBackDelete(env, userId, machineKey, row.deleted_with ?? sessionId, now);
+    logCloud("cloud.session_delete_outlived", { userId, machineKey, sessionId });
+  }
+  return await editValues(keys, row);
+}
+
+/** Takes back a delete the computer has not done yet, the chat's subagents with it. False when there is none to take back. */
+export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, machineKey: string, root: string, now: number): Promise<boolean> {
+  const [result] = await env.DB.batch([
+    env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and session_id = ? and deleted_at is not null and applied_at is null")
+      .bind(now, userId, machineKey, root),
+    env.DB.prepare(`
+      update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?)
+      where user_id = ? and machine_key = ? and deleted_with = ?
+        and not exists (select 1 from cloud_session_edits r where r.user_id = ? and r.machine_key = ? and r.session_id = ? and r.deleted_at is not null)
+    `).bind(now, userId, machineKey, root, userId, machineKey, root),
+    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
+      .bind(userId, machineKey),
+  ]);
+  return (result?.meta?.changes ?? 0) > 0;
+}
 
 /**
  * A `where` part that leaves out the deleted sessions of `table`, whichever

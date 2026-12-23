@@ -22,14 +22,12 @@ import {
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { machineErrorText } from "../../lib/machineErrorText";
 import {
-  PartialSavedChatsSettleError,
   awakeSessionPin,
   cloudComputerGone,
   cloudMachineKeyAtRest,
-  editSavedCloudSessions,
   sendWithCloudWakeMark,
-  settleSavedCloudChats,
 } from "../../state/cloudSavedChatsSync";
+import { PartialSavedChatsSettleError, editSavedCloudSessions, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import type { CloudSessionEdit } from "../../../shared/cloudSavedChats";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
@@ -64,8 +62,9 @@ const UNDO_TOAST_MS = 5_000;
 
 /**
  * Every lifecycle write below goes through here: the row shows the change at
- * once, the write still goes to the session's own machine by its pin, and a
- * failed write puts the row back before the caller reports it. Snooze, wake,
+ * once, the write goes to the session's own machine by its pin (to the account
+ * while that is a resting DAEX Cloud computer), and a failed write puts the row
+ * back before the caller reports it. Snooze, wake,
  * keep-active and the woke clear answer `false` when the machine changed
  * nothing (the row was already woken, say), which puts the row back too.
  */

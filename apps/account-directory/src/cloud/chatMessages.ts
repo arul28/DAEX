@@ -39,7 +39,7 @@ import { cloudSizeForTier, type CloudSize } from "./plans";
 import { macReaches } from "./macSwitch";
 import { laneSizeIdOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
-import { handOverQueuedMessagesStatements, logCloud, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
+import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
 import { MOVE_HOLDS_MESSAGES_SQL, MOVE_JOB_KIND, moveMessageRouteOf } from "./moves";
@@ -88,11 +88,6 @@ const CONTROLS_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that ca
 const CONTROLS_DRAIN_FAILED_MESSAGE = "This computer's DAEX is too old to change the chat's access level, so the message wasn't sent. Send it again: it goes straight to the computer now.";
 const CONTROLS_NEW_COMPUTER_MESSAGE = "This chat continues on a new DAEX Cloud computer, which can't change its access level with a message yet. Send it without changing the access level, then change it once the chat runs there.";
 const CONTROLS_MOVING_MESSAGE = "This chat is on its way to a new computer. Send this without changing the access level, then change it once the chat runs there.";
-
-/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
-function namesFeature(list: string | null | undefined, feature: string): boolean {
-  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
-}
 
 /**
  * Whether the image a continue launch starts from applies required controls:

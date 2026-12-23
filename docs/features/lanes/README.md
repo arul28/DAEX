@@ -246,7 +246,7 @@ deletes it ([lifecycle](../ade-cloud/README.md#the-life-of-a-lanes-computer)).
 - Other projects' lanes are read through `cloudComputerLaneHold.ts`; an unreadable database counts as holding a lane. Concurrent creates use `cloud-computer-lanes.lock` and a claim file.
 - The rule applies when `cloudComputerLaneRuleApplies` (`ADE_CLOUD_INSTANCE_ID`, or the template's entrypoint file).
 - Refusal: `CloudComputerLaneLimitError` with the sentences in `cloudComputerRules.ts`; `chat.startLaunch` refuses early.
-- New work goes in that lane (`laneForNewWork` in `cloudComputerRules.ts`): a chat, agent CLI or shell that names no lane starts there, and a chat or agent CLI that names the main checkout is refused with the lane's name (`CloudComputerMainCheckoutError`). A computer with no lane keeps using its main checkout.
+- New work goes in that lane (`laneForNewWork` in `cloudComputerRules.ts`): a chat, agent CLI or shell that names no lane starts there, and a chat or agent CLI that names the main checkout is refused with the lane's name (`CloudComputerMainCheckoutError`). An automation's chat goes in the lane even when its rule names the main checkout. A computer with no lane keeps using its main checkout.
 - Sessions already in the main checkout are listed under the cloud lane (`filedInCloudLane`), so they can be seen and deleted there. Their folder and lane id on the computer don't change.
 - Not refused: the launch's first lane, moved chats, unarchive, rename, a retried launch, restoring a deleted lane on an empty computer.
 

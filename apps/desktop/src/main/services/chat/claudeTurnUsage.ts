@@ -1,5 +1,6 @@
 import { resolveClaudeCliModel } from "../ai/claudeModelUtils";
 import { asRecord, finiteNumberOrNull } from "../shared/utils";
+import { normalizeModelVersion } from "../usage/usagePricing";
 
 /**
  * What a Claude turn's model requests say that its `result` message does not.
@@ -105,7 +106,7 @@ export function pickClaudeLeadingModelUsage(
  * `resolveModelId` maps a reported name to its ADE model id through the table
  * the done payload uses, so `opus` asking for Opus and `claude-opus-5-5[1m]`
  * answering is not a difference. A name that table does not know is compared
- * by its Claude CLI model.
+ * by its Claude CLI model, whatever its snapshot date and context tag.
  */
 export function resolveClaudeServedModel(args: {
   candidate: string | null | undefined;
@@ -119,5 +120,6 @@ export function resolveClaudeServedModel(args: {
   if (servedModelId) {
     return args.sessionModelId && servedModelId === args.sessionModelId ? null : served;
   }
-  return resolveClaudeCliModel(served) === resolveClaudeCliModel(args.sessionModel) ? null : served;
+  const cliModel = (model: string): string => normalizeModelVersion(resolveClaudeCliModel(model));
+  return cliModel(served) === cliModel(args.sessionModel) ? null : served;
 }

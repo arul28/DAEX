@@ -1,5 +1,7 @@
 import {
+  CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_PATHS,
+  CLOUD_PENDING_EDITS_MAX,
   CLOUD_SESSION_EDIT_MAX_IDS,
   type CloudPendingSessionEdit,
   type CloudPendingSessionEdits,
@@ -10,8 +12,9 @@ import type { CloudWaitUntil } from "./analytics";
 import { deleteSavedChat, isoTimeOf, patchChatSummary, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
-import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
+import { sealJson, userKeys, type UserKeys } from "./seal";
 import { deleteSessionCopy, patchSessionSummary, segmentsAfter } from "./sessionCopies";
+import { editTitleAad, editValues, pendingValues, takeBackDelete, type EditRow, type SummaryPatch } from "./sessionEditRows";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -27,27 +30,9 @@ import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from ".
  */
 
 const MAX_TITLE_CHARS = 300;
-/** A computer reads all its edits in one answer; past this the rest come with the next read. */
-const MAX_PENDING_READ = 500;
 /** An edit whose computer is gone is finished here after a day: a computer being replaced has its key back by then. */
 const ORPHAN_AFTER_MS = 24 * 60 * 60_000;
 const ORPHANS_PER_TICK = 25;
-
-type EditRow = {
-  user_id: string;
-  machine_key: string;
-  session_id: string;
-  title_sealed: string | null;
-  pinned: number | null;
-  snoozed_until: number | null;
-  settled_at: number | null;
-  deleted_at: number | null;
-  deleted_with: string | null;
-  updated_at: number;
-};
-
-const titleAad = (userId: string, sessionId: string): string => `ade.cloud.session.edit.v1\0${userId}\0${sessionId}`;
-const isoOrNull = (ms: number): string | null => (ms > 0 ? new Date(ms).toISOString() : null);
 
 /** The edit a request names, or null when it has none or one that doesn't check out. */
 function readEdit(value: unknown): CloudSessionEdit | null {
@@ -90,7 +75,7 @@ async function withSubagents(env: CloudEnv, userId: string, chatId: string): Pro
       select ?
       union
       select c.chat_id from cloud_chat_copies c join below b on c.parent_chat_id = b.id
-      where c.user_id = ? and c.spawn_kind in ('subagent', 'native_subagent')
+      where c.user_id = ? and c.spawn_kind in ('subagent', '${CLOUD_NATIVE_SUBAGENT_SPAWN_KIND}')
     ) select id from below
   `).bind(chatId, userId).all<{ id: string }>()).results ?? [];
   return [chatId, ...rows.map((row) => row.id).filter((id) => id !== chatId)];
@@ -121,6 +106,7 @@ async function markDeleted(env: CloudEnv, userId: string, machineKey: string, se
         on conflict (user_id, machine_key, session_id) do update set
           deleted_with = case when excluded.deleted_with is null or deleted_at is null then excluded.deleted_with else deleted_with end,
           deleted_at = coalesce(deleted_at, excluded.deleted_at),
+          applied_at = null,
           updated_at = max(updated_at + 1, excluded.updated_at)
       `).bind(userId, machineKey, id, now, id === root ? null : root, now),
       // A message waiting for a deleted chat would only wake the computer to be refused.
@@ -128,23 +114,6 @@ async function markDeleted(env: CloudEnv, userId: string, machineKey: string, se
     ]));
     for (const id of ids) await dropChatFromMentionSnapshots(env, userId, machineKey, id, now);
   }
-}
-
-/** Takes back the deletes the computer has not done yet; answers the ones it took back. */
-async function undoDelete(env: CloudEnv, userId: string, machineKey: string, sessionIds: string[], now: number): Promise<string[]> {
-  const undone: string[] = [];
-  for (const root of sessionIds) {
-    const [result] = await env.DB.batch([
-      env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and session_id = ? and deleted_at is not null")
-        .bind(now, userId, machineKey, root),
-      env.DB.prepare("update cloud_session_edits set deleted_at = null, deleted_with = null, updated_at = max(updated_at + 1, ?) where user_id = ? and machine_key = ? and deleted_with = ?")
-        .bind(now, userId, machineKey, root),
-      env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")
-        .bind(userId, machineKey),
-    ]);
-    if ((result?.meta?.changes ?? 0) > 0) undone.push(root);
-  }
-  return undone;
 }
 
 /** The saved rows of these sessions, chats and CLI or shell copies. */
@@ -170,7 +139,11 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
     logCloud("cloud.sessions_edited", { userId, machineKey, fields: Object.keys(edit).join(","), requested: sessionIds.length, changed: ids.length });
     return json({ ok: true, sessionIds: ids } satisfies CloudSessionEditResponse);
   };
-  if (edit.deleted === false) return answer(await undoDelete(env, userId, machineKey, sessionIds, now));
+  if (edit.deleted === false) {
+    const undone: string[] = [];
+    for (const id of sessionIds) if (await takeBackDelete(env, userId, machineKey, id, now)) undone.push(id);
+    return answer(undone);
+  }
 
   const computer = await liveComputer(env, userId, machineKey);
   if (edit.deleted) {
@@ -192,11 +165,14 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
   if (!keys) return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
   const { chats, sessions } = await savedRows(env, userId, machineKey, sessionIds);
   const settledAt = edit.settled === undefined ? undefined : edit.settled ? now : 0;
-  const patch = {
+  const patch: SummaryPatch = {
     ...(edit.title !== undefined ? { title: edit.title } : {}),
     ...(edit.pinned !== undefined ? { pinned: edit.pinned } : {}),
     ...(edit.snoozedUntil !== undefined ? { snoozedUntil: edit.snoozedUntil } : {}),
+    ...(settledAt !== undefined ? { settledAt: settledAt ? new Date(settledAt).toISOString() : null } : {}),
   };
+  // Two devices at once: the edit row has the last word, so the saved row takes what that says.
+  const patchOf = (id: string) => async (): Promise<SummaryPatch> => (computer ? await pendingValues(env, keys, userId, machineKey, id) : patch);
   const chatIds = new Set(chats.map((row) => row.chat_id));
   // The computer hears of it before the saved row shows it, so a change a client sees is never one the computer misses.
   if (computer) {
@@ -205,10 +181,11 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
       on conflict (user_id, machine_key, session_id) do update set
         title_sealed = coalesce(excluded.title_sealed, title_sealed), pinned = coalesce(excluded.pinned, pinned),
         snoozed_until = coalesce(excluded.snoozed_until, snoozed_until), settled_at = coalesce(excluded.settled_at, settled_at),
+        applied_at = null,
         updated_at = max(updated_at + 1, excluded.updated_at)
     `).bind(
       userId, machineKey, id,
-      edit.title !== undefined ? await sealJson(keys, titleAad(userId, id), edit.title) : null,
+      edit.title !== undefined ? await sealJson(keys, editTitleAad(userId, id), edit.title) : null,
       edit.pinned === undefined ? null : edit.pinned ? 1 : 0,
       edit.snoozedUntil === undefined ? null : edit.snoozedUntil ? Date.parse(edit.snoozedUntil) : 0,
       settledAt ?? null,
@@ -219,10 +196,8 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
     await env.DB.prepare("update cloud_chat_copies set settled_at = ? where user_id = ? and machine_key = ? and chat_id in (select value from json_each(?))")
       .bind(settledAt || null, userId, machineKey, JSON.stringify([...chatIds])).run();
   }
-  if (Object.keys(patch).length) for (const row of chats) await patchChatSummary(env, keys, row, patch);
-  for (const row of sessions) {
-    await patchSessionSummary(env, keys, row, { ...patch, ...(settledAt !== undefined ? { settledAt: isoOrNull(settledAt) } : {}) });
-  }
+  for (const row of chats) await patchChatSummary(env, keys, row, patchOf(row.chat_id));
+  for (const row of sessions) await patchSessionSummary(env, keys, row, patchOf(row.session_id));
   if (computer) nudge(computer);
   return answer(computer ? sessionIds : [...chatIds, ...sessions.map((row) => row.session_id)]);
 }
@@ -231,26 +206,19 @@ async function handleEdit(request: Request, env: CloudEnv, userId: string, machi
 async function handlePending(env: CloudEnv, keys: UserKeys, userId: string, machineKey: string): Promise<Response> {
   const rows = (await env.DB.prepare(`
     select * from cloud_session_edits where user_id = ? and machine_key = ? and (deleted_with is null or deleted_at is null) order by updated_at limit ?
-  `).bind(userId, machineKey, MAX_PENDING_READ).all<EditRow>()).results ?? [];
+  `).bind(userId, machineKey, CLOUD_PENDING_EDITS_MAX).all<EditRow>()).results ?? [];
   const edits = await Promise.all(rows.map(async (row): Promise<CloudPendingSessionEdit> => {
     const base = { sessionId: row.session_id, updatedAt: row.updated_at };
-    if (row.deleted_at != null) return { ...base, deleted: true };
-    const title = row.title_sealed ? await openJson(keys, titleAad(userId, row.session_id), row.title_sealed) : undefined;
-    return {
-      ...base,
-      ...(typeof title === "string" ? { title } : {}),
-      ...(row.pinned != null ? { pinned: row.pinned === 1 } : {}),
-      ...(row.snoozed_until != null ? { snoozedUntil: isoOrNull(row.snoozed_until) } : {}),
-      ...(row.settled_at != null ? { settledAt: isoOrNull(row.settled_at) } : {}),
-    };
+    return row.deleted_at != null ? { ...base, deleted: true } : { ...base, ...await editValues(keys, row) };
   }));
   return json({ edits } satisfies CloudPendingSessionEdits);
 }
 
 /** Ends one edit its computer has done (or can't: it is gone). A change made since stays for the next read. */
-async function finishEdit(env: CloudEnv, userId: string, machineKey: string, sessionId: string, updatedAt: number): Promise<void> {
-  const row = await env.DB.prepare("select * from cloud_session_edits where user_id = ? and machine_key = ? and session_id = ? and updated_at = ?")
-    .bind(userId, machineKey, sessionId, updatedAt).first<EditRow>();
+async function finishEdit(env: CloudEnv, userId: string, machineKey: string, sessionId: string, updatedAt: number, now: number): Promise<void> {
+  // Marked first: from here an undo finds nothing to take back, while the copies below go.
+  const row = await env.DB.prepare("update cloud_session_edits set applied_at = ? where user_id = ? and machine_key = ? and session_id = ? and updated_at = ? returning *")
+    .bind(now, userId, machineKey, sessionId, updatedAt).first<EditRow>();
   if (!row) return;
   if (row.deleted_at != null) {
     // The copies go first: once the edit is gone, nothing hides them.
@@ -267,13 +235,13 @@ async function finishEdit(env: CloudEnv, userId: string, machineKey: string, ses
 }
 
 /** `POST /cloud/chats/:machine/edits/applied`, from the computer. */
-async function handleApplied(request: Request, env: CloudEnv, userId: string, machineKey: string): Promise<Response> {
+async function handleApplied(request: Request, env: CloudEnv, userId: string, machineKey: string, now: number): Promise<Response> {
   const body = await readJson(request);
-  const applied: unknown[] = Array.isArray(body?.applied) ? body.applied.slice(0, MAX_PENDING_READ) : [];
+  const applied: unknown[] = Array.isArray(body?.applied) ? body.applied.slice(0, CLOUD_PENDING_EDITS_MAX) : [];
   for (const entry of applied) {
     const { sessionId, updatedAt } = (entry ?? {}) as { sessionId?: unknown; updatedAt?: unknown };
     if (typeof sessionId !== "string" || !ROW_ID.test(sessionId) || typeof updatedAt !== "number") continue;
-    await finishEdit(env, userId, machineKey, sessionId, updatedAt);
+    await finishEdit(env, userId, machineKey, sessionId, updatedAt, now);
   }
   return json({ ok: true });
 }
@@ -290,7 +258,7 @@ export async function routeSessionEdits(
 ): Promise<Response | null> {
   const [machineKey, name, step, ...rest] = segmentsAfter(path, CLOUD_PATHS.chats);
   if (name !== "edits" || rest.length || !machineKey || !ROW_ID.test(machineKey)) return null;
-  if (step === "applied" && request.method === "POST") return handleApplied(request, env, userId, machineKey);
+  if (step === "applied" && request.method === "POST") return handleApplied(request, env, userId, machineKey, now);
   if (step !== undefined) return null;
   if (request.method === "POST") {
     return handleEdit(request, env, userId, machineKey, now, (computer) => {
@@ -315,7 +283,7 @@ export async function finishOrphanedSessionEdits(env: CloudEnv, now: number): Pr
     ) order by updated_at limit ?
   `).bind(now - ORPHAN_AFTER_MS, ORPHANS_PER_TICK).all<Pick<EditRow, "user_id" | "machine_key" | "session_id" | "updated_at">>()).results ?? [];
   for (const row of rows) {
-    await finishEdit(env, row.user_id, row.machine_key, row.session_id, row.updated_at).catch((error: unknown) => {
+    await finishEdit(env, row.user_id, row.machine_key, row.session_id, row.updated_at, now).catch((error: unknown) => {
       reportCloudFailure("cloud.session_edit_cleanup_failed", { userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
     });
   }

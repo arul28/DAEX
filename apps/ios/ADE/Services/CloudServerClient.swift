@@ -297,6 +297,9 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// The chat a subagent chat belongs to, and how it was made (newer servers).
   let parentChatId: String?
   let spawnKind: String?
+  /// The transcript of a subagent inside a chat (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`
+  /// in the server's contract.ts): no chat of its own, so no list shows it.
+  var isNativeSubagentCopy: Bool { spawnKind == "native_subagent" }
   /// The chat's composer settings as its computer last saved them (thinking
   /// level, Fast, preset, access mode). Nil from an older server or computer.
   let settings: [String: RemoteJSONValue]?

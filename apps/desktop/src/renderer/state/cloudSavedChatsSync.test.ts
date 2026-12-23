@@ -5,7 +5,8 @@ import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/ty
 import { WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../shared/wokenMachine";
 import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
-import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark, settleSavedCloudChats, PartialSavedChatsSettleError } from "./cloudSavedChatsSync";
+import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark } from "./cloudSavedChatsSync";
+import { PartialSavedChatsSettleError, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { replaceSavedChatLocations } from "./cloudSavedChats";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
@@ -241,15 +242,18 @@ describe("the server's answer for a saved chat's computer", () => {
     watching?.unmount();
   });
 
-  it("lists nowhere a copy no ADE Cloud computer saved, chat or CLI: it moved to the person's own machine with its lane", async () => {
+  // A copy no ADE Cloud computer saved, chat or CLI, moved to the person's own machine with its lane. A subagent's
+  // transcript is no chat: listed, every subagent of a chat became a row of its own while its computer slept.
+  it("lists nowhere a copy that moved away with its lane, or a subagent's transcript", async () => {
+    const chats = [told("chat-1", 2, null), { ...told("chat-1:sub:agent-1", 2, EXISTS), parentChatId: "chat-1", spawnKind: "native_subagent" }];
     const cli = {
       machineKey: "key-told", sessionId: "cli-1", instanceId: null, lineCount: 1, bytes: 1, updatedAt: 2,
       title: "CLI", laneId: "lane-1", laneName: "Lane", toolType: "claude-code", projectKey: "repo-key", projectId: null,
       parentChatId: null, status: "exited", lastActivityAt: null,
     };
     window.ade = {
-      cloud: { savedChats: { list: async () => ({ nextCursor: null, chats: [told("chat-1", 2, null)] }) } },
-      adeCloud: { projectOverview: async () => ({ origin: "repo-key", lanes: [], truncated: false, chats: [told("chat-1", 2, null)], nextChatCursor: null, sessions: [cli], git: [], deletingSoon: [], checkedAt: 2 }) },
+      cloud: { savedChats: { list: async () => ({ nextCursor: null, chats }) } },
+      adeCloud: { projectOverview: async () => ({ origin: "repo-key", lanes: [], truncated: false, chats, nextChatCursor: null, sessions: [cli], git: [], deletingSoon: [], checkedAt: 2 }) },
     } as unknown as typeof window.ade;
 
     await refreshCloudSavedChats({ projectKey: "repo-key", isActive: () => true, connections: [] as never });

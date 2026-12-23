@@ -190,7 +190,7 @@ import {
   brainBootLayerRuntime,
   resolveLayerRuntime,
 } from "../../desktop/src/main/services/shared/layers";
-import YAML from "yaml";
+import { YAML } from "../../desktop/src/main/services/shared/lazyPackages";
 import {
   CURSOR_CLOUD_HELP,
   CursorCloudUsageError,

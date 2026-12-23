@@ -16,7 +16,7 @@ import {
   type CloudLaneWithoutComputer,
   type CloudLaneWorkState,
 } from "../../../shared/cloudLaneLife";
-import type { CloudSavedChatRow } from "../../../shared/cloudSavedChats";
+import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { buildDeeplink, looksLikeAdeDeeplink, parseDeeplink } from "../../../shared/deeplinks";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -260,8 +260,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       if (!chat.laneId) continue;
       chatsOf.set(chat.laneId, [...(chatsOf.get(chat.laneId) ?? []), chat]);
     }
-    // A chat copied to a new computer (a move, a fork) is saved under both keys: count it once.
-    const chatCount = (laneId: string): number => new Set((chatsOf.get(laneId) ?? []).map((chat) => chat.chatId)).size;
+    // A chat copied to a new computer (a move, a fork) is saved under both keys: count it once. A subagent's transcript is part of its chat.
+    const chatCount = (laneId: string): number => new Set((chatsOf.get(laneId) ?? []).filter((chat) => !isNativeSubagentCopy(chat)).map((chat) => chat.chatId)).size;
     const entries = new Map<string, CloudLaneEntry>();
     const keysOf = (laneId: string, extra: Array<string | null | undefined>): string[] => {
       const keys = [...extra, ...(chatsOf.get(laneId) ?? []).map((chat) => chat.machineKey), newestBackup.get(laneId)?.machineKey];
@@ -515,7 +515,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const seen = new Set<string>();
       const chats = chatRows
         // Newest first, so a chat saved under two keys shows its newest copy.
-        .filter((chat) => chat.laneId === lane.laneId && !seen.has(chat.chatId) && Boolean(seen.add(chat.chatId)))
+        .filter((chat) => chat.laneId === lane.laneId && !isNativeSubagentCopy(chat) && !seen.has(chat.chatId) && Boolean(seen.add(chat.chatId)))
         .map((chat) => ({ chatId: chat.chatId, machineKey: chat.machineKey, title: chat.title, provider: chat.provider, model: chat.model, updatedAt: iso(chat.updatedAt) }));
       // Pricing v3's credit scale rides along, so a terminal shows the computer's rate in credits as the app does.
       return { lane: { ...lane, branch: lane.branch ?? await savedBranchOf(lane) }, chats, creditScale };

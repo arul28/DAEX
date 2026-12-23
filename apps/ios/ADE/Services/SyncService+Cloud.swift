@@ -1508,6 +1508,7 @@ extension SyncService {
     }
     if let chats {
       cloudSavedChats = chats.filter { row in
+        guard !row.isNativeSubagentCopy else { return false }
         guard let tick = deletedTick(of: row) else { return true }
         return tick <= startTick
       }

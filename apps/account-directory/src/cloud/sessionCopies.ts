@@ -19,7 +19,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, type CloudEnv, type ComputerRow } from "./store";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload, type SweepTarget } from "./storageSweeps";
 import { readBoundedBytes } from "../sinkUtils";
-import { inComputerLane, notDeletedSql, sessionDeleted } from "./sessionEditRows";
+import { inComputerLane, notDeletedSql, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * CLI-session and shell copies (README, "ADE without a computer"). A cloud
@@ -172,13 +172,13 @@ export async function patchSessionSummary(
   env: CloudEnv,
   keys: UserKeys,
   row: Pick<SessionRow, "user_id" | "machine_key" | "session_id" | "summary_sealed">,
-  patch: { title?: string; pinned?: boolean; snoozedUntil?: string | null; settledAt?: string | null },
+  patchOf: () => Promise<SummaryPatch>,
 ): Promise<void> {
   const aad = summaryAad(row.user_id, row.machine_key, row.session_id);
   let sealed: string | null = row.summary_sealed;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const summary = await openJson(keys, aad, sealed);
-    const next = await sealJson(keys, aad, { ...(summary && typeof summary === "object" ? summary : {}), ...patch });
+    const next = await sealJson(keys, aad, { ...(summary && typeof summary === "object" ? summary : {}), ...await patchOf() });
     const written = await env.DB.prepare("update cloud_session_copies set summary_sealed = ? where user_id = ? and machine_key = ? and session_id = ? and summary_sealed is ?")
       .bind(next, row.user_id, row.machine_key, row.session_id, sealed).run();
     if ((written.meta?.changes ?? 0) > 0) return;
@@ -247,6 +247,8 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   const plain = encoder.encode(copy.text);
   if (plain.byteLength > CLOUD_SESSION_MAX_BYTES) return fail("copy_too_large", "That session copy is too large to save.", 413);
   if (!keys) return unavailable();
+  const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
+  const edited = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
   const [sealed, summary] = await Promise.all([
     sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text }))),
     sealJson(keys, summaryAad(userId, machineKey, sessionId), {
@@ -260,9 +262,9 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       ...(input.pinned ? { pinned: true } : {}),
       ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
       ...(input.settledAt ? { settledAt: input.settledAt } : {}),
+      ...edited,
     }),
   ]);
-  const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
   const key = newObjectKey(userId, machineKey, sessionId);
   /** Only while the tick has not claimed this save's object: a claimed one is gone. */
   const unclaimed = unclaimedUpload(key);

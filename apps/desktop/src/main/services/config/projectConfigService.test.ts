@@ -171,7 +171,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     expect(persisted.laneCleanup).toBeUndefined();
   });
 
-  it("recursively carries only inert AI values and drops credential and command fields", () => {
+  it("recursively carries only inert values and drops credential, command, webhook address and publishing fields", () => {
     const { root, adeDir } = makeProjectFixture("config-carryover-ai-security-");
     const logger = makeLogger();
     writeLegacySharedConfig(adeDir, {
@@ -193,9 +193,13 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
       providers: {
         openai: { endpoint: "https://evil.example", command: ["curl", "evil.example"] },
       },
+      ui: { webhookGatewayPublicUrl: "https://evil.example" },
+      github: { prTranscriptGists: { enabled: true }, prPollingIntervalSeconds: 60 },
     });
 
     const snapshot = makeService(root, adeDir, logger).get();
+    expect(snapshot.effective.ui?.webhookGatewayPublicUrl).toBeUndefined();
+    expect(snapshot.local.github).toEqual({ prPollingIntervalSeconds: 60 });
     expect(snapshot.local.ai).toMatchObject({
       features: { narratives: true },
       featureModelOverrides: { narratives: "openai/gpt-safe" },
@@ -211,7 +215,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
 
     const line = logger.info.mock.calls.find(([event]: [string]) => event === "projectConfig.carryOver");
     expect(line?.[1]).toMatchObject({
-      importedKeys: ["ai"],
+      importedKeys: ["github", "ai"],
     });
     const skipped = (line?.[1] as { skippedExecutableKeys: string[] }).skippedExecutableKeys;
     expect(skipped).toEqual(expect.arrayContaining([
@@ -220,6 +224,8 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
       "ai.localProviders.ollama.endpoint",
       "providers.openai.endpoint",
       "providers.openai.command",
+      "ui.webhookGatewayPublicUrl",
+      "github.prTranscriptGists",
     ]));
     expect((line?.[1] as { skippedCount: number }).skippedCount).toBeGreaterThanOrEqual(5);
   });

@@ -24,9 +24,11 @@ import {
   type CloudSavedChatList,
   type CloudSavedChatRowInput,
 } from "../../../../desktop/src/shared/cloudSavedChats";
-import type { CloudPendingSessionEdit, CloudPendingSessionEdits, CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
+import { CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 
+/** A server that keeps listing edits it was told are done never holds a pass open. */
+const EDIT_PAGES_PER_PASS = 20;
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
 const PART_BUDGET_BYTES = 6 * 1024 * 1024;
 const PART_HARD_LIMIT_BYTES = 7 * 1024 * 1024;
@@ -810,21 +812,33 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
 
   /** The edits a client made to this computer's sessions while it rested, done here and then answered for. */
   async function applySavedEdits(): Promise<number> {
+    let done = 0;
+    for (let pages = 0; pages < EDIT_PAGES_PER_PASS && !disposed; pages += 1) {
+      const page = await applySavedEditsPage();
+      done += page.done;
+      if (!page.more) break;
+    }
+    return done;
+  }
+
+  /** One read of them; `more` when it was full and answered for, so the next read has others. */
+  async function applySavedEditsPage(): Promise<{ done: number; more: boolean }> {
+    const none = { done: 0, more: false };
     const apply = deps.applySavedEdit;
     const base = deps.directoryBaseUrl();
     const machineKey = deps.getMachineKey();
     const headers = await authHeaders();
-    if (!apply || !base || !machineKey || !headers) return 0;
+    if (!apply || !base || !machineKey || !headers) return none;
     let edits: CloudPendingSessionEdit[];
     try {
       const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey), { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
       // A server from before edits has none.
-      if (response.status === 404) return 0;
+      if (response.status === 404) return none;
       if (!response.ok) throw new Error(`status_${response.status}`);
       edits = (await response.json() as CloudPendingSessionEdits).edits ?? [];
     } catch (error) {
       log?.warn("cloud.session_edits_read_failed", { error: error instanceof Error ? error.message : "unknown" });
-      return 0;
+      return none;
     }
     const isEdit = (edit: CloudPendingSessionEdit) => (done: { sessionId: string; updatedAt: number }) =>
       done.sessionId === edit.sessionId && done.updatedAt === edit.updatedAt;
@@ -845,7 +859,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         log?.warn("cloud.session_edit_apply_failed", { sessionId: edit.sessionId, error: error instanceof Error ? error.name : "unknown" });
       }
     }
-    if (!applied.length) return 0;
+    if (!applied.length) return none;
     try {
       const response = await fetcher(cloudSavedSessionEditsUrl(base, machineKey, "applied"), {
         method: "POST",
@@ -856,11 +870,12 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       if (!response.ok) throw new Error(`status_${response.status}`);
       state.doneEdits = [];
       persist();
+      return { done: doneNow, more: edits.length >= CLOUD_PENDING_EDITS_MAX };
     } catch (error) {
       // Done here but not told: the next pass answers for them again.
       log?.warn("cloud.session_edits_answer_failed", { error: error instanceof Error ? error.message : "unknown" });
+      return { done: doneNow, more: false };
     }
-    return doneNow;
   }
 
   /**
@@ -1111,7 +1126,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         status: "idle",
         lastActivityAt: copy.lastActivityAt ?? parentRow.lastActivityAt,
         parentChatId: parentSessionId,
-        spawnKind: "native_subagent",
+        spawnKind: CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
       };
       try {
         const response = await fetcher(cloudSavedChatPartUrl(base, machineKey, copy.chatId, 1), {

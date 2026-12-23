@@ -35,8 +35,8 @@ async function sleepingComputer() {
      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     "inst-1", "user-1", "mk-1", "lane-cloud", "fix login", "Box", "container", 2, 4, 20, 1000, "sleeping", NOW, NOW,
   );
-  const save = async (chatId: string, row: Partial<CloudChatRow>) => {
-    const url = new URL(`https://dir.test/cloud/chats/mk-1/${chatId}/parts/1`);
+  const save = async (chatId: string, row: Partial<CloudChatRow>, part = 1) => {
+    const url = new URL(`https://dir.test/cloud/chats/mk-1/${chatId}/parts/${part}`);
     const response = await routeSavedChats(new Request(url, {
       method: "PUT",
       headers: { "content-type": "application/json" },
@@ -66,7 +66,7 @@ async function sleepingComputer() {
   };
   const ids = async () => (await list()).map((chat) => chat.chatId).sort();
   const pending = async () => (await call("GET", "") as unknown as CloudPendingSessionEdits).edits;
-  return { env, exec, r2, call, list, ids, pending, nudged };
+  return { env, exec, r2, save, call, list, ids, pending, nudged };
 }
 
 describe("changes to a chat whose cloud computer is not awake", () => {
@@ -95,6 +95,9 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     const [deleted] = await box.pending();
     expect(deleted).toMatchObject({ sessionId: "main", deleted: true });
 
+    // Once the computer's answer is being taken, an undo is too late, and says so.
+    box.exec("update cloud_session_edits set applied_at = ? where session_id = 'main'", NOW + 3000);
+    expect(await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: false } })).toMatchObject({ sessionIds: [] });
     await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: deleted!.updatedAt }] });
     expect(await box.pending()).toEqual([]);
     expect(await box.ids()).toEqual(["peer", "stray"]);
@@ -118,6 +121,26 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await box.call("POST", "", { sessionIds: ["peer"], edit: { snoozedUntil: until, settled: true } });
     expect((await box.list()).find((chat) => chat.chatId === "peer")).toMatchObject({ title: "New name", pinned: true, snoozedUntil: until, settledAt: new Date(NOW + 1000).toISOString() });
     expect(await box.pending()).toMatchObject([{ sessionId: "peer", title: "New name", pinned: true, snoozedUntil: until }]);
+  });
+
+  it("keeps a client's changes through a save by a computer that has yet to do them", async () => {
+    const box = await sleepingComputer();
+    await box.call("POST", "", { sessionIds: ["peer"], edit: { title: "New name", pinned: true } });
+    await box.save("peer", { title: "Old name", pinned: false }, 2);
+    expect((await box.list()).find((chat) => chat.chatId === "peer")).toMatchObject({ title: "New name", pinned: true });
+  });
+
+  it("ends a delete an older computer never does once the chat is used there again, never one a current computer will do", async () => {
+    const later = { lastActivityAt: new Date(NOW + DAY_MS).toISOString() };
+    for (const [features, shown] of [["", ["child", "grandchild", "main", "peer", "stray"]], ["session_edits", ["peer", "stray"]]] as const) {
+      const box = await sleepingComputer();
+      box.exec("update cloud_computers set ade_version_at = ?, ade_features = ?", NOW, features);
+      await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+      await box.save("main", { lastActivityAt: new Date(NOW).toISOString() }, 2);
+      expect(await box.ids()).toEqual(["peer", "stray"]);
+      await box.save("main", later, 3);
+      expect(await box.ids()).toEqual(shown);
+    }
   });
 
   it("is only the owner's to change", async () => {

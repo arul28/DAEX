@@ -62,6 +62,7 @@ import {
   cloudLaneColorOf,
 } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { nativeSubagentCopyId } from "../../../../desktop/src/shared/cloudSavedChats";
 import {
   ROUTINE_EVENT_FILTERS_PER_TOPIC,
   routineEventFilterFromTrigger,
@@ -423,12 +424,6 @@ const SUBAGENTS_PER_CHAT = 20;
 const SUBAGENT_COPY_MAX_BYTES = 4 * 1024 * 1024;
 /** How much of the parent's transcript is read for its subagent starts. */
 const SUBAGENT_SCAN_BYTES = 4 * 1024 * 1024;
-
-/** A saved row id for one subagent (the server's `[A-Za-z0-9._:-]{1,160}`). */
-export function subagentCopyId(parentSessionId: string, agentId: string): string {
-  const clean = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, "-");
-  return `${clean(parentSessionId)}:sub:${clean(agentId)}`.slice(0, 160);
-}
 
 /**
  * The native subagents a chat started (`subagent_started` with no
@@ -1119,7 +1114,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
                 }
                 const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => null);
                 if (!messages?.length) continue;
-                const chatId = subagentCopyId(row.id, sub.agentId);
+                const chatId = nativeSubagentCopyId(row.id, sub.agentId);
                 const mark = `${messages.length}|${messages[messages.length - 1]?.uuid ?? ""}`;
                 if (state.subagents![chatId] === mark) continue;
                 const copy = subagentCopyText(chatId, messages);

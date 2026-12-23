@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import { buildDeeplink } from "../../../shared/deeplinks";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { linkOwnershipFor } from "../../lib/linkOwnership";
 import { buildWebClientUrl } from "../../../shared/webClientUrl";
 import { openExternalUrl } from "../../lib/openExternal";
@@ -119,7 +120,7 @@ export function ForeignLaneContextMenu({
               color: COLORS.textPrimary,
             }}
           >
-            {lane.name}
+            {laneDisplayName(lane)}
           </div>
           <div style={{ marginTop: 2, fontSize: 9.5, color: COLORS.textDim }}>
             {machineName}{computerGone ? " · computer deleted" : online ? "" : cloud?.rest ? " · asleep" : " · offline"}

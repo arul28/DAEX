@@ -10395,33 +10395,28 @@ export function createLaneService({
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const worktreeExists = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
       const worktreeUsable = worktreeExists && await isExpectedGitWorktreeRoot(row.worktree_path);
-      let dirty = false;
-      if (worktreeUsable) {
-        dirty = await readWorktreeDirty(row.worktree_path, 6_000);
-      }
-      let hasUnpushedCommits = false;
-      let unpushedCommitCount = 0;
-      let remoteBranchExists = false;
       // Normalize the same way delete() does, so the risk the user confirms
       // against matches the branch the delete actually touches (a remote-shaped
       // ref like "origin/feature" must probe "feature").
       const riskBranchName = row.branch_ref ? branchNameForDelete(row.branch_ref, "origin") : "";
-      if (riskBranchName) {
-        const cwd = worktreeUsable ? row.worktree_path : projectRoot;
-        const unpushed = await runGit(
-          ["rev-list", "--count", riskBranchName, "--not", "--remotes"],
-          { cwd, timeoutMs: 8_000 }
-        );
-        if (unpushed.exitCode === 0) {
-          unpushedCommitCount = Number.parseInt(unpushed.stdout.trim(), 10) || 0;
-          hasUnpushedCommits = unpushedCommitCount > 0;
-        }
-        const remoteCheck = await runGitWithGithubAuthFallback(
-          ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
-          { cwd: projectRoot, timeoutMs: 8_000 }
-        );
-        remoteBranchExists = remoteCheck.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
-      }
+      const cwd = worktreeUsable ? row.worktree_path : projectRoot;
+      // Side by side: the dialog waits for these, and ls-remote is a network
+      // round trip that needs nothing from the two local reads.
+      const [dirty, unpushed, remoteCheck] = await Promise.all([
+        worktreeUsable ? readWorktreeDirty(row.worktree_path, 6_000) : false,
+        riskBranchName
+          ? runGit(["rev-list", "--count", riskBranchName, "--not", "--remotes"], { cwd, timeoutMs: 8_000 })
+          : null,
+        riskBranchName
+          ? runGitWithGithubAuthFallback(
+              ["ls-remote", "--heads", "origin", `refs/heads/${riskBranchName}`],
+              { cwd: projectRoot, timeoutMs: 8_000 }
+            )
+          : null,
+      ]);
+      const unpushedCommitCount = unpushed?.exitCode === 0 ? Number.parseInt(unpushed.stdout.trim(), 10) || 0 : 0;
+      const hasUnpushedCommits = unpushedCommitCount > 0;
+      const remoteBranchExists = remoteCheck?.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
       const activeChatCount = teardownDeps?.agentChatService?.countActiveForLane(laneId) ?? 0;
       const activePtyCount = teardownDeps?.ptyService?.countActiveForLane(laneId) ?? 0;
       const activeWatcherCount = teardownDeps?.fileWatcherService?.countActiveForWorkspace(laneId) ?? 0;

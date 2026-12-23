@@ -134,7 +134,7 @@ export class CloudComputerLaneLimitError extends AdeExpectedError {
 export class CloudComputerMainCheckoutError extends AdeExpectedError {
   constructor(lane: { id: string; name: string }) {
     super(
-      `Work on this ${BRAND.CLOUD_NAME} computer goes in its lane "${lane.name}", not in the main checkout (Primary). Use that lane (${lane.id}), or name no lane.`,
+      `Work on this ${BRAND.CLOUD_NAME} computer goes in its lane "${lane.name}", not in the main checkout. Use that lane (${lane.id}), or name no lane.`,
       "user",
     );
   }

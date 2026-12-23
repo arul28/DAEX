@@ -23,6 +23,7 @@ import {
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import type { OpenInTarget } from "../../../shared/editorTargets";
 import { buildDeeplink } from "../../../shared/deeplinks";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { buildWebClientUrl } from "../../../shared/webClientUrl";
 import { openExternalUrl } from "../../lib/openExternal";
 import { linkOwnershipFor } from "../../lib/linkOwnership";
@@ -567,7 +568,7 @@ async function renameLaneBranch(
     const current = check.branchRef;
     const next = (await promptDialog({
       title: "Rename branch",
-      message: <>The lane <b>{lane.name}</b> keeps its name. Only its branch changes.</>,
+      message: <>The lane <b>{laneDisplayName(lane)}</b> keeps its name. Only its branch changes.</>,
       defaultValue: current,
       confirmLabel: "Rename",
       validate: (value) => (value.trim() === current ? null : branchNameProblem(value)),
