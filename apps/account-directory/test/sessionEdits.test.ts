@@ -154,10 +154,10 @@ describe("changes to a chat whose cloud computer is not awake", () => {
   it("deletes the saved copy itself when the computer is gone, and finishes a delete it never got to", async () => {
     const box = await sleepingComputer();
     await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
-    box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst1'", NOW + 2000);
-    // A computer being replaced has its key back within the day: nothing is final before that.
-    expect(await finishOrphanedSessionEdits(box.env, NOW + 3000)).toBe(0);
-    expect(await finishOrphanedSessionEdits(box.env, NOW + 2 * DAY_MS)).toBe(1);
+    box.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = 'inst1'", NOW + 2 * DAY_MS);
+    // A computer being replaced has its key back within a day of its deletion: nothing is final before that, however old the edit.
+    expect(await finishOrphanedSessionEdits(box.env, NOW + 2 * DAY_MS + 1000)).toBe(0);
+    expect(await finishOrphanedSessionEdits(box.env, NOW + 4 * DAY_MS)).toBe(1);
     expect(await box.ids()).toEqual(["peer", "stray"]);
 
     // Nothing could bring this one back, so a client that didn't say so is refused.
