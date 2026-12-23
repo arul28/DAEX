@@ -560,6 +560,22 @@ function sitsAtLaterSend(held: AgentChatEventEnvelope, send: AgentChatEventEnvel
     && eventTimeOrder(send, held) <= 0;
 }
 
+/**
+ * An older page at the resident cap makes room by dropping the newest rows.
+ * It may only drop rows the reader is not looking at: those from `roomFrom`
+ * on, the time of the first row past what is on screen or close below it
+ * (null: the end of the chat is that close, so nothing may go).
+ *
+ * A turn of many megabytes can fold to one row. The top and the end of the
+ * chat are then on screen together, and a page loaded for the top took the
+ * newest messages away; the way back to them loaded the next page, and the
+ * thread jumped between an old turn and the latest one.
+ */
+export function olderPageMayDrop(droppedFrom: string | null, roomFrom: string | null): boolean {
+  if (droppedFrom == null || roomFrom == null) return false;
+  return Date.parse(droppedFrom) >= Date.parse(roomFrom);
+}
+
 export function mergeOlderChatHistoryPageWithCap(args: {
   older: AgentChatEventEnvelope[];
   existing: AgentChatEventEnvelope[];
@@ -575,13 +591,17 @@ export function mergeOlderChatHistoryPageWithCap(args: {
    * page back down to them; null when that is not known.
    */
   droppedNewerCursor: number | null;
+  /** After a capped merge: the time of the oldest row it dropped (`olderPageMayDrop`). */
+  droppedFrom: string | null;
 } {
   const merged = prependOlderChatHistoryPage(args.older, args.existing, args.dedupeAll);
   const events = trimChatEventHistoryFromStart(merged, args.maxEvents, args.maxBytes);
   const hitResidentCap = events.length < merged.length;
+  const kept = hitResidentCap ? new Set(events) : null;
   return {
     events,
     hitResidentCap,
+    droppedFrom: kept ? merged.find((entry) => !kept.has(entry))?.timestamp ?? null : null,
     droppedNewerCursor: hitResidentCap ? newerHistoryCursorAfterTailTrim(merged, events) : null,
   };
 }

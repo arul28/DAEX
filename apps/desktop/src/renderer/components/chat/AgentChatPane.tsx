@@ -380,6 +380,7 @@ import {
   mergeChatHistoryRead,
   mergeOlderChatHistoryPageWithCap,
   olderHistoryCursorAfterTrim,
+  olderPageMayDrop,
   planChatHistoryWindowJump,
   readOlderHistoryBatch,
   resolveSnapshotHistoryCursor,
@@ -6985,6 +6986,8 @@ function AgentChatPaneContent({
    * live tail off it without their asking; backfill stops there instead.
    */
   const backfillCappedSessionsRef = useRef<Set<string>>(new Set());
+  /** The older page each chat last refused because it would drop rows on screen (`olderPageMayDrop`): where it starts, and the oldest row it would drop. */
+  const refusedOlderPageRef = useRef<Map<string, { cursor: number; droppedFrom: string | null }>>(new Map());
   /**
    * Set once the pane unmounts. A page request still in flight at unmount
    * would otherwise register its retry wait after the unmount cancelled the
@@ -11106,6 +11109,9 @@ function AgentChatPaneContent({
     for (const sessionId of [...backfillCappedSessionsRef.current]) {
       if (!retainedSessionIds.has(sessionId)) backfillCappedSessionsRef.current.delete(sessionId);
     }
+    for (const sessionId of [...refusedOlderPageRef.current.keys()]) {
+      if (!retainedSessionIds.has(sessionId)) refusedOlderPageRef.current.delete(sessionId);
+    }
     const trimmedHeadBefore = trimmedHeadSessionsRef.current.size;
     for (const sessionId of [...trimmedHeadSessionsRef.current]) {
       if (!retainedSessionIds.has(sessionId)) trimmedHeadSessionsRef.current.delete(sessionId);
@@ -11894,8 +11900,15 @@ function AgentChatPaneContent({
   const loadOlderHistory = useCallback(async (
     sessionId: string,
     pin: OpenProjectBinding | null,
-    options?: { interactive?: boolean; backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null },
+    options?: {
+      interactive?: boolean;
+      backfill?: boolean;
+      whenScrollQuiet?: () => Promise<void> | null;
+      /** See `olderPageMayDrop`. Left out for a jump the reader asked for, which may leave the latest messages. */
+      roomFrom?: () => string | null;
+    },
   ) => {
+    const { roomFrom } = options ?? {};
     if (options?.backfill) {
       // Backfill is for the chat on screen. During a switch the outgoing
       // chat's list can still ask once, which would start a page (and a retry
@@ -11907,6 +11920,13 @@ function AgentChatPaneContent({
       // Returns before any loading state flips, so the list's backfill does not re-arm.
       if (backfillCappedSessionsRef.current.has(sessionId)) return;
     }
+    // The window is full and its end is on screen: no older page fits.
+    if (
+      roomFrom
+      && backfillCappedSessionsRef.current.has(sessionId)
+      && !detachedHistorySessionsRef.current.has(sessionId)
+      && roomFrom() == null
+    ) return;
     const cursor = olderHistoryCursorRef.current[sessionId];
     if (cursor == null) {
       // The paging position was lost, but the chat has older events than the
@@ -11940,6 +11960,8 @@ function AgentChatPaneContent({
     if (cursor <= 0) return;
     if (olderHistoryInFlightRef.current.has(sessionId)) return;
     if (typeof agentChatApiRef.current.getEventHistoryPage !== "function") return;
+    const refused = refusedOlderPageRef.current.get(sessionId);
+    if (roomFrom && refused?.cursor === cursor && !olderPageMayDrop(refused.droppedFrom, roomFrom())) return;
     const requestId = ++olderHistoryRequestSequenceRef.current;
     const requestRouteKey = historyRouteKey(pin);
     const { maxEvents, maxBytes: maxResidentBytes } = residentCapsFor(sessionId);
@@ -11996,7 +12018,7 @@ function AgentChatPaneContent({
       const { events: olderEvents, nextCursor } = batch;
       if (olderEvents.length) {
         const existing = eventsBySessionRef.current[sessionId] ?? [];
-        const { events: merged, hitResidentCap, droppedNewerCursor } = mergeOlderChatHistoryPageWithCap({
+        const { events: merged, hitResidentCap, droppedNewerCursor, droppedFrom } = mergeOlderChatHistoryPageWithCap({
           older: olderEvents,
           existing,
           maxEvents,
@@ -12007,6 +12029,10 @@ function AgentChatPaneContent({
           // Leave the view and the cursor as they are; a reader who pages up
           // themselves still can.
           backfillCappedSessionsRef.current.add(sessionId);
+          return true;
+        }
+        if (hitResidentCap && roomFrom && !olderPageMayDrop(droppedFrom, roomFrom())) {
+          refusedOlderPageRef.current.set(sessionId, { cursor, droppedFrom });
           return true;
         }
         if (hitResidentCap) {
@@ -24876,18 +24902,19 @@ function AgentChatPaneContent({
   // mounted transcript row each time.
   const listLoadOlderHistory = useLatestCallback(
     !subagentView && renderedSessionId
-      ? (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null }) => {
+      ? (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null; roomFrom?: () => string | null }) => {
           void loadOlderHistory(renderedSessionId, renderedChatRuntimePin, {
             backfill: options?.backfill,
             whenScrollQuiet: options?.whenScrollQuiet,
+            roomFrom: options?.roomFrom,
           });
         }
       : undefined,
   );
   const listRetryOlderHistory = useLatestCallback(
     !subagentView && renderedSessionId
-      ? () => {
-          void loadOlderHistory(renderedSessionId, renderedChatRuntimePin, { interactive: true });
+      ? (options?: { roomFrom?: () => string | null }) => {
+          void loadOlderHistory(renderedSessionId, renderedChatRuntimePin, { interactive: true, roomFrom: options?.roomFrom });
         }
       : undefined,
   );
