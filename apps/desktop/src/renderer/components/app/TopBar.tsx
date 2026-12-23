@@ -1251,9 +1251,10 @@ export function TopBar({
 
   const activeTabBindingKey = remoteBinding?.key ?? project?.rootPath ?? null;
   // A tab an update still holds back (`BrainDownNotice` opens it when the
-  // service answers) stays the saved front tab: Home only shows meanwhile.
+  // service answers) stays the saved front tab: Home only shows meanwhile. A
+  // New Tab the person opened during the wait is their own choice.
   const waitingFrontRoot = useAppStore((s) => (
-    activeTabBindingKey == null && isRuntimeUpdateInProgressError(s.projectTransitionError?.message)
+    activeTabBindingKey == null && !s.isNewTabOpen && isRuntimeUpdateInProgressError(s.projectTransitionError?.message)
       ? s.projectTransitionError?.retryRootPath ?? null
       : null
   ));

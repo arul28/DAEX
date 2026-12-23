@@ -7,6 +7,7 @@ import {
   type SetStateAction,
 } from "react";
 
+import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import type { RemoteOpenProjectBinding } from "../../../shared/types";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
@@ -107,6 +108,11 @@ export function useProjectTabLifecycle({
             evictProjectState(key);
             removeStoredProjectRoute(key);
           }
+        }
+        // A tab closed while it waits out an update does not open afterwards.
+        const { projectTransitionError: waiting, clearProjectTransitionError } = useAppStore.getState();
+        if (isRuntimeUpdateInProgressError(waiting?.message) && localRoots.has(waiting?.retryRootPath ?? "")) {
+          clearProjectTransitionError();
         }
         if (rememberCloseNotice) dismissProjectTabCloseNotice();
         return true;

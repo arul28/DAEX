@@ -570,7 +570,7 @@ import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
-import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
+import { LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS, LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
 import {
   blockPackagedLaunchForCrossChannelSyncConflict,
@@ -10817,7 +10817,7 @@ app.whenReady().then(async () => {
   };
 
   /**
-   * A project folder that is gone, or that is no longer a Git repository, is
+   * A project folder that is gone, or that has no Git repository, is
    * a typed failure, so the window shows the recovery screen and not git's
    * own words ("not a git repository"). Asked before git reads the folder.
    * ADE never creates the folder again here.
@@ -12659,10 +12659,23 @@ app.whenReady().then(async () => {
     return getWindowSession(win.id);
   };
 
+  // An update still replacing the background service refuses every open, and
+  // nothing asks again for a folder, file or link that arrived meanwhile. It
+  // waits, for as long as the pool may refuse. False when DAEX quits first.
+  const untilUpdateLetsOpen = async (): Promise<boolean> => {
+    if (postUpdateTransactionDone) {
+      await settledWithin(postUpdateTransactionDone, LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS, undefined);
+    }
+    return !shutdownRequested;
+  };
+
   const deliverAppNavigationToProject = async (
     targetProjectRoot: string,
     request: AppNavigationRequest,
   ): Promise<{ ok: true; windowId: number } | { ok: false; message: string }> => {
+    if (postUpdateTransactionDone && !(await untilUpdateLetsOpen())) {
+      return { ok: false, message: `${BRAND.NAME} is quitting.` };
+    }
     const normalizedRoot = normalizeProjectRoot(targetProjectRoot);
     const candidateWindows = adeWindows().filter(
       (win) => !win.isDestroyed(),
@@ -12969,9 +12982,7 @@ app.whenReady().then(async () => {
   };
 
   const openProjectFileRequest = async (filePath: string): Promise<void> => {
-    // An update still replacing the background service refuses every open, and
-    // nothing asks for this one again. Each step of the update has a time limit.
-    await postUpdateTransactionDone;
+    if (!(await untilUpdateLetsOpen())) return;
     const projectRoot = normalizeProjectPath(filePath);
     if (isLikelyRepoRoot(projectRoot)) {
       await openProjectRootFromFileRequest(projectRoot);
@@ -14242,7 +14253,8 @@ app.whenReady().then(async () => {
   // session waits on `startupProjectOpen`), so there is no welcome-screen
   // flash, and no launch without a window while a project opens.
   const opensProjectsAtLaunch = shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume;
-  const openLaunchProjects = async (): Promise<void> => {
+  // Answers false when an update outlasted the wait and nothing was opened.
+  const openLaunchProjects = async (): Promise<boolean> => {
     // The post-update transaction refuses every project while its update window is
     // open: opened during it, a project comes back as "ADE is applying an update"
     // and does not open at all. That costs the tab it was restoring and leaves the
@@ -14313,6 +14325,7 @@ app.whenReady().then(async () => {
           });
         });
     }
+    return transactionFinished;
   };
   // Handled at once: the window is created while this runs, and a failure here
   // must be a log line, not an unhandled rejection.
@@ -14321,6 +14334,7 @@ app.whenReady().then(async () => {
       getActiveContext().logger.warn("startup.project_open_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
+      return true;
     })
     : null;
   // Released only once the first window is bound, so no window session can
@@ -14398,8 +14412,9 @@ app.whenReady().then(async () => {
       requestShutdown: () => requestAppShutdown({ reason: "update_installed_on_quit", exitCode: 0 }),
     });
   }
-  // False when the splash ended before the launch's opens did. What is not
-  // open yet then belongs to the windows: each opens its own front tab, joins
+  // False when the splash ended before the launch's opens did, or an update kept
+  // them from running (its wait can end first when the page loads slowly). What
+  // is not open yet then belongs to the windows: each opens its own front tab, joins
   // an open already on its way, and waits out an update with a notice. No other
   // project stands in for it.
   let launchOpensSettled = true;
@@ -14436,12 +14451,16 @@ app.whenReady().then(async () => {
     if (primaryRestoredWindow?.repositoryTabs && primaryRestoredWindow.repositoryTabs.tabs.length > 0) {
       windowRestoreRepositoryTabs.set(initialWindow.id, primaryRestoredWindow.repositoryTabs);
     }
-    if (!launchOpensSettled && shouldOpenStartupProject && startupProject.rootPath) {
-      // The folder this launch was asked for, in front of last time's tabs.
-      windowRestoreRepositoryTabs.set(initialWindow.id, repositoryTabsWithFolderInFront(
-        windowRestoreRepositoryTabs.get(initialWindow.id) ?? null,
-        normalizeProjectRoot(startupProject.rootPath),
-      ));
+    // The folder this launch was asked for, else the one that was in front last
+    // time. An older build's saved state has only folders and no strip, so its
+    // other folders get their tabs here too.
+    const frontRoot = shouldOpenStartupProject ? startupProject.rootPath : primaryActiveLocal;
+    if (!launchOpensSettled && frontRoot) {
+      let strip = windowRestoreRepositoryTabs.get(initialWindow.id) ?? null;
+      for (const root of [...primaryLocalCandidates, frontRoot]) {
+        strip = repositoryTabsWithFolderInFront(strip, normalizeProjectRoot(root));
+      }
+      if (strip) windowRestoreRepositoryTabs.set(initialWindow.id, strip);
     }
     // The opens made their project the foreground one already; this only
     // matters when another window's focus moved it meanwhile.
@@ -14454,14 +14473,10 @@ app.whenReady().then(async () => {
       // Bounded: a project open that hangs (an unreachable mount, a brain that
       // stopped answering) must not hold the window on its splash. Past the
       // wait the window binds what has opened and opens its front tab itself.
-      const opened = await settledWithin(
-        startupProjectOpenTask.then(() => true),
-        STARTUP_PROJECT_WINDOW_WAIT_MS,
-        false,
-      );
-      if (!opened) {
+      const opened = await settledWithin<boolean | null>(startupProjectOpenTask, STARTUP_PROJECT_WINDOW_WAIT_MS, null);
+      launchOpensSettled = opened === true;
+      if (opened === null) {
         getActiveContext().logger.warn("startup.project_open_wait_exceeded", { waitMs: STARTUP_PROJECT_WINDOW_WAIT_MS });
-        launchOpensSettled = false;
       }
       bindLaunchWindow();
     } finally {
