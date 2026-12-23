@@ -41,6 +41,7 @@ import {
   findDeletedLaneSnapshot,
   finishLaneRestore,
   listDeletedLaneSnapshots,
+  listFreedLaneSaves,
   NESTED_REPO_WORK_NOT_KEPT,
   pruneDeletedLaneSnapshots,
   putBackFreedLaneWork,
@@ -52,6 +53,7 @@ import { runGitPushOrThrow } from "../git/gitPushFailure";
 import { revealLeanPrimaryWork } from "../projects/cloudPartialClone";
 import { findBuiltOnMergedPr, listRecentMergedPrHeads, rebaseArgsFor } from "./laneBuiltOnMerged";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
+import { changesAlreadyIn } from "../git/branchSafety";
 import { detachPullRequestRowsForLane, deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
 import { isWithinDir, normalizeBranchName, parseDiffNameOnly, resolvePathWithinRoot } from "../shared/utils";
 import { fetchRemoteTrackingBranch } from "../shared/remoteTrackingBranch";
@@ -10471,10 +10473,12 @@ export function createLaneService({
      * measured against GitHub, not against itself. Commits whose changes are
      * already all in the remote's base branch count as saved: a branch that
      * was squash-merged and then deleted on GitHub has no tracking ref left,
-     * but nothing on it would be lost. Throws when either count can't be
-     * read, so "unreadable" is never taken for "nothing to save".
+     * but nothing on it would be lost. `setAside`: Archive & Reclaim kept
+     * uncommitted files of the lane in this repository and no push carries
+     * them. Throws when any of it can't be read, so "unreadable" is never
+     * taken for "nothing to save".
      */
-    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number }> {
+    async readUnsavedWork(laneId: string): Promise<{ dirty: boolean; unpushedCommits: number; setAside: boolean }> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const hasFolder = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
@@ -10503,24 +10507,21 @@ export function createLaneService({
         }
         return null;
       };
-      // Merging `ref` into the base changes nothing: every change on it is already on GitHub.
-      // Any failure (no base, a conflict, a git without `merge-tree --write-tree`) keeps the count.
-      const changesAlreadyInBase = async (ref: string, cwd: string): Promise<boolean> => {
-        const base = await baseOnRemote(cwd);
-        if (!base) return false;
-        const [merged, baseTree] = await Promise.all([
-          runGit(["merge-tree", "--write-tree", base, ref], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS }),
-          runGit(["rev-parse", `${base}^{tree}`], { cwd, timeoutMs: UNSAVED_WORK_GIT_TIMEOUT_MS }),
-        ]);
-        if (merged.exitCode !== 0 || baseTree.exitCode !== 0) return false;
-        const tree = merged.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
-        return tree.length > 0 && tree === baseTree.stdout.trim();
-      };
       const unsavedCommits = async (ref: string, cwd: string): Promise<number> => {
         const count = await notOnRemotes(ref, cwd);
-        return count > 0 && (await changesAlreadyInBase(ref, cwd)) ? 0 : count;
+        if (count === 0) return 0;
+        const base = await baseOnRemote(cwd);
+        return base && (await changesAlreadyIn(cwd, base, ref, UNSAVED_WORK_GIT_TIMEOUT_MS)) ? 0 : count;
       };
-      const [dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+      // Files a reclaim set aside when it removed the folder: git holds them, no branch does.
+      const setAside = async (): Promise<boolean> => {
+        for (const save of await listFreedLaneSaves(projectRoot, laneId)) {
+          if (save.uncommitted || (save.baseCommit && (await unsavedCommits(save.baseCommit, projectRoot)) > 0)) return true;
+        }
+        return false;
+      };
+      const [filesSetAside, dirtyAtStart, branchCommits, folderCommits] = await Promise.all([
+        setAside(),
         hasFolder ? readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false,
         Promise.all(localBranchNamesOfLaneRef(row.branch_ref).map((branch) => unsavedCommits(`refs/heads/${branch}`, projectRoot)))
           .then((counts) => Math.max(0, ...counts)),
@@ -10529,7 +10530,7 @@ export function createLaneService({
       // The commit reads can take a while on a cold disk; a file changed
       // meanwhile shows in one more read of the tree after them.
       const dirty = dirtyAtStart || (hasFolder ? await readWorktreeDirty(row.worktree_path, UNSAVED_WORK_GIT_TIMEOUT_MS) : false);
-      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits) };
+      return { dirty, unpushedCommits: Math.max(branchCommits, folderCommits), setAside: filesSetAside };
     },
 
     /**

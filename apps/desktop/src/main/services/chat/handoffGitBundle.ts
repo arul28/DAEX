@@ -143,6 +143,15 @@ async function findLocalFileCollision(
   return undefined;
 }
 
+/** Of `files`, those the ignore rules here hide from git, whether or not the index has them. */
+async function ignoredPaths(worktreePath: string, files: string[]): Promise<string[]> {
+  if (files.length === 0) return [];
+  const result = await runGit(["check-ignore", "--no-index", "-z", "--stdin"], { cwd: worktreePath, timeoutMs: 30_000, stdin: `${files.join("\0")}\0` });
+  // 1: none of them is ignored.
+  if (result.exitCode !== 0 && result.exitCode !== 1) throw new Error(result.stderr.trim() || "Git couldn't read the lane's ignore rules.");
+  return result.stdout.split("\0").filter(Boolean);
+}
+
 async function gitOk(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<boolean> {
   return (await runGit(args, { cwd, timeoutMs: GIT_TIMEOUT_MS, ...(env ? { env } : {}) })).exitCode === 0;
 }
@@ -629,6 +638,8 @@ export async function applyHandoffGitBundle(args: {
   // arriving files) would then delete that writer's work, so it is skipped:
   // the lane keeps what it has, and the handoff fails with the lock error.
   let laneChangedDuringWait = false;
+  // The snapshot's files were (or were about to be) written into the lane.
+  let filesWritten = false;
   const ignore = async (fn: () => Promise<unknown>): Promise<void> => {
     try {
       await fn();
@@ -701,7 +712,7 @@ export async function applyHandoffGitBundle(args: {
         // "Clean" ignores ignored files, and a fast-forward overwrites one
         // that an arriving commit adds (a later reset could not bring it
         // back). Refuse before the branch moves.
-        const added = (await gitOut(worktreePath, ["diff", "--name-only", "--diff-filter=A", "-z", current, tip]))
+        const added = (await gitOut(worktreePath, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", current, tip]))
           .split("\0")
           .filter(Boolean);
         const refuseLocalCollision = async (): Promise<void> => {
@@ -723,11 +734,12 @@ export async function applyHandoffGitBundle(args: {
           await refuseLocalCollision();
         });
       }
-      // The lane was clean, so a hard reset back loses nothing of the user's.
       landedOnExistingLane = true;
       undo.push(async () => {
         if (laneChangedDuringWait) return;
-        await ignore(() => runGit(["reset", "--hard", "--quiet", current], { cwd: worktreePath, timeoutMs: GIT_TIMEOUT_MS }));
+        // Before the snapshot's files are written, `--keep` moves the branch back and stops at an edit made meanwhile.
+        // After, the lane was clean and unchanged up to that step, so a hard reset loses nothing of the user's.
+        await ignore(() => runGit(["reset", filesWritten ? "--hard" : "--keep", "--quiet", current], { cwd: worktreePath, timeoutMs: GIT_TIMEOUT_MS }));
       });
     } else {
       const ref = `refs/heads/${branch}`;
@@ -785,7 +797,7 @@ export async function applyHandoffGitBundle(args: {
       }
       if (landedOnExistingLane) {
         undo.push(async () => {
-          if (laneChangedDuringWait) return;
+          if (laneChangedDuringWait || !filesWritten) return;
           for (const relative of added) {
             await ignore(async () => fs.rmSync(path.join(worktreePath, relative), { force: true }));
           }
@@ -794,21 +806,31 @@ export async function applyHandoffGitBundle(args: {
       // The working tree as it was, then the index back on the tip so every
       // change shows as uncommitted. Another git holding the index lock (an
       // editor's status refresh) gets a short wait. The checkout overwrites
-      // tracked files without asking, so it runs again only on a lane still
+      // tracked files without asking, so each try runs only on a lane still
       // at the tip with nothing changed and no new file in the way.
-      const stopIfLaneChanged = (lockError: unknown): never => {
+      const stopIfLaneChanged = (error: unknown): never => {
         laneChangedDuringWait = true;
-        throw lockError;
+        throw error;
       };
-      await gitWriteOutWhenLockFrees(worktreePath, g(["checkout", "--no-overlay", snapshot, "--", "."]), async (lockError) => {
-        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) stopIfLaneChanged(lockError);
-        if (await gitOut(worktreePath, ["status", "--porcelain=v1"])) stopIfLaneChanged(lockError);
-        if (await findLocalFileCollision(worktreePath, tip, added)) stopIfLaneChanged(lockError);
-      });
+      const stopUnlessUntouched = async (error: unknown): Promise<void> => {
+        if ((await resolveCommit(worktreePath, "HEAD")) !== tip) stopIfLaneChanged(error);
+        if (await gitOut(worktreePath, ["status", "--porcelain=v1"])) stopIfLaneChanged(error);
+        if (await findLocalFileCollision(worktreePath, tip, added)) stopIfLaneChanged(error);
+      };
+      // Someone may work in a lane that was here before. A lane made for this has no one in it yet.
+      if (landedOnExistingLane) await stopUnlessUntouched(new Error("The destination lane changed during the handoff, so the uncommitted changes were not put on it. Hand off again."));
+      filesWritten = true;
+      await gitWriteOutWhenLockFrees(worktreePath, g(["checkout", "--no-overlay", snapshot, "--", "."]), stopUnlessUntouched);
+      // A new file that git ignores here was staged on purpose (`git add -f`). Only the index shows it to git,
+      // so it stays staged; without that, git would call the lane clean and the file would be nobody's work.
+      const ignored = await ignoredPaths(worktreePath, added);
+      const pathspecs = path.join(tempDir, "reset-paths");
+      if (ignored.length) fs.writeFileSync(pathspecs, [":(top)", ...ignored.map((file) => `:(top,exclude,literal)${file}`)].join("\0"));
+      const reset = ignored.length ? ["reset", "--quiet", `--pathspec-from-file=${pathspecs}`, "--pathspec-file-nul", tip] : ["reset", "--quiet", tip];
       // The reset changes only the index. After the checkout the lane is not
       // clean, so the check is that the index and the files still match the
       // snapshot exactly: nothing staged or edited by anyone else.
-      await gitWriteOutWhenLockFrees(worktreePath, g(["reset", "--quiet", tip]), async (lockError) => {
+      await gitWriteOutWhenLockFrees(worktreePath, g(reset), async (lockError) => {
         if ((await resolveCommit(worktreePath, "HEAD")) !== tip) stopIfLaneChanged(lockError);
         if (!(await gitOk(worktreePath, ["diff", "--cached", "--quiet", snapshot, "--"]))) stopIfLaneChanged(lockError);
         if (!(await gitOk(worktreePath, ["diff", "--quiet", "--"]))) stopIfLaneChanged(lockError);

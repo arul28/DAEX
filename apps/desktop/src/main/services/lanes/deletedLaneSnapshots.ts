@@ -338,6 +338,15 @@ export async function listDeletedLaneSnapshots(projectRoot: string): Promise<Del
   return snapshots.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
 }
 
+/**
+ * What a reclaim set aside of a lane that still exists, newest first: the
+ * uncommitted files of its folder (and commits of a folder off its branch).
+ * Nothing else holds them until `putBackFreedLaneWork` brought them back.
+ */
+export async function listFreedLaneSaves(projectRoot: string, laneId: string): Promise<DeletedLaneSnapshot[]> {
+  return (await listDeletedLaneSnapshots(projectRoot)).filter((entry) => entry.laneId === laneId && entry.kind === "freed");
+}
+
 export async function findDeletedLaneSnapshot(projectRoot: string, id: string): Promise<DeletedLaneSnapshot | null> {
   const wanted = id.trim();
   if (!wanted || wanted.includes("/") || wanted.includes("..")) return null;
@@ -444,7 +453,7 @@ export async function putBackFreedLaneWork(
 ): Promise<RestoredLaneFiles | null> {
   let saved: DeletedLaneSnapshot | undefined;
   try {
-    saved = (await listDeletedLaneSnapshots(projectRoot)).find((entry) => entry.laneId === laneId && entry.kind === "freed");
+    [saved] = await listFreedLaneSaves(projectRoot, laneId);
   } catch (error) {
     logger.warn("lane.deleted_snapshot.list_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     return null;
