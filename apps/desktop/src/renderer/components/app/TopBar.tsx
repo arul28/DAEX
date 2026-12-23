@@ -201,6 +201,7 @@ import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingSt
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
+import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
@@ -1249,6 +1250,14 @@ export function TopBar({
   }, [openRemoteProjectTabs, remoteSnapshot]);
 
   const activeTabBindingKey = remoteBinding?.key ?? project?.rootPath ?? null;
+  // A tab an update still holds back (`BrainDownNotice` opens it when the
+  // service answers) stays the saved front tab: Home only shows meanwhile. A
+  // New Tab the person opened during the wait is their own choice.
+  const waitingFrontRoot = useAppStore((s) => (
+    activeTabBindingKey == null && !s.isNewTabOpen && isRuntimeUpdateInProgressError(s.projectTransitionError?.message)
+      ? s.projectTransitionError?.retryRootPath ?? null
+      : null
+  ));
   const activeTabBindingKeyRef = useRef(activeTabBindingKey);
   activeTabBindingKeyRef.current = activeTabBindingKey;
   const knownRemoteProjectTabs = useMemo<RemoteOpenProjectBinding[]>(() => {
@@ -1512,7 +1521,7 @@ export function TopBar({
     projectBusy: isProjectBusy,
     webMode,
     tabGroups,
-    activeBindingKey: activeTabBindingKey,
+    activeBindingKey: waitingFrontRoot ?? activeTabBindingKey,
     openProjectTabRoots,
     openRemoteProjectTabs,
     setOpenProjectTabRoots,
@@ -1520,7 +1529,7 @@ export function TopBar({
     setTabOrder,
     preferredBindingKeyByGroup,
     tabOrder,
-    noTabInFront: showWelcome === true || isNewTabOpen === true,
+    noTabInFront: !waitingFrontRoot && (showWelcome === true || isNewTabOpen === true),
     recordNameFor,
     ownTabKeys: ownTabKeysNow,
   });

@@ -12,7 +12,9 @@ import { runGit } from "./git";
 import * as credentialHelper from "../../../../../ade-cli/src/services/github/gitCredentialHelper";
 import { createProjectScaffoldService } from "../projects/projectScaffoldService";
 import { createDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE } from "../../../shared/codedError";
+import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
 import { checkPublishHistory, publishProjectRefs } from "../github/publishProjectRefs";
 import { createLaneFinishService } from "../lanes/laneFinishService";
 
@@ -87,7 +89,7 @@ it("keeps the checkout and isolated helper when initial push verification goes o
   const service = createProjectScaffoldService({
     logger: { warn() {}, info() {}, debug() {}, error() {} } as never, githubService: {} as never,
   });
-  await expect(service.createLocalProject({ name: "new", parentDir: root, daexRemoteUrl: hosted })).rejects.toThrow(/preserved/);
+  await expect(service.createLocalProject({ name: "new", parentDir: root, daexRemoteUrl: hosted })).rejects.toThrow(EMPTY_PROJECT_WORDS.firstUploadFailed);
   const project = path.join(root, "new");
   expect(git("-C", project, "show", "HEAD:README.md")).toContain("new");
   const helpers = git("-C", project, "config", "--local", "--null", "--get-all", "credential.https://git.ade-app.dev.helper");
@@ -110,6 +112,8 @@ it("keeps a new project with only the credential reset when this computer has no
   });
   const { rootPath } = await service.createLocalProject({ name: "bare", parentDir: root, daexRemoteUrl: hosted });
   expect(git("-C", rootPath, "config", "--local", "--null", "--get-all", "credential.https://git.ade-app.dev.helper")).toBe("\0");
+  // On the commit a cloud computer makes for an empty project, so both share their history.
+  expect(git("-C", rootPath, "rev-list", "--max-parents=0", "HEAD")).toBe(FIRST_COMMIT.oid);
   expect(warnings).toContain("project_scaffold.daex_credential_helper_skipped");
 });
 

@@ -4,6 +4,7 @@ import { createElement, type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
+import { SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { detectPushDivergence } from "../../shared/laneDivergence";
 import { THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { AppStoreProvider, createProjectAppStore, useAppStore } from "./appStore";
@@ -21,6 +22,7 @@ import {
   startCrossMachineLaneSync,
   useRetainedCrossMachineSlices,
 } from "./crossMachineLanes";
+import { createSessionFeeds } from "./crossMachineSessionFeeds";
 import { publishAccountStatus } from "../lib/account";
 import { accountScope } from "./accountScopedStorage";
 import { forgetKeptSlices } from "./crossMachineLaneMemory";
@@ -696,5 +698,86 @@ describe("a chat after its ADE Cloud computer moved", () => {
     expect(useAppStore.getState().crossMachineMetaByMachineId["target-studio"]?.online).toBe(false);
     expect(useAppStore.getState().crossMachineLaneCatalogByMachineId).not.toBe(beforeCatalog);
     expect(useAppStore.getState().crossMachinePrsByMachineId).not.toBe(beforePrs);
+  });
+});
+
+describe("a change of another machine's sessions that names none (ADE Web's sync link)", () => {
+  it("reads that machine's list at once, never a session by the placeholder id, and a busy machine's list only now and then", async () => {
+    vi.useFakeTimers();
+    const binding = { key: "remote:cloud-2:project-1" } as OpenProjectBinding;
+    let changed!: (event: TerminalSessionChangedEvent) => void;
+    const getSession = vi.fn(async () => null);
+    window.ade = {
+      sessions: {
+        onChanged: (listener: typeof changed) => {
+          changed = listener;
+          return () => undefined;
+        },
+        get: getSession,
+      },
+    } as unknown as typeof window.ade;
+    const listReads: string[] = [];
+    let generation = 1;
+    let refreshDuringRead = false;
+    let readOut = false;
+    const feeds = createSessionFeeds({
+      attached: () => true,
+      visible: () => true,
+      generation: () => generation,
+      connection: () => undefined,
+      slice: () => ({ machineId: "cloud-2", machineName: "Cloud 2", lanes: [], sessions: [] }) as never,
+      mergeSessions: () => undefined,
+      callInFlight: () => readOut,
+      trackCall: (_machineId, promise) => promise,
+      withTimeout: (promise) => promise,
+      readTimeoutMs: () => 5_000,
+      bindingForSlot: () => binding,
+      readSlot: async (slotId) => {
+        listReads.push(slotId);
+        if (refreshDuringRead) generation += 1;
+        refreshDuringRead = false;
+      },
+      coalesceMs: 400,
+    });
+    feeds.syncSessionFeeds(new Map([[binding.key, { slotId: "cloud-2", binding }]]));
+    const change = () => changed({ sessionId: SESSIONS_INVALIDATED_SESSION_ID, reason: "meta-updated" });
+
+    change();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listReads).toEqual(["cloud-2"]);
+
+    // A running turn writes its row all the time: a minute of that, then quiet.
+    listReads.length = 0;
+    for (let elapsedMs = 0; elapsedMs < 60_000; elapsedMs += 250) {
+      change();
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(listReads.length).toBeGreaterThanOrEqual(12);
+    expect(listReads.length).toBeLessThanOrEqual(16);
+    // The last change of the burst is read too.
+    const beforeLast = listReads.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(listReads.length).toBe(beforeLast + 1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listReads.length).toBe(beforeLast + 1);
+    // A refresh that starts during the read makes its answer void: read again.
+    refreshDuringRead = true;
+    change();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listReads.length).toBe(beforeLast + 3);
+
+    // A list that takes longer than the wait is not followed by the next one at once.
+    change();
+    await vi.advanceTimersByTimeAsync(500);
+    readOut = true;
+    change();
+    await vi.advanceTimersByTimeAsync(5_000);
+    readOut = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 4);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 5);
+    expect(getSession).not.toHaveBeenCalled();
+    feeds.disposeSessionFeeds();
   });
 });

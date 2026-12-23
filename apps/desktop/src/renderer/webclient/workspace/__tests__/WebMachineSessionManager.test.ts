@@ -101,7 +101,7 @@ class FakeSyncClient {
   }) => void>();
 
   hostUpdating: { targetVersion: string; startedAt: string; phase: "downloading" | "installing" | "restarting" } | null = null;
-  hostGoingAway: { reason: "restart" | "shutdown" | "sleep" | "update" | "unknown"; at: string } | null = null;
+  hostGoingAway: { reason: "restart" | "shutdown" | "sleep" | "cloud_rest" | "update" | "unknown"; at: string } | null = null;
   descriptors: Array<{ action: string; scope: "runtime" | "project"; policy: { viewerAllowed: boolean } }> = [];
 
   getStatus() {
@@ -580,6 +580,73 @@ describe("WebMachineSessionManager", () => {
       expect(client.removeEnvironment).toHaveBeenCalledWith("machine-1");
       expect(manager.getSession("machine-1")).toBeNull();
     });
+  });
+
+  it("reads a cloud computer that announced its rest as asleep at once, and finds it again when the sleep was refused", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new FakeSyncClient();
+      const manager = new WebMachineSessionManager(client.asClient(), accountClient);
+      manager.replaceEnvironments([environment(1)]);
+      const state = () => manager.getConnectionSnapshot().connections[0]?.state;
+      const rest = () => {
+        client.hostGoingAway = { reason: "cloud_rest", at: new Date().toISOString() };
+        client.status = { ...client.status, state: "disconnected", readiness: "disconnected" };
+        client.emitStatus();
+        client.hostGoingAway = null;
+      };
+      const answer = client.connect.getMockImplementation()!;
+      const dialing = async () => {
+        client.status = { ...client.status, state: "connecting" };
+        client.emitStatus();
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      };
+      await manager.connectEnvironment("machine-1");
+
+      // Refused: the link is open again at the first look.
+      rest();
+      expect(state()).toBe("idle");
+      expect(manager.getClient("machine-1")).toBeNull();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(state()).toBe("connected");
+      expect(client.connect).toHaveBeenCalledTimes(2);
+
+      // Asleep: a few looks that never read as "connecting", no dial for a
+      // read, and none at all after the last look.
+      client.connect.mockImplementation(async () => {
+        await dialing();
+        throw new Error("Host offline");
+      });
+      rest();
+      const seen = new Set<string | undefined>();
+      const stop = manager.subscribe(() => seen.add(state()));
+      await expect(manager.connectEnvironment("machine-1", { activate: false, background: true }))
+        .rejects.toMatchObject({ reason: "asleep" });
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      stop();
+      expect([...seen]).toEqual(["idle"]);
+      await expect(manager.connectEnvironment("machine-1", { activate: false, background: true }))
+        .rejects.toMatchObject({ reason: "asleep" });
+      expect(client.connect).toHaveBeenCalledTimes(5);
+
+      // A person's connect during the rest reads as one, and ends the looks.
+      client.connect.mockImplementation(answer);
+      await manager.connectEnvironment("machine-1");
+      rest();
+      client.connect.mockImplementation(async (envId: string) => {
+        await dialing();
+        await answer(envId);
+      });
+      const connecting = manager.connectEnvironment("machine-1");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(state()).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      await connecting;
+      expect(state()).toBe("connected");
+      expect(client.connect).toHaveBeenCalledTimes(7);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("propagates host health and capability updates while skipping heartbeat-only lastSeenAt pings", async () => {

@@ -148,20 +148,25 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     timer.unref?.();
 
     try {
-      const headers: Record<string, string> = {
-        authorization: `Bearer ${bearer}`,
-        "content-type": "application/json",
-      };
-      headers["x-ade-machine-key"] = machineKey;
-
-      const response = await fetchImpl(url, {
+      const ask = (accountToken: string) => fetchImpl(url, {
         method: "POST",
-        headers,
+        headers: {
+          authorization: `Bearer ${accountToken}`,
+          "content-type": "application/json",
+          "x-ade-machine-key": machineKey,
+        },
         body: JSON.stringify({ scope, machineKey }),
         // A redirect would send the account's bearer token to another address.
         redirect: "error",
         signal: controller.signal,
       });
+      let response = await ask(bearer);
+      if (response.status === 401) {
+        // Its time can be over for the server and not here, on a computer whose clock is behind: once more with a new one.
+        const renewed = (await deps.getAccountAccessToken({ forceRefresh: true }).catch(() => null))?.trim();
+        if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
+        if (renewed && renewed !== bearer) response = await ask(renewed);
+      }
 
       if (!response.ok) {
         const refusal = await readServerRefusal(response);

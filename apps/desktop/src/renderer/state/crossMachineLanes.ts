@@ -3319,14 +3319,14 @@ function bindingForUnionSlot(slotId: string, targets: readonly UnionReadTarget[]
 }
 
 /** The normal read of one union slot (its session page, its lanes when due), whichever kind of slot it is. */
-function readUnionSlot(slotId: string, generation: number): void {
+async function readUnionSlot(slotId: string, generation: number): Promise<void> {
   const target = resolveReadTargets().find((candidate) => candidate.slotId === slotId);
   if (target) {
-    void readUnionTarget(target, generation, "identity", "full");
+    await readUnionTarget(target, generation, "identity", "full");
     return;
   }
   const binding = bindingForUnionSlot(slotId);
-  if (binding?.kind === "local") void readThisMachine(binding, generation, "identity", slotId);
+  if (binding?.kind === "local") await readThisMachine(binding, generation, "identity", slotId);
 }
 
 /** The copies whose event feeds the union holds: every slot it reads, but the tab's own copy (`retargetTabFeed`). */

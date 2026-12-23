@@ -79,6 +79,17 @@ class FakeWebSocket extends EventEmitter {
   }
 }
 
+/** A socket through the relay: it speaks first, and a frame before "ready" is refused. */
+class FakeRelayWebSocket extends FakeWebSocket {
+  constructor(onSend: (text: string, ws: FakeWebSocket) => void) {
+    super(onSend);
+    this.once("open", () => {
+      this.receive(JSON.stringify({ t: "accepted", v: 2 }));
+      this.receive(JSON.stringify({ t: "ready", v: 2 }));
+    });
+  }
+}
+
 function successfulSealedAdoptionSocket(args: {
   signingPrivateKey: Parameters<typeof signEd25519>[0];
   hostDeviceId: string;
@@ -1084,7 +1095,7 @@ describe("DesktopPairedMachineStore", () => {
         accountOwnerUserId: "account-user",
         pairingTimeoutMs: 500,
         relayBaseUrls: ["https://relay.example"],
-        createWebSocket: () => new FakeWebSocket((text, ws) => {
+        createWebSocket: () => new FakeRelayWebSocket((text, ws) => {
           const envelope = parseSyncEnvelope(wsDataToText(text));
           sentTypes.push(envelope.type);
           if (envelope.type !== "account_challenge") return;
@@ -1226,7 +1237,7 @@ describe("DesktopPairedMachineStore", () => {
         authorizeAccountCommit: (expectedOwnerUserId) => (
           currentOwnerUserId === expectedOwnerUserId
         ),
-        createWebSocket: () => new FakeWebSocket((text, ws) => {
+        createWebSocket: () => new FakeRelayWebSocket((text, ws) => {
           const envelope = parseSyncEnvelope(wsDataToText(text));
           if (envelope.type !== "hello") return;
           const payload = envelope.payload as { peer: unknown; auth: { deviceId: string } };
@@ -1296,7 +1307,7 @@ describe("DesktopPairedMachineStore", () => {
         relayBaseUrls: ["https://relay-one.example", "https://relay-two.example"],
         createWebSocket: (endpoint) => {
           openedEndpoints.push(endpoint);
-          return new FakeWebSocket((text) => {
+          return new FakeRelayWebSocket((text) => {
             const envelope = parseSyncEnvelope(wsDataToText(text));
             if (envelope.type === "hello") {
               controller.abort(new Error("cancel account authentication"));

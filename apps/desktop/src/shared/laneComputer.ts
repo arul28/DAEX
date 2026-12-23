@@ -16,6 +16,7 @@
 import type { CloudMachineState } from "./adeCloud";
 import type { CloudLaneMachine, CloudMachineLaneFacts } from "./cloudLaneLaunch";
 import type { MachineAddress } from "./machineAddress";
+import { cloudComputerRestartOf, type CloudComputerRestart } from "./cloudComputerChange";
 import { cloudMacPhaseOf, type CloudComputerAction, type CloudMacPhase } from "./cloudMac";
 
 /** The computer a cloud lane runs on now. */
@@ -32,8 +33,8 @@ export type LaneComputer = CloudMachineLaneFacts & {
   unavailable?: true;
   /** It lost its DAEX sign-in, so nothing reaches it (`CloudMachine.signedOut`). */
   signedOut?: true;
-  /** The computer is updating its image while waking or restarting. */
-  updating?: true;
+  /** The computer restarts, and why: for a new image (also while it wakes), or for a size or disk change. */
+  restart?: CloudComputerRestart;
   /** The computer's last image update failed (`update.state === "failed"`). */
   updateFailed?: string;
   /** What the server refuses on it (`CloudInstance.unsupported`); absent: nothing. */
@@ -84,6 +85,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
   for (const machine of machines) {
     if (!machine.lane || machine.state === "deleting") continue;
     if (machine.replacesInstanceId && machine.replacesInstanceId !== machine.instanceId && listed.has(machine.replacesInstanceId)) continue;
+    const restart = cloudComputerRestartOf(machine);
     const computer: LaneComputer = {
       ...machine.lane,
       instanceId: machine.instanceId,
@@ -93,7 +95,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
       ...(machine.unsupported?.length ? { unsupported: [...machine.unsupported] } : {}),
       ...(machine.unavailable ? { unavailable: true as const } : {}),
       ...(machine.signedOut ? { signedOut: true as const } : {}),
-      ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
+      ...(restart ? { restart } : {}),
       ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
     };
     const createdAtMs = machine.createdAtMs ?? 0;

@@ -10,6 +10,7 @@ export function createProjectCopyService(deps: {
   registry: ProjectRegistry;
   user: () => string | null;
   clone: Clone;
+  refresh?: Clone;
   analytics?: FeatureAnalytics | null;
   logger?: { warn(event: string): void };
 }) {

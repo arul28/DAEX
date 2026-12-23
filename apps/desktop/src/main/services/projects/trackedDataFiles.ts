@@ -188,6 +188,8 @@ export function gitWouldShow(projectRoot: string, target: string): boolean {
 
 /** Rules an older build wrote in the data folder's `.gitignore`; they show none of these. */
 const RETIRED_SHOW_RULES = ["!ade.yaml", "!cto/", "!cto/identity.yaml"];
+/** Every rule a build of DAEX wrote in the data folder's `.gitignore`. */
+const DAEX_RULES: ReadonlySet<string> = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
 /** What a commit of everything must never carry. */
 const NEVER_IN_GIT = [
   "secrets/key.json",
@@ -203,6 +205,17 @@ const NEVER_IN_GIT = [
 ];
 
 /**
+ * Whether a data folder's `.gitignore` with this text hides all of DAEX's
+ * state, also state a later build adds: `*` hides everything, and nothing is
+ * taken back in but what DAEX's own rules share. No other ignore file can win
+ * over it: git gives the deepest one the last word.
+ */
+export function hidesAllState(ignoreText: string): boolean {
+  const lines = ignoreText.split(/\r?\n/).map((line) => line.trimEnd());
+  return lines.includes("*") && lines.every((line) => !line.startsWith("!") || DAEX_RULES.has(line));
+}
+
+/**
  * Whether the repository's own ignore rules let git see the person's keys and
  * DAEX's database in `adeDir`, so a commit of everything would carry them.
  * `excluded`: DAEX's rules are in the repository's exclude file. Only a `!` rule
@@ -212,7 +225,6 @@ const NEVER_IN_GIT = [
  */
 export function gitWouldShowSecrets(projectRoot: string, adeDir: string, excluded: boolean): boolean {
   if (!resolveGitMetadataDirectory(projectRoot)) return true;
-  const usual = new Set([...buildAdeGitignore().split("\n"), ...RETIRED_SHOW_RULES]);
   const texts = [projectRoot, adeDir].map((dir) => {
     try {
       return fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
@@ -220,7 +232,7 @@ export function gitWouldShowSecrets(projectRoot: string, adeDir: string, exclude
       return "";
     }
   });
-  if (excluded && !texts.some((text) => text.split(/\r?\n/).some((line) => line.startsWith("!") && !usual.has(line.trim())))) return false;
+  if (excluded && !texts.some((text) => text.split(/\r?\n/).some((line) => line.startsWith("!") && !DAEX_RULES.has(line.trim())))) return false;
   const tracked = trackedDataFiles(projectRoot);
   if (!tracked) return true;
   const index = indexIdentity(projectRoot);

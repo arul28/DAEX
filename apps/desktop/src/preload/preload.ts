@@ -1591,6 +1591,7 @@ import type { DatabaseCopiesBridge } from "../shared/types/startupRecovery";
 import type { ProductSurveyBridge } from "../shared/types/productSurveys";
 import { HOME_WIDGETS_IPC, type HomeClipboardState, type HomeNowPlayingCommand, type HomeNowPlayingState, type HomeWidgetsBridge } from "../shared/types/homeWidgets";
 import { BRAND } from "../shared/brand";
+import { assertSendTaken } from "../shared/chatQueueFull";
 import type { PromoOffer } from "../shared/promoReward";
 
 // Renderer errors reach Sentry through main over this bridge, so the
@@ -2702,11 +2703,14 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
     },
     // ADE Cloud as a machine and resting cloud targets have no live link: their event pumps park.
     isDisconnected: (targetId) => (isAdeCloudTargetId(targetId) ? Promise.resolve(true) : gate.isDisconnected(targetId)),
-    isOffline: (targetId) => (
-      isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null || restingCloudTargets.has(targetId)
-        ? Promise.resolve(true)
-        : gate.isOffline(targetId)
-    ),
+    // The resting list comes from the window's rows, which follow a new link a
+    // moment later: an open link decides over it.
+    async isOffline(targetId) {
+      if (isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null) return true;
+      if (await gate.isConnected(targetId)) return gate.isOffline(targetId);
+      return restingCloudTargets.has(targetId) || gate.isOffline(targetId);
+    },
+    isConnected: (targetId) => gate.isConnected(targetId),
   };
 }
 
@@ -2718,6 +2722,7 @@ const adeCloudBridge: AdeCloudBridge = {
   savedSessions: (args) => ipcRenderer.invoke(IPC.adeCloudSavedSessions, args),
   accountCall: ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
   setRestingTargets: (targets) => {
+    const wasResting = [...restingCloudTargets.keys()];
     restingCloudTargets.clear();
     for (const target of Array.isArray(targets) ? targets : []) {
       if (restingCloudTargets.size >= MAX_RESTING_CLOUD_TARGETS) break;
@@ -2727,6 +2732,11 @@ const adeCloudBridge: AdeCloudBridge = {
       if (!targetId || !machineKey || isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null) continue;
       const origin = typeof target.origin === "string" && target.origin.trim() ? target.origin.trim().slice(0, 500) : null;
       restingCloudTargets.set(targetId, { machineKey: machineKey.slice(0, 200), origin });
+    }
+    // A pump parked by this list hears nothing from the machine gate, which
+    // may have ended the rest long before (a wake request ends it at once).
+    for (const targetId of wasResting) {
+      if (!restingCloudTargets.has(targetId)) pinnedRuntimeEvents.resumePinnedRuntimeEventPumps(targetId);
     }
   },
 };
@@ -2744,6 +2754,13 @@ const remoteTargetGate = withAdeCloudAccountReads(createRemoteTargetGate({
   },
   // The pinned pumps parked while the machine was offline poll again at once.
   onBackOnline: (targetId) => pinnedRuntimeEvents.resumePinnedRuntimeEventPumps(targetId),
+  onConnected: (targetId) => {
+    pinnedRuntimeEvents.repollPinnedRuntimeEventPumps(targetId);
+    const binding = currentProjectBinding;
+    if (binding?.kind === "remote" && binding.targetId === targetId && hasRemoteRuntimeEventSubscribers()) {
+      repollActiveRemoteRuntimeEventsNow();
+    }
+  },
 }));
 
 function isValidPreviewTargetPort(value: unknown): value is number {
@@ -4938,7 +4955,10 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     remoteRuntimeEventInFlight = false;
     if (remoteRuntimeEventRepollWhenDone) {
       remoteRuntimeEventRepollWhenDone = false;
-      if (nextDelayMs != null) nextDelayMs = 0;
+      // Also for a poll that just parked: the news that asked for this re-read
+      // may be the link it parked for. A machine still offline parks it again.
+      remoteRuntimeEventPollParked = false;
+      nextDelayMs = 0;
     }
     if (
       nextDelayMs != null &&
@@ -5423,6 +5443,8 @@ function subscribeAgentChatEvents(
     forcePinned?: boolean;
     mode?: "full" | "lifecycle";
     sessionIds?: readonly string[];
+    /** The feed may have missed events (a gap, a restarted brain, a new link): read the chat again. */
+    onResync?: () => void;
   },
 ): () => void {
   const releaseScope = registerChatEventSubscriptionScope(options);
@@ -5435,6 +5457,7 @@ function subscribeAgentChatEvents(
       pin,
       label: "chat",
       suppressReplay: pin.kind === "remote",
+      ...(options?.onResync ? { onResync: options.onResync } : {}),
       dispatch: (event) => {
         if (isPinnedRuntimeEventStale(startedAtMs, event.timestamp)) return;
         const envelope = toAgentChatEventEnvelope(event.payload);
@@ -5450,9 +5473,11 @@ function subscribeAgentChatEvents(
     };
   }
   const removeRemote = subscribeRemoteAgentChatEvents(cb);
+  const removeResync = options?.onResync ? subscribeActiveRuntimeEventResync(options.onResync) : null;
   return () => {
     releaseScope();
     removeRemote();
+    removeResync?.();
     removeLocal();
   };
 }
@@ -10408,16 +10433,9 @@ const adeBridge = {
       agentChatSummaryCache.clear();
       // `clientSendId`: a send retried after the machine slept mid-call is recognized there, not run twice.
       const stamped = { ...args, inputOrigin: await sessionInputOriginFor(pin), clientSendId: args.clientSendId ?? randomClientId() };
-      if (pin) {
-        await callPinnedRuntimeAction<void>(pin, "chat", "sendMessage", { args: stamped });
-      } else {
-        const runtime = await callProjectRuntimeActionIfBound<void>(
-          "chat",
-          "sendMessage",
-          { args: stamped },
-        );
-        if (!runtime.handled) await ipcRenderer.invoke(IPC.agentChatSend, args);
-      }
+      assertSendTaken(await callPinnedOrBoundRuntimeActionOr<unknown>(pin, "chat", "sendMessage", { args: stamped }, () =>
+        ipcRenderer.invoke(IPC.agentChatSend, args),
+      ));
       agentChatSummaryCache.clear();
     },
     // Text for a running agent CLI from the Work input box, on the CLI's own

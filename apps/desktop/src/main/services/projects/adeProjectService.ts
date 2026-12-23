@@ -29,7 +29,7 @@ import { createLogIntegrityService, type LogIntegrityService } from "./logIntegr
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
-import { gitWouldShow, gitWouldShowSecrets, repositoryTracks } from "./trackedDataFiles";
+import { gitWouldShow, gitWouldShowSecrets, hidesAllState, repositoryTracks } from "./trackedDataFiles";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
 
 type RepairOptions = {
@@ -494,8 +494,12 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     // repository tracks stays as it is, and a missing one is not made. The
     // person's keys come first: DAEX writes its own when nothing else hides them.
     const leaveIt = !ignoreFileIsOwn && ((ignoreFile === null && mode !== "shared") || repositoryTracks(projectRoot, gitignorePath));
+    // A linked worktree reads the main checkout's exclude file, so DAEX writes nothing there when the
+    // folder's own `.gitignore` hides everything. Git reads no rules from one that is a link.
+    const hidesAll = isLinkedWorktree(projectRoot) && ignoreFile !== null && hidesAllState(ignoreFile)
+      && !fs.lstatSync(gitignorePath).isSymbolicLink();
     const hidden = leaveIt
-      && !gitWouldShowSecrets(projectRoot, paths.adeDir, ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger));
+      && (hidesAll || !gitWouldShowSecrets(projectRoot, paths.adeDir, ensureDataFolderExcludeRules(projectRoot, paths.adeDir, actions, options.logger)));
     if (!hidden) writeOwnIgnoreFile();
   }
   if (mode === "shared") {

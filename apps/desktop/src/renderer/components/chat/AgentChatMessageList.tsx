@@ -280,6 +280,7 @@ import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard"
 import { ProviderSignInReceipt } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
 import { liveTranscriptTurnId, parentChatEvents } from "./chatHistoryWindow";
+import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
 import { TurnFailureLine } from "./TurnFailureLine";
@@ -1196,7 +1197,7 @@ function UserMessageStatusRow({
 }) {
   const status = describeUserMessageStatus(event);
   if (!status) return null;
-  if (quiet && status.tone === "muted" && status.kind !== "steer_unprocessed") return null;
+  if (quiet && status.tone === "muted" && status.kind !== "steer_unprocessed" && status.kind !== "sending") return null;
   return (
     <div className="mt-1 flex min-w-0 max-w-[82%] flex-col items-end" data-testid="user-message-status-row">
       {status.kind === "steer_unprocessed" ? (
@@ -3560,7 +3561,8 @@ function renderEvent(
 
   /* ── User message ── */
   if (event.type === "user_message" && userBody) {
-    const playSendEntrance = claimUserMessageSendEntrance(envelope.key) && playEntrance;
+    // By the send's id where there is one: the message's own row takes over from the bubble it was sent with.
+    const playSendEntrance = claimUserMessageSendEntrance(event.clientSendId ?? envelope.key) && playEntrance;
     const copyText = userMessageCopyText(event);
     const metadataKind = event.metadata?.hideFullPrompt === true && typeof event.metadata?.kind === "string"
       ? event.metadata.kind
@@ -7921,19 +7923,21 @@ function AgentChatMessageListMain({
 
   const rows = useMemo(() => {
     const cached = collapseCacheState.cache;
+    // Not in the cache: with a bubble at its end, each new row had the chat's end built again.
+    const { transcript, bubbles } = splitOutgoingBubbles(events);
     const { rows: nextRows, context } = collapseChatTranscriptEventsIncrementalWithContext(
-      events,
+      transcript,
       cached.events,
       cached.rows,
       cached.context,
     );
     const nextCache: TranscriptCollapseCache = {
-      events, rows: nextRows, context,
+      events: transcript, rows: nextRows, context,
       grouped: nextRows === cached.rows ? cached.grouped : undefined,
     };
     collapseCacheState.cache = nextCache;
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
-    return nextRows;
+    return bubbles.length ? [...nextRows, ...collapseChatTranscriptEvents(bubbles)] : nextRows;
   }, [collapseCacheState, events, resolvedTranscriptCollapseCacheKey]);
   // Until the layout changes, the live heights are safe to share. After
   // a resize the reader still needs them for anchoring, but a reopened pane
