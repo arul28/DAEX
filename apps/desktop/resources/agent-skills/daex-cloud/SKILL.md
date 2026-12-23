@@ -225,7 +225,9 @@ change request (`daex cloud resize --request`), your own disk
 (`daex cloud resize --free`), clearing caches with its card, and `delete` with
 its card. The account's lanes, saved chats, CLI copies, lane backups and
 server jobs too: `daex cloud lanes|chats|sessions|backups|jobs|project`, where
-each delete has its card. Each asks the person like a new lane when it uses credits or deletes.
+each delete has its card. `daex cloud chats delete` works with the computer
+asleep: the chat leaves every list now, and the computer moves its own copy to
+Recently deleted when it wakes. Each asks the person like a new lane when it uses credits or deletes.
 `create`, `copy` and `move` are the person's (see Never).
 On a lane's Linux cloud computer that needs more disk (a build, an emulator, a
 big install), grow it yourself: `daex cloud resize --free <GB> --reason "<why>"`

@@ -528,7 +528,7 @@ final class GitHubDirectClient {
     let allowed = grant.installed && !grant.suspended
       && (grant.permissions["repository_creation"] == "write" || grant.permissions["administration"] == "write")
     let manage = grant.manageUrl ?? (grant.installed
-      ? "https://github.com/settings/installations" : "https://github.com/apps/daex-dev/installations/new")
+      ? "https://github.com/settings/installations" : "https://github.com/apps/\(Brand.githubAppSlug)/installations/new")
     return (allowed, manage)
   }
 
@@ -670,7 +670,7 @@ final class GitHubDirectClient {
       )
       let grant = GitHubAppInstallationGrant.forOwner(["installations": installations.items], owner: owner)
       let needsAccess = EmptyRepositoryAnswer.needsAccess(manageUrl: grant.manageUrl ?? (grant.installed
-        ? "https://github.com/settings/installations" : "https://github.com/apps/daex-dev/installations/new"))
+        ? "https://github.com/settings/installations" : "https://github.com/apps/\(Brand.githubAppSlug)/installations/new"))
       guard grant.installed, !grant.suspended, let installationId = grant.installationId,
             grant.permissions["contents"] == "write" else { return .success(needsAccess) }
       let body: [String: Any]?

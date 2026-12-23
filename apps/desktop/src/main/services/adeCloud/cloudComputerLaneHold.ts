@@ -76,6 +76,24 @@ export function cloudComputerLaneRuleApplies(env: NodeJS.ProcessEnv = process.en
   return cloudImageMarkerPresent;
 }
 
+/**
+ * Marks a cloud computer started in the project's main checkout (a new
+ * project's first message). It works there, so a lane an agent makes on it
+ * later never takes the main checkout's chats or its place.
+ */
+const MAIN_CHECKOUT_MARK = "cloud-main-checkout";
+
+/** Written by the launch that sets the computer up: a copy of one, made for a lane, is not marked. */
+export function markCloudComputerCheckout(adeDir: string, mainCheckout: boolean): void {
+  const mark = path.join(adeDir, MAIN_CHECKOUT_MARK);
+  if (mainCheckout) fs.writeFileSync(mark, "", { mode: 0o600 });
+  else fs.rmSync(mark, { force: true });
+}
+
+export function cloudComputerIsForMainCheckout(): boolean {
+  return fs.existsSync(path.join(machineAdeDir(), MAIN_CHECKOUT_MARK));
+}
+
 function accountHome(): string {
   try {
     const home = os.userInfo().homedir;

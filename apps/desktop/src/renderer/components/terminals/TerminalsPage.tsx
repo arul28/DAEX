@@ -80,6 +80,8 @@ import { diagnosticKeyMark, useWorkSidebarClickDiagnostics } from "./workSidebar
 import { remoteConnectionMarkNow, remoteTargetPhaseNow } from "../../state/projectMachines";
 import { cloudMachineWakesInFlightNow } from "../../lib/cloudMachineWake";
 import { isCloudConnectionTarget } from "../../state/cloudSavedChats";
+import { awakeSessionPin, cloudComputerGone, cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { buildDeeplink } from "../../../shared/deeplinks";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -154,7 +156,7 @@ import {
   type HandoffLaunchJob,
 } from "../../lib/handoffLaunchJobs";
 import { getLaneDeleteStatusLabel } from "../../lib/laneDeleteProgress";
-import { clearSessionWokeMarker, renameSession } from "./sessionLifecycleActions";
+import { clearSessionWokeMarker, deleteAtRest, renameSession, type AtRestDelete } from "./sessionLifecycleActions";
 import {
   beginWorkSidebarSplitterDrag,
   clampWorkSidebarWidthPct,
@@ -999,16 +1001,37 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // After a delete: Undo reopens the chat on the machine it was deleted from
   // (the same pin), and the link opens Settings › Recently deleted there. A
   // chat that never reached its agent is not kept, so it gets neither.
+  // `takeBack`: its sleeping computer has not deleted it yet, so Undo takes the
+  // delete back at the account and Recently deleted does not list it.
   const showDeletedChatToast = useLatestCallback(
-    (session: TerminalSessionSummary, label: string, pin: OpenProjectBinding | null, recoverable: boolean) => {
+    (session: TerminalSessionSummary, label: string, pin: OpenProjectBinding | null, recoverable: boolean, takeBack?: AtRestDelete["takeBack"]) => {
       const toastId = `chat-deleted:${session.id}`;
       const noun = isTrackedAgentCliSession(session) ? "CLI session" : "Chat";
       if (!recoverable) {
         showToast({ id: toastId, tone: "info", title: `${noun} deleted`, message: label });
         return;
       }
+      const failed = (error: unknown) => {
+        showToast({
+          id: toastId,
+          tone: "error",
+          title: `Couldn't reopen that ${noun === "Chat" ? "chat" : "CLI session"}`,
+          message: formatMachineActionError(error, "Reopen"),
+          actions: [{ label: "Recently deleted", onClick: openRecentlyDeleted }],
+        });
+      };
+      const undoAtRest = (restore: AtRestDelete["takeBack"]) => {
+        void restore()
+          .then((restored) => {
+            // Its computer woke and deleted it: it comes back from there.
+            if (!restored) return undo();
+            showToast({ id: toastId, tone: "success", title: `${noun} restored`, message: label });
+          })
+          .catch(failed);
+      };
       const undo = () => {
-        void withChatPin(pin, (chatPin) => window.ade.agentChat.reopenDeleted({ id: session.id }, chatPin))
+        const id = savedTerminalAddress(session.id)?.sessionId ?? session.id;
+        void withChatPin(pin, async (chatPin) => window.ade.agentChat.reopenDeleted({ id }, await awakeSessionPin(chatPin, session.id)))
           .then(async (result) => {
             invalidateSessionListCache();
             // The select handler loads the seconds-old chat, then opens it.
@@ -1018,15 +1041,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             // A CLI that could not resume its conversation started fresh, and says why.
             showToast({ id: toastId, tone: "success", title: `${noun} reopened`, message: result.notice ? `${label}. ${result.notice}` : label });
           })
-          .catch((error: unknown) => {
-            showToast({
-              id: toastId,
-              tone: "error",
-              title: `Couldn't reopen that ${noun === "Chat" ? "chat" : "CLI session"}`,
-              message: formatMachineActionError(error, "Reopen"),
-              actions: [{ label: "Recently deleted", onClick: openRecentlyDeleted }],
-            });
-          });
+          .catch(failed);
       };
       const openRecentlyDeleted = () => navigateToAppTarget({
         kind: "settings",
@@ -1041,8 +1056,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         // Long enough to notice the mistake and press Undo.
         durationMs: READABLE_TOAST_DURATION_MS,
         actions: [
-          { label: "Undo", onClick: undo },
-          { label: "Recently deleted", onClick: openRecentlyDeleted },
+          { label: "Undo", onClick: takeBack ? () => undoAtRest(takeBack) : undo },
+          ...(takeBack ? [] : [{ label: "Recently deleted", onClick: openRecentlyDeleted }]),
         ],
       });
     },
@@ -1054,13 +1069,18 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       runtimePin?: OpenProjectBinding | null,
     ) => {
       const label = (session.goal ?? session.title).trim() || "this chat";
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      // What the question says is what is agreed to: read once, for both.
+      const permanent = cloudComputerGone(pin);
       const confirmed = await confirmDialog({
         title: "Delete chat?",
         // The chat's own title on one truncated line; the hint stays one line too.
         message: (
           <>
             <span className="line-clamp-2 break-words font-medium text-fg/80" title={label}>{label}</span>
-            <span className="block whitespace-nowrap">A chat with messages can come back from Recently deleted.</span>
+            <span className="block whitespace-nowrap">
+              {permanent ? "Its computer was deleted, so this can't be undone." : "A chat with messages can come back from Recently deleted."}
+            </span>
             <span className="block whitespace-nowrap">Its subagents are deleted too.</span>
           </>
         ),
@@ -1097,8 +1117,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // in the active roster while its session lives elsewhere. Delete now
       // resolves the owning machine the same way resume/continue/stop already
       // do, instead of defaulting to whichever machine the tab is bound to.
-      const pin = runtimePin ?? resolveSessionRuntimePin(session);
-      const deletion = withChatPin(pin, (chatPin) => window.ade.agentChat.delete({ sessionId: session.id }, chatPin));
+      const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null | void> => (
+        await deleteAtRest(session.id, chatPin, permanent) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
+      ));
       void deletion
         .then(async (result) => {
           invalidateSessionListCache();
@@ -1113,7 +1134,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           setInfoPopover((current) => (current?.session.id === session.id ? null : current));
           // An older machine returns nothing: keep its Undo.
           const recoverable = result?.recoverable !== false;
-          showDeletedChatToast(session, label, pin ?? null, recoverable);
+          showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
           if (recoverable) noteTipMoment("deleted-chat");
           // Refresh is post-delete housekeeping; a failure here must not be
           // reported as "Delete failed" because the delete itself succeeded.
@@ -1139,9 +1160,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     ) => {
       const label = (session.goal ?? session.title).trim() || "this session";
       const agentCli = isTrackedAgentCliSession(session);
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const recoverable = agentCli && !cloudComputerGone(pin);
       const confirmed = await confirmDialog({
         title: `Delete "${label}"?`,
-        message: agentCli
+        message: recoverable
           ? `A CLI session can come back from Recently deleted, resuming its conversation when ${BRAND.NAME} knows it. Its subagents are deleted too.`
           : `This permanently removes the saved terminal session from ${BRAND.NAME}.`,
         confirmLabel: "Delete",
@@ -1152,10 +1175,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setSessionActionError(null);
       setDeletingSessionId(session.id);
       // Same ownership resolution as `handleDeleteChat` — see the note there.
-      const pin = runtimePin ?? resolveSessionRuntimePin(session);
-      const deletion: Promise<{ recoverable: boolean } | void> = agentCli
-        ? deleteAgentCliSession(session.id, pin ?? null)
-        : withChatPin(pin, (chatPin) => window.ade.sessions.delete({ sessionId: session.id }, chatPin));
+      const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable: boolean; takeBack?: AtRestDelete["takeBack"] } | void> => {
+        const atRest = await deleteAtRest(session.id, chatPin, !recoverable);
+        if (atRest) return atRest;
+        return agentCli
+          ? deleteAgentCliSession(session.id, chatPin)
+          : window.ade.sessions.delete({ sessionId: session.id }, chatPin);
+      });
       void deletion
         .then(async (result) => {
           invalidateSessionListCache();
@@ -1166,7 +1192,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           work.closeTab(session.id);
           setContextMenu((current) => (current?.session.id === session.id ? null : current));
           setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-          if (agentCli) showDeletedChatToast(session, label, pin ?? null, result?.recoverable === true);
+          if (agentCli) showDeletedChatToast(session, label, pin ?? null, result?.recoverable === true, result?.takeBack);
           await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
             console.error("[TerminalsPage] refresh after session delete failed", { sessionId: session.id, refreshErr });
           });
@@ -1256,10 +1282,15 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // machines sent every id to whichever machine the tab happened to be bound
   // to — the same misrouting the single-row path had.
   const deleteSelectedSession = useCallback(
-    async (session: TerminalSessionSummary) => {
+    async (session: TerminalSessionSummary, permanent: boolean) => {
       const pin = resolveSessionRuntimePin(session);
       if (hasPendingChatLaunch(session.id)) {
         await cancelChatLaunch(session.id, { restorePrompt: false });
+        return;
+      }
+      if (pin && await deleteAtRest(session.id, pin, permanent)) {
+        clearAgentChatSessionViewCacheForSessions([session.id]);
+        releaseRetainedChatSession(session.id);
         return;
       }
       if (isChatToolType(session.toolType)) {
@@ -1325,9 +1356,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setSessionActionError("Nothing to delete: stop the selected running sessions first, or use Stop & delete.");
       return;
     }
+    const lostIds = new Set(deletable.filter((session) => cloudComputerGone(resolveSessionRuntimePin(session))).map((session) => session.id));
+    const lost = lostIds.size;
     const confirmed = await confirmDialog({
       title: `Delete ${deletable.length} selected session${deletable.length === 1 ? "" : "s"}?`,
-      message: "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
+      message: lost
+        ? `${lost === deletable.length ? "This can't be undone" : `${lost} of them can't come back`}: ${lost === 1 ? "its" : "their"} computer was deleted. Any subagents are deleted too.`
+        : "Chats and CLI sessions can come back from Recently deleted; shells are removed for good. Any subagents are deleted too.",
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -1341,7 +1376,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       // Every row is routed to the machine that owns it, and each is settled
       // independently: one row that cannot be deleted must not take the rest of
       // the batch down with it.
-      (session) => deleteSelectedSession(session),
+      (session) => deleteSelectedSession(session, lostIds.has(session.id)),
     )
       .then(async (results) => {
         const failed = results.filter((result) => result.status === "rejected").length;
@@ -1379,7 +1414,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       .finally(() => {
         setDeletingSessionId((current) => (current === "bulk" ? null : current));
       });
-  }, [deleteSelectedSession, selectedSessions, setSessionActionError, work]);
+  }, [deleteSelectedSession, resolveSessionRuntimePin, selectedSessions, setSessionActionError, work]);
 
   const handleRefreshOrphanSessions = useCallback(() => {
     setSessionActionError(null);
@@ -1416,7 +1451,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         const results = await allSettledWithConcurrency(
           targets,
           BULK_SESSION_DELETE_CONCURRENCY,
-          (session) => deleteSelectedSession(session),
+          (session) => deleteSelectedSession(session, true),
         );
         const failed = results.filter((result) => result.status === "rejected").length;
         const succeededIds = targets
@@ -2828,7 +2863,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             const foreignWithoutPin = pin == null && (menuMachineId != null || session.cloudSavedCopy === true);
             const ownership = foreignWithoutPin ? null : await linkOwnershipFor(pin);
             const lane = work.lanes.find((candidate) => candidate.id === session.laneId) ?? null;
-            const canQueryRemote = Boolean(session.laneId) && !menuReadOnly && !foreignWithoutPin;
+            const canQueryRemote = Boolean(session.laneId) && !menuReadOnly && !foreignWithoutPin && !cloudMachineKeyAtRest(pin);
             const remote = canQueryRemote
               ? await withChatPin(pin ?? null, (chatPin) => window.ade.git.getOriginRemote({ laneId: session.laneId }, chatPin)).catch(() => null)
               : null;

@@ -118,6 +118,7 @@ import { measureTree } from "../storage/diskUsage";
 import {
   assertCloudComputerHasRoomForLane as assertCloudComputerRoom,
   claimCloudComputerLane,
+  cloudComputerIsForMainCheckout,
   cloudComputerLaneRuleApplies,
   releaseCloudComputerLaneClaim,
   type CloudComputerLaneRow,
@@ -7234,6 +7235,19 @@ export function createLaneService({
         worktreePath: row.worktree_path,
         branchRef: row.branch_ref || primary.branch_ref,
       };
+    },
+
+    /**
+     * The lane new work goes in on a DAEX Cloud computer: the one it holds.
+     * Null on a normal computer, on one that holds no lane (a scout's), on one
+     * started in the main checkout (a new project's first message), and on one
+     * from the older flow that holds several, where none is the answer.
+     */
+    getCloudComputerLane(): { id: string; name: string; color: string | null } | null {
+      if (!cloudComputerLaneRuleApplies() || cloudComputerIsForMainCheckout()) return null;
+      const lanes = cloudComputerOwnLanes().filter((lane) => lane.status !== "archived");
+      const row = lanes.length === 1 ? getLaneRow(lanes[0]!.id) : null;
+      return row ? { id: row.id, name: row.name, color: row.color ?? null } : null;
     },
 
     async list(args: ListLanesArgs = {}): Promise<LaneSummary[]> {

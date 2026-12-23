@@ -5,7 +5,8 @@ import type { OpenProjectBinding, TerminalSessionSummary } from "../../shared/ty
 import { WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../shared/wokenMachine";
 import { useAppStore } from "./appStore";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../shared/cloudSavedChats";
-import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, savedChatsSettleMachineKey, sendWithCloudWakeMark, settleSavedCloudChats, PartialSavedChatsSettleError } from "./cloudSavedChatsSync";
+import { markCloudWakeForSend, noteCloudSavedChatsDeleted, refreshCloudSavedChats, cloudMachineKeyAtRest, sendWithCloudWakeMark } from "./cloudSavedChatsSync";
+import { PartialSavedChatsSettleError, settleSavedCloudChats } from "./cloudSavedSessionEdits";
 import { replaceSavedChatLocations } from "./cloudSavedChats";
 import { noteCloudLaneMachines } from "./adeCloudLaneIndex";
 import { act, renderHook } from "@testing-library/react";
@@ -379,9 +380,9 @@ describe("settling a saved cloud chat with no live computer", () => {
 
     // A connected computer settles through its own runtime; a resting or
     // deleted one has none to dial, so its machine key goes to the account.
-    expect(savedChatsSettleMachineKey(CONNECTED)).toBeNull();
-    expect(savedChatsSettleMachineKey(ASLEEP)).toBe("key-asleep");
-    expect(savedChatsSettleMachineKey(deletedPin)).toBe("key-deleted");
+    expect(cloudMachineKeyAtRest(CONNECTED)).toBeNull();
+    expect(cloudMachineKeyAtRest(ASLEEP)).toBe("key-asleep");
+    expect(cloudMachineKeyAtRest(deletedPin)).toBe("key-deleted");
 
     // A second chat on the resting computer: a server answer that leaves it
     // out must not mark it settled locally.
