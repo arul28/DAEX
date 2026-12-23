@@ -150,6 +150,7 @@ moment give one task.
   less than a minute.
 - The issues of a project are read in at most three pages.
 - A closed pull request is watched for seven days, because its person can open
-  it again. At most five pull requests are read one by one for each answer.
+  it again. At most five pull requests are read one by one for each answer: with
+  more of them, those that were read longest ago (`readsInTurn`).
 - An approved project is stored with GitHub's own number, so a renamed or
   replaced repository does not take its place.

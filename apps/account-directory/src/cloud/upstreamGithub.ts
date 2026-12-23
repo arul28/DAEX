@@ -282,6 +282,17 @@ export async function readGithub<const Reads extends ReadonlyArray<Read<unknown>
   return answers as { [K in keyof Reads]: Reads[K] extends Read<infer T> ? UpstreamAnswer<T> : never };
 }
 
+/** The `count` of these reads that GitHub was asked for longest ago, as places in `reads`: one answer asks for a few, and each gets its turn. */
+export async function readsInTurn(env: UpstreamGithubEnv, reads: ReadonlyArray<Read<unknown>>, count: number): Promise<number[]> {
+  const places = reads.map((_read, place) => place);
+  if (reads.length <= count) return places;
+  const rows = (await env.DB.prepare("select key, tried_at from cloud_upstream_github where key in (select value from json_each(?))")
+    .bind(JSON.stringify(reads.map((read) => read.key))).all<Pick<Row, "key" | "tried_at">>()).results ?? [];
+  const tried = new Map(rows.map((row) => [row.key, row.tried_at]));
+  const triedAt = (place: number): number => tried.get(reads[place]!.key) ?? 0;
+  return places.sort((a, b) => triedAt(a) - triedAt(b)).slice(0, count);
+}
+
 /** A list with its later pages, up to `MAX_PAGES`, as one. */
 export async function readAllPages<T>(
   env: UpstreamGithubEnv,

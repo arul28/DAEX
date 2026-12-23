@@ -34,7 +34,7 @@ import { handleOwnerTesterList } from "./phoneBeta";
 import { ownerLogStatement, readCloudSettings, type CloudSettings } from "./settings";
 import { UPSTREAM_TESTERS, logCloud, takeRequest, type CloudEnv } from "./store";
 import {
-  commentsRead, issueRead, issuesRead, latestPullsRead, openPullsRead, pullRead, readAllPages, readGithub, repoRead,
+  commentsRead, issueRead, issuesRead, latestPullsRead, openPullsRead, pullRead, readAllPages, readGithub, readsInTurn, repoRead,
   type UpstreamAnswer, type UpstreamIssueFacts, type UpstreamPage, type UpstreamPullFacts, type UpstreamRepoFacts,
 } from "./upstreamGithub";
 
@@ -208,6 +208,14 @@ const isOpen = (state: CloudUpstreamPullState | null): boolean => state !== "mer
 const withPull = (row: TaskRow, pull: UpstreamPullFacts): TaskRow =>
   row.pr_closed_at != null && pull.closedAt == null && pull.updatedAt < row.pr_closed_at ? row : { ...row, pr_state: pull.state, pr_closed_at: pull.closedAt };
 
+/** GitHub's word about the pull request of each row by itself, for the few whose turn it is (`MAX_SINGLE_PULLS`). */
+async function readSinglePulls<Row extends TaskRow>(env: CloudEnv, rows: readonly Row[], now: number, waitUntil?: CloudWaitUntil, waitMs?: number): Promise<Map<Row, UpstreamAnswer<UpstreamPullFacts>>> {
+  const reads = rows.map((row) => pullRead(row.repo, row.pr_number!));
+  const turn = await readsInTurn(env, reads, MAX_SINGLE_PULLS);
+  const answers = await readGithub(env, turn.map((place) => reads[place]!), now, waitUntil, waitMs);
+  return new Map(turn.map((place, index) => [rows[place]!, answers[index]!]));
+}
+
 /**
  * Which issues other people hold, by `issueKey`. A pull request that ended
  * since its person last looked is saved (`writes`) and holds no more. One that
@@ -216,9 +224,7 @@ const withPull = (row: TaskRow, pull: UpstreamPullFacts): TaskRow =>
  */
 async function heldIssues(env: CloudEnv, rows: readonly TaskRow[], pullsByRepo: ReadonlyMap<string, Pulls>, now: number, waitUntil?: CloudWaitUntil, waitMs = 0): Promise<{ held: Set<string>; writes: D1PreparedStatement[] }> {
   const pulls = (row: TaskRow): Pulls | undefined => pullsByRepo.get(row.repo.toLowerCase());
-  const alone = rows.filter((row) => row.pr_number != null && isOpen(row.pr_state) && pulls(row)?.has(row.pr_number) === false).slice(0, MAX_SINGLE_PULLS);
-  const single = await readGithub(env, alone.map((row) => pullRead(row.repo, row.pr_number!)), now, waitUntil, waitMs);
-  const singles = new Map(alone.map((row, index) => [row, single[index]!]));
+  const singles = await readSinglePulls(env, rows.filter((row) => row.pr_number != null && isOpen(row.pr_state) && pulls(row)?.has(row.pr_number) === false), now, waitUntil, waitMs);
   const held = new Set<string>();
   const writes: D1PreparedStatement[] = [];
   for (const row of rows) {
@@ -370,14 +376,11 @@ async function settleTasks(env: CloudEnv, rows: readonly OwnTaskRow[], pullsByRe
   });
   // Each open one is asked about by itself: the lists of a project are minutes old, and its person waits for the merge.
   // A closed one only changes when somebody opens it again: the lists have it, and an old one is left alone.
-  const alone = named.filter((row) => row.pr_number != null && row.pr_state !== "merged"
-    && (row.pr_state !== "closed" || (!pulls(row)?.has(row.pr_number) && (row.pr_closed_at ?? 0) > now - CLOSED_WATCH_MS)))
-    .sort((a, b) => Number(a.pr_state === "closed") - Number(b.pr_state === "closed")).slice(0, MAX_SINGLE_PULLS);
-  const single = await readGithub(env, alone.map((row) => pullRead(row.repo, row.pr_number!)), now, waitUntil, SINGLE_PULLS_WAIT_MS);
-  const singles = new Map(alone.map((row, index) => [row.launch_id, single[index]!]));
+  const singles = await readSinglePulls(env, named.filter((row) => row.pr_number != null && row.pr_state !== "merged"
+    && (row.pr_state !== "closed" || (!pulls(row)?.has(row.pr_number) && (row.pr_closed_at ?? 0) > now - CLOSED_WATCH_MS))), now, waitUntil, SINGLE_PULLS_WAIT_MS);
   const writes: D1PreparedStatement[] = [];
   const settled = named.flatMap((row, index) => {
-    const answer = singles.get(row.launch_id);
+    const answer = singles.get(row);
     const pull = row.pr_number == null || row.pr_state === "merged" ? undefined : newerPull(answer?.state === "ok" ? answer.value : undefined, pulls(row)?.get(row.pr_number));
     const next = pull ? { ...row, ...withPull(row, pull) } : row;
     if (changed(rows[index]!, next)) writes.push(savePull(env, rows[index]!, next, now, waitUntil));

@@ -161,6 +161,15 @@ it("frees an issue whose pull request ended without anybody looking", async () =
   expect(await alone({ state: "closed", closed_at: new Date(NOW + 40 * HOUR).toISOString() })).toBeNull();
   // What the page offers can be started.
   expect((await take("user_b", 2, 1, NOW + 48 * HOUR)).status).toBe(200);
+  // Five more that stay open are asked about before it, and it still gets its turn.
+  for (const number of [11, 12, 13, 14, 15, 16]) {
+    sql.exec(`insert into cloud_upstream_tasks (user_id, launch_id, repo, issue_number, issue_title, created_at, pr_number, pr_state) values ('user_c', 'launch-${number}', 'kite-ui/kite', ${number}, '', ${NOW}, ${number}, 'open')`);
+    github[`/repos/kite-ui/kite/pulls/${number}`] = pull(number, number === 16 ? { state: "closed", closed_at: new Date(NOW + 40 * HOUR).toISOString() } : {});
+  }
+  github["/repos/kite-ui/kite/issues"] = [issue(16, "OWNER")];
+  sql.exec("delete from cloud_upstream_github");
+  const turns = [await home("user_b", NOW + 48 * HOUR), await home("user_b", NOW + 48 * HOUR)];
+  expect(turns.map((turn) => turn.issues[0]?.taken?.by ?? null)).toEqual(["upstream", null]);
 });
 
 it("counts a merged pull request after its lane is gone, one from a fork, and a second one after a closed one", async () => {
