@@ -9864,7 +9864,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const runtime = resolveRuntime(deviceArgs);
     const notices = process.platform === "darwin" ? await devicePowerOffNotices(runtime.key) : [];
     const result = await laneDevices.deviceList({
-      installed: deviceArgs.known === true && !usesSimulator(runtime) ? false : deviceArgs.installed,
+      // The same rule as `getStatus`: a guessed lane's simulator is no reason to list.
+      installed: deviceArgs.known === true && !(identifyRuntime(deviceArgs) && usesSimulator(runtime)) ? false : deviceArgs.installed,
       laneId: runtime.key || null,
       // Opt-in: the picker paints its list from the cheap call and asks for the
       // numbers afterwards, so a `du` over a 20 GB device store never sits in

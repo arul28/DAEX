@@ -64,8 +64,11 @@ export function createAndroidLaneStatus(ctx: {
     const avdWithRunning: AndroidAvd | null = avd ? { ...avd, running } : null;
     const derived: AndroidLaneDeviceStatus["state"] = state?.transient
       ?? (running ? (running.booted ? "booted" : "starting") : error ? "crashed" : "off");
-    // A booted emulator is watched for crashes of the lane's app, once.
-    if (derived === "booted" && running && adbPath) ctx.crashWatch.ensure(laneId, { serial: running.serial, adbPath });
+    // A booted emulator is watched for crashes of the lane's app, once. Not
+    // when the lane gave it back during the reads above: nothing would stop
+    // that watch.
+    const stillHeld = ctx.laneDevices.get(laneId)?.avdName === device.avdName;
+    if (derived === "booted" && running && adbPath && stillHeld) ctx.crashWatch.ensure(laneId, { serial: running.serial, adbPath });
     return {
       laneId,
       device,
