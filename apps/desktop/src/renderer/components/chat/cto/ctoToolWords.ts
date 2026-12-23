@@ -443,12 +443,21 @@ function failureText(value: unknown, result: Record<string, unknown> | null): st
   return str(record(blocks.find((block) => record(block)?.type === "text"))?.text) ?? "";
 }
 
-/** A title alone on a local card cannot confirm a launch on a specific machine or a different task. */
-export function ctoSpawnObjective(title: string | null | undefined, args: Record<string, unknown> = {}): string | null {
+/** Compare the launch requested by the caller, independent of where its result is drawn. */
+function ctoSpawnObjective(title: string | null | undefined, args: Record<string, unknown>): string | null {
   const text = objectiveText(title);
   if (!text) return null;
   return `spawnChat:${JSON.stringify([text, str(args.machine), str(args.project), str(args.laneId),
     str(args.instanceId), str(args.modelId), str(args.initialPrompt)])}`;
+}
+
+/** A successful local spawn gets a task card instead of a chip. */
+export function ctoLocalSpawnObjective(entry: ChatWorkLogEntry): string | null {
+  if (entry.entryKind !== "tool" || entry.status !== "completed" || entryToolName(entry) !== "spawnChat") return null;
+  const result = toolResultRecord(entry.result);
+  if (!str(result?.sessionId) || result?.success === false) return null;
+  const args = record(entry.args) ?? {};
+  return ctoSpawnObjective(spawnTitle(args, result), args);
 }
 
 /** An error about when a schedule runs. Its retry must name another time. */

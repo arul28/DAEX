@@ -1,10 +1,9 @@
 import { userMessageStartsTurn } from "../../../../shared/chatTranscript";
-import { deriveSubagentCardName } from "../../../../shared/chatSubagents";
 import type { ChatTranscriptGroupedEnvelope } from "../chatTranscriptRows";
 import {
   ctoChipForEntry,
   ctoRowTurnId,
-  ctoSpawnObjective,
+  ctoLocalSpawnObjective,
   type CtoChipKind,
   type CtoToolChip,
 } from "./ctoToolWords";
@@ -166,15 +165,18 @@ export function deriveCtoTurnChips(
       const merged = suppressedTrackedSessionIdsByRowKey.get(row.key);
       for (const entry of event.entries) {
         const chip = ctoChipForEntry(entry);
+        if (!chip) {
+          const objective = ctoLocalSpawnObjective(entry);
+          if (!objective) continue;
+          if (mayStartTurn) endTurn();
+          steps.push({ chip: null, objective });
+          continue;
+        }
         // The spawn row of the chat it tracks carries this one as its mark.
-        if (!chip || (chip.tracked && merged?.has(chip.tracked.sessionId))) continue;
+        if (chip.tracked && merged?.has(chip.tracked.sessionId)) continue;
         if (mayStartTurn) endTurn();
         steps.push({ rowKey: row.key, chip });
       }
-    } else if (event.type === "subagent_spawn_anchor" || event.type === "subagent_result_card") {
-      // A started chat's own call is off the rows (`ctoTranscriptRows`); its card stands for it.
-      const objective = event.childSessionId && !mayStartTurn ? ctoSpawnObjective(deriveSubagentCardName(event)) : null;
-      if (objective) steps.push({ chip: null, objective });
     }
   }
   endTurn();

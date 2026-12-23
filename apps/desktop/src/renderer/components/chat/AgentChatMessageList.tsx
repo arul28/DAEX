@@ -7958,7 +7958,7 @@ function AgentChatMessageListMain({
       if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
         previousAllGroupedRowsRef.current = cached.grouped;
         previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
-        return { rows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+        return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
         tailGrowthInfo.isTailOnly
@@ -7976,7 +7976,7 @@ function AgentChatMessageListMain({
           previousAllGroupedRowsRef.current = patchedRaw;
           const { structureRows } = prevOut;
           previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
-          return { rows: patchedOut, structureRows, prevRows: prevOut.rows, isTailPatched: true };
+          return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -7986,7 +7986,7 @@ function AgentChatMessageListMain({
       previousAllGroupedRowsRef.current = grouped;
       const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
       previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
-      return { rows: output, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
+      return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
     [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
   );
@@ -8153,24 +8153,28 @@ function AgentChatMessageListMain({
   // Each turn's state changes share one row of chips; null off the CTO thread.
   const ctoTurnChipsCacheRef = useRef<{
     inputRows: readonly TranscriptGroupedEnvelope[];
+    visibleRows: readonly TranscriptGroupedEnvelope[];
     trackedSpawns: typeof ctoTurnTrackedSpawns;
     value: CtoTurnChips | null;
   } | null>(null);
   const ctoTurnChips = useMemo(() => {
     const prev = ctoTurnChipsCacheRef.current;
+    const { chipRows } = allGroupedStage;
     if (
       prev
       && prev.trackedSpawns === ctoTurnTrackedSpawns
-      && ((allGroupedStage.isTailPatched && prev.inputRows === allGroupedStage.prevRows)
-        || (ctoTurnTrackedSpawns != null && onlyProseGrew(prev.inputRows, allGroupedRows)))
+      && ((allGroupedStage.isTailPatched && prev.visibleRows === allGroupedStage.prevRows)
+        || (ctoTurnTrackedSpawns != null && onlyProseGrew(prev.inputRows, chipRows)))
     ) {
-      ctoTurnChipsCacheRef.current = { inputRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value: prev.value };
+      ctoTurnChipsCacheRef.current = { inputRows: chipRows, visibleRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value: prev.value };
       return prev.value;
     }
     const value = ctoTurnTrackedSpawns
-      ? deriveCtoTurnChips(allGroupedRows, ctoTurnTrackedSpawns.suppressedSessionIdsByRowKey, prev?.value ?? null)
+      // Successful local launches leave the visible log, but their original
+      // arguments are still needed to identify a recovered failure.
+      ? deriveCtoTurnChips(chipRows, ctoTurnTrackedSpawns.suppressedSessionIdsByRowKey, prev?.value ?? null)
       : null;
-    ctoTurnChipsCacheRef.current = { inputRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value };
+    ctoTurnChipsCacheRef.current = { inputRows: chipRows, visibleRows: allGroupedRows, trackedSpawns: ctoTurnTrackedSpawns, value };
     return value;
   }, [allGroupedRows, allGroupedStage, ctoTurnTrackedSpawns]);
   const ctoStallNudgeOutcomesCacheRef = useRef<{
