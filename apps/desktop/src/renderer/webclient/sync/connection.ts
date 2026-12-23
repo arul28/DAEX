@@ -78,7 +78,10 @@ const DEFAULT_AUTHENTICATED_HELLO_TIMEOUT_MS = 12_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 const INBOUND_STALE_MS = 75_000;
 const INBOUND_STALE_CHECK_INTERVAL_MS = 15_000;
-/** The page came back in front: a link with nothing heard for this long is tested. */
+/**
+ * The page came back in front: a link with nothing heard for this long is
+ * tested. After a shorter absence, a computer that is away keeps its backoff.
+ */
 const RETURN_QUIET_MS = 10_000;
 /** How long a tested link has to answer. A computer answers a ping ahead of its other work. */
 const RETURN_PING_TIMEOUT_MS = 10_000;
@@ -423,7 +426,9 @@ export class SyncConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private inboundStaleTimer: ReturnType<typeof setInterval> | null = null;
-  private returnPingTimer: ReturnType<typeof setTimeout> | null = null;
+  private returnPing: { heardAtMs: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  private networkChangedWhileHidden = false;
+  private hiddenAtMs = 0;
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS;
   private backoffMs = BACKOFF_MIN_MS;
   private backoffResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2080,14 +2085,19 @@ export class SyncConnection {
    */
   private testQuietLink(quietMs: number): void {
     const heardAtMs = this.lastInboundAtMs;
-    if (this.returnPingTimer || heardAtMs === null || Date.now() - heardAtMs < quietMs) return;
+    if (heardAtMs === null || Date.now() - heardAtMs < quietMs) return;
+    // A test with no answer yet goes on. One that was answered says nothing
+    // about a network that changed since.
+    if (this.returnPing?.heardAtMs === heardAtMs) return;
+    if (this.returnPing) clearTimeout(this.returnPing.timer);
     this.sendPing();
-    this.returnPingTimer = setTimeout(() => {
-      this.returnPingTimer = null;
+    const timer = setTimeout(() => {
+      this.returnPing = null;
       // Hidden again: a throttled page proves nothing. The next return asks again.
       if (!this.isConnected() || !visible(this.documentRef) || this.lastInboundAtMs !== heardAtMs) return;
       this.closeStaleSocket(true);
     }, RETURN_PING_TIMEOUT_MS);
+    this.returnPing = { heardAtMs, timer };
   }
 
   private closeStaleSocket(bypassBackoff: boolean): boolean {
@@ -2243,14 +2253,21 @@ export class SyncConnection {
     return this.ws === socket && this.connectionGeneration === generation;
   }
 
-  private readonly handleVisibilityChange = () => this.handleReturn(RETURN_QUIET_MS);
+  private readonly handleVisibilityChange = () => {
+    if (!visible(this.documentRef)) this.hiddenAtMs = Date.now();
+    else this.handleReturn(this.networkChangedWhileHidden ? 0 : RETURN_QUIET_MS);
+  };
 
   /** The network changed under the socket, so a link that spoke a second ago is tested too. */
-  private readonly handleOnline = () => this.handleReturn(0);
+  private readonly handleOnline = () => {
+    this.networkChangedWhileHidden = !visible(this.documentRef);
+    this.handleReturn(0);
+  };
 
   /** The page is in front again, or the network is back: connect now, not when the backoff ends. */
   private handleReturn(quietMs: number): void {
     if (!visible(this.documentRef)) return;
+    this.networkChangedWhileHidden = false;
     if (this.isConnected()) {
       if (this.closeIfInboundStale(true)) return;
       this.testQuietLink(quietMs);
@@ -2261,9 +2278,10 @@ export class SyncConnection {
       return;
     }
     if (!this.environment || !this.shouldReconnect) return;
+    if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
+    if (this.reconnectTimer && Date.now() - this.hiddenAtMs < quietMs) return;
     // The waits so far were for a computer nobody could reach from here.
     this.backoffMs = BACKOFF_MIN_MS;
-    if (this.pendingAttemptCancel !== null || this.status.state === "connecting") return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.scheduleReconnect(this.visibilityReconnectDelayMs(), true);
@@ -2298,9 +2316,9 @@ export class SyncConnection {
       clearInterval(this.inboundStaleTimer);
       this.inboundStaleTimer = null;
     }
-    if (this.returnPingTimer) {
-      clearTimeout(this.returnPingTimer);
-      this.returnPingTimer = null;
+    if (this.returnPing) {
+      clearTimeout(this.returnPing.timer);
+      this.returnPing = null;
     }
     if (this.backoffResetTimer) {
       clearTimeout(this.backoffResetTimer);
