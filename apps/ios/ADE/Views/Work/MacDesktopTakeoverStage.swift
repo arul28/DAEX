@@ -169,6 +169,10 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     return lease.controlling && (lease.machineDesktop == nil || session.phase == .live)
   }
 
+  /// A keyboard's keys go to the computer, but not while the phone's own
+  /// keyboard or the Send text field takes them.
+  private var takesHardwareKeys: Bool { controlling && !isKeyboardOn && !composingText }
+
   private var isPreview: Bool {
     #if DEBUG
     previewControlling != nil
@@ -295,14 +299,14 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
         wantsKeyboard: controlling && isKeyboardOn,
         onText: { input.type($0) },
         onKey: { name, modifiers in input.key(name, extra: modifiers) },
-        onEscape: { releaseNow() },
+        onEscape: { returnNow() },
         onFocusChange: { focused in if !focused, isKeyboardOn { keyboardBinding.wrappedValue = false } }
       )
       .frame(width: 1, height: 1)
       .opacity(0.01)
       .accessibilityHidden(true)
     }
-    .focusable(controlling && !isKeyboardOn)
+    .focusable(takesHardwareKeys)
     .focusEffectDisabled()
     .focused($hardwareFocus)
     .onKeyPress(phases: [.down, .repeat]) { press in hardwareKey(press) }
@@ -310,7 +314,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     .onChange(of: display) { _, _ in input.display = geometry }
     .onChange(of: speedRaw) { _, _ in input.speedMultiplier = speed.multiplier }
     .onChange(of: zoom.scale) { _, scale in input.zoomScale = scale }
-    .onChange(of: isKeyboardOn) { _, visible in hardwareFocus = controlling && !visible }
+    .onChange(of: takesHardwareKeys) { _, takes in hardwareFocus = takes }
     .onChange(of: controlling) { _, next in controlChanged(next) }
     .onChange(of: inputMode) { _, _ in
       pictureTouch.resetGesture()
@@ -524,6 +528,11 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     }
   }
 
+  private func returnNow() {
+    releaseNow()
+    lease.onReturn?()
+  }
+
   private func releaseNow() {
     input.reset()
     guard !isPreview else { return }
@@ -539,9 +548,9 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
   // MARK: Hardware keyboard
 
   private func hardwareKey(_ press: KeyPress) -> KeyPress.Result {
-    guard controlling else { return .ignored }
+    guard takesHardwareKeys else { return .ignored }
     if press.key == .escape {
-      releaseNow()
+      returnNow()
       return .handled
     }
     // A held key's repeat waits for nothing: while earlier input is still

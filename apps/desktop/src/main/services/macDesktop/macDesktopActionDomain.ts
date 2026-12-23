@@ -13,6 +13,7 @@
  * readers they build on are `adeActions/domainArgs.ts`.
  */
 
+import { readPurchaseGuard, type PurchaseGuard } from "../../../shared/purchaseGuard";
 import type { CuaFrameRect, CuaWatchPredicate } from "../../../shared/types/cuaFrameRing";
 import {
   MAC_DESKTOP_INPUT_MODES,
@@ -232,6 +233,11 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
    * has to be able to say which holder it is. It authorizes nothing by itself —
    * the service still refuses an id that does not hold the lease.
    */
+  /** The brain's own stamp on a scout's press; the RPC server drops a caller's copy. */
+  const purchaseGuard = (args: unknown): { purchaseGuard?: PurchaseGuard } => {
+    const guard = readPurchaseGuard(args);
+    return guard ? { purchaseGuard: guard } : {};
+  };
   const controllerId = (args: unknown): { controllerId?: string; holderId?: string } => {
     const value = optionalString(args, "controllerId");
     return { ...(value ? { controllerId: value } : {}), ...trustedHolderId(args) };
@@ -380,6 +386,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
       button: enumOf(args, "button", ["left", "right"] as const, "click"),
       count: optionalNumber(args, "count"),
       silent: optionalBoolean(args, "silent"),
+      ...purchaseGuard(args),
       ...chatSessionId(args),
       ...controllerId(args),
     })),
@@ -395,6 +402,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
         mode: inputMode(args, "type"),
         target: Object.keys(target).length ? target : null,
         silent: optionalBoolean(args, "silent"),
+        ...purchaseGuard(args),
         ...chatSessionId(args),
         ...controllerId(args),
       });
@@ -415,6 +423,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
         modifiers: parsed,
         mode: inputMode(args, "press"),
         silent: optionalBoolean(args, "silent"),
+        ...purchaseGuard(args),
         ...chatSessionId(args),
         ...controllerId(args),
       });

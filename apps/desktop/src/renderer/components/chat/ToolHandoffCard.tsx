@@ -41,6 +41,8 @@ const HELD_FRAME_CLASS = "border-[color:color-mix(in_srgb,var(--chat-accent)_40%
 function effectiveHold(hold: AdeCardToolHold, goneHoldId: string | null, brainHold: { holdId: string; phase: "waiting" | "held"; takenAt: string | null; expiresAt: string } | undefined): AdeCardToolHold {
   if (hold.phase === "ended") return hold;
   if (goneHoldId === hold.holdId) return { ...hold, phase: "ended", endedBy: "released" };
+  // A sign-in's tab goes back at its time limit, also when no card said so.
+  if (hold.tabId != null && Date.parse(hold.expiresAt) <= Date.now()) return { ...hold, phase: "ended", endedBy: "timeout" };
   if (brainHold?.holdId === hold.holdId) return { ...hold, phase: brainHold.phase, takenAt: brainHold.takenAt, expiresAt: brainHold.expiresAt };
   return hold;
 }
@@ -72,9 +74,9 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
 
   // The card is a feed of the store: every surface, the web client included, hears a hold through it.
   useEffect(() => {
-    if (!hold || !chatSessionId || isBrowserSignIn) return;
+    if (!hold || !chatSessionId) return;
     noteToolHoldCard(chatSessionId, hold);
-  }, [chatSessionId, hold, isBrowserSignIn]);
+  }, [chatSessionId, hold]);
 
   // One read of the brain for a card that says it is live: a hold the brain
   // no longer has (it restarted, or the hold ended while nobody watched) is
@@ -165,7 +167,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     const what = endedText(Noun, effective.endedBy);
     return (
       <div
-        className={cn("flex min-w-0 items-center gap-2 py-0.5 font-sans text-fg/55", CHAT_CARD_WIDTH_CLASS, CHAT_CARD_BODY_TEXT)}
+        className={cn("flex min-w-0 flex-wrap items-center gap-x-2 py-0.5 font-sans text-fg/55", CHAT_CARD_WIDTH_CLASS, CHAT_CARD_BODY_TEXT)}
         data-testid="tool-handoff-card"
         data-hold-phase="ended"
         title={card.subtitle ?? undefined}
@@ -173,7 +175,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
         <span className={cn("inline-flex shrink-0", timedOut ? "text-amber-300/80" : "text-emerald-300/80")} aria-hidden="true">
           {timedOut ? <Icon size={14} weight="duotone" /> : <CheckCircle size={14} weight="fill" />}
         </span>
-        <span className="shrink-0 text-fg/70">{what}</span>
+        <span className="min-w-0 text-fg/70">{what}</span>
         {heldFor ? <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg/38" title="How long the person had it">{heldFor}</span> : null}
         {endedNote ? (
           <span className="min-w-0 truncate italic text-fg/62" title={endedNote}>“{endedNote}”</span>
@@ -182,7 +184,8 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     );
   }
 
-  // Waiting: the agent's ask is the headline, Take over sits beside it.
+  // Waiting: the agent's ask is the headline. Take over sits beside it, and
+  // under it where the chat is narrow (a phone browser), so no word is cut.
   if (effective.phase === "waiting") {
     const ask = effective.reason?.trim() || card.title;
     return (
@@ -192,23 +195,21 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
         data-hold-phase="waiting"
         role="status"
       >
-        <div className="flex min-w-0 items-center gap-3">
-          <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border", WAITING_TILE_CLASS)} aria-hidden="true">
-            <Icon size={18} weight="duotone" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className={cn("flex min-w-0 items-center gap-1.5 font-sans text-amber-200/90", CHAT_CARD_MICRO_TEXT)}>
-              <span aria-hidden="true" className="relative inline-flex h-1.5 w-1.5 shrink-0">
-                <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 motion-safe:animate-ping" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
-              </span>
-              <span className="truncate">The agent paused and needs you on the {noun}</span>
-              <span className="ml-1 shrink-0 font-mono tabular-nums text-fg/45" title="How long the agent has waited">
-                {holdElapsedText(elapsedSince, nowMs)}
-              </span>
-            </div>
-            <div className="mt-0.5 font-sans text-[length:calc(var(--chat-font-size)*14/14)] font-semibold leading-snug text-fg" title={ask}>
-              {ask}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2.5">
+          <div className="flex min-w-0 flex-[9999_1_17rem] items-center gap-3">
+            <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border", WAITING_TILE_CLASS)} aria-hidden="true">
+              <Icon size={18} weight="duotone" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="font-sans text-[length:calc(var(--chat-font-size)*14/14)] font-semibold leading-snug text-fg [overflow-wrap:anywhere]">
+                {ask}
+              </div>
+              <div className={cn("mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 font-sans text-fg/55", CHAT_CARD_MICRO_TEXT)}>
+                <span>Waiting for you on the {noun}</span>
+                <span className="shrink-0 font-mono tabular-nums text-fg/45" title="How long the agent has waited">
+                  {holdElapsedText(elapsedSince, nowMs)}
+                </span>
+              </div>
             </div>
           </div>
           {canAct ? (
@@ -217,7 +218,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
               onClick={takeOver}
               disabled={busy}
               title={`Opens the live ${noun}. The agent stays paused until you hand it back.`}
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[9px] bg-amber-300 px-3.5 font-sans text-[13px] font-semibold text-black shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
+              className="inline-flex h-9 flex-[1_0_auto] items-center justify-center gap-1.5 rounded-[9px] bg-amber-300 px-3.5 font-sans text-[13px] font-semibold text-black shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
               data-testid="tool-handoff-take-over"
             >
               <HandGrabbing size={15} weight="fill" aria-hidden="true" />
@@ -248,21 +249,13 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
           <Icon size={17} weight="duotone" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2 py-px font-sans font-semibold", CHAT_CARD_MICRO_TEXT, HELD_TILE_CLASS)}>
-              <span aria-hidden="true" className="relative inline-flex h-1.5 w-1.5">
-                <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 motion-safe:animate-ping" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
-              </span>
-              You have control
-            </span>
-            <span className={cn("font-sans text-fg/45", CHAT_CARD_MICRO_TEXT)}>{Noun}</span>
-            <span className={cn("ml-auto font-mono tabular-nums text-fg/50", CHAT_CARD_MICRO_TEXT)} title="How long you've had it">
+          <div className="flex min-w-0 items-baseline gap-3">
+            <div className="min-w-0 flex-1 font-sans text-[length:calc(var(--chat-font-size)*14/14)] font-semibold leading-snug text-fg [overflow-wrap:anywhere]">
+              {card.title}
+            </div>
+            <span className={cn("shrink-0 font-mono tabular-nums text-fg/50", CHAT_CARD_MICRO_TEXT)} title="How long you've had it">
               {holdElapsedText(elapsedSince, nowMs)}
             </span>
-          </div>
-          <div className="mt-1.5 font-sans text-[length:calc(var(--chat-font-size)*12.5/14)] font-semibold leading-snug text-fg/90">
-            {card.title}
           </div>
           {subtitle ? <div className={cn("mt-0.5 leading-snug text-fg/55", CHAT_CARD_BODY_TEXT)}>{subtitle}</div> : null}
           {canAct ? (
@@ -363,20 +356,42 @@ async function handBackBrowserSignIn(
   }
 }
 
-/** Only a message after a live card offers the button. Text never releases a tab. */
-export function browserHandBackPrompt(events: readonly AgentChatEventEnvelope[]): AdeCardToolHold | null {
+/** `sent`: the person wrote in the chat after it. */
+type LatestHandoffCard = { hold: AdeCardToolHold; live: boolean; sent: boolean };
+
+/** The newest hand-off card of each tool, and of each browser tab the agent handed over; newest first. */
+export function latestHandoffCards(events: readonly AgentChatEventEnvelope[]): LatestHandoffCard[] {
   let sent = false;
-  const seen = new Set<string>();
+  const newest = new Map<string, LatestHandoffCard>();
   for (let index = events.length - 1; index >= 0; index--) {
     const { event } = events[index]!;
     if (event.type === "user_message") sent = true;
-    if (event.type !== "ade_card" || event.variant !== "browser_login_handoff") continue;
-    const hold = event.toolHold;
-    if (!hold?.tabId || seen.has(hold.tabId)) continue;
-    seen.add(hold.tabId);
-    if (sent && event.state === "live" && hold.phase === "held") return hold;
+    const hold = event.type === "ade_card" ? event.toolHold : null;
+    if (event.type !== "ade_card" || !hold) continue;
+    const key = hold.tabId ?? hold.kind;
+    if (!newest.has(key)) newest.set(key, { hold, live: event.state === "live", sent });
   }
-  return null;
+  return [...newest.values()];
+}
+
+/** Only a message after a live card offers the button. Text never releases a tab. */
+export function browserHandBackPrompt(cards: readonly LatestHandoffCard[]): AdeCardToolHold | null {
+  return cards.find(({ hold, live, sent }) => sent && live && hold.tabId != null && hold.phase === "held")?.hold ?? null;
+}
+
+/**
+ * Tells the store what the chat's hand-off cards say when they are not on
+ * screen: a chat opens with its saved copy, so a card can end after newer
+ * messages pushed it out of view. A live hold is the brain's to say
+ * (`listHolds`), except a sign-in, which only its card tells.
+ */
+export function useHandoffCardFeed(chatSessionId: string | null, cards: readonly LatestHandoffCard[]): void {
+  useEffect(() => {
+    if (!chatSessionId) return;
+    for (const { hold } of [...cards].reverse()) {
+      if (hold.tabId != null || hold.phase === "ended") noteToolHoldCard(chatSessionId, hold);
+    }
+  }, [cards, chatSessionId]);
 }
 
 export function BrowserHandBackBanner({ hold, sessionId, pin: fallback }: {

@@ -10,17 +10,32 @@ import { createContext, useContext } from "react";
  * size. Esc or the header button puts it back.
  *
  * Owned by the Work page (it hides the columns beside the pane) and provided
- * through `WorkSidebar`. Absent (null) where there is no sidebar to maximise,
- * such as a floating card or the web client, and a tool then falls back to
- * whatever it did before.
+ * through `WorkSidebar`; a scout's side panel provides its own. Absent (null)
+ * where there is no pane to maximise, such as a floating card, and a tool then
+ * falls back to whatever it did before.
  */
 export type WorkToolsMaximize = {
   maximized: boolean;
   setMaximized: (next: boolean) => void;
+  /** False where the pane fills its window already (a scout's panel in a narrow window). */
+  canMaximize?: boolean;
+  /** False where a tool has no live preview card (a scout's panel): its row then has no toggle for one. */
+  previewCard?: boolean;
+  /** False where the pane's own rows have Take over and Done — hand back, so a screen's row does not repeat them. */
+  screenTakeOver?: boolean;
 };
 
 export const WorkToolsMaximizeContext = createContext<WorkToolsMaximize | null>(null);
 
 export function useWorkToolsMaximize(): WorkToolsMaximize | null {
-  return useContext(WorkToolsMaximizeContext);
+  const pane = useContext(WorkToolsMaximizeContext);
+  return pane?.canMaximize === false ? null : pane;
+}
+
+export function useScreenRowTakeOver(): boolean {
+  return useContext(WorkToolsMaximizeContext)?.screenTakeOver !== false;
+}
+
+export function useWorkToolPreviewCard(): boolean {
+  return useContext(WorkToolsMaximizeContext)?.previewCard !== false;
 }

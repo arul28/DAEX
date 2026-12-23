@@ -592,17 +592,15 @@ func releaseServerToolHoldIfHeld(
   sessionId: String?,
   kind: String,
   laneId: String,
-  using syncService: SyncService
+  using syncService: SyncService,
+  onFailure: @escaping @MainActor (String) -> Void = { _ in }
 ) {
+  let store = WorkChatToolHoldsStore.shared
   guard let sessionId, !sessionId.isEmpty,
-        WorkChatToolHoldsStore.shared.hold(sessionId: sessionId, kind: kind)?.isHeld == true else { return }
+        store.hold(sessionId: sessionId, kind: kind)?.isHeld == true else { return }
   Task {
-    _ = await WorkChatToolHoldsStore.shared.handBack(
-      sessionId: sessionId,
-      kind: kind,
-      laneId: laneId,
-      using: syncService
-    )
+    let handedBack = await store.handBack(sessionId: sessionId, kind: kind, laneId: laneId, using: syncService)
+    if !handedBack, let error = store.lastError { onFailure(error) }
   }
 }
 
@@ -612,7 +610,6 @@ struct LiveStageHoldMenuRow: View {
   let holdKind: String
   let sessionId: String?
   let laneId: String
-  var onHandBack: (() -> Void)? = nil
   var onActionDone: () -> Void = {}
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -633,7 +630,6 @@ struct LiveStageHoldMenuRow: View {
             tint: ADEColor.accent,
             disabled: busy
           ) {
-            onHandBack?()
             Task {
               _ = await holdsStore.handBack(sessionId: sessionId, kind: holdKind, laneId: laneId, using: syncService)
               onActionDone()

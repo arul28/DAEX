@@ -822,6 +822,8 @@ export type AgentChatHostContinuationMetadata = {
     | "cto_reaction_action"
     /** Silent background wake triggered after the person reacts to a scout message. */
     | "cto_reaction_wake"
+    /** A person took a tool over or gave it back mid-turn. The hold's card shows it, so clients draw nothing. */
+    | "tool_hold"
     /**
      * An automation step's message for a chat that moved to another machine,
      * passed on to it there by the copy it left (`passMessageToMovedChat`).
@@ -865,6 +867,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_child_report: "A chat it started reported back",
   cto_review: "Reviewed a correction",
   card_answer: "Told the agent the answer to its request",
+  tool_hold: "Told the agent who has the tool",
   automation_message: "An automation sent this",
 };
 

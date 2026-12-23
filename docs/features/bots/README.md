@@ -107,7 +107,9 @@ and, only for a scout with a `bots.deleted.<id>` tombstone, deletes its chat
 and local child chats through the chat service's own delete (row, transcript,
 cache, bound event triggers, pending asks; not kept in Recently deleted),
 removes its synced `cto_copy` and archive chunks from the account vault
-(`purgeBotVaultCopy`), and removes its memory folder and its working folder. A
+(`purgeBotVaultCopy`), and removes its memory folder, its working folder and
+its own browser's folder with the sign-ins (`laneScreenData.ts`; a deleted lane
+loses its own the same way). A
 scout that moved away has no tombstone and keeps its old chat readable there; a
 registry that could not be read names no tombstone. The chats need that
 computer's bots scope up: a scout deleted while that brain was off still has
@@ -141,8 +143,8 @@ clearing its `@` menus, and purges kept data from earlier deleted launched
 computers of the scout once the scout is deleted (either via `bot_deleted` or on
 the minute cron).
 
-Moving a scout (Move in Settings › Computer or the Computer tab on desktop and
-the web client; Settings › Computer on the iPhone) best-effort flushes the old
+Moving a scout (Move in Settings › Computer or beside the scout's computer in
+its side panel on desktop and the web client; Settings › Computer on the iPhone) best-effort flushes the old
 live home's latest account copy, writes its `home` row, then asks the new home
 to take notes, routines, and the full verbatim conversation (`adoptAccountCopy`
 with `fromHome` hint, importing saved cloud chats or the carried tail into the
@@ -406,38 +408,108 @@ stops it), so the next turn skips a cold start; a window left open keeps it unti
 watching (as for another machine's work copy); a deleted or moved scout and a
 stopping brain take it with them (no hand-off across a restart).
 
-`bots.call` `computerView` answers `{ botId, sessionId, laneId, toolUse,
-screen }`; `screen` is a `BotComputerScreen` or null and is read from what the
-seat service already holds (no helper started, no screen made). A project's
-CTO reports its lane's screen there (`ownerKind: "lane"`). A resting DAEX
+`bots.call` `computerView` answers `{ botId, sessionId, laneId, toolUse, owner,
+platform, screen, browserRoot? }`. `owner` (`BotComputerSeat`) says whose tools
+they are and which runtime serves them: a scout's own (`ownerKind: "bot"`) or,
+for a project's CTO, its lane's (`ownerKind: "lane"`). Route by `owner`, never by
+the scout's kind. `screen` is a `BotComputerScreen` or null and is read from what
+the seat service already holds (no helper started, no screen made). A resting DAEX
 Cloud home (or one this client has no connection to) answers `{ resting: true,
 screen: null }` from `botCallRouter` without waking it.
 
 Watching it takes one route for every home. A desktop addresses the screen
 with `botScreenPin(home)`: on this computer a local pin whose root is the
 `daex:bots-scope` sentinel (main maps it to `BOTS_SCOPE_PROJECT_ID`, nothing
-registered), on another machine a remote pin with that project id. Its
-`mac_desktop` stream, reads and stop and its `runtimeEvents.subscribe` (only
-`mac_desktop_event`s) go there like any project's. The web client and the
+registered), on another machine a remote pin with that project id. Its tools
+go there like any project's, and only its tools: `botsScopePersonToolRefusal`
+lets the person's DAEX app (by its client name, no chat) run `mac_desktop.*` for
+a scout that lives there and the tab and take-over actions of `work_tools`, and
+`runtimeEvents.subscribe` carries `PERSON_TOOL_EVENT_TYPES`. The web client and the
 iPhone use the home's sync connection: `bots.screenSubscribe { botId,
 subscriptionId, viewerLabel? }` streams to the socket that asked (the frames
 are the same `macDesktop.streamRecord` / `streamEnded` pushes), and
 `bots.screenUnsubscribe { subscriptionId }` and `bots.screenStop { botId }`
 end it. A screen nobody opened answers a sentence; watching never starts one.
+Everything else a lane's tools take over sync (start, take over, input, browser
+tabs) is `bots.toolCall { botId, action, args }` with an action of
+`BOT_TOOL_ACTIONS` (`shared/botScreen.ts`): the person's own devices only, the
+same handlers, and the screen and chat always come from `botId`. The web client
+(`scoutToolCommands.ts`) and the iPhone (`SyncService+Bots.swift`) rewrite the
+lane command into it, so the panes are a chat's own.
 
-On a home with no desktop app attached, `daex browser open` answers a `next:`
-line: open the page on the scout's (or lane's) own screen with `daex screen
-start`, then `daex screen open <url>` (open needs a running screen). With the
-desktop app attached, a scout browses in DAEX's browser. The doctrine
+**A scout's id is its tools' owner.** Every scout without a project shares the
+bots scope's one lane, so holds, screens and the lane state go by the scout's id
+(`runtime.seatOwnerOfChat`). By the shared lane, taking over one scout's screen
+would stop every scout on the computer.
+
+On a home with no desktop app attached, `daex browser open` puts the page on the
+scout's own screen (it starts the screen), and `daex browser status` and the
+page commands say so instead of only "unavailable": an agent that read just that
+word stopped the task. On a Mac that browser is a new copy of the person's
+default one, so a Safari copy has their Safari sign-ins. With the desktop app
+attached, a scout browses in DAEX's browser. The doctrine
 (`IMMUTABLE_CTO_DOCTRINE_LINES`, "Your browser") tells every scout it has
 `daex browser`, to read the daex-browser skill first, that it shares the
 person's one signed-in profile (no profile per scout), and never to post, buy,
 send, sign up, accept or change settings for the person unless asked. No scope
 gate blocks it: `browser` is not in `PROJECT_ONLY_DOMAINS`.
 
-In the Computer tab, a stopped scout screen reads as stopped: a Stop in the
-live pane reads the screen again (the window list goes), and the pane offers
-no Start, since only the scout starts its screen, from its chat.
+The scout's side panel (`BotSidePanel.tsx`) has a Browser tab and a Screen tab
+beside Activity, Apps and Memory (`BotComputerTools.tsx`): the chat's own panes,
+so start, watch, take over and stop work there as in a chat. An open tool fills
+the panel: one row of tabs with Take over at its end, then the page. Any other
+tool the scout has open (iPhone, Android, an app) gets its own icon tab. A home
+too old for `owner` keeps the watch-only view (`BotScreenWebView.tsx` on the
+web). `/bots/<id>?tool=browser` opens a tool.
+
+One press takes a tool over. The hold on the brain stops the agent, and the
+window that took it (`useToolHoldTakenHere`) also gets the pointer: the lease of
+a private screen, or the live picture of a browser page. Its hand back ends both,
+and so does Esc or the picture's own button. On the phone, iOS closes the link in
+the background, so the viewer asks for the pointer again after the link is back
+(`startGivenControl` in `WorkToolsSheet.swift`).
+Another window or phone that shows the same tool only watches. A page the scout
+handed over for a sign-in opens at once, in control. An idle scout goes on at
+once when the person hands a tool back: DAEX starts its turn with the note
+(`noteHandBack`), and the scout ends it quietly when no work waited.
+
+The web client gets a scout's chat as pushes too (`webclient/adapter/bots.ts`,
+`onChatEvent`). Its adapter answers a no-op for a method it does not have, so
+"does this method exist" is always yes there: ask for an answer instead.
+
+A home of the person's own that this window is not connected to says "Not
+connected" with Connect when the account list has it online
+(`awakeHomeMachine`), and "Machine offline" only when it is off.
+
+A message to a resting DAEX Cloud scout wakes its computer. The page then joins
+that computer while the scout works (`useJoinBusyCloudHome`), so its cards and
+its live screen work. The join never wakes a computer. The iPhone does the same
+from one read of the account list (`pairRestingCloudMachine`).
+
+The iPhone keeps a scout chat's live stream in `BotChatStreams` only
+(`chatScope: "bot"`). The general code that subscribes every open remote chat
+again after a wake must skip it (`botChatId(for:)`): it asks as a `personal`
+chat, the host refuses that, and the refusal removes the good subscription, so
+the chat stays on "Thinking".
+
+### A scout asks before it buys
+
+A scout's `built_in_browser` clicks and keys, and its `mac_desktop` clicks, keys
+and typing, run through `purchaseQuestions.run` (`adeRpcServer.ts`). It stamps
+`purchaseGuard` (a caller's own is dropped). The browser or screen then reads
+what the press would hit (`shared/purchaseGuard.ts`): a control whose name
+commits money, or a vaguer one ("Confirm") on a page that takes a payment. It
+presses nothing and answers `purchase`, and the person gets a card in the
+scout's chat with the button, the site and the total.
+
+- Only a person's answer in the DAEX app is a yes (`byPerson`). One yes is one
+  press of that button at that total; a changed total asks again.
+- The command waits 100 s. After that it ends with "run it again", the card
+  stays open 12 hours, and the answer wakes the scout. A late yes is good for 15
+  minutes.
+- Local pages (`localhost`) never ask in a browser.
+- It stops a scout's mistake. It is no wall: a page can name its button "Next",
+  and a script the scout writes itself does not pass here.
 
 From the person's terminal on the scout's home, `daex scouts screen stop
 <scout>` stops it: the brain's `bots.screenStop { botId }` runs the same

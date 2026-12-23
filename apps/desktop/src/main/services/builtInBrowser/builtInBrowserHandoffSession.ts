@@ -1,4 +1,5 @@
 import type { AdeCardPayload } from "../../../shared/adeCard";
+import { browserSignInAsk, type BuiltInBrowserHandoffEndedBy } from "../../../shared/types/builtInBrowser";
 import type { BuiltInBrowserHandoffLifecycleEvent } from "./builtInBrowserService";
 import type { Logger } from "../logging/logger";
 import { BRAND } from "../../../shared/brand";
@@ -27,12 +28,9 @@ type HandoffSessionServices = {
   } | null;
   agentChatService: {
     emitAdeCard: (args: { sessionId: string; card: AdeCardPayload }) => Promise<void>;
+    noteHandBack?: (args: { sessionId: string; note: string; onlyIfIdle?: boolean }) => void;
   } | null;
 };
-
-export function handoffAttentionMessage(reason: string): string {
-  return `Sign in for me: ${reason}`;
-}
 
 /** Stable per handoff, so a repeat emit merges instead of stacking rows. */
 export function handoffCardId(tabId: string, startedAt: string): string {
@@ -51,7 +49,7 @@ export function buildHandoffStartedCard(input: {
   reason: string;
   laneId: string | null;
 }): AdeCardPayload {
-  const title = `Sign in for me: ${input.reason}`;
+  const title = browserSignInAsk(input.reason);
   return {
     cardId: handoffCardId(input.tabId, input.startedAt),
     variant: "browser_login_handoff",
@@ -122,11 +120,45 @@ export function buildHandoffHandBackCard(input: {
  * outlive the project context it started in (the user switches project tabs
  * mid-sign-in), and holding a stale `sessionService` would silently write the
  * hand-raise into a closed database.
+ *
+ * `sendToBrain` takes the event when no context here holds the chat. In the
+ * normal desktop app every chat runs in the background service, so that is the
+ * usual way; the brain runs this same listener on the chat (`chats.browserHandoff`).
+ *
+ * `openHandoffs` keeps the hand-offs whose end no chat has heard yet, so one
+ * the app quit in the middle of is ended at the next start
+ * (`endBrowserHandoffsOfLastRun`), not left in the chat as if it still waited.
  */
 export function createBuiltInBrowserHandoffSessionListener(args: {
   resolveServices: (chatSessionId: string) => HandoffSessionServices;
   getLogger: () => Logger | null;
+  sendToBrain?: (event: BuiltInBrowserHandoffLifecycleEvent) => Promise<{ delivered?: boolean } | null | undefined>;
+  openHandoffs?: OpenBrowserHandoffStore;
 }): (event: BuiltInBrowserHandoffLifecycleEvent) => void {
+  // One at a time for each chat: a tab's end never reaches it before its start.
+  const sending = new Map<string, Promise<void>>();
+  const forget = (event: BuiltInBrowserHandoffLifecycleEvent): void => {
+    if (event.kind === "ended") args.openHandoffs?.write(withoutHandoff(args.openHandoffs.read(), event));
+  };
+  /** The brain can be connecting, or still opening the chat's project, for a while after a start. */
+  const sendWithRetries = async (
+    send: NonNullable<typeof args.sendToBrain>,
+    event: BuiltInBrowserHandoffLifecycleEvent,
+  ): Promise<void> => {
+    let failure: unknown = new Error("The background service does not have this chat open.");
+    for (const waitMs of BRAIN_SEND_WAITS_MS) {
+      if (waitMs) await new Promise<void>((resolve) => { setTimeout(resolve, waitMs).unref?.(); });
+      try {
+        if ((await send(event))?.delivered) {
+          forget(event);
+          return;
+        }
+      } catch (error) {
+        failure = error;
+      }
+    }
+    throw failure;
+  };
   return (event) => {
     const chatSessionId = event.handoff.requestedByChatSessionId?.trim() || null;
     if (!chatSessionId) return;
@@ -138,11 +170,33 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
       }
     })();
     const services = args.resolveServices(chatSessionId);
+    const store = args.openHandoffs;
+    if (store && event.kind === "started") {
+      store.write([...withoutHandoff(store.read(), event), { tabId: event.tabId, handoff: event.handoff }]);
+    }
+    const sendToBrain = args.sendToBrain;
+    if (sendToBrain && !services.sessionService && !services.agentChatService) {
+      const sent = (sending.get(chatSessionId) ?? Promise.resolve())
+        .then(() => sendWithRetries(sendToBrain, event))
+        .catch((error: unknown) => {
+          logger?.warn("built_in_browser.handoff_brain_send_failed", {
+            sessionId: chatSessionId,
+            kind: event.kind,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => {
+          if (sending.get(chatSessionId) === sent) sending.delete(chatSessionId);
+        });
+      sending.set(chatSessionId, sent);
+      return;
+    }
+    forget(event);
     if (event.kind === "started") {
       try {
         services.sessionService?.requestAttention(
           chatSessionId,
-          handoffAttentionMessage(event.handoff.reason),
+          browserSignInAsk(event.handoff.reason),
         );
       } catch (error) {
         logger?.warn("built_in_browser.handoff_attention_failed", {
@@ -196,5 +250,78 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+    // The person signed in after the agent's turn ended: nothing waits on
+    // `daex browser handoff` any more. A running turn has that command's answer.
+    if (event.endedBy !== "human" && event.endedBy !== "auto-offer") return;
+    try {
+      services.agentChatService?.noteHandBack?.({
+        sessionId: chatSessionId,
+        note: `The person handed the browser tab back (tab ${event.tabId}). You asked them: "${event.handoff.reason}". Look at the page before you act.`,
+        onlyIfIdle: true,
+      });
+    } catch (error) {
+      logger?.warn("built_in_browser.handoff_note_failed", {
+        sessionId: chatSessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
+}
+
+/** A tab handed to the person whose chat has not heard of its end. */
+export type OpenBrowserHandoff = Pick<BuiltInBrowserHandoffLifecycleEvent, "tabId" | "handoff">;
+export type OpenBrowserHandoffStore = { read: () => OpenBrowserHandoff[]; write: (next: OpenBrowserHandoff[]) => void };
+
+const BRAIN_SEND_WAITS_MS = [0, 3_000, 15_000, 60_000];
+
+function withoutHandoff(open: OpenBrowserHandoff[], event: OpenBrowserHandoff): OpenBrowserHandoff[] {
+  return open.filter((entry) => entry.tabId !== event.tabId || entry.handoff.startedAt !== event.handoff.startedAt);
+}
+
+/** At start no tab is handed over: tell each chat that still waits on one from the last run. */
+export function endBrowserHandoffsOfLastRun(
+  left: OpenBrowserHandoff[],
+  listener: (event: BuiltInBrowserHandoffLifecycleEvent) => void,
+): void {
+  for (const entry of left) {
+    const event = readBuiltInBrowserHandoffEvent({ ...entry, kind: "ended", endedBy: "tab-closed" });
+    if (event?.kind !== "ended") continue;
+    listener({ ...event, durationMs: Math.max(0, Date.now() - Date.parse(event.handoff.startedAt)) || 0 });
+  }
+}
+
+const HANDOFF_ENDED_BY: ReadonlySet<string> = new Set<BuiltInBrowserHandoffEndedBy>(["human", "auto-offer", "tab-closed", "timeout"]);
+
+/** A hand-off event as the desktop sent it to the brain; null when it is not one, or no chat asked for it. */
+export function readBuiltInBrowserHandoffEvent(value: unknown): BuiltInBrowserHandoffLifecycleEvent | null {
+  const event = asObject(value);
+  const handoff = asObject(event?.handoff);
+  const text = (entry: unknown): string | null => (typeof entry === "string" && entry.trim() ? entry : null);
+  const tabId = text(event?.tabId);
+  const reason = text(handoff?.reason);
+  const startedAt = text(handoff?.startedAt);
+  const expiresAt = text(handoff?.expiresAt);
+  const requestedByChatSessionId = text(handoff?.requestedByChatSessionId);
+  if (!event || !handoff || !tabId || !reason || !startedAt || !expiresAt || !requestedByChatSessionId) return null;
+  const previousOwner = asObject(handoff.previousOwner);
+  const parsed = {
+    tabId,
+    handoff: {
+      reason,
+      startedAt,
+      expiresAt,
+      requestedByChatSessionId,
+      requestedByLaneId: text(handoff.requestedByLaneId),
+      startedAtOrigin: text(handoff.startedAtOrigin),
+      previousOwner: { laneId: text(previousOwner?.laneId), chatSessionId: text(previousOwner?.chatSessionId) },
+    },
+  };
+  if (event.kind === "started") return { kind: "started", ...parsed };
+  if (event.kind !== "ended" || typeof event.endedBy !== "string" || !HANDOFF_ENDED_BY.has(event.endedBy)) return null;
+  const durationMs = typeof event.durationMs === "number" && Number.isFinite(event.durationMs) ? Math.max(0, event.durationMs) : 0;
+  return { kind: "ended", ...parsed, endedBy: event.endedBy as BuiltInBrowserHandoffEndedBy, durationMs };
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }

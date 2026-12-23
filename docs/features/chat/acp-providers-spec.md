@@ -53,6 +53,11 @@ pinned CLI when a pin moves.
   arrives (DAEX's cancel, a `cancelled` stopReason, or `isInterrupted()`). A Stop
   during turn-end telemetry finds `AcpSession.turnAnswered` true and sends no
   `session/cancel`.
+- **A sent message counts as delivered before the turn ends.** `session/prompt`
+  answers only when the whole turn is done, so `AcpPromptArgs.onTaken` fires at
+  the agent's first `session/update`, or after 8 s (`ACP_PROMPT_TAKEN_AFTER_MS`).
+  A caller that waited for the answer told the iPhone "Couldn't send" on a long
+  job, and a retry ran the job again.
 - **One runtime start per chat.** `ensureAcpSessionRuntime` shares an in-flight
   start (`joinRuntimeStart`): the runtime is registered before its mode, model
   and effort setup finishes, so a message sent during the start must join it.

@@ -15,7 +15,7 @@ import { CtoSettingsPage, type CtoIdentityPatch, type CtoSettingsSection } from 
 import { resolveModelSelection, useCtoModelOptions } from "../cto/useCtoModelOptions";
 import type { CtoHomeBridge } from "../cto/ctoHomeBridge";
 import { updateBotRecord } from "./avatar/botLookRegistry";
-import type { BotHomeView } from "./botHome";
+import { botCopyCall, type BotHomeView } from "./botHome";
 import { useBotModelOptions } from "./useBotModelOptions";
 import { BotBrainPicker } from "./BotBrainPicker";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
@@ -62,7 +62,7 @@ export function BotSettings({
   const [fallbackView, setFallbackView] = useState<AgentChatFallbackChainView | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
   // The home's sign-ins decide what it can run on, not this computer's.
-  const { availableModelIds, loadingModels, providerAuthStatus, catalogScopeKey } = useBotModelOptions(bot.id, home);
+  const { availableModelIds, loadingModels, providerAuthStatus, catalogScopeKey } = useBotModelOptions(bot, home);
   // This computer's own picker is right only when the scout lives here.
   const modelPickerScope = useMemo(
     () => (home.kind === "this" ? null : { providerAuthStatus, catalogScopeKey }),
@@ -260,10 +260,7 @@ function RestingPane({
   wakeError: string | null;
   onWake: () => void;
 }) {
-  const botCopyOrigin = bot.kind === "cto" ? bot.project?.origin ?? null : null;
-  const copyRead = useAdeCloudAccountRead(
-    pane === "brain" ? null : { call: "botCopy" as const, botId: bot.id, ...(botCopyOrigin ? { origin: botCopyOrigin } : {}) },
-  );
+  const copyRead = useAdeCloudAccountRead(pane === "brain" ? null : botCopyCall(bot));
   const copy = copyRead.state.data?.available ? copyRead.state.data.copy : null;
   const [brainError, setBrainError] = useState<string | null>(null);
   const action = !canWake

@@ -5,6 +5,7 @@ import {
   botChatPayload,
   botsRemoteCommandDescriptors,
   isBotChatPayload,
+  botActionNeedsConnection,
   isBotScreenStreamAction,
   isBotsSyncAction,
   runBotsRemoteCommand,
@@ -1753,7 +1754,11 @@ export function createBrainProjectActionsSyncHandler(
             botsHost(),
             action,
             (commandArgs ?? {}) as Record<string, unknown>,
-            { ...(controller ? { controller: true } : {}), ...(macDesktopStream ? { macDesktopStream } : {}) },
+            {
+              ...(controller ? { controller: true } : {}),
+              ...(macDesktopStream ? { macDesktopStream } : {}),
+              ...(botActionNeedsConnection(action) ? { connectionId: peer.screenConnectionId } : {}),
+            },
           ));
           break;
         }

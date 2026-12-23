@@ -3,7 +3,7 @@ import { ChatCircleDots, ShieldCheck } from "@phosphor-icons/react";
 import type { AgentChatApprovalDecision, OpenProjectBinding, PendingInputRequest } from "../../../shared/types";
 import { AGENT_CARD_LABELS, type AgentCardV1 } from "../../../shared/agentCard";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { mcpCatalogueBrand } from "../settings/mcp/mcpCatalogueBrand";
@@ -16,6 +16,7 @@ import {
   CardLinkAction,
   cardEscapeHandler,
   type CardAction,
+  useCardAskerName,
 } from "./composerCardParts";
 
 /**
@@ -98,7 +99,7 @@ export function AgentCardComposer({
   const decline = useCallback(() => answer("decline", "decline"), [answer]);
 
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const askerName = providerDisplayName(askerFamily);
+  const askerName = useCardAskerName(askerFamily);
   const serverName = card.asker?.serverName ?? null;
   const via = [request.subagent?.name, serverName].filter((name): name is string => Boolean(name));
   const catalogue = mcpCatalogueEntry(serverName);

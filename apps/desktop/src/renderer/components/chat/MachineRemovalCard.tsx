@@ -9,9 +9,9 @@ import {
   machineRemovalRemoveAnswers,
   type MachineRemovalRequestCard,
 } from "../../../shared/machineRemovalRequest";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { relativeWhen } from "../../lib/format";
-import { CardError, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardError, CardHeading, CardReceipt, cardEscapeHandler, useCardAskerName } from "./composerCardParts";
 import "./machineRemovalCard.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -62,7 +62,7 @@ export function MachineRemovalComposer({
 }) {
   const [armed, setArmed] = useState(false);
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const asker = useCardAskerName(askerFamily);
   const keep = () => {
     if (!responding) onAnswer(machineRemovalKeepAnswers());
   };

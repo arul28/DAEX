@@ -13,17 +13,24 @@ const WANTED = "bot_wwwwwwwwwwwwwwwwwwwwwwwwww" as BotId;
 const at = "2026-12-03T00:00:00.000Z";
 
 const homes: string[] = [];
+const hostPlatform = process.platform;
 afterEach(() => {
+  Object.defineProperty(process, "platform", { value: hostPlatform });
   vi.unstubAllEnvs();
   for (const dir of homes.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** This machine's DAEX home (the file system is the boundary): each scout's memory and working folder. */
+/** A Linux machine's DAEX home (the file system is the boundary): each scout's memory, working and browser folder. */
 function machineHome(ids: BotId[]) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-bots-scope-"));
   homes.push(home);
   vi.stubEnv("ADE_HOME", home);
-  const foldersOf = (botId: BotId) => [path.join(home, "bots", "state", "memory", botId), path.join(home, "bots", "workspaces", botId)];
+  Object.defineProperty(process, "platform", { value: "linux" });
+  const foldersOf = (botId: BotId) => [
+    path.join(home, "bots", "state", "memory", botId),
+    path.join(home, "bots", "workspaces", botId),
+    path.join(home, "linux-desktop", "lanes", botId),
+  ];
   for (const botId of ids) {
     for (const folder of foldersOf(botId)) {
       fs.mkdirSync(folder, { recursive: true });
@@ -89,8 +96,8 @@ describe("a computer's bots scope", () => {
     expect(createRuntime).toHaveBeenCalledTimes(1);
     expect(deleteBotChats.mock.calls).toEqual([[DELETED]]);
     expect(disk.held(DELETED)).toBe(0);
-    expect(disk.held(MOVED)).toBe(2);
-    expect(disk.held(UNCONFIRMED)).toBe(2);
+    expect(disk.held(MOVED)).toBe(3);
+    expect(disk.held(UNCONFIRMED)).toBe(3);
     await bots.dispose();
   });
 

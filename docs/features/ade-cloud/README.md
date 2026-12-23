@@ -176,8 +176,13 @@ swap (zram) stay there: `/proc/self/pagemap` is read first (`swappedMb`,
 `pagemap`, `pagemapMisses` in the log). With it
 the stand-in was fast from 70 s on and half its clicks waited under 24 s
 (53 s without); three readers finished no sooner than one. Code is left out
-(it grew the RSS by 64 MB), and a page never written reads as the shared zero
-page, so the brain's memory does not grow.
+(it grew the RSS by 64 MB). On Linux a page never written reads as the shared
+zero page, so the brain's memory does not grow. gVisor (a Small computer) has no
+such page and no pagemap: a read gives the page real memory, and V8's reserved
+code space alone is 512 MB for each isolate. There only a mapping at least half
+in memory is read (`Rss` in `/proc/self/smaps`, `skippedMb` in the log). Reading
+all of it took 1.6 GB of a 4 GB computer after each wake, and the memory guard
+then killed the agents.
 
 ### The DAEX Cloud Mac (behind a switch)
 

@@ -11119,12 +11119,19 @@ struct WorkToolsBrowserTab: Codable, Identifiable, Equatable {
   var ownerChatSessionId: String?
   var recording: Bool
   var active: Bool
-  /// Why the agent handed this tab to a person on the desktop. Read-only here:
-  /// the sign-in has to happen in the real browser, so the phone can only say
-  /// that the lane is waiting on it.
+  /// Why the agent handed this tab to a person (a sign-in), while they have it.
   var handoffReason: String?
+  /// That hand-off's name, which `handBack` sends back. Nil from an older host.
+  var handoff: WorkToolsBrowserTabHandoff?
   /// An HTTP sign-in (Basic auth) the page waits on. Nil from an older host.
   var pendingHttpAuth: WorkToolsHttpAuthChallenge?
+}
+
+/// One hand-off of a tab: the chat that asked, and when. The desktop refuses a
+/// `handBack` that names an older one.
+struct WorkToolsBrowserTabHandoff: Codable, Equatable {
+  var chatSessionId: String
+  var startedAt: String
 }
 
 /// An HTTP sign-in (Basic or Digest auth, or a proxy) a desktop browser tab
@@ -11321,6 +11328,8 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
   case httpAuth(challengeId: String, username: String, password: String)
   /// Cancels the tab's pending HTTP sign-in: the page shows what the site sends without one.
   case cancelHttpAuth(challengeId: String)
+  /// The person is done with a tab the agent handed over for a sign-in.
+  case handBack(WorkToolsBrowserTabHandoff)
 
   var payload: [String: Any] {
     switch self {
@@ -11340,6 +11349,8 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
       return ["type": "httpAuth", "challengeId": challengeId, "username": username, "password": password]
     case .cancelHttpAuth(let challengeId):
       return ["type": "httpAuth", "challengeId": challengeId, "cancel": true]
+    case .handBack(let handoff):
+      return ["type": "handBack", "chatSessionId": handoff.chatSessionId, "startedAt": handoff.startedAt]
     }
   }
 }

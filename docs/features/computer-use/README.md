@@ -103,7 +103,9 @@ and stores a validated risk score per step.
   run over persistent scrcpy.
 - **Live black-box eval (`scripts/cua-eval/`):** `fixture-server.mjs`, `run-eval.mjs`,
   `run-cross-os-smoke.mjs`, `blackbox-tasks.json`, and `verify-ledger.mjs` verify
-  real end-to-end CUA accuracy against an independent server ledger.
+  real end-to-end CUA accuracy against an independent server ledger. The smoke
+  run includes a sign-in on a lane screen (on a Mac in `web-page-app.swift`, so the
+  person's own browser stays out of it).
 
 ### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
 
@@ -211,9 +213,13 @@ same broker.
   `--background` (`--bg`) keeps it inactive and leaves the Browser panel closed.
   Image observations, `screenshot`, `proof` and `record` park a hidden tab
   attached just past every display for the capture (warmed ~120 ms if never
-  shown), then detached. With the window minimized or no window open, optional
-  image requests answer with the DOM and `screenshotUnavailable`; `screenshot`
-  and `proof` (`requireScreenshot: true`) fail.
+  shown), then detached. A minimized or hidden window draws nothing, so on macOS
+  and Windows the page moves to a transparent stand-in window until the DAEX
+  window is back (`builtInBrowserStandInWindow.ts`). It is never shown while the
+  Mac app is hidden: showing any window un-hides the app. With no window open,
+  or on Linux with the window minimized, optional image requests answer with the
+  DOM and `screenshotUnavailable`; `screenshot` and `proof`
+  (`requireScreenshot: true`) fail.
 - **Continuous paths & mobile helpers.** `drag --path "x1,y1;x2,y2;..."` (2–128
   points) works across browser, App Control, and lane screens; `batch` accepts
   up to 64 drag steps (256 total segments), routing >2-point mobile drags to
@@ -344,12 +350,16 @@ title, windows, scroll, elements, count, focus and a frame hash; element hashes
 ignore reordering, sub-4-point jitter, whitespace and busy indicators, and only
 the shared prefix of capped lists is compared.
 
+An action that opens a page reads the new page: Chromium never answers a
+screenshot of a page that is being replaced, so `capturePageScreenshotForObservation`
+listens for `Page.frameNavigated` and takes it again.
+
 ## Take over and hand back
 
 A person can take any of a chat's hands-on tools (built-in browser, a lane
 screen on Mac/Windows/Linux, the iOS Simulator or DAEX Cloud iPhone, the
-Android emulator) from Work, Chats, a scout's Computer tab, the web client or
-the phone, and an agent can hand one to them (`daex ui handoff <tool>
+Android emulator) from Work, Chats, a scout's Browser and Screen tabs, the web
+client or the phone, and an agent can hand one to them (`daex ui handoff <tool>
 --reason`, also `daex screen|apple|android handoff`).
 
 - **One gate for every provider.** The brain keeps the holds
@@ -370,8 +380,14 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   hand-back note; an end in the last 10 minutes still answers a late wait.
 - **No stray turns.** The note reaches the agent through the waiter if one is
   waiting, else an inline steer naming the running turn (`expectedTurnId`,
-  providers that take notes mid-turn), else `queueAgentNote` for the chat's
-  next turn. Nothing starts a turn (`toolHolds.test.ts`).
+  providers that take notes mid-turn), else it stays for the chat's next turn
+  (`toolHolds.test.ts`). One case starts that turn at once: the person presses
+  Hand back and the chat is a scout's (`noteHandBack` and `startHandBackWake`
+  in `agentChatService.ts`). A scout works alone, so nobody writes the next
+  message. A timeout or a let-go never starts a turn. A browser sign-in the
+  person hands back does the same when the scout's turn already ended. The note
+  is DAEX's words, not the person's: it carries `hostContinuation.reason: "tool_hold"`,
+  and every client hides it.
 - **Ends.** Hand back (person only), timeout (30 min for a take-over, 15 for an
   agent's hand-off, 2 h at most), or released: the agent withdrew a hand-off
   nobody took yet, the window that took it let go (it names its hold, so a newer
@@ -401,8 +417,18 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   (`WorkToolPanelBar`), scouts (`BotComputerPanel`) and Chats
   (`ChatToolHoldStrip`). The renderer copy is `state/toolHoldStore.ts`: one
   `listHolds` read when a pane opens, then `tool_hold_changed` events and the
-  cards; nothing polls, and a resting DAEX Cloud scout is never asked. Phone
-  and web client use `workTools.listHolds|takeOver|handBack` sync commands.
+  cards; nothing polls, and a resting DAEX Cloud scout is never asked. The
+  chat reads its cards from the events, not only the ones on screen
+  (`useHandoffCardFeed`): a card that ended out of view must end in the store
+  too. Phone and web client use `workTools.listHolds|takeOver|handBack` sync
+  commands.
+- **A browser sign-in hand-off** lives on the desktop's tab, not in the brain's
+  table. The desktop sends its start and end to the brain
+  (`chats.browserHandoff`), which writes the card, wakes the chat and works for a
+  chat no project window has open. A hand-off that was open when the desktop
+  quit ends at its next start (`endBrowserHandoffsOfLastRun`). The web client
+  and the phone end it with the `handBack` tab input of
+  `workTools.sendBrowserTabInput`, which names the chat and the start time.
 
 ## Cross-links
 

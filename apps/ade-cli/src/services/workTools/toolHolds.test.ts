@@ -11,6 +11,7 @@ import { createToolHoldActions, createToolHoldChatEffects, createToolHolds, join
 function harness(chat: { status: "active" | "idle"; provider: string; turnId: string | null }) {
   const steer = vi.fn(async () => ({ steerId: "s1", queued: false }));
   const queueAgentNote = vi.fn();
+  const noteHandBack = vi.fn();
   const emitAdeCard = vi.fn(async () => {});
   const requestAttention = vi.fn();
   const clearAttention = vi.fn();
@@ -21,6 +22,7 @@ function harness(chat: { status: "active" | "idle"; provider: string; turnId: st
       getTurnId: () => chat.turnId,
       steer,
       queueAgentNote,
+      noteHandBack,
     },
     requestAttention,
     clearAttention,
@@ -29,7 +31,7 @@ function harness(chat: { status: "active" | "idle"; provider: string; turnId: st
     publish: vi.fn(),
   };
   const holds = createToolHolds({ onChange: createToolHoldChatEffects(() => services) });
-  return { holds, steer, queueAgentNote, emitAdeCard, requestAttention, clearAttention };
+  return { holds, steer, queueAgentNote, noteHandBack, emitAdeCard, requestAttention, clearAttention };
 }
 
 /** Let the effects' awaited reads (summary, turn id) run out: microtasks only. */
@@ -41,7 +43,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("tool holds: hand back reaches the agent without starting a turn", () => {
+describe("tool holds: hand back reaches the agent", () => {
   it("leaves the note for an idle chat's next turn, whatever the provider", async () => {
     for (const provider of ["claude", "droid"]) {
       const h = harness({ status: "idle", provider, turnId: "turn-old" });
@@ -51,8 +53,9 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
       await settle();
       await settle();
       expect(h.steer).not.toHaveBeenCalled();
-      expect(h.queueAgentNote).toHaveBeenCalledTimes(1);
-      expect(h.queueAgentNote.mock.calls[0]![0].note).toContain("Logged in, go ahead");
+      // The chat service keeps the note; it starts a turn with it for a scout only.
+      expect(h.noteHandBack).toHaveBeenCalledTimes(1);
+      expect(h.noteHandBack.mock.calls[0]![0].note).toContain("Logged in, go ahead");
     }
   });
 
@@ -64,13 +67,13 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     for (const [args] of inline.steer.mock.calls as unknown as [Record<string, unknown>][]) {
       expect(args).toMatchObject({ dispatchMode: "inline", expectedTurnId: "turn-7" });
     }
-    expect(inline.queueAgentNote).not.toHaveBeenCalled();
+    expect(inline.noteHandBack).not.toHaveBeenCalled();
 
     // A queue-only provider mid-turn: a steer would queue into a new turn, so none is sent.
     const queueOnly = harness({ status: "active", provider: "droid", turnId: "turn-9" });
     queueOnly.holds.takeOver({ chatSessionId: "chat-1", kind: "ios" });
     queueOnly.holds.handBack({ chatSessionId: "chat-1", kind: "ios" });
-    await vi.waitFor(() => expect(queueOnly.queueAgentNote).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(queueOnly.noteHandBack).toHaveBeenCalledTimes(1));
     expect(queueOnly.steer).not.toHaveBeenCalled();
   });
 
@@ -84,7 +87,7 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     await settle();
     await settle();
     expect(h.steer).not.toHaveBeenCalled();
-    expect(h.queueAgentNote).not.toHaveBeenCalled();
+    expect(h.noteHandBack).not.toHaveBeenCalled();
     // The hand went up for the agent's ask, and came down on the hand back.
     expect(h.requestAttention).toHaveBeenCalledTimes(1);
     expect(h.clearAttention).toHaveBeenCalledWith("chat-1");
@@ -100,6 +103,10 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     expect(h.holds.blocking({ domain: "android_emulator", action: "tap", chatSessionId: "chat-1", laneId: null })).toBeNull();
     expect(h.clearAttention).toHaveBeenCalledWith("chat-1");
     expect(h.steer).not.toHaveBeenCalled();
+    // Nobody pressed Hand back: the note waits, also for a scout.
+    await settle();
+    expect(h.queueAgentNote).toHaveBeenCalledTimes(1);
+    expect(h.noteHandBack).not.toHaveBeenCalled();
   });
 
   it("stops waiting when the agent's connection goes away, and keeps the hold", async () => {
@@ -139,7 +146,7 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     expect(h.holds.list().map((hold) => hold.holdId)).toEqual([second.holdId]);
     await settle();
     h.emitAdeCard.mockClear();
-    h.queueAgentNote.mockClear();
+    h.noteHandBack.mockClear();
     // The chat was deleted: its holds end, and nothing is written into it (a card or a
     // note would bring the chat back).
     expect(h.holds.release({ chatSessionId: "chat-1", cause: "chat-gone" })).toHaveLength(1);
@@ -147,6 +154,7 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     expect(h.holds.list()).toHaveLength(0);
     expect(h.emitAdeCard).not.toHaveBeenCalled();
     expect(h.queueAgentNote).not.toHaveBeenCalled();
+    expect(h.noteHandBack).not.toHaveBeenCalled();
   });
 
   it("is one table for every runtime of the brain, and tells the chat on its own runtime", async () => {
@@ -154,21 +162,22 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     // agent's call reaches the personal-chats runtime. Both read one table.
     const runtime = (knows: string) => {
       const emitAdeCard = vi.fn(async () => {});
-      const queueAgentNote = vi.fn();
+      const noteHandBack = vi.fn();
       const services: ToolHoldChatServices = {
         agentChat: {
           emitAdeCard,
           getSessionSummary: async (id) => (id === knows ? { provider: "claude", status: "idle" } : null),
           getTurnId: () => null,
           steer: vi.fn(async () => ({})),
-          queueAgentNote,
+          queueAgentNote: vi.fn(),
+          noteHandBack,
         },
         requestAttention: vi.fn(),
         clearAttention: vi.fn(),
         takesNotesMidTurn: () => true,
         publish: vi.fn(),
       };
-      return { services, emitAdeCard, queueAgentNote };
+      return { services, emitAdeCard, noteHandBack };
     };
     const project = runtime("work-chat");
     const personal = runtime("personal-chat");
@@ -178,13 +187,24 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
       a.holds.takeOver({ chatSessionId: "personal-chat", kind: "browser" });
       expect(b.holds.blocking({ domain: "built_in_browser", action: "click", chatSessionId: "personal-chat", laneId: null })).not.toBeNull();
       b.holds.handBack({ chatSessionId: "personal-chat", kind: "browser", note: "done" });
-      await vi.waitFor(() => expect(personal.queueAgentNote).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(personal.noteHandBack).toHaveBeenCalledTimes(1));
       expect(personal.emitAdeCard).toHaveBeenCalled();
       expect(project.emitAdeCard).not.toHaveBeenCalled();
-      expect(project.queueAgentNote).not.toHaveBeenCalled();
+      expect(project.noteHandBack).not.toHaveBeenCalled();
     } finally {
       a.leave();
       b.leave();
     }
+  });
+
+  it("holds one scout's screen and leaves the other scouts alone, though every scout's chat has the same lane", () => {
+    const h = harness({ status: "idle", provider: "claude", turnId: null });
+    const scoutOf: Record<string, string> = { "chat-a": "bot_a", "chat-b": "bot_b" };
+    const actions = createToolHoldActions(h.holds, null, null, (chat) => scoutOf[chat] ?? null);
+    actions.takeOver({ chatSessionId: "chat-a", laneId: "bots-lane", kind: "screen" });
+    const click = (chat: string) => h.holds.blocking({ domain: "mac_desktop", action: "click", chatSessionId: chat, laneId: scoutOf[chat]! });
+    expect(click("chat-a")).not.toBeNull();
+    expect(click("chat-b")).toBeNull();
+    expect(actions.listHolds({ chatSessionId: "chat-b", laneId: "bots-lane" }).holds).toEqual([]);
   });
 });

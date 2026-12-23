@@ -267,6 +267,7 @@ import {
   createCtoThreadSettle,
   type CtoPendingSettledAction,
   type CtoProviderThreadRefreshReason,
+  type CtoWakeAhead,
 } from "./ctoThreadSettle";
 import { createCtoFallbackChainAdopt, type LegacyCtoFallbackPlace } from "./ctoFallbackChainAdopt";
 import { createCtoHistoryReader } from "../cto/ctoHistoryReader";
@@ -1375,6 +1376,7 @@ import {
   clipReplyToPreview,
   ctoLookingReactTarget,
   ctoNoReplyRefusal,
+  ctoNoReplyRunningNote,
   ctoPendingMidTaskReactTarget,
   ctoSilentPersonTurnFallback,
   ctoTurnEndsQuiet,
@@ -1680,6 +1682,7 @@ import {
   type RestartResumeHold,
   RESTART_RESUME_REASON,
   BACKGROUND_WORK_LOST_RESUME_PROMPT,
+  HAND_BACK_WAKE_PROMPT,
   BACKGROUND_WORK_LOST_RESUME_REASON,
   buildBackgroundWorkLostNote,
   isAwaitedCancelledWork,
@@ -4600,6 +4603,13 @@ type ClaudeRuntime = {
    * counts from the new ones. Null whenever no background work is live.
    */
   backgroundWorkStartedAt: number | null;
+  /**
+   * When the last live background task ended, in epoch ms; null once a turn it
+   * woke has started. In between, Claude is about to start that turn on its own
+   * (`ctoWakeAhead`). The end can also be told after that turn started, so
+   * this can stay set through it.
+   */
+  backgroundWorkEndedAt: number | null;
   /** True after this CLI process has emitted its first authoritative level. */
   backgroundTasksLevelObserved: boolean;
   seenBackgroundTaskIds: Set<string>;
@@ -4698,6 +4708,9 @@ type ClaudeRuntime = {
   pendingClassifierContextByToolUseId: Map<string, UserAuthoredClassifierInput>;
 };
 
+/** How long after a background job ends Claude can take to start the turn it wakes. */
+const BACKGROUND_WAKE_START_MS = 10_000;
+
 /**
  * Keep `backgroundWorkStartedAt` in step with the live level set. Idempotent by
  * design so every site that mutates `liveBackgroundTaskIds` can call it without
@@ -4705,6 +4718,7 @@ type ClaudeRuntime = {
  */
 function syncClaudeBackgroundWorkAnchor(runtime: ClaudeRuntime): void {
   if (runtime.liveBackgroundTaskIds.size === 0) {
+    if (runtime.backgroundWorkStartedAt != null) runtime.backgroundWorkEndedAt = Date.now();
     runtime.backgroundWorkStartedAt = null;
     return;
   }
@@ -4716,6 +4730,7 @@ function resetClaudeProcessBackgroundLevel(runtime: ClaudeRuntime): void {
   runtime.backgroundTaskTypeById.clear();
   runtime.backgroundTasksLevelObserved = false;
   syncClaudeBackgroundWorkAnchor(runtime);
+  runtime.backgroundWorkEndedAt = null;
 }
 
 /** What restart recovery asks its caller to arm: the turn's resume, a lost-work wake, or nothing. */
@@ -7653,6 +7668,8 @@ type ManagedChatSession = {
    */
   ctoReactionFeedback?: CtoReactionFeedbackQueue;
   /** CTO only: debounced silent reaction wake timer, reset on each reaction and cancelled on net no-op or new person message. */
+  /** A hand-back note a scout has not read yet, whose turn starts once it is idle (`startHandBackWake`). */
+  handBackWakeNote?: string | null;
   ctoReactionActionPending?: {
     timer: ReturnType<typeof setTimeout>;
     token: number;
@@ -32532,6 +32549,9 @@ export function createAgentChatService(args: {
         ) {
           scheduleCtoReactionWake(managed);
         }
+        // The person stopped this turn: a hand back does not start it again.
+        if (storedEvent.status === "interrupted") managed.handBackWakeNote = null;
+        else startHandBackWake(managed);
       }
     }
 
@@ -38452,6 +38472,37 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * The person handed a tool back to a scout and no running turn heard it: its
+   * turn starts now, not with the person's next message. A busy scout is asked
+   * again at the end of its turn, and only while the note is still unread. The
+   * person pressed the button, so the wake chain never counts or refuses it.
+   */
+  const startHandBackWake = (managed: ManagedChatSession): void => {
+    if (!managed.handBackWakeNote) return;
+    const sessionId = managed.session.id;
+    const timer = setTimeout(() => {
+      const note = managed.handBackWakeNote;
+      if (!note || managed.session.status === "active" || runtimeMidTurn(managed)) return;
+      managed.handBackWakeNote = null;
+      if (managedSessions.get(sessionId) !== managed || managed.deleted || managed.closed || managed.session.archivedAt
+        || !managed.pendingRestartNote?.includes(note) || hasLivePendingInput(managed)) return;
+      void messageSession({
+        sessionId,
+        kind: "wake",
+        text: HAND_BACK_WAKE_PROMPT,
+        metadata: { hostContinuation: { reason: "tool_hold" } },
+      }, { wakeChain: "person" }).catch((error) => {
+        // The note stays: the scout reads it with the next message.
+        logger.warn("agent_chat.hand_back_wake_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }, 0);
+    timer.unref?.();
+  };
+
+  /**
    * Tell a chat that background work it started died with its agent process:
    * a visible notice, a one-time note ahead of the agent's next turn (the
    * restart-note channel, persisted), and for a chat that was waiting on that
@@ -41276,6 +41327,7 @@ export function createAgentChatService(args: {
     }
     if (existingTurnId) return existingTurnId;
     state.turnId = turnId;
+    runtime.backgroundWorkEndedAt = null;
     captureTurnBeforeSha(managed);
     runtime.interrupted = false;
     runtime.interruptEventsEmitted = false;
@@ -48118,9 +48170,18 @@ export function createAgentChatService(args: {
           questions: banked.request.questions,
         });
       }
+      // Once: at the agent's first sign of work, so a caller that waits for it
+      // (the phone's send) does not wait out the turn; else when the turn ends.
+      let noteBackendDispatched = args.onBackendDispatched;
+      const backendDispatched = (): void => {
+        const notify = noteBackendDispatched;
+        noteBackendDispatched = undefined;
+        notify?.();
+      };
       const outcome = await runtime.session.prompt({
         turnId,
         blocks,
+        onTaken: backendDispatched,
         // Read once, synchronously, when the agent answers `session/prompt`.
         // That is the turn's verdict, as it was before the usage waits that
         // now follow the answer.
@@ -48128,7 +48189,7 @@ export function createAgentChatService(args: {
         // Every media file as a path, for an agent that refused the media.
         pathOnlyBlocks: () => buildAcpPromptBlocks({ ...promptBlockArgs, inlineMedia: undefined }),
       });
-      args.onBackendDispatched?.();
+      backendDispatched();
       // Live usage, context, compaction and subagent events the dialect folded
       // from the turn (prompt-result usage, `usage_update`, vendor
       // notifications, provider-local ledgers). A provider that reported
@@ -62661,6 +62722,7 @@ export function createAgentChatService(args: {
       liveBackgroundTaskIds: new Set(),
       backgroundTaskTypeById: new Map(),
       backgroundWorkStartedAt: null,
+      backgroundWorkEndedAt: null,
       backgroundTasksLevelObserved: false,
       seenBackgroundTaskIds: new Set(),
       stoppingBackgroundTaskIds: new Map(),
@@ -84798,18 +84860,24 @@ export function createAgentChatService(args: {
   };
 
   /** What the turn already streamed goes out; text it writes from here on is dropped. */
-  const endCtoTurnWithoutText = (managed: ManagedChatSession, turnId: string | null): void => {
+  const endCtoTurnWithoutText = (managed: ManagedChatSession, turnId: string | null, by: "noReply" | "reaction"): void => {
     flushBufferedReasoning(managed);
     flushBufferedText(managed, "interleave");
     managed.ctoTurn ??= newCtoQuietTurnState();
     // A hidden review turn stays hidden, reasoning too, after its noReply.
-    managed.ctoTurn.quiet = { turnId, ...(managed.ctoTurn.quiet?.review ? { review: true as const } : {}) };
+    managed.ctoTurn.quiet = {
+      turnId,
+      ...(managed.ctoTurn.quiet?.review ? { review: true as const } : {}),
+      ...(by === "reaction" ? { reaction: true as const } : {}),
+    };
   };
 
   /**
    * `noReply`: the CTO's turn ends with no written reply. Text it writes after
    * this in the same turn is dropped (`commitChatEvent`), so a stray "Ok." or
-   * an empty final message never becomes a bubble.
+   * an empty final message never becomes a bubble. A command or a helper that
+   * ends after it reopens the turn: its result can be the answer the person
+   * waits for (`noteCtoRunningWork`).
    */
   const endCtoTurnQuietly = (args: { sessionId: string }): { quiet: boolean; note?: string } => {
     const turn = runningCtoTurn(args.sessionId, "noReply");
@@ -84817,8 +84885,9 @@ export function createAgentChatService(args: {
     flushBufferedText(turn.managed, "interleave");
     const refusal = ctoNoReplyRefusal(turn.managed.ctoTurn);
     if (refusal) return { quiet: false, note: refusal };
-    endCtoTurnWithoutText(turn.managed, turn.turnId);
-    return { quiet: true };
+    const note = ctoNoReplyRunningNote(turn.managed.ctoTurn);
+    endCtoTurnWithoutText(turn.managed, turn.turnId, "noReply");
+    return { quiet: true, ...(note ? { note } : {}) };
   };
 
   /**
@@ -84866,7 +84935,7 @@ export function createAgentChatService(args: {
       emoji: args.emoji,
       ...(turn.turnId ? { turnId: turn.turnId } : {}),
     });
-    if (ctoReactionEndsTurn(args.emoji)) endCtoTurnWithoutText(turn.managed, turn.turnId);
+    if (ctoReactionEndsTurn(args.emoji)) endCtoTurnWithoutText(turn.managed, turn.turnId, "reaction");
     return { reacted: true };
   };
 
@@ -96381,6 +96450,23 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Whether the provider is going to start a turn on its own: a background job
+   * runs, or one ended and the turn it wakes can still be about to start. A
+   * refresh here would end the process that holds that wake, and the CTO would
+   * stop in the middle of its job (2026-12-22: a sign-in the person had just
+   * answered).
+   */
+  const ctoWakeAhead = (managed: ManagedChatSession): CtoWakeAhead | null => {
+    const runtime = managed.runtime;
+    if (runtime?.kind === "opencode") return openCodeHasBackgroundWorkload(runtime) ? "job-runs" : null;
+    if (runtime?.kind !== "claude") return null;
+    if (claudeHasBackgroundWorkload(runtime)) return "job-runs";
+    return runtime.backgroundWorkEndedAt != null && Date.now() - runtime.backgroundWorkEndedAt < BACKGROUND_WAKE_START_MS
+      ? "job-ended"
+      : null;
+  };
+
+  /**
    * Give the CTO a new provider-side thread and keep the ADE session.
    *
    * The ADE transcript is the conversation of record; the provider thread
@@ -96408,7 +96494,8 @@ export function createAgentChatService(args: {
     if (cursorSessionRunsInCloud(managed.session)) {
       return { refreshed: false, reason: "A CTO running on Cursor Cloud keeps its cloud agent." };
     }
-    if (ctoThreadIsBusy(managed)) {
+    // An overflowed thread cannot take the wake either: it is refreshed at once.
+    if (ctoThreadIsBusy(managed) || (reason !== "overflow" && ctoWakeAhead(managed))) {
       managed.ctoRefreshPending ??= reason;
       persistChatState(managed);
       return { refreshed: false, reason: "The CTO needs to finish its current work before it can refresh.", retryable: true };
@@ -96484,6 +96571,7 @@ export function createAgentChatService(args: {
   const { applyCtoAccountChoice, onCtoTurnSettled } = createCtoThreadSettle({
     logger,
     ctoThreadIsBusy,
+    ctoWakeAhead,
     refreshCtoProviderThread,
     persistChatState,
     readRecentTranscriptEnvelopes,
@@ -106629,7 +106717,7 @@ export function createAgentChatService(args: {
 
   /**
    * A quiet info line in one chat (no wake, no turn): what ADE did on the
-   * chat's behalf, e.g. "Signed in to vercel.com with a saved login". False
+   * chat's behalf, e.g. "Filled in the saved login for vercel.com". False
    * when the chat is gone or runs on another brain.
    */
   const postQuietNotice = (sessionId: string, message: string): boolean => {
@@ -109549,6 +109637,22 @@ ${schedule.prompt}`
     queueAgentNote(args: { sessionId: string; note: string }): void {
       if (!args.note?.trim()) return;
       queueNoteForNextTurn(ensureManagedSession(args.sessionId), args.note);
+    },
+    /**
+     * A person handed one of the chat's tools back, and the agent has not
+     * heard it. A normal chat reads the note with its next message. A scout
+     * works alone, so its turn starts at once (`startHandBackWake`).
+     * `onlyIfIdle`: a running turn hears the hand back another way (the
+     * command that waits for it), so it gets nothing here.
+     */
+    noteHandBack(args: { sessionId: string; note: string; onlyIfIdle?: boolean }): void {
+      const note = args.note?.trim();
+      if (!note) return;
+      const managed = ensureManagedSession(args.sessionId);
+      if (args.onlyIfIdle && isChatBusyForWake(args.sessionId)) return;
+      if (!queueNoteForNextTurn(managed, note) || !scoutIdOfThread(args.sessionId)) return;
+      managed.handBackWakeNote = note;
+      startHandBackWake(managed);
     },
     getSessionIdentityKey,
     getSessionSideChatParentId,

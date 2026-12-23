@@ -912,6 +912,7 @@ private struct MacDesktopSpeedMenu: View {
 struct DesktopTextSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var draft = ""
+  @FocusState private var isEditing: Bool
   let onSend: (String) -> Void
 
   var body: some View {
@@ -926,6 +927,7 @@ struct DesktopTextSheet: View {
           .padding(6)
           .background(.quaternary, in: .rect(cornerRadius: 12))
           .accessibilityLabel("Text to send")
+          .focused($isEditing)
         HStack {
           PasteButton(payloadType: String.self) { draft = $0.joined(separator: "\n") }
           Spacer()
@@ -938,6 +940,7 @@ struct DesktopTextSheet: View {
         .font(.footnote)
       }
       .padding()
+      .onAppear { isEditing = true }
       .navigationTitle("Send text")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

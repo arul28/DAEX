@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { CheckCircle, ListChecks } from "@phosphor-icons/react";
 import type { PendingInputSubagent } from "../../../shared/types";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ChatMarkdown } from "./chatMarkdown";
 import {
@@ -12,6 +12,7 @@ import {
   CardStatus,
   cardEscapeHandler,
   type CardAction,
+  useCardAskerName,
 } from "./composerCardParts";
 
 /* ── Types ── */
@@ -87,7 +88,7 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
 
   const bodyText = description?.trim() || question?.trim() || "The agent has prepared a plan.";
   const askerFamily = cardAskerFamily(source, chatProvider);
-  const askerName = providerDisplayName(askerFamily);
+  const askerName = useCardAskerName(askerFamily);
   const retry = failedPlanAction === "accept"
     ? onApprove
     : failedPlanAction === "decline"

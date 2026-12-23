@@ -13,6 +13,7 @@ import {
   type ComputerUseActionSummary,
 } from "./computerUseActionSummary";
 import { BRAND } from "./brand";
+import { USER_BROWSER_PRIVATE_SCREEN } from "./userBrowserLabels";
 
 export type ComputerUseSurfaceGlyph = "screen" | "app" | "globe" | "user" | "apple" | "android" | "proof";
 
@@ -144,6 +145,9 @@ export function computerUseSurfaceLabel(summary: ComputerUseActionSummary): {
     case "ade_browser":
       return { label: `${BRAND.NAME} browser`, glyph: "globe", warning: false };
     case "user_browser": {
+      if (summary.hostLabel === USER_BROWSER_PRIVATE_SCREEN) {
+        return { label: `${summary.browserName ?? "the browser"} on ${summary.hostLabel}`, glyph: "screen", warning: false };
+      }
       const browser = `your ${summary.browserName ?? "browser"}`;
       return {
         label: summary.hostLabel ? `${browser} on ${summary.hostLabel}` : browser,

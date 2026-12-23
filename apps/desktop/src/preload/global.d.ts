@@ -2057,7 +2057,7 @@ declare global {
          * One scout's chat events pushed from its home (`target`), each a
          * `BotChatPushPayload`. `onState` is `live`, `ended` (the connection
          * dropped), or `unsupported` with why (`older_home`: keep the buffer
-         * read). Absent on the hosted web client.
+         * read).
          */
         onChatEvent?: (
           botId: BotId,

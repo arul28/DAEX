@@ -79,6 +79,7 @@ extension DriverRuntime {
                 // tree cannot turn one poll into the whole wait with the run
                 // loop never pumped in between.
                 let observation = accessibility.observe(
+                    laneId: laneId,
                     windows: parked,
                     limit: Self.waitObservationLimit,
                     windowControl: windows,
@@ -133,11 +134,11 @@ extension DriverRuntime {
             if button.lowercased() == "right" || (payload["count"]?.intValue ?? 1) > 1 {
                 return try backgroundCommand(laneId: laneId, command: "click", payload: payload)
             }
-            let (element, record) = try resolve(payload: payload)
+            let (element, record) = try resolve(laneId: laneId, payload: payload)
             if payload["guardedPress"]?.boolValue == true {
                 guard let id = record.windowId,
                       windows.ownership.owner(ofWindow: Int(id)) == laneId,
-                      accessibility.guardedPress(element, record: record) else {
+                      accessibility.guardedPress(element, record: record, laneId: laneId) else {
                     throw DriverError(code: DriverErrorCode.invalidArgument,
                                       message: "Button, focus or window changed. Observe before continuing.")
                 }
@@ -155,8 +156,8 @@ extension DriverRuntime {
         case "type":
             let (text, target) = TypeCommand.split(payload)
             let (element, record) = TypeCommand.hasTarget(target)
-                ? try resolve(payload: target)
-                : try accessibility.focusedElementInNewestObservation()
+                ? try resolve(laneId: laneId, payload: target)
+                : try accessibility.focusedElementInNewestObservation(laneId: laneId)
             let paceMs = TypeCommand.paceMs(payload)
             // Paced typing pumps the run loop between keys; held like a drag,
             // so no other request moves focus or input in the middle of it.
@@ -176,6 +177,7 @@ extension DriverRuntime {
                 text: text,
                 clear: payload["clear"]?.boolValue ?? false,
                 paceMs: paceMs,
+                makeKeyWindow: { [self] in makeKeyWindow(of: record) },
                 shouldContinue: { [leases] in
                     let holder = leases.lease(forLane: laneId)?.holderId
                     return holder == nil || holder == holderAtStart
@@ -183,7 +185,15 @@ extension DriverRuntime {
             )
             return ["resolvedIndex": .int(record.index)]
         case "setValue":
-            let (element, record) = try resolve(payload: payload)
+            let (element, record) = try resolve(laneId: laneId, payload: payload)
+            if ObservedElement.typedRoles.contains(record.role), AccessibilityDriver.isInWebKitPage(element) {
+                // A page never hears of a value set this way; see `isInWebKitPage`.
+                try accessibility.type(
+                    element, record: record, text: payload["value"]?.stringValue ?? "", clear: true,
+                    makeKeyWindow: { [self] in makeKeyWindow(of: record) }
+                )
+                return ["resolvedIndex": .int(record.index)]
+            }
             guard accessibility.setValue(element, to: payload["value"]?.stringValue ?? "") else {
                 throw DriverError(
                     code: DriverErrorCode.invalidArgument,
@@ -200,7 +210,7 @@ extension DriverRuntime {
             }
             let pid: pid_t
             var resolvedIndex: JSONValue = .null
-            if let resolved = try? resolve(payload: payload) {
+            if let resolved = try? resolve(laneId: laneId, payload: payload) {
                 let resolvedWindow = allLaneWindows.first { $0.id == resolved.1.windowId }
                 let targetsPanelOrSheet = resolved.1.pid == activeOpenSavePanel?.pid
                     || WindowLayerPolicy.isOpenSavePanelService(bundleId: resolvedWindow?.bundleId)
@@ -310,9 +320,16 @@ extension DriverRuntime {
                 // see `pressDialogButton`. Only when the app's focused window
                 // is one of this lane's: never a dialog on the user's screen.
                 // By window id, else as `axWindow` matches one, by title and frame.
-                let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
+                var focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
+                if focused == nil, !isAppActive(pid), !isOpenSavePanelTarget, !windows.stalls.isStalled(pid: pid),
+                   let front = laneWindows.first(where: { !$0.minimized }) {
+                    // An app in the background can have no key window at all,
+                    // and then drops every key.
+                    backgroundInput.makeKeyWindow(BackgroundInput.Target(pid: pid, windowId: front.id, frame: front.frame))
+                    focused = accessibility.focusedWindow(pid: pid)
+                }
                 if let focused, !isFocusedWindowInLane(focused, laneWindows: laneWindows, laneWindowIds: laneWindowIds) {
-                    throw DriverError(code: DriverErrorCode.noWindow, message: "Keyboard focus is outside the lane. Click the lane window first.")
+                    throw DriverError(code: DriverErrorCode.focusRequired, message: "Keyboard focus is outside the lane. Click the lane window first.")
                 }
                 if resolvedIndex == .null, modifiers.isEmpty {
                     if let focused,
@@ -358,7 +375,7 @@ extension DriverRuntime {
                 }
                 let needsResponder = ["delete", "backspace", "forwarddelete", "return", "enter"].contains(name)
                 if !isOpenSavePanelTarget && ((focused == nil && !appBelongsToLane) || (needsResponder && !hasResponder)) {
-                    throw DriverError(code: DriverErrorCode.noWindow, message: "No focused control can handle that key in the lane window. Click the target or use a matching menu action first.")
+                    throw DriverError(code: DriverErrorCode.focusRequired, message: "No focused control can handle that key in the lane window. Click the target or use a matching menu action first.")
                 }
             }
             try accessibility.press(pid: pid, key: key, modifiers: modifiers)
@@ -375,7 +392,7 @@ extension DriverRuntime {
             // still fails: silently scrolling something else would be worse
             // than the error.
             if hasTarget(payload) {
-                let (element, record) = try resolve(payload: payload)
+                let (element, record) = try resolve(laneId: laneId, payload: payload)
                 try accessibility.scroll(element, record: record, direction: direction, amount: amount)
                 return ["resolvedIndex": .int(record.index)]
             }
@@ -461,7 +478,7 @@ extension DriverRuntime {
             return fresh
         }
         func point(_ key: String) throws -> CGPoint {
-            let (raw, record) = try payloadPoint(payload, key: key)
+            let (raw, record) = try payloadPoint(laneId: laneId, payload, key: key)
             if let record { resolvedIndex = .int(record.index) }
             // Clamped, not refused: the caller is usually a person whose mouse
             // wanders off the pane a dozen times a minute, and the requirement
@@ -653,6 +670,7 @@ extension DriverRuntime {
     /// under `key` for a drag's `from`/`to`, else the top-level target. The
     /// element comes back too, for the caller's index and frame checks.
     private func payloadPoint(
+        laneId: String,
         _ payload: [String: JSONValue],
         key: String
     ) throws -> (point: CGPoint, element: ObservedElement?) {
@@ -664,7 +682,7 @@ extension DriverRuntime {
         if let x = payload["x"]?.doubleValue, let y = payload["y"]?.doubleValue {
             return (CGPoint(x: x, y: y), nil)
         }
-        let (_, record) = try resolve(payload: payload[key]?.objectValue ?? payload)
+        let (_, record) = try resolve(laneId: laneId, payload: payload[key]?.objectValue ?? payload)
         return (CGPoint(x: record.frame.midX, y: record.frame.midY), record)
     }
 
@@ -686,7 +704,7 @@ extension DriverRuntime {
         // Refused, not clamped: an agent named this point, and a point off the
         // lane's display is a mistake to report, not a click to move.
         func point(_ key: String) throws -> CGPoint {
-            let (raw, record) = try payloadPoint(payload, key: key)
+            let (raw, record) = try payloadPoint(laneId: laneId, payload, key: key)
             if let record {
                 guard record.frame.width > 0, record.frame.height > 0 else {
                     throw DriverError(
@@ -922,6 +940,13 @@ extension DriverRuntime {
         return false
     }
 
+    /// The element's window becomes its app's key window, unless the user is
+    /// working in that app: their own window keeps the keyboard.
+    private func makeKeyWindow(of record: ObservedElement) {
+        guard let windowId = record.windowId, !isAppActive(record.pid) else { return }
+        backgroundInput.makeKeyWindow(BackgroundInput.Target(pid: record.pid, windowId: windowId, frame: record.frame))
+    }
+
     private func isAppActive(_ pid: pid_t) -> Bool {
         if let front = backgroundInput.frontmostPid() {
             return front == pid
@@ -972,22 +997,22 @@ extension DriverRuntime {
         return points
     }
 
-    private func resolve(payload: [String: JSONValue]) throws -> (AXUIElement, ObservedElement) {
+    private func resolve(laneId: String, payload: [String: JSONValue]) throws -> (AXUIElement, ObservedElement) {
         if let handle = payload["handle"]?.stringValue, !handle.isEmpty {
-            return try accessibility.element(forHandle: handle)
+            return try accessibility.element(forHandle: handle, laneId: laneId)
         }
         // A text miss names the text. Swallowed, it read as "needs a handle or
         // a text match", as if no label had been sent at all. A nested target
         // still gets its turn first.
         if let text = payload["text"]?.stringValue, !text.isEmpty {
             do {
-                return try accessibility.element(matchingText: text)
+                return try accessibility.element(matchingText: text, laneId: laneId)
             } catch {
                 guard payload["target"]?.objectValue != nil else { throw error }
             }
         }
         if let target = payload["target"]?.objectValue {
-            return try resolve(payload: target)
+            return try resolve(laneId: laneId, payload: target)
         }
         throw DriverError(
             code: DriverErrorCode.invalidArgument,

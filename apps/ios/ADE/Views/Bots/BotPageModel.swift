@@ -62,7 +62,10 @@ final class BotPageModel: ObservableObject {
       return
     }
     guard view.live else { return }
-    await read("computer", { try await sync.botsCall(bot, method: "computerView", as: BotComputerSnapshot.self) }) { computer = $0 }
+    await read("computer", { try await sync.botsCall(bot, method: "computerView", as: BotComputerSnapshot.self) }) {
+      sync.noteBotToolSeat($0, botId: bot.id)
+      computer = $0
+    }
     // A home that answers for a computer it did not wake: what the copy saved.
     if computer?.resting == true { await loadSavedToolUse(bot, sync: sync) }
   }

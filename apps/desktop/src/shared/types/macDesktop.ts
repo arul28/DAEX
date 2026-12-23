@@ -28,6 +28,7 @@ import type {
   CuaWatchInfo,
   CuaWatchPredicate,
 } from "./cuaFrameRing";
+import type { PurchaseGuard } from "../purchaseGuard";
 import { PROJECT_SECRET_REQUEST_METADATA_KEY } from "../projectSecretRequest";
 import { PASSWORD_LOGIN_REQUEST_METADATA_KEY } from "../passwordLoginRequest";
 import { MESSAGES_SEND_APPROVAL_METADATA_KEY } from "../messagesSendApproval";
@@ -676,6 +677,8 @@ export const MAC_DESKTOP_USER_CLI_HOLDER_ID = "ade-cli-user";
 export type MacDesktopSilentArgs = {
   /** Skip the post-action observation and emit no `observation` event. */
   silent?: boolean | null;
+  /** Set by the brain on a scout's press (`shared/purchaseGuard.ts`), never by a caller. */
+  purchaseGuard?: PurchaseGuard;
 };
 
 export type MacDesktopClickArgs = MacDesktopTarget & MacDesktopControllerArgs & MacDesktopSilentArgs & {

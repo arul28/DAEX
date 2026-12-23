@@ -10,8 +10,9 @@ import SwiftUI
 // - A DAEX Cloud home that is not connected rests. Its chat is the account's
 //   saved copy, a send goes to the account's queue and shows as on its way,
 //   and nothing says asleep or offline. Opening it wakes nothing.
-// - One of the person's own computers that can't be reached: "Machine
-//   offline", and nothing is called until it is back.
+// - One of the person's own computers that isn't connected: the page connects
+//   it. Until then "Not connected" when the account has it online, "Machine
+//   offline" when not, and nothing is called.
 
 /// What `bots.call` `computerView` answers. `screen` is its own screen (or a
 /// project CTO's lane screen) from homes that know it; `resting` is the
@@ -85,18 +86,21 @@ struct BotComputerSnapshot: Decodable, Equatable {
   var laneId: String?
   var toolUse: [SessionToolUse]
   var screen: BotComputerScreen?
+  /// Where its browser and screen are, open or not; nil from an older home.
+  var owner: BotToolSeat?
   /// The home names its screen (null or not); an older home leaves it out.
   var knowsScreen: Bool
   var resting: Bool
 
-  private enum CodingKeys: String, CodingKey { case botId, sessionId, laneId, toolUse, screen, resting }
+  private enum CodingKeys: String, CodingKey { case botId, sessionId, laneId, toolUse, screen, owner, resting }
 
-  init(botId: String, sessionId: String?, laneId: String?, toolUse: [SessionToolUse], screen: BotComputerScreen? = nil, knowsScreen: Bool = false, resting: Bool = false) {
+  init(botId: String, sessionId: String?, laneId: String?, toolUse: [SessionToolUse], screen: BotComputerScreen? = nil, owner: BotToolSeat? = nil, knowsScreen: Bool = false, resting: Bool = false) {
     self.botId = botId
     self.sessionId = sessionId
     self.laneId = laneId
     self.toolUse = toolUse
     self.screen = screen
+    self.owner = owner
     self.knowsScreen = knowsScreen || screen != nil
     self.resting = resting
   }
@@ -109,7 +113,18 @@ struct BotComputerSnapshot: Decodable, Equatable {
     toolUse = (try? container.decodeIfPresent([SessionToolUse].self, forKey: .toolUse)) ?? []
     knowsScreen = container.contains(.screen)
     screen = try? container.decodeIfPresent(BotComputerScreen.self, forKey: .screen)
+    owner = try? container.decodeIfPresent(BotToolSeat.self, forKey: .owner)
     resting = (try? container.decodeIfPresent(Bool.self, forKey: .resting)) ?? false
+  }
+
+  /// Its own browser, while it has it open.
+  var browserUse: SessionToolUse? {
+    toolUse.first { $0.tool == "browser" && nonEmptyTrimmed($0.machineKey) == nil }
+  }
+
+  /// The open tools besides its own browser and screen, which have their rows.
+  var otherUses: [SessionToolUse] {
+    toolUse.filter { !(["browser", "desktop"].contains($0.tool) && nonEmptyTrimmed($0.machineKey) == nil) }
   }
 
   /// The tools open now, less its own screen when that has a section of its own.
@@ -231,7 +246,12 @@ struct BotScreen: View {
   /// The scout's own computer this page is dialing (`MachineFleet.ensureLive`):
   /// "Connecting…" until it is live, "offline" once the wait is over.
   @State private var connectingHome: String?
+  /// Why the last try to reach that computer failed.
+  @State private var connectFailure: String?
   @State private var profileOpen = false
+  /// A tool a hand-off card in the chat opened.
+  @State private var openedTool: OpenedBotTool?
+  @State private var heldTools = WorkHeldTools(kinds: ["browser", "screen"])
   @State private var settingsOpen = false
   @State private var headerClip: BotAvatarState = .signature
   @State private var headerPlayKey = 0
@@ -305,6 +325,10 @@ struct BotScreen: View {
       ))
       .environment(\.ctoBotAvatar, CtoBotAvatarContext(look: bot.look, cloudHome: view.kind == .cloud, homeOffline: view.offline))
       .environment(\.ctoLiveModel, live)
+      .environment(\.workHeldTools, heldTools)
+      .modifier(BotToolPresenter(opened: $openedTool))
+      .onAppear { setHeldTools(bot) }
+      .onDisappear { heldTools.clear() }
       .task(id: loadKey(bot, view: view)) {
         wireLive(bot)
         await load(bot, view: view)
@@ -353,6 +377,28 @@ struct BotScreen: View {
       }
   }
 
+  // MARK: Tools
+
+  private func toolLaneId(_ bot: BotSummary) -> String? {
+    model.computer?.owner.flatMap { syncService.botToolLaneId(bot, seat: $0) }
+  }
+
+  /// What the chat's hand-off cards open: the same live views as the Computer tab.
+  private func setHeldTools(_ bot: BotSummary) {
+    heldTools.laneId = {
+      // The page reads the computer only when its Computer tab opens.
+      if toolLaneId(bot) == nil { await model.loadComputer(bot, sync: syncService) }
+      return toolLaneId(bot)
+    }
+    heldTools.open = { facts in
+      openedTool = OpenedBotTool(
+        facts.kind == "browser" ? .browser : .screen,
+        laneId: await heldTools.laneId(), home: homeView(bot), snapshot: model.computer
+      )
+      return openedTool != nil
+    }
+  }
+
   // MARK: Stage
 
   @ViewBuilder
@@ -381,9 +427,11 @@ struct BotScreen: View {
         look: legacy,
         name: bot.name,
         state: .asleep,
-        line: "Machine offline",
-        message: "\(bot.name) lives on \(view.label). It answers once that computer is back.",
-        actionTitle: "Try again",
+        line: view.offlineLine,
+        message: connectFailure ?? (view.awake
+          ? "\(bot.name) lives on \(view.label). That computer is on, but it isn't connected to this iPhone."
+          : "\(bot.name) lives on \(view.label). It answers once that computer is back."),
+        actionTitle: view.awake ? "Connect" : "Try again",
         action: { attempt += 1 }
       )
     } else {
@@ -618,13 +666,22 @@ struct BotScreen: View {
     }
   }
 
-  /// Dials the scout's own computer when it is paired but not connected (it
-  /// is not in the person's connected set). The page's load runs again once
+  /// Dials the scout's own computer when it is not connected (it is not in
+  /// the person's connected set, or this phone never connected to it: then
+  /// the account pairs it first). The page's load runs again once
   /// the link is up (its key holds `live`); a dial that has not answered by
   /// then shows "offline" with Try again.
   @MainActor
   private func connectHome(_ fleetKey: String) async {
     connectingHome = fleetKey
+    connectFailure = nil
+    let failure = await syncService.pairBotHomeIfNew(fleetKey: fleetKey)
+    guard !Task.isCancelled, connectingHome == fleetKey else { return }
+    if let failure {
+      connectFailure = failure
+      connectingHome = nil
+      return
+    }
     machineFleet.ensureLive(machineKey: fleetKey)
     try? await Task.sleep(nanoseconds: Self.connectWaitNanoseconds)
     guard !Task.isCancelled, connectingHome == fleetKey else { return }
@@ -762,7 +819,7 @@ struct BotScreen: View {
   // MARK: Header
 
   private func statusPhrase(_ bot: BotSummary, view: BotHomeView) -> String? {
-    if view.offline { return isConnecting(view) ? "Connecting…" : "Machine offline" }
+    if view.offline { return isConnecting(view) ? "Connecting…" : view.offlineLine }
     if view.kind == .none { return "No home yet" }
     if live.awaitingInput || bot.status?.needsYou == true { return "Needs you" }
     if live.turnActive || (view.resting && bot.status?.working == true) { return live.liveStep ?? "Working" }

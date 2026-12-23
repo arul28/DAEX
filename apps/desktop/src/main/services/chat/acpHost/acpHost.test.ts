@@ -1156,6 +1156,23 @@ describe("tool call translation", () => {
     expect(events.some((event) => event.type === "tool_result")).toBe(true);
   });
 
+  it("says the agent took the prompt at its first update, while the turn still runs", async () => {
+    const harness = makeHarness(grokDialect);
+    let endTurn = (): void => undefined;
+    harness.agent.on(ACP_METHOD.sessionPrompt, async (_params, agent) => {
+      const ended = new Promise<void>((resolve) => { endTurn = resolve; });
+      agent.emitUpdate("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "On it" } });
+      await ended;
+      return { result: { stopReason: "end_turn" } };
+    });
+    const session = await withDeadline("open", harness.open());
+    const order: string[] = [];
+    await withDeadline("turn", session.prompt({
+      turnId: "t1", blocks: [textPromptBlock("go")], onTaken: () => { order.push("taken"); endTurn(); },
+    }).then(() => order.push("ended")));
+    expect(order).toEqual(["taken", "ended"]);
+  });
+
   it("keeps a tool call whose kind and status come from a newer schema", async () => {
     const harness = makeHarness(grokDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, (_params, agent) => {

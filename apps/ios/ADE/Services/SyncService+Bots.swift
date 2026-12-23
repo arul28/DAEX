@@ -762,6 +762,23 @@ enum BotRegistry {
     )
   }
 
+  /// The rows of a new read, with the newest status known. A home pushes a status at once and
+  /// writes the account row a little later, so a read in between still has the row before: it
+  /// never takes back what the home already said (`withNewestStatus` in botsStore.ts).
+  static func keepingNewestStatus(held: [BotRegistryRowInput], next: [BotRegistryRowInput]) -> [BotRegistryRowInput] {
+    let prefix = settingKey(.status, "")
+    var known: [String: BotRegistryRowInput] = [:]
+    for row in held where row.key.hasPrefix(prefix) { known[row.key] = row }
+    return next.map { row in
+      guard let heldRow = known[row.key], !row.deleted,
+            let heldStatus = statusValue(heldRow.value), let status = statusValue(row.value),
+            heldStatus.homeDeviceId == status.homeDeviceId,
+            let heldAt = parseISODate(heldStatus.updatedAt), let at = parseISODate(status.updatedAt),
+            heldAt > at else { return row }
+      return heldRow
+    }
+  }
+
   /// The scouts on the account, from its settings rows (`parseBotRows`).
   static func parse(_ rows: [BotRegistryRowInput]) -> BotRegistryParse {
     var newest: [String: BotRegistryRowInput] = [:]
@@ -1128,6 +1145,12 @@ struct BotHomeView: Equatable {
   var resting: Bool
   /// The home's account machine key, when known.
   var accountMachineKey: String?
+  /// `offline` here, but the account says the computer is on: only not connected.
+  var awake = false
+
+  /// Why an `offline` home can't be reached.
+  var offlineLine: String { awake ? "Not connected" : "Machine offline" }
+  var offlineSentence: String { awake ? "\(label) isn't connected" : "\(label) is offline" }
 
   static let none = BotHomeView(kind: .none, label: "No home yet", fleetKey: nil, live: false, offline: false, resting: false, accountMachineKey: nil)
 }
@@ -1141,7 +1164,8 @@ extension SyncService {
     case let .machine(deviceId, name, _, _):
       let fleetKey = HiddenMachineStore.fleetKey(deviceId: deviceId)
       let live = botFleetKeyIsLive(fleetKey)
-      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == focusedMachineKey ? focusedMachineDisplayName : name)
+      let account = AccountService.shared.machine(forFleetKey: fleetKey)
+      let shownName = machineFleet?.machine(for: fleetKey)?.name ?? (fleetKey == focusedMachineKey ? focusedMachineDisplayName : account?.displayName ?? name)
       return BotHomeView(
         kind: .machine,
         label: nonEmptyTrimmed(shownName) ?? name,
@@ -1149,7 +1173,8 @@ extension SyncService {
         live: live,
         offline: !live,
         resting: false,
-        accountMachineKey: AccountService.shared.machine(forFleetKey: fleetKey)?.machineKey
+        accountMachineKey: account?.machineKey,
+        awake: !live && account?.online == true
       )
     case let .cloud(_, deviceId, machineKey, _, _):
       let accountKey = nonEmptyTrimmed(machineKey)
@@ -1172,7 +1197,20 @@ extension SyncService {
   /// One machine's sentence when a scout's own computer can't be reached.
   func botOfflineMessage(_ bot: BotSummary) -> String {
     let view = botHomeView(bot)
-    return "\(view.label) is offline. \(bot.name) lives there, so it answers once that computer is back."
+    return "\(view.offlineSentence). \(bot.name) lives there, so it answers once that computer is \(view.awake ? "connected" : "back")."
+  }
+
+  /// A scout's computer this phone never connected to: pairs it from the account, as an open
+  /// project does for its copies, so the fleet can dial it. Answers why it could not, or nil
+  /// (paired, or there is nothing to pair).
+  func pairBotHomeIfNew(fleetKey: String) async -> String? {
+    guard fleetKey != focusedMachineKey, machineFleet?.connection(for: fleetKey) == nil,
+          let machine = AccountService.shared.machine(forFleetKey: fleetKey), machine.online,
+          let authorization = AccountService.shared.currentPairingAuthorization else { return nil }
+    switch await pairAccountMachineAlongsidePrimary(machine, authorization: authorization, keepConnected: false) {
+    case .success: return nil
+    case .failure(let failure): return failure.message
+    }
   }
 
   // MARK: bots.call
@@ -1604,7 +1642,7 @@ final class BotsStore: ObservableObject {
       do {
         let fresh = try await client.readAll()
         guard started == generation else { return }
-        apply(rows: fresh)
+        apply(rows: BotRegistry.keepingNewestStatus(held: rows, next: fresh))
         lastError = nil
       } catch {
         guard started == generation else { return }
@@ -2121,6 +2159,9 @@ extension SyncService {
 /// at a time per chat, so no row arrives twice. Nothing runs for a closed chat.
 @MainActor
 final class BotChatStreams {
+  /// One line for each change of mode, so a chat that stopped says where.
+  private static let log = Logger(subsystem: "com.ade.ios", category: "scout-chat")
+
   static let shared = BotChatStreams()
 
   enum Mode: Equatable {
@@ -2365,6 +2406,7 @@ final class BotChatStreams {
       return
     }
     stream.mode = .subscribing(link)
+    Self.log.info("subscribe sent chat=\(sessionId, privacy: .public) generation=\(link.generation, privacy: .public)")
     // On a first timeout, fall back to temporary polling rather than
     // permanently marking a slow relay host unsupported; a late snapshot still
     // upgrades straight to live, and only a second timeout marks unsupported.
@@ -2374,6 +2416,7 @@ final class BotChatStreams {
             var current = self.streams[sessionId],
             current.mode == .subscribing(link) else { return }
       current.task = nil
+      Self.log.notice("subscribe unanswered chat=\(sessionId, privacy: .public) again=\(current.resubscribeOnActivity, privacy: .public)")
       if current.resubscribeOnActivity {
         self.streams[sessionId] = current
         self.markScopeUnsupported(sessionId, link: link)
@@ -2435,6 +2478,12 @@ final class BotChatStreams {
       // A slow snapshot that arrived after the subscribe wait timed out into
       // temporary polling: upgrade straight back to live streaming.
       await receiveSnapshot(dict, sessionId: sessionId, link: link)
+    case ("chat_subscribe", .live(let link)) where link.machineKey == machineKey && link.generation == generation:
+      // The answer to a second subscribe (the first one's answer made it live).
+      // The home streams on from this snapshot, so rows between the two are
+      // only here. An empty or refused one changes nothing.
+      guard dict["unavailable"] == nil, (dict["events"] as? [Any])?.isEmpty == false else { return }
+      await receiveSnapshot(dict, sessionId: sessionId, link: link)
     case ("chat_event", .live(let link)) where link.machineKey == machineKey && link.generation == generation:
       await receiveEvent(dict, sessionId: sessionId, link: link)
     default:
@@ -2447,6 +2496,7 @@ final class BotChatStreams {
   private func receiveSnapshot(_ dict: [String: Any], sessionId: String, link: BotChatLink) async {
     guard let sync else { return }
     if dict["unavailable"] is [String: Any] {
+      Self.log.notice("subscribe refused chat=\(sessionId, privacy: .public)")
       markScopeUnsupported(sessionId, link: link)
       return
     }
@@ -2455,6 +2505,7 @@ final class BotChatStreams {
     }.value
     guard var stream = streams[sessionId],
           stream.mode == .subscribing(link)
+            || stream.mode == .live(link)
             || (stream.mode == .polling(link) && stream.resubscribeOnActivity) else { return }
     stream.task?.cancel()
     stream.task = nil
@@ -2464,6 +2515,7 @@ final class BotChatStreams {
       return
     }
     let emptyAnswer = decoded.events.isEmpty && decoded.pinnedEvents.isEmpty
+    Self.log.info("snapshot chat=\(sessionId, privacy: .public) rows=\(decoded.events.count, privacy: .public) resumed=\(decoded.resumed, privacy: .public)")
     // A resume with nothing new, or a scout that has not replied yet: the home
     // follows the chat (it keeps a subscription on a transcript that is not
     // written yet), so it streams from here with no polling — and still routes
@@ -2531,6 +2583,7 @@ final class BotChatStreams {
     guard var stream = streams[sessionId] else { return }
     stream.task?.cancel()
     stream.mode = .polling(link)
+    Self.log.notice("reads by poll chat=\(sessionId, privacy: .public) generation=\(link.generation, privacy: .public)")
     stream.paused = false
     stream.task = Task { @MainActor [weak self] in await self?.poll(sessionId, link: link) }
     streams[sessionId] = stream
@@ -2706,6 +2759,8 @@ struct BotComputerScreen: Decodable, Equatable {
   var projectId: String
   /// "Linux Desktop", "Mac Desktop" or "Windows Desktop".
   var product: String
+  /// Which screen it is (`windows-shared`: the PC's main desktop); nil from an older home.
+  var seat: String? = nil
   var width: Int
   var height: Int
   var windows: [Window]
@@ -2713,7 +2768,7 @@ struct BotComputerScreen: Decodable, Equatable {
   var streaming: Bool
   var recording: Bool
 
-  private enum CodingKeys: String, CodingKey { case ownerId, ownerKind, projectId, product, width, height, windows, streaming, recording }
+  private enum CodingKeys: String, CodingKey { case ownerId, ownerKind, projectId, product, seat, width, height, windows, streaming, recording }
 
   init(ownerId: String, ownerKind: String, projectId: String, product: String, width: Int, height: Int, windows: [Window], streaming: Bool, recording: Bool) {
     self.ownerId = ownerId
@@ -2733,6 +2788,7 @@ struct BotComputerScreen: Decodable, Equatable {
     ownerKind = (try? c.decode(String.self, forKey: .ownerKind)) ?? "bot"
     projectId = (try? c.decode(String.self, forKey: .projectId)) ?? ""
     product = (try? c.decode(String.self, forKey: .product)) ?? "Desktop"
+    seat = try? c.decodeIfPresent(String.self, forKey: .seat)
     width = (try? c.decode(Int.self, forKey: .width)) ?? 0
     height = (try? c.decode(Int.self, forKey: .height)) ?? 0
     windows = (try? c.decode([Window].self, forKey: .windows)) ?? []
@@ -2847,6 +2903,169 @@ extension SyncService {
       attemptedLiveFailurePolicy: .preserveForManualRetry,
       queueWhenOffline: false
     )
+  }
+}
+
+// MARK: - A scout's browser and screen
+
+/// Where a scout's tools live, open or not (`computerView` `owner`, desktop
+/// `BotComputerSeat`). A home that predates it leaves it out.
+struct BotToolSeat: Decodable, Equatable {
+  /// What the lane tool commands take as `laneId` for this scout.
+  var ownerId: String
+  /// `bot`: the scout's own. `lane`: a project scout's project lane's.
+  var ownerKind: String
+  /// The project on the home that holds a `lane` seat.
+  var projectId: String
+
+  var isOwn: Bool { ownerKind == "bot" }
+}
+
+/// The lane commands a scout's own tools take from this phone through its
+/// home's `bots.toolCall` (desktop `BOT_TOOL_ACTIONS`).
+private let botToolCallActions: Set<String> = [
+  "macDesktop.getStatus", "macDesktop.start", "macDesktop.stop", "macDesktop.closeWindow",
+  "macDesktop.takeControl", "macDesktop.returnControl", "macDesktop.renewLease", "macDesktop.input",
+  "workTools.getLaneState", "workTools.noteWatching",
+  "workTools.readBrowserTabFrame", "workTools.sendBrowserTabInput", "workTools.closeBrowserTab",
+  "workTools.listHolds", "workTools.takeOver", "workTools.handBack",
+]
+
+/// The take-over commands: they name the chat, and may name no lane.
+private let botToolHoldActions: Set<String> = ["workTools.listHolds", "workTools.takeOver", "workTools.handBack"]
+
+/// The `bots.*` command that runs a lane tool command on a scout's own tools,
+/// or nil when a scout has no such tool here.
+func botToolWireAction(_ action: String) -> String? {
+  switch action {
+  case "macDesktop.streamSubscribe": return "bots.screenSubscribe"
+  case "macDesktop.streamUnsubscribe": return "bots.screenUnsubscribe"
+  // A Windows or Linux screen's own stop: the scout's home knows which it has.
+  case "macDesktop.stopSeat", "macDesktop.stopPrivate": return "bots.screenStop"
+  default: return botToolCallActions.contains(action) ? "bots.toolCall" : nil
+  }
+}
+
+/// The scout a tagged lane id names (`SyncService.botToolLaneId`), and its
+/// home. Nil for a lane.
+func botToolTarget(laneId: String) -> (machineKey: String, botId: String)? {
+  guard let parsed = workParseRemoteLaneId(laneId), BotRegistry.isBotId(parsed.laneId) else { return nil }
+  return (parsed.machineKey, parsed.laneId)
+}
+
+/// One command for a scout's tools, as its home takes it.
+struct BotToolRoute {
+  let action: String
+  let args: [String: Any]
+  /// The home, marked with its project for a lane's command; nil for the focused machine's own.
+  let targetProjectId: String?
+}
+
+/// Each scout's seat, as its home last named it, and the chat it goes with.
+@MainActor private var botToolSeats: [String: (seat: BotToolSeat, sessionId: String?)] = [:]
+
+extension SyncService {
+  /// Whether this home takes a person's commands for its scouts' tools. An
+  /// older home only shows a scout's screen (`supportsBotScreen`).
+  func supportsBotTools(machineKey: String) -> Bool {
+    machineCommandDescriptor("bots.toolCall", machineKey: machineKey)?.policy.allowsPhone == true
+  }
+
+  private func machineCommandDescriptor(_ action: String, machineKey: String) -> SyncRemoteCommandDescriptor? {
+    machineKey == focusedMachineKey
+      ? commandDescriptor(for: action)
+      : machineFleet?.connection(for: machineKey)?.commandDescriptor(for: action)
+  }
+
+  func noteBotToolSeat(_ snapshot: BotComputerSnapshot, botId: String) {
+    guard let seat = snapshot.owner else { return }
+    botToolSeats[botId] = (seat, nonEmptyTrimmed(snapshot.sessionId))
+  }
+
+  /// The id the lane tool views and commands take for this scout's tools: its
+  /// seat, tagged with its home like a lane of another machine. Nil while the
+  /// home is not live, or predates `bots.toolCall`.
+  func botToolLaneId(_ bot: BotSummary, seat: BotToolSeat) -> String? {
+    guard let machineKey = botScreenMachineKey(bot), supportsBotTools(machineKey: machineKey) else { return nil }
+    let laneId = workRemoteLaneId(machineKey: machineKey, laneId: seat.ownerId)
+    if !seat.isOwn {
+      // The scout's project on its home need not be the one this phone has open.
+      SyncRemoteWorkCopyProjects.shared.note(laneId: laneId, project: .init(projectId: seat.projectId, rootPath: nil))
+    }
+    return laneId
+  }
+
+  /// The scout a chat session belongs to, whether its chat or only its
+  /// Computer screen was opened.
+  func scoutId(forToolSession sessionId: String?) -> String? {
+    guard let sessionId = nonEmptyTrimmed(sessionId) else { return nil }
+    return botChatId(for: sessionId) ?? botToolSeats.first { $0.value.sessionId == sessionId }?.key
+  }
+
+  /// The scout of a take-over command and its live home, when that home takes
+  /// tool commands. An older one keeps the chat's own route.
+  private func botToolHome(sessionId: String?) -> (bot: BotSummary, machineKey: String)? {
+    guard let botId = scoutId(forToolSession: sessionId), let bot = BotsStore.shared.bot(botId),
+      let machineKey = botScreenMachineKey(bot), supportsBotTools(machineKey: machineKey) else { return nil }
+    return (bot, machineKey)
+  }
+
+  /// Whether a scout's chat takes this take-over command, or nil when it is
+  /// not a scout's (or its home is older).
+  func supportsBotToolHold(_ action: String, sessionId: String) -> Bool? {
+    guard botToolHoldActions.contains(action), let home = botToolHome(sessionId: sessionId) else { return nil }
+    guard let seat = botToolSeats[home.bot.id]?.seat, !seat.isOwn else { return true }
+    return machineCommandDescriptor(action, machineKey: home.machineKey)?.policy.allowsPhone == true
+  }
+
+  /// A lane tool command as the `bots.*` command of a scout's own tools. The
+  /// home finds the scout's screen, tabs and chat by `botId`.
+  private func ownBotToolRoute(action: String, args: [String: Any], botId: String, machineKey: String) throws -> BotToolRoute {
+    guard let wire = botToolWireAction(action) else {
+      throw BotRegistryRefusal(message: "A \(Brand.botNoun)'s tools don't do that from the phone.")
+    }
+    var args = args
+    if wire == "bots.toolCall" {
+      // `getStatus` may name no screen: say this scout's.
+      args["laneId"] = botId
+      args = ["botId": botId, "action": action, "args": args]
+    } else {
+      args.removeValue(forKey: "laneId")
+      args["botId"] = botId
+    }
+    return BotToolRoute(
+      action: wire,
+      args: args,
+      targetProjectId: machineKey == focusedMachineKey ? nil : syncFleetMarkedProjectId(machineKey: machineKey, projectId: "")
+    )
+  }
+
+  /// Where a lane tool command goes when it is about a scout's tools: its
+  /// home, as a `bots.*` command for the scout's own, or in the home's project
+  /// for a project scout's lane. Nil for every other command.
+  func botToolRoute(action: String, args: [String: Any], targetProjectId: String?) async throws -> BotToolRoute? {
+    if let laneId = args["laneId"] as? String, let target = botToolTarget(laneId: laneId) {
+      return try ownBotToolRoute(action: action, args: args, botId: target.botId, machineKey: target.machineKey)
+    }
+    // The scope of a scout's chat names its home and no project (`setBotChatScope`):
+    // that is no target of its own, or the home would look for a project's chat.
+    let sessionId = args["chatSessionId"] as? String
+    let isChatScope = targetProjectId == sessionId.flatMap { chatCommandScope(for: $0).projectId }
+    guard targetProjectId == nil || isChatScope, botToolHoldActions.contains(action),
+      (args["laneId"] as? String).map(isWorkRemoteLaneId) != true,
+      let home = botToolHome(sessionId: sessionId) else { return nil }
+    if botToolSeats[home.bot.id] == nil {
+      // Its chat was opened and its Computer screen was not: ask where its tools are.
+      noteBotToolSeat(try await botsCall(home.bot, method: "computerView", as: BotComputerSnapshot.self), botId: home.bot.id)
+    }
+    if let seat = botToolSeats[home.bot.id]?.seat, !seat.isOwn {
+      return BotToolRoute(
+        action: action,
+        args: args,
+        targetProjectId: syncFleetMarkedProjectId(machineKey: home.machineKey, projectId: seat.projectId)
+      )
+    }
+    return try ownBotToolRoute(action: action, args: args, botId: home.bot.id, machineKey: home.machineKey)
   }
 }
 

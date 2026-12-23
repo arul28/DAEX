@@ -107,7 +107,7 @@ const MAC_DESKTOP_ERROR_HINTS: ReadonlyArray<readonly [code: string, hint: strin
   ],
   [
     MAC_DESKTOP_DISPLAY_UNAVAILABLE_CODE,
-    "No lane screen could be created. `daex screen status --text` reports the mode it fell back to.",
+    "There is no picture or no screen now, for the reason above. `daex screen status --text` shows this lane's screen.",
   ],
   [MAC_DESKTOP_NO_DISPLAY_CODE, "There is no screen yet. Start it first (daex screen start --text), then open, observe or act on it."],
   [

@@ -1225,6 +1225,7 @@ struct WorkChatSessionView: View, Equatable {
   /// SyncService value this view draws arrives as
   /// `suppressDomainHydrationNotices` from the destination, which observes it.
   @Environment(\.workSyncService) private var syncServiceReference
+  @Environment(\.workHeldTools) private var heldTools
 
   let session: WorkChatSessionRenderContext
   let chatSummaryContext: WorkChatSummaryRenderContext
@@ -2578,10 +2579,11 @@ struct WorkChatSessionView: View, Equatable {
     // A resting DAEX Cloud computer isn't reconnecting: its own line instead.
     // Reconnecting/offline lives flush in the top navigation pill whenever the
     // header is drawn, never as a floating box over the thread.
-    if syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true || cloudLaneState != nil,
-       !cloudServerOffline,
-       cloudLaneState != .awake {
-      return cloudRestingComposerFeedback
+    let sendsThroughAccount = syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true
+    if sendsThroughAccount || cloudLaneState != nil, !cloudServerOffline {
+      if cloudLaneState != .awake { return cloudRestingComposerFeedback }
+      // Up, with no link to this phone yet: a send still goes, through the account.
+      if sendsThroughAccount { return nil }
     }
     if isChatReconnectingOrOffline {
       if showsHeaderReconnectPill {
@@ -4038,6 +4040,7 @@ struct WorkChatSessionView: View, Equatable {
             .environment(\.workTeamBoardSessionId, session.id)
             .environment(\.workProofCitations, proofCitationContext)
             .environment(\.workSceneBridge, sceneBridge)
+            .environment(\.workHeldTools, heldTools)
             .environment(\.workChatAccentHexOverride, ctoLive.map { CtoResolvedLook($0.look).hex })
             .environment(\.workCtoDisplayName, ctoLive?.name)
             .environment(\.workAssistantReactions, assistantReactionContext)

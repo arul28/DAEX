@@ -144,6 +144,8 @@ import { createFileWatchLedger } from "../../desktop/src/main/services/files/fil
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
 import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
+import { canPressPurchase, createPurchaseQuestions, type PurchaseQuestions } from "./services/bots/purchaseQuestions";
+import { PURCHASE_GUARD_PARAM } from "../../desktop/src/shared/purchaseGuard";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
@@ -6946,6 +6948,29 @@ async function chatIsTrustedCtoThread(runtime: AdeRuntime, chatSessionId: string
   }
 }
 
+/** The caller's own chat when it is a scout's: one without a project, or a project's scout. */
+async function scoutChatOf(runtime: AdeRuntime, session: SessionState): Promise<string | null> {
+  const chatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  if (!chatSessionId) return null;
+  return runtime.seatOwnerOfChat?.(chatSessionId) || await chatIsTrustedCtoThread(runtime, chatSessionId) ? chatSessionId : null;
+}
+
+/** One per runtime: its open purchase cards and the person's unused yes answers. */
+const purchaseQuestionsByRuntime = new WeakMap<object, PurchaseQuestions>();
+function purchaseQuestionsFor(runtime: AdeRuntime): PurchaseQuestions | null {
+  const chats = runtime.agentChatService;
+  if (!chats?.requestChatInput) return null;
+  const known = purchaseQuestionsByRuntime.get(chats);
+  if (known) return known;
+  const questions = createPurchaseQuestions({
+    requestChatInput: (input) => chats.requestChatInput(input),
+    wakeChat: (input) => chats.messageSession({ ...input, kind: "wake" }),
+    logger: runtime.logger,
+  });
+  purchaseQuestionsByRuntime.set(chats, questions);
+  return questions;
+}
+
 /**
  * Who the runtime says is calling, the one definition every chat stamp and CLI
  * launch reads: null for one of the user's own clients (nothing is stamped),
@@ -8287,10 +8312,12 @@ async function runTool(args: {
       }
       const { chatSessionId: _ignoredChat, sessionId: _ignoredSession, calledBy: _ignoredCaller, ...signinArgs } = rawObjectArgs;
       // The browser half acts as this caller, exactly like `ade browser fill`
-      // (its own chat's tabs, its lane): the same scoping stamps it. Who
-      // called is stamped for Activity.
+      // (its own chat's tabs, its lane, or the Chromium the chat is attached
+      // to): the same scoping stamps it. Who called is stamped for Activity.
+      const inAttachedBrowser = runtime.userBrowserAttachService
+        ?.routes(asOptionalTrimmedString(session.identity.chatSessionId), action) === true;
       scopedObjectArgs = {
-        ...scopeBuiltInBrowserAdeActionArgs(runtime, session, action, signinArgs),
+        ...(inAttachedBrowser ? scopeUserBrowserAdeActionArgs : scopeBuiltInBrowserAdeActionArgs)(runtime, session, action, signinArgs),
         calledBy: activityCaller(session),
       };
     }
@@ -9231,7 +9258,7 @@ async function runTool(args: {
       // chat to get past its own hold. The ones it names are checked too, so
       // driving another lane's device runs into that lane's hold.
       const ownChat = asOptionalTrimmedString(session.identity.chatSessionId);
-      const ownLane = ownChat ? resolveChatSessionLaneId(runtime, session) ?? null : null;
+      const ownLane = ownChat ? resolveChatSeatOwnerId(runtime, session) : null;
       const namedChat = asOptionalTrimmedString(record.chatSessionId);
       const namedLane = asOptionalTrimmedString(record.laneId);
       const blocking = (chatSessionId: string | null, laneId: string | null) =>
@@ -9310,9 +9337,24 @@ async function runTool(args: {
             Object.keys(scopedObjectArgs).length > 0 ? scopedObjectArgs : undefined,
           );
         };
+        // A scout asks before it buys anything (`purchaseQuestions.ts`). The
+        // guard is the brain's alone: a caller's own copy is dropped.
+        const scoutChat = canPressPurchase(domain, action) ? await scoutChatOf(runtime, session) : null;
+        const dispatchedInput = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
+        if (canPressPurchase(domain, action) && isRecord(dispatchedInput)) delete dispatchedInput[PURCHASE_GUARD_PARAM];
+        const purchaseQuestions = scoutChat && isRecord(dispatchedInput) ? purchaseQuestionsFor(runtime) : null;
         result = domain === "cloud"
           ? await runWithExternalApprovalSignal(session.connectionSignal, invokeAction)
-          : await invokeAction();
+          : purchaseQuestions
+            ? await purchaseQuestions.run({
+              chatSessionId: scoutChat!,
+              signal: session.connectionSignal,
+              press: async (guard) => {
+                (dispatchedInput as Record<string, unknown>)[PURCHASE_GUARD_PARAM] = guard;
+                return await invokeAction();
+              },
+            })
+            : await invokeAction();
       }
       if (
         laneCreateAdmission

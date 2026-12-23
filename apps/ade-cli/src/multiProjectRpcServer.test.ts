@@ -836,22 +836,31 @@ describe("multi-project RPC server", () => {
     await expect(remote(action("mac_desktop", "getStatus"))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
     expect(getStatus).toHaveBeenCalledTimes(1);
 
-    // The person's own client may watch a scout's screen and stop it, and nothing else there.
+    // The person's own app uses a scout's screen and take-overs as a project chat's, and nothing else there.
     vi.stubEnv("ADE_DEFAULT_ROLE", "cto");
-    const person = await connect({ callerId: "desktop", role: "cto" }, "ade-desktop");
+    const person = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.local);
     await expect(person(action("mac_desktop", "getStatus"))).resolves.toBeTruthy();
     expect(getStatus).toHaveBeenCalledTimes(2);
     await expect(person(action("chat", "listSessions"))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
     await expect(person(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
-    // Not a screen of a scout living here, not the scout's own acts, and never a remote brain.
-    await expect(person(action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" })))
-      .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-    await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-    // The person's DAEX on another of their computers, over its paired link, watches the same way.
-    const laptop = await connect({ callerId: "desktop", role: "cto" }, "ade-desktop", "laptop-device");
+    await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).resolves.toBeTruthy();
+    // Not a screen of a scout living elsewhere, nor a take-over of a chat that is not a scout's here.
+    for (const refused of [
+      action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" }),
+      action("mac_desktop", "start"),
+      action("work_tools", "takeOver", { chatSessionId: "project-chat", kind: "screen" }),
+    ]) {
+      await expect(person(refused)).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    }
+    // The person's DAEX on another of their computers, over its paired link, does the same.
+    const laptop = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.remote, "laptop-device");
     await expect(laptop(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
     expect(startStream).toHaveBeenCalledTimes(2);
-    expect(start).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledTimes(1);
+    // A shell with no chat may be an agent's: the trusted role alone does not make it the person. Never a remote brain.
+    const chatless = await connect({ callerId: "ade-cli:2", role: "cto" });
+    await expect(chatless(action("mac_desktop", "start", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    expect(start).toHaveBeenCalledTimes(1);
     const brain = await connect({ callerId: "desktop", role: "cto" }, CTO_REMOTE_CLIENT_NAME);
     await expect(brain(action("mac_desktop", "startStream", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
 
@@ -870,7 +879,7 @@ describe("multi-project RPC server", () => {
     booted = null;
     await expect(scout(action("mac_desktop", "getStatus"))).rejects.toThrow(/lives on this computer/);
     expect(scopeRegistry.get).not.toHaveBeenCalled();
-    for (const handler of [scout, outsider, shell, remote, person, brain, laptop]) handler.dispose();
+    for (const handler of [scout, outsider, shell, remote, person, chatless, brain, laptop]) handler.dispose();
   });
 
   it("does not register a subscription for a connection that closed mid-setup", async () => {

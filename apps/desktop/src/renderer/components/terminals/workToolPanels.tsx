@@ -185,10 +185,10 @@ export type WorkToolPanelProps = {
   onToolChange: (tool: WorkSidebarTab | null) => void;
   onClose: () => void;
   /**
-   * The desktop panes only, from a scout's Computer tab. `bot`: the screen is
+   * The desktop panes only, from a scout's Browser and Screen tabs. `bot`: the screen is
    * the scout's own (`laneId` is its id), not a lane's; `lane`: a CTO's lane screen.
-   * A scout's own screen says scout and offers no Start; either way
-   * `onDisplayChange` hears the display come or go. Absent everywhere else.
+   * A scout's own screen says scout; either way `onDisplayChange` hears the
+   * display come or go. Absent everywhere else.
    */
   desktopOwner?: { kind: "lane" | "bot"; onDisplayChange?: (present: boolean) => void };
 };

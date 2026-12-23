@@ -11918,6 +11918,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 : botId === BROWSER_MOCK_BOT_IDS.cto
                   ? [{ tool: "browser", since: minutesAgo(25), lastUsedAt: minutesAgo(3), held: false }]
                   : [],
+              owner: botId === BROWSER_MOCK_BOT_IDS.cto
+                ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project" }
+                : { ownerId: botId, ownerKind: "bot", projectId: "daex-bots-scope" },
+              platform: botId === BROWSER_MOCK_BOT_IDS.release ? "linux" : "darwin",
+              browserRoot: "/mock/bots/state",
               // A CTO's lane screen; Release Scout's own screen on its home (Studio Mac).
               screen: botId === BROWSER_MOCK_BOT_IDS.cto
                 ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project", product: "Mac Desktop", seat: "mac", width: 1440, height: 900, windows: [{ id: 1, title: "Login test - Safari", appName: "Safari", minimized: false }], streaming: false, recording: false }

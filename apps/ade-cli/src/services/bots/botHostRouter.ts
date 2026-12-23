@@ -92,7 +92,7 @@ import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachm
 import { declaresImage, saveFileTempAttachment } from "../personalChats/personalChatScope";
 import { CLOUD_BOT_COMPUTER_GONE_CODE } from "../../../../account-directory/src/cloud/contract";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
-import { botComputerScreenOf, type BotComputerScreen } from "../../../../desktop/src/shared/botScreen";
+import { botComputerScreenOf, type BotComputerScreen, type BotComputerSeat } from "../../../../desktop/src/shared/botScreen";
 import { BOTS_SCOPE_PROJECT_ID } from "./botsScopeRouting";
 import type { BotRegistryStore } from "./botRegistryStore";
 import { projectCtoBotId } from "./botMigration";
@@ -103,6 +103,7 @@ import { adoptChatAsBot, BotAdoptError } from "./botAdoptChat";
 import { createBotPushes, type BotNotifyResult, type BotPushNotice } from "./botPush";
 import { proveCloudBotConversationSafe, transferMovedBotTranscript, type BotTranscriptImportSink } from "./botTranscriptTransfer";
 import { resolveBotsStateRoot, resolveMachineAdeLayout } from "../projects/machineLayout";
+import type { BotsSyncHost } from "../sync/botRemoteCommands";
 import { botMemoryRoot } from "../../../../desktop/src/main/services/cto/botServices";
 import type { CtoAccountCopy, CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
 import type { CtoConversationImportResult } from "../../../../desktop/src/main/services/cto/ctoAccountCopyService";
@@ -500,15 +501,19 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * from what the seat service already holds: with no display it touches
    * nothing (no helper is started, no screen made).
    */
-  const scoutScreen = async (botId: BotId, host: LocalHost, chatLaneId: string | null): Promise<BotComputerScreen | null> => {
+  const scoutSeat = (botId: BotId, host: LocalHost, chatLaneId: string | null): BotComputerSeat | null => {
+    if (host.host === "bots") return { ownerId: botId, ownerKind: "bot", projectId: host.projectId };
+    return chatLaneId ? { ownerId: chatLaneId, ownerKind: "lane", projectId: host.projectId } : null;
+  };
+
+  const scoutScreen = async (botId: BotId, host: LocalHost, owner: BotComputerSeat | null): Promise<BotComputerScreen | null> => {
     const seat = host.runtime.macDesktopService ?? null;
-    const ownerId = host.host === "bots" ? botId : chatLaneId;
-    if (!seat || !ownerId || !seat.hasDisplaySync(ownerId)) return null;
-    const status = await seat.getStatus({ laneId: ownerId }).catch((error) => {
+    if (!seat || !owner || !seat.hasDisplaySync(owner.ownerId)) return null;
+    const status = await seat.getStatus({ laneId: owner.ownerId }).catch((error) => {
       deps.logger.warn("bots.screen_status_failed", { botId, error: errorText(error) });
       return null;
     });
-    return botComputerScreenOf(status, { ownerId, ownerKind: host.host === "bots" ? "bot" : "lane", projectId: host.projectId });
+    return botComputerScreenOf(status, owner);
   };
 
   /** The scout's chat id, made when it has none (`ensureIdentitySession` is serialized per scout). */
@@ -713,7 +718,18 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
               currentTurnStartedAt: summary.currentTurnStartedAt ?? null,
             }) ?? []
           : [];
-        return { botId, sessionId, laneId: summary?.laneId ?? null, toolUse, screen: await scoutScreen(botId, host, summary?.laneId ?? null) };
+        const owner = scoutSeat(botId, host, summary?.laneId ?? null);
+        return {
+          botId,
+          sessionId,
+          laneId: summary?.laneId ?? null,
+          toolUse,
+          owner,
+          platform: process.platform,
+          screen: await scoutScreen(botId, host, owner),
+          // Only the app on this same computer shows its browser's own tabs, by this folder.
+          ...(caller.thisDesktop ? { browserRoot: host.runtime.projectRoot } : {}),
+        };
       }
       case "getScreenControl": {
         const control = host.runtime.screenControl;
@@ -2321,6 +2337,12 @@ export type ScoutsLink = {
   chatTarget: (botId: BotId) => { projectId: string } | null;
   ctoInOtherFolder: (botId: BotId, projectId: string) => { rootPath: string } | null;
   claimCtoFolder: (botId: BotId, projectId: string) => Promise<void>;
+  /**
+   * The brain's one scouts host for sync. A project that serves the phone and
+   * the web hands on this same object, so a scout's screen and tools answer
+   * there too.
+   */
+  syncHost: () => BotsSyncHost | null;
   /** Pulls and imports a moved scout's (or project CTO's) conversation onto this home. */
   importConversation?: (args: {
     botId: BotId;

@@ -18,10 +18,10 @@ import {
   type ProjectSecretRequestCard,
 } from "../../../shared/projectSecretRequest";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
 import { integrationThemeVars } from "../settings/integrations/integrationBrand";
-import { CardError, CardHeading } from "./composerCardParts";
+import { CardError, CardHeading, useCardAskerName } from "./composerCardParts";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { Dialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
@@ -329,7 +329,7 @@ export function ProjectSecretRequestComposer({
   };
 
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const asker = useCardAskerName(askerFamily);
   const keeping = responding && pressed !== "save";
   const saving = responding && pressed === "save";
 

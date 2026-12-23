@@ -328,6 +328,12 @@ export type BuiltInBrowserTabMachine = {
 };
 
 /** Why a login handoff ended — carried on the `handoff-end` trace entry. */
+/** What a sign-in hand-off asks for, in one line. A reason that already says "Sign in" stands alone. */
+export function browserSignInAsk(reason: string): string {
+  const ask = reason.trim();
+  return /^(sign|log)[ -]?in\b/i.test(ask) ? ask : `Sign in for me: ${ask}`;
+}
+
 export type BuiltInBrowserHandoffEndedBy = "human" | "auto-offer" | "tab-closed" | "timeout";
 
 export type BuiltInBrowserTabHandoff = {

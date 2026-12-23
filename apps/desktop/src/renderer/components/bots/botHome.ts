@@ -3,8 +3,10 @@ import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
+import { connectMachine } from "../../lib/machineConnect";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
 
@@ -55,6 +57,12 @@ function connectionFor(
     ?? null;
 }
 
+/** The account's saved copy of a scout. A project's scout keeps its copy under its repository. */
+export function botCopyCall(bot: Pick<BotSummary, "id" | "kind" | "project">): { call: "botCopy"; botId: string; origin?: string } {
+  const origin = bot.kind === "cto" ? bot.project?.origin : null;
+  return { call: "botCopy", botId: bot.id, ...(origin ? { origin } : {}) };
+}
+
 /** The view of one scout's home from this computer's identity and its connections. */
 export function resolveBotHome(
   home: BotHome | null,
@@ -102,6 +110,48 @@ export function resolveBotHome(
     machineKey: connection?.target.pairedMachine?.machineKey ?? null,
     key: `machine:${connection?.target.id ?? deviceId}:${live ? "live" : pending ? "pending" : "off"}`,
   };
+}
+
+/** The account's row of an `offline` home that is on and only not connected here; null when it is off. */
+export function awakeHomeMachine(
+  bot: Pick<BotSummary, "home">,
+  home: BotHomeView,
+  machines: readonly AdeAccountMachine[],
+): AdeAccountMachine | null {
+  if (!home.offline || bot.home?.kind !== "machine") return null;
+  const deviceId = bot.home.deviceId.trim();
+  return machines.find((machine) => machine.online && machine.deviceId?.trim() === deviceId) ?? null;
+}
+
+/** Waits between tries to join a cloud home on its way up; the last one repeats. */
+const JOIN_HOME_WAITS_MS = [3_000, 5_000, 8_000, 15_000, 30_000, 60_000];
+
+/**
+ * Joins a scout's cloud computer while the scout is at work or a message is on
+ * its way to it: until this window is connected, the page has only the saved
+ * copy of the chat, with no cards and no screen. Nothing here wakes the
+ * computer (`background`): the queued message does.
+ */
+export function useJoinBusyCloudHome(home: BotHomeView, busy: boolean): void {
+  const machineKey = home.resting && busy ? home.machineKey : null;
+  useEffect(() => {
+    if (!machineKey) return undefined;
+    let stopped = false;
+    let timer: number | null = null;
+    let tries = 0;
+    const join = async () => {
+      // A connect that worked turns the home live, which ends this effect.
+      await connectMachine(machineKey, { background: true }).catch(() => undefined);
+      if (stopped) return;
+      timer = window.setTimeout(() => void join(), JOIN_HOME_WAITS_MS[Math.min(tries, JOIN_HOME_WAITS_MS.length - 1)]);
+      tries += 1;
+    };
+    void join();
+    return () => {
+      stopped = true;
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [machineKey]);
 }
 
 /**

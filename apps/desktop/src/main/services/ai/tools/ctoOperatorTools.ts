@@ -4837,7 +4837,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       try {
         // A refusal means the turn still needs a reply: not a success.
         const result = await deps.endTurnQuietly();
-        return result.quiet ? { success: true, quiet: true, note: QUIET_END_NOTE } : { success: false, error: result.note ?? "Not done." };
+        return result.quiet ? { success: true, quiet: true, note: result.note ?? QUIET_END_NOTE } : { success: false, error: result.note ?? "Not done." };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }

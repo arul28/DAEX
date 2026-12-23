@@ -574,7 +574,9 @@ struct WorkChatMessageFold {
       if envelope.userMessageAdeReason == "cto_child_report"
           || envelope.userMessageAdeReason == "cto_review"
           || envelope.userMessageAdeReason == "cto_reaction_action"
-          || envelope.userMessageAdeReason == "cto_reaction_wake" { return }
+          || envelope.userMessageAdeReason == "cto_reaction_wake"
+          // A take over or hand back told to the running turn: the hold's card shows it.
+          || envelope.userMessageAdeReason == "tool_hold" { return }
       if let steerId {
         consumedSettledSteerIds.insert(steerId)
         if hiddenSteerIds.contains(steerId) { return }

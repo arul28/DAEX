@@ -224,6 +224,7 @@ import {
   type MainWindowState,
 } from "./services/state/mainWindowState";
 import type { createLaneService, LaneDeleteTeardownDeps } from "./services/lanes/laneService";
+import { removeLaneScreenData } from "./services/macDesktop/laneScreenData";
 import { createProxyService, type ProxyService } from "../../../ade-cli/src/services/proxy/proxyService";
 import { setHarnessProxyStarter } from "./services/chat/harnessLaunchPrepare";
 import { configureAppChromeUserAgentFallback } from "./services/builtInBrowser/builtInBrowserChromeIdentity";
@@ -546,7 +547,11 @@ import { createAppControlScreencastRecorderHost } from "./services/appControl/ap
 import type { ChromiumDemoEngine } from "./services/demoVideo/chromiumDemoEngine";
 import { isDemoEngineInputPath } from "./services/demoVideo/demoMp4Source";
 import { createBuiltInBrowserService } from "./services/builtInBrowser/builtInBrowserService";
-import { createBuiltInBrowserHandoffSessionListener } from "./services/builtInBrowser/builtInBrowserHandoffSession";
+import {
+  createBuiltInBrowserHandoffSessionListener,
+  endBrowserHandoffsOfLastRun,
+  type OpenBrowserHandoffStore,
+} from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
@@ -2918,6 +2923,33 @@ app.whenReady().then(async () => {
       : null,
     logger: { info: (event, data) => localRuntimeLogger.info(event, data), warn: (event, data) => localRuntimeLogger.warn(event, data) },
   });
+  // The hand-offs a chat still waits on, kept over a restart of the app.
+  const openBrowserHandoffs: OpenBrowserHandoffStore = {
+    read: () => readGlobalState(globalStatePath).builtInBrowserOpenHandoffs ?? [],
+    write: (next) => {
+      const { builtInBrowserOpenHandoffs: before, ...current } = readGlobalState(globalStatePath);
+      if (!next.length && !before?.length) return;
+      writeGlobalState(globalStatePath, next.length ? { ...current, builtInBrowserOpenHandoffs: next } : current);
+    },
+  };
+  const browserHandoffListener = createBuiltInBrowserHandoffSessionListener({
+    getLogger: () => getActiveContext().logger,
+    // A chat session belongs to exactly one project context, and a handoff can
+    // outlive whichever project happens to be active — so find the context
+    // that actually owns the row instead of assuming the foreground one.
+    resolveServices: (chatSessionId) => {
+      for (const ctx of projectContexts.values()) {
+        if (!ctx.sessionService?.get(chatSessionId)) continue;
+        return {
+          sessionService: ctx.sessionService,
+          agentChatService: ctx.agentChatService,
+        };
+      }
+      return { sessionService: null, agentChatService: null };
+    },
+    sendToBrain: (event) => localRuntimePool.callSync<{ delivered?: boolean }>("chats.browserHandoff", { event }),
+    openHandoffs: openBrowserHandoffs,
+  });
   const builtInBrowserService = createBuiltInBrowserService({
     getLogger: () => getActiveContext().logger,
     demoEngine: chromiumDemoEngine,
@@ -3056,22 +3088,7 @@ app.whenReady().then(async () => {
       },
     },
     onBrowserSettingsChange: (settings) => broadcast(IPC.builtInBrowserSettingsEvent, settings),
-    onHandoff: createBuiltInBrowserHandoffSessionListener({
-      getLogger: () => getActiveContext().logger,
-      // A chat session belongs to exactly one project context, and a handoff can
-      // outlive whichever project happens to be active — so find the context
-      // that actually owns the row instead of assuming the foreground one.
-      resolveServices: (chatSessionId) => {
-        for (const ctx of projectContexts.values()) {
-          if (!ctx.sessionService?.get(chatSessionId)) continue;
-          return {
-            sessionService: ctx.sessionService,
-            agentChatService: ctx.agentChatService,
-          };
-        }
-        return { sessionService: null, agentChatService: null };
-      },
-    }),
+    onHandoff: browserHandoffListener,
   });
   registerBrowserTabPasswordsIpc({
     passwords: localPasswords,
@@ -3698,6 +3715,7 @@ app.whenReady().then(async () => {
   // Every desktop report says which brain it talked to and which project id
   // it held per folder; a report about an unknown project id also gets the
   // machine's project list and its journal (`shared/sentry/diagnostics.ts`).
+  endBrowserHandoffsOfLastRun(openBrowserHandoffs.read(), browserHandoffListener);
   registerSentryDiagnosticContext("brain_connection", () => localRuntimePool.diagnosticSnapshot());
   markMainBoot("runtimePoolMs");
   // A failure on another machine's brain is about that machine's list.
@@ -8060,6 +8078,7 @@ app.whenReady().then(async () => {
     if (macDesktopService) {
       laneTeardownDeps.macDesktopService = {
         destroyForLane: (laneId: string) => macDesktopService.destroyForLane(laneId),
+        removeLaneData: (laneId: string) => removeLaneScreenData(laneId, machineAdeLayout.adeDir),
       };
     }
     /**

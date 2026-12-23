@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { CaretRight, ClockCountdown, Coffee, FileText, GitPullRequest, HandWaving, Image, Notebook, VideoCamera, X } from "@phosphor-icons/react";
+import { ArrowsLeftRight, CaretRight, ClockCountdown, Coffee, FileText, GitPullRequest, HandWaving, Image, Notebook, VideoCamera, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { relativeWhen } from "../../lib/format";
 import type { BotAvatarState, BotSummary } from "../../../shared/types/bots";
@@ -8,10 +8,15 @@ import { cronSentence } from "../automations/cronDescribe";
 import { BOT_PAGE_ACCENT } from "../cto/ctoLook";
 import type { AgentChatSessionSummary, ComputerUseArtifactView, CtoNeedsSnapshot, CtoUpdateOpenWorkArgs, PrSummary, TerminalToolType } from "../../../shared/types";
 import { openExternalUrl } from "../../lib/openExternal";
+import { usePageKeydown } from "../app/usePageKeydown";
 import { Dialog } from "../ui/dialog";
 import { artifactOwnerChatId } from "../cto/ctoNavigation";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { ToolLogo } from "../terminals/ToolLogos";
+import { sessionToolUseLabel, ToolGlyph } from "../terminals/SessionToolUseMarks";
+import { WorkToolsMaximizeContext } from "../terminals/workToolsMaximize";
+import { useBrowserSignInWaiting } from "../../state/toolHoldStore";
+import { compareSessionToolUse, sessionToolUseKey } from "../../../shared/sessionToolUse";
 import { CtoOpenWorkList } from "../cto/CtoOpenWorkList";
 import { CtoRoutineRows } from "../cto/CtoRoutineRows";
 import { CtoEmptyLine } from "../cto/ctoSettingsUi";
@@ -23,18 +28,18 @@ import { botActivityLine } from "../../state/botsStore";
 import { listBotChildren } from "./botAgentChatApi";
 import { rememberBotChildren } from "./botChildChats";
 import { botChatFallbackPath, botChatPath } from "./BotsPage";
-import type { BotHomeView } from "./botHome";
+import { botCopyCall, type BotHomeView } from "./botHome";
 import { BotAppsPanel } from "./BotAppsPanel";
-import { BotComputerPanel } from "./BotComputerPanel";
+import { BotMoveSheet, BotToolPage, useBotComputer } from "./BotComputerPanel";
+import { botToolMark, botToolTabTitle, type BotToolMark } from "./BotComputerTools";
 import { BotReadFailed } from "./BotReadFailed";
 
-export type BotPanelTab = "activity" | "apps" | "memory" | "computer";
+export type BotPanelTab = "activity" | "apps" | "memory";
 
 const TABS: ReadonlyArray<{ id: BotPanelTab; label: string }> = [
   { id: "activity", label: "Activity" },
   { id: "apps", label: "Apps" },
   { id: "memory", label: "Memory" },
-  { id: "computer", label: "Computer" },
 ];
 
 const NOW_CHILD_CAP = 6;
@@ -208,6 +213,8 @@ export function BotSidePanel({
   turnsFinished,
   tab,
   onTabChange,
+  openTool,
+  onOpenTool,
   onOpenSettings,
   onClose,
   sheet = false,
@@ -223,49 +230,104 @@ export function BotSidePanel({
   turnsFinished: number;
   tab: BotPanelTab;
   onTabChange: (tab: BotPanelTab) => void;
+  /** The tool on screen in `tab`'s place ("browser", "screen", another open tool's key); the panel gives it the room. */
+  openTool: string | null;
+  onOpenTool: (tool: string | null) => void;
   onOpenSettings: (section?: string) => void;
   onClose: () => void;
   sheet?: boolean;
 }) {
   const accent = BOT_PAGE_ACCENT;
-  return (
-    <aside
-      className="ade-cto-panel"
-      data-sheet={sheet ? "true" : undefined}
-      aria-label={`${bot.name} profile`}
-      data-testid="bot-side-panel"
-      style={{ "--cto-accent": accent } as React.CSSProperties}
+  const computer = useBotComputer({ bot, home, turnsFinished, turnActive, liveStep, openTool, onOpenTool });
+  const signInWaiting = useBrowserSignInWaiting(computer.seat.sessionId);
+  const [moving, setMoving] = useState(false);
+  const [takeOverSlot, setTakeOverSlot] = useState<HTMLElement | null>(null);
+  const [maximized, setMaximized] = useState(false);
+  // A sheet fills its window already, and only a tool can fill the page.
+  const canMaximize = !sheet && openTool != null;
+  const maximize = useMemo(() => ({ maximized, setMaximized, canMaximize, previewCard: false, screenTakeOver: false }), [canMaximize, maximized]);
+  useEffect(() => {
+    if (!canMaximize) setMaximized(false);
+  }, [canMaximize]);
+  usePageKeydown((event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    setMaximized(false);
+  }, { enabled: maximized });
+
+  const { seat, holds, uses } = computer;
+  const browserMark: BotToolMark = signInWaiting ? "needs" : botToolMark(holds.get("browser"), seat.browserUse != null);
+  const screenMark = botToolMark(holds.get("screen"), (seat.screen?.windows.length ?? 0) > 0);
+  const toolTab = (key: string, label: string, title: string, mark: BotToolMark, face: React.ReactNode = label) => (
+    <button
+      key={key}
+      type="button"
+      role="tab"
+      aria-selected={openTool === key}
+      aria-label={label}
+      title={title}
+      onClick={() => onOpenTool(key)}
+      data-testid={`bot-tab-${key}`}
     >
-      {sheet ? (
-        <button type="button" className="ade-cto-panel-close kit-icon-btn" aria-label="Close panel" title="Close panel" onClick={onClose}>
-          <X size={13} />
-        </button>
-      ) : null}
-      <header className="ade-cto-profile">
-        <div className="ade-cto-profile-halo" aria-hidden />
-        <BotAvatar look={bot.look} size={96} state={avatarState} offline={home.offline} title={`${bot.name}, ${statusPhrase.toLowerCase()}`} playbackGroup="bot-panel" />
-        <h2 className="ade-cto-profile-name" title={bot.name}>{bot.name}</h2>
-        <p className="ade-cto-profile-status" title={statusPhrase}>{statusPhrase}</p>
-        <div className="kit-seg ade-cto-tabs ade-bot-panel-tabs" data-case="sentence" role="tablist" aria-label="Panel">
-          {TABS.map((entry) => (
-            <button key={entry.id} type="button" role="tab" aria-selected={tab === entry.id} onClick={() => onTabChange(entry.id)}>
-              {entry.label}
+      {mark ? <span className="ade-bot-tab-mark" data-mark={mark} aria-hidden /> : null}
+      {face}
+    </button>
+  );
+  return (
+    <WorkToolsMaximizeContext.Provider value={maximize}>
+      <aside
+        className="ade-cto-panel"
+        data-sheet={sheet ? "true" : undefined}
+        data-tool-open={openTool ? "true" : undefined}
+        data-maximized={canMaximize && maximized ? "true" : undefined}
+        aria-label={`${bot.name} profile`}
+        data-testid="bot-side-panel"
+        style={{ "--cto-accent": accent } as React.CSSProperties}
+      >
+        <header className="ade-cto-profile">
+          {openTool ? null : (
+            <>
+              <div className="ade-cto-profile-halo" aria-hidden />
+              <BotAvatar look={bot.look} size={96} state={avatarState} offline={home.offline} title={`${bot.name}, ${statusPhrase.toLowerCase()}`} playbackGroup="bot-panel" />
+              <h2 className="ade-cto-profile-name" title={bot.name}>{bot.name}</h2>
+              <p className="ade-bot-lives" data-testid="bot-lives-on">
+                {home.kind === "none" ? null : <span className="min-w-0 truncate" title={`${bot.name} lives on ${home.label}`}>{home.label}</span>}
+                <button type="button" className="ade-cto-link" onClick={() => setMoving(true)} data-testid="bot-move-button">
+                  {home.kind === "none" ? "Choose a computer" : <><ArrowsLeftRight size={10} weight="bold" aria-hidden /> Move</>}
+                </button>
+              </p>
+            </>
+          )}
+          <div className="kit-seg ade-cto-tabs ade-bot-panel-tabs" data-case="sentence" role="tablist" aria-label="Panel">
+            {TABS.map((entry) => (
+              <button key={entry.id} type="button" role="tab" aria-selected={!openTool && tab === entry.id} onClick={() => onTabChange(entry.id)}>
+                {entry.label}
+              </button>
+            ))}
+            {toolTab("browser", "Browser", botToolTabTitle("browser", seat, browserMark), browserMark)}
+            {toolTab("screen", "Screen", botToolTabTitle("screen", seat, screenMark), screenMark)}
+            {uses.map((use) => toolTab(sessionToolUseKey(use), sessionToolUseLabel(use), sessionToolUseLabel(use), use.held ? "yours" : null, <ToolGlyph use={use} size={13} plain={false} />))}
+          </div>
+          {openTool ? <span ref={setTakeOverSlot} className="ade-bot-takeover-slot" /> : null}
+          {sheet ? (
+            <button type="button" className="ade-cto-panel-close kit-icon-btn" aria-label="Close panel" title="Close panel" onClick={onClose}>
+              <X size={13} />
             </button>
-          ))}
+          ) : null}
+        </header>
+        <div className="ade-cto-panel-body">
+          {openTool ? (
+            <BotToolPage computer={computer} tool={openTool} takeOverSlot={takeOverSlot} onMove={() => setMoving(true)} />
+          ) : tab === "activity" ? (
+            <BotActivityTab bot={bot} home={home} sessionId={sessionId} turnActive={turnActive} liveStep={liveStep} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
+          ) : tab === "apps" ? (
+            <BotAppsPanel bot={bot} home={home} />
+          ) : (
+            <BotMemoryTab bot={bot} home={home} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
+          )}
         </div>
-      </header>
-      <div className="ade-cto-panel-body">
-        {tab === "activity" ? (
-          <BotActivityTab bot={bot} home={home} sessionId={sessionId} turnActive={turnActive} liveStep={liveStep} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
-        ) : tab === "apps" ? (
-          <BotAppsPanel bot={bot} home={home} />
-        ) : tab === "memory" ? (
-          <BotMemoryTab bot={bot} home={home} turnsFinished={turnsFinished} onOpenSettings={onOpenSettings} />
-        ) : (
-          <BotComputerPanel bot={bot} home={home} turnsFinished={turnsFinished} />
-        )}
-      </div>
-    </aside>
+      </aside>
+      {moving ? <BotMoveSheet bot={bot} onClose={() => setMoving(false)} /> : null}
+    </WorkToolsMaximizeContext.Provider>
   );
 }
 
@@ -464,7 +526,7 @@ function BotActivityTab({
             : <CtoOpenWorkList items={memory.memory?.openWork ?? []} onChange={onOpenWork} ownerName={bot.name} compact />}
         </section>
       ) : home.kind === "none" ? (
-        <CtoEmptyLine icon={<Coffee size={14} />} hint="Choose where it lives in the Computer tab">No home yet</CtoEmptyLine>
+        <CtoEmptyLine icon={<Coffee size={14} />} hint="Choose a computer for it above">No home yet</CtoEmptyLine>
       ) : null}
     </>
   );
@@ -477,8 +539,10 @@ function BotActivityTab({
  * on a wake.
  */
 function BotRestingActivity({ bot }: { bot: BotSummary }) {
-  const copyRead = useAdeCloudAccountRead({ call: "botCopy" as const, botId: bot.id });
+  const copyRead = useAdeCloudAccountRead(botCopyCall(bot));
   const copy = copyRead.state.data?.available ? copyRead.state.data.copy : null;
+  // What it had open at that save: a record, never live.
+  const savedUses = useMemo(() => [...(copy?.toolUse ?? [])].sort(compareSessionToolUse), [copy?.toolUse]);
   const openWork = useMemo(() => noteLines(copy?.openWork), [copy?.openWork]);
   const working = bot.status?.working === true;
   const nowSection = (
@@ -547,6 +611,24 @@ function BotRestingActivity({ bot }: { bot: BotSummary }) {
           </ul>
         </section>
       ) : null}
+      {savedUses.length > 0 ? (
+        <section className="ade-cto-section" aria-label="Last had open" data-testid="bot-computer-saved">
+          <h3 className="ade-cto-section-title">Last had open</h3>
+          <ul className="ade-cto-list">
+            {savedUses.map((use) => (
+              <li key={sessionToolUseKey(use)}>
+                <div className="ade-cto-row" title={sessionToolUseLabel(use)}>
+                  <span className="ade-cto-row-icon"><ToolGlyph use={use} size={13} plain={false} /></span>
+                  <span className="ade-cto-row-body">
+                    <span className="ade-cto-row-title">{sessionToolUseLabel(use)}</span>
+                    <span className="ade-cto-row-detail">{`Used ${relativeWhen(use.lastUsedAt)}`}</span>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
       {copy.savedAt ? <p className="ade-cto-more">Saved {relativeWhen(copy.savedAt)}</p> : null}
     </>
   );
@@ -570,7 +652,7 @@ function BotMemoryTab({
     if (turnsFinished > 0) void refreshMemory();
   }, [refreshMemory, turnsFinished]);
   // A resting cloud home: the copy its computer saved to the account (reading wakes nothing).
-  const copyRead = useAdeCloudAccountRead(home.resting ? { call: "botCopy" as const, botId: bot.id } : null);
+  const copyRead = useAdeCloudAccountRead(home.resting ? botCopyCall(bot) : null);
   const notes = useMemo(() => noteLines(memory.memory?.memory), [memory.memory?.memory]);
 
   if (home.offline) {

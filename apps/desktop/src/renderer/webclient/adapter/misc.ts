@@ -73,6 +73,7 @@ import { createAndroidDeviceNamespace } from "./androidDevice";
 import { createComputerUseNamespace } from "./computerUse";
 import { createGithubNamespace, githubDisconnectedStatus } from "./githubStub";
 import { createProviderAccountsNamespace } from "./providerAccounts";
+import { scoutAwareToolCommands } from "./scoutToolCommands";
 import type { AdapterInfra, AdeNamespace, MiscCall } from "./types";
 import { assertProjectCtoScout } from "../../../main/services/bots/botRegistryWrites";
 import { assertWebRuntimePinRoutable, guardPinnedMembers, type RuntimePinArg, type RuntimePinScope } from "./runtimePinGuard";
@@ -1121,7 +1122,7 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
     zoom: zoom as AdeNamespace<"zoom">,
     layout: localNamespaces.layout as AdeNamespace<"layout">,
     tilingTree: localNamespaces.tilingTree as AdeNamespace<"tilingTree">,
-    workTools: createWorkToolsNamespace(call, infra),
+    workTools: createWorkToolsNamespace(infra),
     rebase: rebase as AdeNamespace<"rebase">,
     history: history as AdeNamespace<"history">,
     cto: createCtoNamespace(call, infra, commands),
@@ -1192,8 +1193,11 @@ export function createMiscNamespaces(infra: AdapterInfra): MiscNamespaces {
  * privilege of the surface that actually has one open, and a web tab echoing
  * its own picker would overwrite the desktop's truth on every phone.
  */
-function createWorkToolsNamespace(call: MiscCall, infra: AdapterInfra): AdeNamespace<"workTools"> {
+function createWorkToolsNamespace(infra: AdapterInfra): AdeNamespace<"workTools"> {
   const { client, commands, state } = infra;
+  // The same calls for a lane's tools and, through its home's bots scope, a scout's.
+  const tools = scoutAwareToolCommands(infra);
+  const call = <T>(action: string, args: unknown, fallback: T): Promise<T> => tools.call<T>(action, asRecord(args), { fallback });
   const listeners = new Map<(request: WorkToolShowRequest) => void, string>();
   let live: { projectId: string; subscriptionId: string; off: () => void } | null = null;
 

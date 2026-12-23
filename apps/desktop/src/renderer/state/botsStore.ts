@@ -156,11 +156,23 @@ function countBadges(byId: ReadonlyMap<BotId, BotSummary>): Snapshot["badges"] {
   return needsYou === snapshot.badges.needsYou && unread === snapshot.badges.unread ? snapshot.badges : { needsYou, unread };
 }
 
+/**
+ * A listed scout with the newest status known. Its home pushes a status at
+ * once and writes the account row a little later, so a list read in between
+ * still has the row before: it never takes back what the home already said.
+ */
+function withNewestStatus(held: BotSummary | undefined, bot: BotSummary): BotSummary {
+  const known = held?.status;
+  if (!known || !bot.status || known.homeDeviceId !== bot.status.homeDeviceId) return bot;
+  return Date.parse(known.updatedAt) > Date.parse(bot.status.updatedAt) ? { ...bot, status: known } : bot;
+}
+
 /** The new list, keeping every unchanged scout's object and the ids array when the set and order held. */
 function adopt(bots: readonly BotSummary[]): Pick<Snapshot, "ids" | "byId"> {
   const byId = new Map<BotId, BotSummary>();
-  for (const bot of bots) {
-    const held = snapshot.byId.get(bot.id);
+  for (const listed of bots) {
+    const held = snapshot.byId.get(listed.id);
+    const bot = withNewestStatus(held, listed);
     byId.set(bot.id, held && sameBot(held, bot) ? held : bot);
   }
   const ids = bots.map((bot) => bot.id);

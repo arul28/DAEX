@@ -33,13 +33,13 @@ import {
 } from "../../../shared/composioConnections";
 import { MAC_APPS_META, type MacAppId } from "../../../shared/types/macAppsIntegration";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
+import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { ComposioAppIcon, MacAppIcon } from "../settings/integrations/appIcons";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
-import { CardBannerButtons, CardError, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
+import { CardBannerButtons, CardError, CardHeading, CardReceipt, cardEscapeHandler, useCardAskerName } from "./composerCardParts";
 
 const BATCH_COLLAPSE_PREVIEW = 3;
 
@@ -147,7 +147,8 @@ export function ConnectionApprovalComposer({
   const visibleActions = expanded ? card.actions : card.actions.slice(0, BATCH_COLLAPSE_PREVIEW);
 
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = card.askedBy?.trim() || providerDisplayName(askerFamily);
+  const askerName = useCardAskerName(askerFamily);
+  const asker = card.askedBy?.trim() || askerName;
   const bgBadge = triggerLabel(card.trigger);
   const accent = hasDelete ? "#DC2626" : visual.accent;
 
@@ -338,7 +339,7 @@ export function ComposioConnectComposer({
   const [opened, setOpened] = useState(false);
   const visual = resolveAppVisual(card.toolkitSlug, "composio");
   const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const asker = useCardAskerName(askerFamily);
 
   const openSettings = () => {
     navigateToAppTarget({ kind: "settings", entryId: "integrations.apps", machineId: chatSettingsMachineId(scope) });
