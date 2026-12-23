@@ -94,6 +94,7 @@ import { LANES_MACHINE_FILTER_ALL } from "../../state/laneMachineFilterIds";
 import { useLanesPageMachines } from "./useLanesPageMachines";
 import { laneCompareBase, laneRebaseLine, useLaneRebaseNeeds, type LaneRebaseLine, type LaneRebaseScanMachine } from "./laneRebaseNeeds";
 import { confirmForeignLaneDeleted, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { deleteCloudLaneWithCheck, useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
 import { RestingCloudLaneDetail } from "./RestingCloudLaneDetail";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -1322,8 +1323,9 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     }
     setLaneBulkMenu(null);
     const foreignRow = foreignRowByKey.get(laneId);
-    // Nothing on an unreachable machine can be acted on.
-    if (foreignRow && machineBlockedReason(foreignRow)) return;
+    // Nothing on an unreachable machine can be acted on, but a sleeping DAEX
+    // Cloud computer's lane is the account's to wake, free or delete.
+    if (foreignRow && machineBlockedReason(foreignRow) && !cloudMachineKeyAtRest(foreignRow.pin)) return;
     setLaneContextMenu({ laneId, x: event.clientX, y: event.clientY });
   }, [foreignRowByKey, multiSelectedLaneIds]);
 

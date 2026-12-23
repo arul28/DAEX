@@ -30,7 +30,7 @@ import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { CloudCarriedSignIns, CloudPhoneState, CloudLaunchRecord as AccountCloudLaunchRecord, CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
 import type { CloudGitPreflight } from "../shared/cloudGitCredential";
 import type { CloudLaneLaunchAttachmentSource } from "../shared/cloudLaneLaunch";
-import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs } from "../shared/cloudSavedChats";
+import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, CloudSavedChatProofArgs, CloudSavedChatProofResult, CloudSavedChatReadArgs, CloudSavedChatsListArgs, CloudSavedChatsSettleArgs, CloudSavedChatsSettleResult, CloudSavedLaneDeleteArgs, CloudSavedSessionsEditArgs, CloudSessionEditResponse } from "../shared/cloudSavedChats";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
   LaneShareGuestBridge,
@@ -5799,6 +5799,8 @@ declare global {
           delete: (args: CloudSavedChatDeleteArgs) => Promise<void>;
           deleteLane: (args: CloudSavedLaneDeleteArgs) => Promise<void>;
           settle?: (args: CloudSavedChatsSettleArgs) => Promise<CloudSavedChatsSettleResult>;
+          /** Deletes, renames, pins, snoozes or settles sessions of a computer that is not awake. */
+          edit?: (args: CloudSavedSessionsEditArgs) => Promise<CloudSessionEditResponse>;
           /**
            * One proof picture a saved chat cited (a still for a video), from
            * the account with no wake. By the chat's own saved copy, never the

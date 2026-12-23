@@ -2134,6 +2134,10 @@ export type CloudChatRowInput = {
    * Omitted by older computers; null when unsettled.
    */
   settledAt?: string | null;
+  /** Pinned in Work. Older computers leave it out. */
+  pinned?: boolean;
+  /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
+  snoozedUntil?: string | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2297,6 +2301,60 @@ export type CloudChatSettleResponse = {
   settledAt: string | null;
 };
 
+/**
+ * What a client does to a chat, CLI or shell whose computer is not awake. The
+ * saved lists show it at once, and the computer does the same to its own
+ * session at its next wake. A key left out is no change.
+ */
+export type CloudSessionEdit = {
+  title?: string;
+  pinned?: boolean;
+  /** ISO timestamp the snooze ends; null wakes it. */
+  snoozedUntil?: string | null;
+  /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
+  settled?: boolean;
+  /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
+  deleted?: boolean;
+  /**
+   * With `deleted`: the person was told it can't be undone. A delete whose
+   * computer is gone needs it (else 409 `computer_gone`): only the saved copy
+   * is left. With a computer it changes nothing.
+   */
+  permanent?: boolean;
+};
+
+/** `POST /cloud/chats/:machine/edits` request: one edit for up to `CLOUD_SESSION_EDIT_MAX_IDS` sessions. */
+export type CloudSessionEditRequest = { sessionIds: string[]; edit: CloudSessionEdit };
+
+export const CLOUD_SESSION_EDIT_MAX_IDS = 200;
+
+/**
+ * Its answer: the sessions that changed. An undo (`deleted: false`) names only
+ * the deletes it took back; one left out was read by the computer already, so
+ * it comes back from that computer's Recently deleted.
+ */
+export type CloudSessionEditResponse = { ok: true; sessionIds: string[] };
+
+/** One change the computer has yet to make (`GET /cloud/chats/:machine/edits`). */
+export type CloudPendingSessionEdit = {
+  sessionId: string;
+  title?: string;
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  /** A CLI's settle; a chat's travels on its saved row. */
+  settledAt?: string | null;
+  deleted?: true;
+  /** Names this version of the edit in the computer's answer. */
+  updatedAt: number;
+};
+
+/** `GET /cloud/chats/:machine/edits?after=`: at most `CLOUD_PENDING_EDITS_MAX`; `nextCursor` is the next page's `after`, null on the last. */
+export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
+export const CLOUD_PENDING_EDITS_MAX = 500;
+
+/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
+
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
   /** Newest part first. Each `text` is JSON lines of chat events. */
@@ -2313,6 +2371,9 @@ export type CloudChatTranscriptPage = {
  * session and name itself with `instanceId` in the body or `x-ade-instance`):
  *
  *   GET    /cloud/projects/overview?origin=          CloudProjectOverview   (never wakes)
+ *   POST   /cloud/chats/:m/edits                     CloudSessionEditResponse   (never wakes: CloudSessionEditRequest)
+ *   GET    /cloud/chats/:m/edits                     CloudPendingSessionEdits   (from the computer)
+ *   POST   /cloud/chats/:m/edits/applied             { ok: true }   (from the computer: CloudSessionEditsAppliedRequest)
  *   POST   /cloud/chats/:m/:c/messages               CloudChatMessageAddResult   (201 new, 200 the same id again)
  *   GET    /cloud/chats/:m/:c/messages               { messages: CloudChatQueuedMessage[] }
  *   DELETE /cloud/chats/:m/:c/messages/:msg          CloudChatQueuedMessage   (cancel while queued; 409 `message_taken`)
@@ -2791,11 +2852,12 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * (`POST /cloud/instances/:id/booted` `features`). `chat_queue`: it drains
  * the chat message queue. `chat_controls`: it applies a queued message's
  * `settings.controls` before sending it, and never sends one whose required
- * controls it could not apply. A computer that reported no list is an older
+ * controls it could not apply. `session_edits`: it does what a client did to
+ * its chats while it rested. A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -3019,6 +3081,10 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
+  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  pinned?: boolean;
+  snoozedUntil?: string | null;
+  settledAt?: string | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {

@@ -27,6 +27,7 @@ import { extractError } from "../../lib/format";
 import { unionSlotIdForBinding, usePinTargetsTab } from "../../state/crossMachineLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
 import { requireChatPin, withChatPin } from "../chat/chatMachinePin";
 import type { CloudLaneDeleteOptions } from "../../../shared/cloudLaneLife";
 
@@ -98,6 +99,8 @@ export const WorkManageLaneDialogHost = memo(function WorkManageLaneDialogHost({
     }
     setPinnedLanes(pinnedLane ? [pinnedLane] : []);
     setPinnedLanesLoaded(false);
+    // Nothing to read from a sleeping computer: the dialog keeps the lane it opened with.
+    if (cloudMachineKeyAtRest(foreignPin)) return;
     void refreshManagedLanes({ includeStatus: true }).catch((error) => {
       // A fresh copy of a lane the dialog already shows. An asleep or away
       // machine (a DAEX Cloud computer at rest) is no failure: the dialog keeps
@@ -238,6 +241,9 @@ export const WorkManageLaneDialogHost = memo(function WorkManageLaneDialogHost({
 
   if (!laneId || !lane) return null;
 
+  // A sleeping DAEX Cloud lane is managed from the account, on its Computer tab.
+  const resting = cloudLaneIds != null && cloudMachineKeyAtRest(runtimePin) != null;
+
   return (
     <ManageLaneDialog
       open
@@ -258,6 +264,7 @@ export const WorkManageLaneDialogHost = memo(function WorkManageLaneDialogHost({
       onArchive={handleArchive}
       onDelete={handleDelete}
       onAppearanceChanged={() => refreshManagedLanes({ includeStatus: false })}
+      {...(resting ? { resting, initialTab: "computer" as const } : {})}
     />
   );
 });

@@ -2,7 +2,7 @@
 import SwiftUI
 
 @MainActor
-private enum WorkPreviewData {
+enum WorkPreviewData {
   // The lane mirrors the local .ade database in this worktree. This checkout
   // does not currently have saved chat sessions, so the chat transcript below
   // is representative data attached to that real lane.

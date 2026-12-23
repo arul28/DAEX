@@ -46,7 +46,8 @@ import {
 } from "../../state/crossMachineLanes";
 import { SupersededLifecycleWriteError, withOptimisticLifecycle } from "../../state/sessionLifecycleOptimism";
 import { settleLifecyclePatch, unsettleLifecyclePatch } from "../../lib/sessionLifecycleOverlay";
-import { savedChatsSettleMachineKey, PartialSavedChatsSettleError, settleSavedCloudChats } from "../../state/cloudSavedChatsSync";
+import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
+import { PartialSavedChatsSettleError, settleSavedCloudChats } from "../../state/cloudSavedSessionEdits";
 import { resolveLaneAccentColor } from "../../../shared/laneColorPalette";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { LaneCloudMarker } from "./LaneMachineMarker";
@@ -398,7 +399,6 @@ function resolveSessionMenuReadOnlyReason(args: {
   disabledReason: string | null;
   reconnectingMachineName: string | null;
   foreignRow?: CrossMachineLaneRow;
-  cloudSavedCopy?: boolean;
 }): string | null {
   if (args.disabledReason) return args.disabledReason;
   const { foreignRow } = args;
@@ -406,10 +406,6 @@ function resolveSessionMenuReadOnlyReason(args: {
     return args.reconnectingMachineName != null ? `Reconnecting to ${args.reconnectingMachineName}…` : null;
   }
   if (foreignRow.online && foreignRow.binding != null) return null;
-  if (foreignRow.computerGone) return "Computer deleted";
-  if (foreignRow.cloudResting) {
-    return args.cloudSavedCopy ? "Computer is asleep" : `${foreignRow.machineName} is asleep`;
-  }
   return `${foreignRow.machineName} is unavailable`;
 }
 
@@ -2261,7 +2257,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       group.ids,
       settleLifecyclePatch(),
       async () => {
-        const savedMachineKey = savedChatsSettleMachineKey(group.pin);
+        const savedMachineKey = cloudMachineKeyAtRest(group.pin);
         if (!savedMachineKey) return window.ade.sessions.settleMany(group.ids, group.pin);
         try {
           return await settleSavedCloudChats(savedMachineKey, group.ids, true, group.pin);
@@ -2295,7 +2291,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       group.ids,
       unsettleLifecyclePatch(),
       async (): Promise<string[]> => {
-        const savedMachineKey = savedChatsSettleMachineKey(group.pin);
+        const savedMachineKey = cloudMachineKeyAtRest(group.pin);
         if (savedMachineKey) {
           try {
             return await settleSavedCloudChats(savedMachineKey, group.ids, false, group.pin);
@@ -3503,18 +3499,20 @@ export const SessionListPane = React.memo(function SessionListPane({
             worktreePath: sessionLane?.worktreePath,
             binding: foreignRow?.binding ?? projectBinding,
           });
-          const readOnlyReason = resolveSessionMenuReadOnlyReason({
-            disabledReason,
-            reconnectingMachineName,
-            foreignRow,
-            cloudSavedCopy: session.cloudSavedCopy,
-          });
+          // A DAEX Cloud computer that is not awake has its own full menu: the
+          // account takes the changes. A lane being deleted takes none.
+          const cloudAtRest = !disabledReason
+            && cloudMachineKeyAtRest(foreignRow?.binding ?? resolveSessionRuntimePin(session)) != null;
+          const readOnlyReason = cloudAtRest
+            ? null
+            : resolveSessionMenuReadOnlyReason({ disabledReason, reconnectingMachineName, foreignRow });
           onContextMenu(
             session,
             e,
             foreignRow?.binding,
             foreignRow?.machineName,
-            options?.laneActions,
+            // Asleep, the lane's own actions are in every row's menu.
+            options?.laneActions ?? (cloudAtRest && foreignRow ? foreignSingletonLaneActions(foreignRow) : null),
             // Every row offers "Open in", singleton or grouped: one menu shape.
             openIn ?? null,
             sessionLane?.laneType,
@@ -3672,19 +3670,6 @@ export const SessionListPane = React.memo(function SessionListPane({
   ): SessionContextMenuLaneActions | null => {
     const binding = row.binding;
     if (!binding) return null;
-    if (row.computerGone) {
-      return {
-        laneId: row.lane.id,
-        laneName: row.lane.name,
-        open: ({ x, y }) => triggerForeignLaneContextMenu(
-          row.lane,
-          binding,
-          row.machineName,
-          row.machineId,
-          { preventDefault: () => {}, clientX: x, clientY: y },
-        ),
-      };
-    }
     return {
       laneId: row.lane.id,
       laneName: row.lane.name,
@@ -6285,7 +6270,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         event,
         foreignRow?.binding,
         foreignRow?.machineName,
-        null,
+        foreignRow && cloudMachineKeyAtRest(foreignRow.binding) ? foreignSingletonLaneActions(foreignRow) : null,
         openIn ?? null,
         lane?.laneType,
         boardUnion.waitingReasons.get(session.id) ?? null,

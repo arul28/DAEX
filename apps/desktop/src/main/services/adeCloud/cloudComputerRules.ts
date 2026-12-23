@@ -125,3 +125,71 @@ export class CloudComputerLaneLimitError extends AdeExpectedError {
     super(archivedLaneName != null ? cloudComputerArchivedLaneMessage(archivedLaneName) : CLOUD_COMPUTER_ONE_LANE_MESSAGE, "user");
   }
 }
+
+/**
+ * A chat or an agent CLI refused in the main checkout of a cloud computer. It
+ * holds one lane, the one people see and delete, and its main checkout is only
+ * the copy that lane was made from. Names the lane, so an agent can go again.
+ */
+export class CloudComputerMainCheckoutError extends AdeExpectedError {
+  constructor(lane: { id: string; name: string }) {
+    super(
+      `Work on this ${BRAND.CLOUD_NAME} computer goes in its lane "${lane.name}", not in the main checkout. Use that lane (${lane.id}), or name no lane.`,
+      "user",
+    );
+  }
+}
+
+type CloudComputerLane = { id: string; name: string; color: string | null };
+export type CloudComputerLaneReader = {
+  getCloudComputerLane?: () => CloudComputerLane | null;
+  getPrimaryLane?: () => { laneId: string } | null;
+};
+
+/**
+ * The lane a session in a cloud computer's main checkout is filed under in its
+ * saved copy: the lane the computer holds, the only one people see. Null for
+ * every other session.
+ */
+export function cloudLaneOfMainCheckout(laneService: CloudComputerLaneReader, laneId: string | null | undefined): CloudComputerLane | null {
+  const cloudLane = laneId ? laneService.getCloudComputerLane?.() ?? null : null;
+  return cloudLane && laneService.getPrimaryLane?.()?.laneId === laneId ? cloudLane : null;
+}
+
+/**
+ * Session rows as every list on every device gets them: one in the main
+ * checkout reads as the lane the computer holds, so it shows there and can be
+ * deleted. The row in the database keeps its own lane, where it runs.
+ */
+export function filedInCloudLane<T extends { laneId: string; laneName: string }>(
+  laneService: CloudComputerLaneReader | null | undefined,
+  rows: T[],
+): T[] {
+  const cloudLane = laneService?.getCloudComputerLane?.() ?? null;
+  const mainCheckoutId = cloudLane ? laneService?.getPrimaryLane?.()?.laneId : null;
+  if (!cloudLane || !mainCheckoutId) return rows;
+  return rows.map((row) => (row.laneId === mainCheckoutId ? { ...row, laneId: cloudLane.id, laneName: cloudLane.name } : row));
+}
+
+/** The lanes a list of one lane reads: the cloud lane's list has the main checkout's rows too. */
+export function laneIdsListedAs(laneService: CloudComputerLaneReader | null | undefined, laneId: string): string[] {
+  const mainCheckoutId = laneService?.getCloudComputerLane?.()?.id === laneId ? laneService.getPrimaryLane?.()?.laneId : null;
+  return mainCheckoutId ? [laneId, mainCheckoutId] : [laneId];
+}
+
+/**
+ * The lane a new chat or agent CLI starts in. On a cloud computer that holds a
+ * lane, none named means that lane, and its main checkout is refused. Anywhere
+ * else the caller's own choice stands.
+ */
+export function laneForNewWork(
+  laneService: CloudComputerLaneReader,
+  requested: string | null | undefined,
+): string {
+  const laneId = requested?.trim() ?? "";
+  const cloudLane = laneService.getCloudComputerLane?.() ?? null;
+  if (!cloudLane || laneId === cloudLane.id) return laneId;
+  if (!laneId) return cloudLane.id;
+  if (cloudLaneOfMainCheckout(laneService, laneId)) throw new CloudComputerMainCheckoutError(cloudLane);
+  return laneId;
+}

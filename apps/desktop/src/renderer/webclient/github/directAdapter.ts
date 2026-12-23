@@ -1,4 +1,5 @@
 import { appGrantAllowsCapability, appInstallationGrantForOwner } from "../../../shared/github/githubAppGrant";
+import { GITHUB_APP_INSTALL_URL } from "../../../shared/github/githubAppIdentity";
 import { encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
 import type {
   GithubDirectClientState,
@@ -217,7 +218,7 @@ export function createWebGithubDirectNamespace(account: WebGithubAccountSource) 
     const approval = () => {
       const code = "github_app_repo_create_needs_approval";
       const manageUrl = grant.manageUrl ?? (grant.installed
-        ? "https://github.com/settings/installations" : "https://github.com/apps/daex-dev/installations/new");
+        ? "https://github.com/settings/installations" : GITHUB_APP_INSTALL_URL);
       const githubNewUrl = "https://github.com/new?name=" + encodeURIComponent(repoName);
       return Object.assign(new Error(encodeCodedErrorMessage(code, "Approve repository creation on GitHub or create the repository there.")),
         { code, manageUrl, githubNewUrl });

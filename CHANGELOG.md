@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.152] - 2026-12-22
+
+Zero-GitHub onboarding with private DAEX project hosting and one-click Publish to GitHub, live Android touch and low-latency iPhone Duo streaming, unified DAEX Voice with 1 fps live watch, faster session imports, flat account-first project lists, and web and desktop surveys.
+
+### Desktop and web
+
+- Zero-GitHub onboarding, private hosting and publishing: instant first-prompt project creation without GitHub, private Cloudflare Artifacts Git storage with automatic recovery saves, merge-to-main Finish and Undo for non-GitHub projects, one-click Publish to GitHub (desktop, CLI, serverless web and iPhone), on-demand project copies across desktop, web, iPhone, CLI and DAEX MCP, flat account-first project lists with live icons and names, redesigned project and provider sign-in flows, account-synced desktop and web surveys, and corrected `daex-for-github` install URLs (#3653, #3661).
+- Devices and streaming: live touch for Android emulators, unified floating menu for Cloud iPhone, steady iPhone Duo folds on desktop and web, low-latency iPhone Duo streaming with live input and Floating Orb controls, and smarter default app selection in multi-app iOS repositories (#3645, #3646, #3655).
+- Voice, imports and reliability: unified DAEX Voice backends with 1 fps live watch and call deeplinks, faster session import with Continue as chat for more providers, cloud computers staying awake for running helpers with less repeated work, actionable unsent-message toasts and bounded Scout loading, stable chat thread positioning with in-app links, CTO and Scouts staying on their own page, and non-overlapping usage pills (#3644, #3647, #3649, #3651, #3652, #3654, #3657).
+
+### iOS
+
+- Zero-GitHub instant project start from the Hub composer, native Publish to GitHub, flat account-first Hub project list, redesigned New Chat composer with Light and Dark cloud sky and Duo fold draft carry, and keeping CTO and Scouts on their own page (#3643, #3651, #3653, #3661).
+
 ## [1.2.151] - 2026-12-22
 
 T3 Code project and chat import, Claude Opus 5.6 and Sonnet 5.6 support, remote and DAEX Cloud diagnostics, major brain freeze and chat continuity fixes, and iPhone dialog and pagination improvements.
@@ -3207,7 +3221,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.151...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.152...HEAD
+[1.2.152]: https://github.com/arul28/DAEX/compare/v1.2.151...v1.2.152
 [1.2.151]: https://github.com/arul28/DAEX/compare/v1.2.150...v1.2.151
 [1.2.150]: https://github.com/arul28/DAEX/compare/v1.2.149...v1.2.150
 [1.2.149]: https://github.com/arul28/DAEX/compare/v1.2.148...v1.2.149

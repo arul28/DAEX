@@ -76,6 +76,7 @@ import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../..
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
+import { cloudLaneOfMainCheckout } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import type { AdeRuntime } from "../../bootstrap";
 import { restPrWakeWatches } from "../power/cloudRestWake";
 import { readRuntimePrWatchSnapshots } from "../runtime/runtimeWorkSummary";
@@ -787,6 +788,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     // Undefined: unknown (the lane list could not be read), never "no color".
     const laneColorOf = async (runtime: AdeRuntime, laneId: string | null | undefined): Promise<string | null | undefined> => {
       if (!laneId) return null;
+      const shown = cloudLaneOfMainCheckout(runtime.laneService, laneId);
+      if (shown) return cloudLaneColorOf(shown.color);
       const lanes = await runtimeLanes(runtime);
       return lanes ? cloudLaneColorOf(lanes.find((lane) => lane.id === laneId)?.color) : undefined;
     };
@@ -830,8 +833,21 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const previousMark = state.sessions[row.id];
         if (knownColor === undefined && previousMark === undefined) return;
         const laneColor = knownColor !== undefined ? knownColor : /\|(#[0-9a-f]{6})$/.exec(previousMark ?? "")?.[1] ?? null;
+        // A session in the main checkout is saved under the lane this computer holds.
+        const shownLane = cloudLaneOfMainCheckout(runtime.laneService, row.laneId);
+        // Its pin, snooze, settle and name can change with no new text; a row with none keeps the mark it had.
+        const set = JSON.stringify({
+          pinned: row.pinned || undefined,
+          snoozedUntil: row.snoozedUntil || undefined,
+          settledAt: row.settledAt || undefined,
+          title: row.manuallyNamed ? row.title : undefined,
+          laneId: shownLane?.id,
+          laneName: shownLane?.name,
+        });
+        const marks = set === "{}" ? "" : `|${createHash("sha256").update(set).digest("hex").slice(0, 16)}`;
         // The lane's color is in the mark: a lane recolored (or a copy saved before rows carried it) is sent again.
-        const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${row.status}${laneColor ? `|${laneColor}` : ""}`;
+        const markEnd = `${row.status}${marks}${laneColor ? `|${laneColor}` : ""}`;
+        const mark = `${window?.endOffset ?? "none"}|${snapshotMark}|${markEnd}`;
         if (state.sessions[row.id] === mark) return;
         let snapshot: string | null = null;
         let snapshotReadFailed = false;
@@ -847,7 +863,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         // If reading the snapshot failed (e.g., mid-write torn JSON), omit its mtime from the
         // stored mark so the next rest-save retries reading the snapshot once it settles.
         const storedMark = snapshotReadFailed
-          ? `${window?.endOffset ?? "none"}||${row.status}${laneColor ? `|${laneColor}` : ""}`
+          ? `${window?.endOffset ?? "none"}||${markEnd}`
           : mark;
         let format: "text" | "xterm" = "text";
         let text: string;
@@ -868,8 +884,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const rowInput: CloudSessionRowInput = {
           kind: isCli ? "cli" : "shell",
           title: redactSecrets(row.title ?? "").slice(0, 300) || null,
-          laneId: row.laneId ?? null,
-          laneName: redactSecrets(row.laneName ?? "").slice(0, 200) || null,
+          laneId: shownLane?.id ?? row.laneId ?? null,
+          laneName: redactSecrets(shownLane?.name ?? row.laneName ?? "").slice(0, 200) || null,
           toolType: isCli ? row.toolType ?? null : null,
           projectKey: projectKey(runtime),
           projectId: registryIdOf.get(runtime) ?? runtime.projectId,
@@ -877,8 +893,18 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
           status: row.status ?? null,
           lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
           laneColor,
+          pinned: row.pinned === true,
+          snoozedUntil: row.snoozedUntil ?? null,
+          settledAt: row.settledAt ?? null,
         };
+        // Deleted since this save listed it, or while its copy was on the way: nothing else would take that copy off the account again.
+        const deleted = () => !runtime.sessionService.get(row.id);
+        if (deleted()) return;
         await api.putSessionCopy(machineKey, row.id, { instanceId, row: rowInput, format, text, lineCount });
+        if (deleted()) {
+          await api.deleteSavedSession(machineKey, row.id);
+          return;
+        }
         state.sessions[row.id] = storedMark;
         report.sessions += 1;
       } catch (error) {

@@ -870,6 +870,11 @@ export async function withBotLink<T extends Pick<ComputerRow, "instance_id"> & P
   return row;
 }
 
+/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
+export function namesFeature(list: string | null | undefined, feature: string): boolean {
+  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
+}
+
 export async function ownedComputer(env: CloudEnv, userId: string, instanceId: string): Promise<ComputerRow | null> {
   return await withBotLink(env, await env.DB.prepare("select * from cloud_computers where instance_id = ? and user_id = ? and deleted_at is null")
     .bind(instanceId, userId).first<ComputerRow>());
