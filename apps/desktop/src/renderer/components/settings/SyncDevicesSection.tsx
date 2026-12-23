@@ -492,17 +492,18 @@ export function ThisMacCard({
             editable
           />
           <div style={{ minWidth: 0, flex: 1, display: "grid", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center", gap: 8 }}>
+            {/* A long version ("1.2.153-beta.2 · brain 1.2.153-beta.3") takes its own line, so neither it nor the name is cut. */}
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px 8px", minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, maxWidth: "100%" }}>
                 <MachineNameRow
                   name={machineName}
                   busy={busy}
                   accountSignedIn={accountSignedIn}
                   onSave={saveMachineName}
                 />
-                <span style={{ ...helperTextStyle, fontSize: 11, whiteSpace: "nowrap" }}>This computer</span>
-                {runningVersion ? <VersionChip version={runningVersion} /> : null}
+                <span style={{ ...helperTextStyle, fontSize: 11, whiteSpace: "nowrap", flexShrink: 0 }}>This computer</span>
               </div>
+              {runningVersion ? <VersionChip version={runningVersion} /> : null}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               {!hideDirectorySummary && accountSignedIn ? (
@@ -883,7 +884,7 @@ function MachineNameRow({
 
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-      <span style={nameStyle}>{name}</span>
+      <span style={nameStyle} title={name}>{name}</span>
       <button
         type="button"
         aria-label={`Rename ${name}`}

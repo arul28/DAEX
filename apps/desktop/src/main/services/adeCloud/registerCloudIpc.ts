@@ -70,6 +70,7 @@ import type { CloudProvider } from "./cloudProvider";
 import { setCloudAsleepCheck, setCloudRestChanged, setCloudUpdateBlocker, setCloudWakeForUse } from "./cloudWakeHook";
 import { startCloudSleepWatch } from "./cloudSleepWatch";
 import { setCloudDesktopActions } from "./cloudDesktopActions";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { sendToAllWindows } from "./broadcast";
 import {
@@ -181,7 +182,7 @@ export function registerCloudIpc(args: {
     account,
     directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     deviceName: () => hostname(),
-    runningVersion: () => app.getVersion(),
+    runningVersion: () => effectiveAppVersion(app.getVersion()),
     logger,
     onDirectoryUnavailable: (error) => logger.warn("cloud.account_directory_unavailable", { error: getErrorMessage(error) }),
     tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
@@ -1180,7 +1181,7 @@ function readPick(value: unknown): { push: boolean; instanceIds: string[] } | nu
 function releasedAdeVersion(): string | null {
   if (!app.isPackaged) return null;
   if (normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL) === "alpha") return null;
-  const version = app.getVersion().trim();
+  const version = effectiveAppVersion(app.getVersion()).trim();
   return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) ? version : null;
 }
 

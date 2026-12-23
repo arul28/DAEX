@@ -12,6 +12,8 @@ import {
   writeFileFsyncSync,
   type WindowsLockRetryOptions,
 } from "./layerFileIo";
+import { lockOwnerIsGone, ownProcessStartId } from "../lockFile";
+import { processWide } from "../processWide";
 import {
   hasConfiguredPublicKeys,
   parseAndVerifyLayerManifest,
@@ -47,8 +49,8 @@ import {
 /**
  * Atomic on-disk store for signed JS/skills layers under `<adeHome>/layers/<component>/`.
  *
- * Pure Node built-ins only (`node:crypto`, `node:fs`, `node:path`) — zero
- * Electron or product-specific imports. Uses temp-write + fsync + atomic rename
+ * Node built-ins and the shared lock and file helpers only — zero Electron or
+ * product-specific imports. Uses temp-write + fsync + atomic rename
  * with Windows transient file-lock retries (`EPERM`/`EACCES`/`EBUSY`) and `.lkg`
  * recovery so a crash or corrupt `state.json` fails closed to the built-in bundle.
  */
@@ -60,8 +62,11 @@ const STAGING_DIR_NAME = "staging";
 const STATE_LOCK_FILENAME = ".state.lock";
 const STATE_LOCK_REAP_PREFIX = ".state.lock.reap-";
 const STATE_LOCK_MAX_REAP_GENERATIONS = 8;
-const PROCESS_REAP_NONCE = crypto.randomBytes(8).toString("hex");
+const PROCESS_REAP_NONCE = processWide("layerStore.nonce", () => crypto.randomBytes(8).toString("hex"));
+const heldStateLockTokens = processWide("layerStore.held", () => new Set<string>());
 const STATE_LOCK_EMPTY_STALE_MS = 2_000;
+/** A claim whose record took this long to write is given up: another process may be removing it as empty. */
+const STATE_LOCK_CLAIM_LIMIT_MS = 1_000;
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_POLL_WAITS_MS = [2, 5, 10, 20, 35, 50] as const;
 const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -86,36 +91,13 @@ function approxOsBootTimeMs(nowMs = Date.now()): number {
   return Number.isFinite(uptimeMs) && uptimeMs >= 0 ? Math.floor(nowMs - uptimeMs) : 0;
 }
 
-/**
- * On Linux, reads `/proc/<pid>/stat` field 22 (`starttime` in 100 Hz ticks since
- * boot) synchronously with zero subprocesses to detect same-boot PID recycling.
- * Returns `null` on non-Linux or if unreadable.
- */
-function readLinuxProcessStartTimeMs(pid: number, currentBootMs: number): number | null {
-  if (process.platform !== "linux" || currentBootMs <= 0) return null;
-  try {
-    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const closeParen = raw.lastIndexOf(")");
-    if (closeParen < 0) return null;
-    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
-    // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
-    const startTicks = Number(fields[19]);
-    if (!Number.isFinite(startTicks) || startTicks < 0) return null;
-    // Linux USER_HZ is 100 ticks/sec (10 ms/tick) across standard x86_64/arm64 kernels.
-    return currentBootMs + startTicks * 10;
-  } catch {
-    return null;
-  }
-}
-
-function isLockHolderPidAlive(pid: number): boolean {
+function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // Only ESRCH confirms the owner is dead; EPERM or any other error means
-    // ownership is inconclusive and the lock must NOT be reclaimed.
+    // Only ESRCH confirms the process is dead; EPERM or any other error is inconclusive.
     return errorCodeOf(error) !== "ESRCH";
   }
 }
@@ -143,35 +125,38 @@ function inspectStaleLock(lockPath: string, currentRealMs: number): { stale: boo
   const lines = trimmed.split(/\r?\n/);
   const holderPid = Number(lines[0]);
   const stampedMs = Number(lines[1]);
+  const startId = lines[4]?.trim() || null;
   const bootMs = approxOsBootTimeMs(currentRealMs);
   // A lock created before the current OS boot cannot belong to a live owner
-  // (even if the PID was recycled after reboot).
-  const predatesCurrentBoot = Number.isFinite(stampedMs)
+  // (even if the PID was recycled after reboot). A start id says so exactly;
+  // this sum is for locks without one (Windows, older builds).
+  const predatesCurrentBoot = !startId
+    && Number.isFinite(stampedMs)
     && stampedMs > 0
     && bootMs > 0
     && stampedMs < bootMs - OS_BOOT_TOLERANCE_MS;
   if (predatesCurrentBoot) {
     return { stale: true, content: raw };
   }
-  // Never reap a lock owned by the current process or any still-live PID whose
-  // process start time is consistent with the lock timestamp.
-  if (!Number.isInteger(holderPid) || holderPid <= 0 || holderPid === process.pid) {
-    return { stale: false, content: raw };
-  }
-  if (!isLockHolderPidAlive(holderPid)) {
-    return { stale: true, content: raw };
-  }
-  // Same-boot PID recycle check on Linux via `/proc/<pid>/stat` starttime.
-  if (Number.isFinite(stampedMs) && stampedMs > 0) {
-    const procStartMs = readLinuxProcessStartTimeMs(holderPid, bootMs);
-    if (procStartMs !== null && procStartMs > stampedMs + OS_BOOT_TOLERANCE_MS) {
-      return { stale: true, content: raw };
-    }
-  }
-  return { stale: false, content: raw };
+  if (!Number.isInteger(holderPid) || holderPid <= 0) return { stale: false, content: raw };
+  // The lock is held within one synchronous call, so one under this process's
+  // own id is only its own when it carries this process's nonce. Any other is
+  // from an earlier process that had the same id.
+  if (holderPid === process.pid) return { stale: !raw.includes(`\n${PROCESS_REAP_NONCE}\n`), content: raw };
+  return {
+    stale: lockOwnerIsGone(
+      { id: null, pid: holderPid, startId, createdAtMs: stampedMs > 0 ? stampedMs : stat.mtimeMs },
+      { heldBriefly: true },
+    ),
+    content: raw,
+  };
 }
 
 /**
+ * The same takeover as `lockFile.ts`, kept apart because this lock is not
+ * JSON: an older build reads line 1 as the process id, and would never remove
+ * a lock it cannot read that from.
+ *
  * Serializes stale-lock reclamation through generation-numbered guard files
  * keyed to the dead lock's content hash (`.state.lock.reap-<digest>-<gen>`).
  *
@@ -611,11 +596,16 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       let fd: number | null = null;
       let createdClaim = false;
       try {
+        const claimedAtMs = Date.now();
         fd = fs.openSync(stateLockPath, "wx", 0o600);
         createdClaim = true;
-        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n${PROCESS_REAP_NONCE}\n`, "utf8");
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n${PROCESS_REAP_NONCE}\n${ownProcessStartId() ?? ""}\n`, "utf8");
+        const isLate = Math.abs(Date.now() - claimedAtMs) > STATE_LOCK_CLAIM_LIMIT_MS;
+        // Through the open file, which is ours in any case: empty again, it is reaped by its age.
+        if (isLate) fs.ftruncateSync(fd, 0);
         fs.closeSync(fd);
         fd = null;
+        if (isLate) continue;
         // Verify our claim was not reaped as an empty file during a pause
         // between `openSync("wx")` and `writeFileSync` before entering the
         // critical section.
@@ -626,6 +616,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           confirmed = false;
         }
         if (confirmed) {
+          heldStateLockTokens.add(token);
           return { token, reapedStale };
         }
         continue;
@@ -667,6 +658,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
             if (
               existingRaw.startsWith(`${process.pid}\n`)
               && existingRaw.includes(`\n${PROCESS_REAP_NONCE}\n`)
+              && !heldStateLockTokens.has(existingRaw.split("\n")[2]!)
             ) {
               retryWindowsSyncLock(() => fs.unlinkSync(stateLockPath));
               continue;
@@ -694,6 +686,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   };
 
   const releaseStateLock = (lease: { token: string; reapedStale: boolean }): void => {
+    heldStateLockTokens.delete(lease.token);
     try {
       const raw = fs.readFileSync(stateLockPath, "utf8");
       if (!raw.includes(lease.token)) {
@@ -1576,7 +1569,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         const pidMatch = STAGING_WRITER_PID_RE.exec(entry.name);
         if (pidMatch) {
           const writerPid = Number(pidMatch[1]);
-          if (writerPid === process.pid || isLockHolderPidAlive(writerPid)) {
+          if (writerPid === process.pid || isPidAlive(writerPid)) {
             continue;
           }
         }

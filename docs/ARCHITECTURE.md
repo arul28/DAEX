@@ -1117,6 +1117,7 @@ Swift port is a test fixture (`shared/__fixtures__/chipCases.json`). See
 | Account vault cache | `~/.ade/account-vault.json.enc` | Machine-key-encrypted `0600` |
 | Passwords & Secrets | `~/.ade/passwords/passwords.v1.enc` (+ the relay's sealed items) | Each item sealed under the account vault key |
 | Machine credential store (shared) | `.ade/secrets/credentials.json.enc` + `.machine-key` | AES-GCM file store; read by the brain, the CLI and desktop |
+| Refreshed account sign-in, until the shared store has it | `.ade/secrets/account-unsaved-session.v1.enc` | Same file format, own lock |
 | Machine credential store (Electron) | `.ade/secrets/credentials.safe.enc` | `safeStorage`; Electron only |
 | Claude, Codex credentials | the provider's own store | Inherited, never written |
 | Sync site id, device id, bootstrap token | `.ade/secrets/` | Plaintext, never synced |
@@ -1128,6 +1129,10 @@ Credential store rules (`apps/ade-cli/src/services/credentials/`):
   `sync.bootstrapToken.v1`, `github.appUserToken.v1`, ...) to the file store;
   `createRoutedCredentialStore` routes them, and `adoptFileBackedCredentials`
   moves keys an older build left in the Electron store.
+- Its lock (`desktop/src/main/services/shared/lockFile.ts`) names one run of a
+  process, not only a process id, because a cloud computer repeats its ids. A
+  synchronous caller waits 3 s at most; one that is about to spend a one-time
+  token awaits `waitUntilWritable` first.
 - Every single-key write goes through `updateCredentialKeySync`; a caller that
   needs a true compare-and-swap asks `supportsAtomicCredentialUpdate` first.
 - The shared file is sealed with the bare machine key, because the brain has no

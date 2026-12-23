@@ -1050,7 +1050,7 @@ function isRuntimePidAlive(pid: number | null): boolean {
 function resolveActiveBrainLayerIdentity(): { layerId: string; version: string } | null {
   try {
     const isPackaged = Boolean(app?.isPackaged);
-    const shellVersion = typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
+    const shellVersion = shellAppVersion(typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0");
     const layerRuntime = resolveLayerRuntime({
       isPackaged,
       env: process.env,

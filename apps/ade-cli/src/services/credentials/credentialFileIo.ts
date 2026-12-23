@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import {
+  releaseLockFile,
+  tryClaimLockFile,
+  type LockFileClaim,
+} from "../../../../desktop/src/main/services/shared/lockFile";
 
 /**
  * File-level plumbing shared by everything that reads or writes an ADE
@@ -14,7 +19,7 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  */
 
 /**
- * How long a writer waits for the credential-file lock before giving up.
+ * How long a writer that waits asynchronously does so before giving up.
  *
  * Exported because cross-process protocols layered on the credential store have
  * to out-wait it. In particular the account service polls for a peer's rotated
@@ -24,14 +29,31 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
  * loser.
  */
 export const CREDENTIAL_FILE_LOCK_TIMEOUT_MS = 15_000;
-const LOCK_TIMEOUT_MS = CREDENTIAL_FILE_LOCK_TIMEOUT_MS;
-const LOCK_STALE_MS = 10_000;
+/**
+ * The limit for a caller that cannot wait asynchronously. Its wait stops the
+ * whole thread: in the brain that is every phone, chat and heartbeat, and the
+ * loop watchdog ends a brain that stands still for 30 s. Only a live holder is
+ * waited for (an abandoned lock is removed at once), and a holder needs a few
+ * ms, so a caller that can lose data waits first with
+ * `SyncCredentialStore.waitUntilWritable`.
+ */
+export const CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS = 3_000;
+/**
+ * After one full synchronous wait for a lock, later ones try once and do not
+ * wait for this long. Callers write several keys in a row (a sign-out writes
+ * five), and each would otherwise stop the thread again for the same holder.
+ */
+const SYNC_WAIT_PAUSE_MS = 30_000;
+const lastSyncTimeouts = new Map<string, { atMs: number; waitedMs: number }>();
 const LOCK_RETRY_MS = 25;
 
-type CredentialLockMetadata = {
-  pid?: number;
-  createdAt?: string;
-};
+/** Another live process kept the credential file lock for the whole wait. Nothing was written. */
+export class CredentialFileLockTimeoutError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super(`Timed out waiting for ${BRAND.NAME} credential store lock.`, options);
+    this.name = "CredentialFileLockTimeoutError";
+  }
+}
 
 export function ensureMode600(filePath: string): void {
   if (process.platform === "win32") return;
@@ -561,144 +583,48 @@ export function subscribeCredentialFileChanges(
   };
 }
 
-function parseLockMetadata(raw: string): CredentialLockMetadata {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const record = parsed as Record<string, unknown>;
-    return {
-      pid: Number.isSafeInteger(record.pid) && Number(record.pid) > 0 ? Number(record.pid) : undefined,
-      createdAt: typeof record.createdAt === "string" ? record.createdAt : undefined,
-    };
-  } catch {
-    return {};
-  }
+/** One attempt: the lock, or null when a live process has it. Throws once the deadline has passed. */
+function tryClaimCredentialLock(lockPath: string, deadline: number): LockFileClaim | null {
+  const attempt = tryClaimLockFile(lockPath, isLockContention, { heldBriefly: true });
+  if (!("heldError" in attempt)) return attempt;
+  if (performance.now() < deadline) return null;
+  throw new CredentialFileLockTimeoutError({ cause: attempt.heldError });
 }
 
-function isProcessRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return !(
-      typeof error === "object"
-      && error !== null
-      && "code" in error
-      && (error as { code?: unknown }).code === "ESRCH"
-    );
-  }
-}
-
-function isSameLockStat(left: fs.Stats, right: fs.Stats): boolean {
-  return left.dev === right.dev
-    && left.ino === right.ino
-    && left.size === right.size
-    && left.mtimeMs === right.mtimeMs;
-}
-
-function removeStaleLock(lockPath: string): void {
-  let originalStat: fs.Stats;
-  let originalRaw: string;
-  try {
-    originalStat = fs.statSync(lockPath);
-    if (Date.now() - originalStat.mtimeMs <= LOCK_STALE_MS) return;
-    originalRaw = fs.readFileSync(lockPath, "utf8");
-  } catch {
-    return;
-  }
-
-  const metadata = parseLockMetadata(originalRaw);
-  if (metadata.pid && isProcessRunning(metadata.pid)) return;
-
-  try {
-    const currentStat = fs.statSync(lockPath);
-    if (!isSameLockStat(currentStat, originalStat)) return;
-    if (fs.readFileSync(lockPath, "utf8") !== originalRaw) return;
-    fs.unlinkSync(lockPath);
-  } catch {
-    // Another process won the lock race or removed the stale file first.
-  }
-}
-
+/**
+ * Runs `fn` holding the lock. The wait blocks the thread, see
+ * {@link CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS}.
+ */
 export function withCredentialFileLock<T>(
   lockPath: string,
   fn: () => T,
   options: { timeoutMs?: number } = {},
 ): T {
   ensureDirMode700(path.dirname(lockPath));
-  const deadline = Date.now() + (options.timeoutMs ?? LOCK_TIMEOUT_MS);
-  let fd: number | null = null;
-
-  while (fd === null) {
-    try {
-      const candidateFd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(
-          candidateFd,
-          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
-        );
-        fd = candidateFd;
-      } catch (error: unknown) {
-        try {
-          fs.closeSync(candidateFd);
-        } catch {
-          // ignore
-        }
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // ignore
-        }
-        throw error;
-      }
-      ensureMode600(lockPath);
-    } catch (error: unknown) {
-      if (!isLockContention(error)) throw error;
-      removeStaleLock(lockPath);
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for ${BRAND.NAME} credential store lock.`, { cause: error });
-      }
+  const startedAt = performance.now();
+  const waitMs = options.timeoutMs ?? CREDENTIAL_FILE_SYNC_LOCK_TIMEOUT_MS;
+  const last = lastSyncTimeouts.get(lockPath);
+  const waitedAlready = last !== undefined && last.waitedMs >= waitMs && startedAt - last.atMs < SYNC_WAIT_PAUSE_MS;
+  const deadline = waitedAlready ? startedAt : startedAt + waitMs;
+  let claim: LockFileClaim | null;
+  try {
+    claim = tryClaimCredentialLock(lockPath, deadline);
+    while (claim === null) {
       sleepSync(LOCK_RETRY_MS);
+      claim = tryClaimCredentialLock(lockPath, deadline);
     }
+  } catch (error) {
+    const atMs = performance.now();
+    if (error instanceof CredentialFileLockTimeoutError && !waitedAlready && atMs >= deadline) {
+      lastSyncTimeouts.set(lockPath, { atMs, waitedMs: waitMs });
+    }
+    throw error;
   }
-
+  lastSyncTimeouts.delete(lockPath);
   try {
     return fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function removeStaleLockAsync(lockPath: string): Promise<void> {
-  let originalStat: fs.Stats;
-  let originalRaw: string;
-  try {
-    originalStat = await fs.promises.stat(lockPath);
-    if (Date.now() - originalStat.mtimeMs <= LOCK_STALE_MS) return;
-    originalRaw = await fs.promises.readFile(lockPath, "utf8");
-  } catch {
-    return;
-  }
-
-  const metadata = parseLockMetadata(originalRaw);
-  if (metadata.pid && isProcessRunning(metadata.pid)) return;
-
-  try {
-    const currentStat = await fs.promises.stat(lockPath);
-    if (!isSameLockStat(currentStat, originalStat)) return;
-    if (await fs.promises.readFile(lockPath, "utf8") !== originalRaw) return;
-    await fs.promises.unlink(lockPath);
-  } catch {
-    // Another process won the lock race or removed the stale file first.
+    releaseLockFile(claim);
   }
 }
 
@@ -711,52 +637,22 @@ async function removeStaleLockAsync(lockPath: string): Promise<void> {
  */
 export async function withCredentialFileLockAsync<T>(
   lockPath: string,
-  fn: () => T | Promise<T>,
+  fn: () => T,
   options: { timeoutMs?: number } = {},
 ): Promise<T> {
   await ensureDirMode700Async(path.dirname(lockPath));
-  const deadline = Date.now() + (options.timeoutMs ?? LOCK_TIMEOUT_MS);
-  let fd: number | null = null;
-
-  while (fd === null) {
-    try {
-      const candidateFd = fs.openSync(lockPath, "wx", 0o600);
-      try {
-        fs.writeFileSync(
-          candidateFd,
-          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
-        );
-        fd = candidateFd;
-      } catch (error: unknown) {
-        try { fs.closeSync(candidateFd); } catch { /* ignore */ }
-        try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
-        throw error;
-      }
-      ensureMode600(lockPath);
-    } catch (error: unknown) {
-      if (!isLockContention(error)) throw error;
-      await removeStaleLockAsync(lockPath);
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for ${BRAND.NAME} credential store lock.`, { cause: error });
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
-    }
+  const deadline = performance.now() + (options.timeoutMs ?? CREDENTIAL_FILE_LOCK_TIMEOUT_MS);
+  let claim = tryClaimCredentialLock(lockPath, deadline);
+  while (claim === null) {
+    await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    claim = tryClaimCredentialLock(lockPath, deadline);
   }
-
+  // The holder that a synchronous caller gave up on is done.
+  lastSyncTimeouts.delete(lockPath);
   try {
-    const result = fn();
-    if (
-      result !== null
-      && (typeof result === "object" || typeof result === "function")
-      && "then" in result
-      && typeof (result as PromiseLike<T>).then === "function"
-    ) {
-      return await result;
-    }
-    return result;
+    return fn();
   } finally {
-    try { fs.closeSync(fd); } catch { /* ignore */ }
-    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    releaseLockFile(claim);
   }
 }
 

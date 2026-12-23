@@ -25,7 +25,7 @@ Default routing: use the brain endpoint when it answers, start the brain when th
 | `\\.\pipe\ade-runtime` | ADE runtime named-pipe endpoint (Windows). |
 | `$ADE_HOME/projects.json` | Project catalog. |
 | `$ADE_HOME/personal-chats/` | Machine-owned projectless chat runtime state, hidden workspace, transcripts, and attachments. |
-| `~/.ade/secrets/` | Machine credential store (`credentials.safe.enc` for desktop safeStorage, `credentials.json.enc` plus `.machine-key` for headless fallback storage, per-store `*.lock` files, and the Ed25519 `machine-identity-signing.json` used by account adoption). |
+| `~/.ade/secrets/` | Machine credential store (`credentials.safe.enc` for desktop safeStorage, `credentials.json.enc` plus `.machine-key` for headless fallback storage, per-store `*.lock` files, `account-unsaved-session.v1.enc` for a refreshed account sign-in until the store has it, and the Ed25519 `machine-identity-signing.json` used by account adoption). |
 | `$ADE_HOME/account-settings.json` | Machine cache for account-scoped settings; settings survive sign-out. |
 | `$ADE_HOME/account-vault.json.enc` | Encrypted machine cache for account-scoped credentials; the cache is purged on deliberate sign-out. |
 | `~/.ade/bin/ade` | Bundled static runtime binary (release installs / remote uploads). |

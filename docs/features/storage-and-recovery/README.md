@@ -322,9 +322,10 @@ heartbeats naming the running command):
 - A stall past `ADE_LOOP_WATCHDOG_MS` (30 s) that is not a sleep writes
   `event-loop-wedge.json`, asks for a Node report and `SIGKILL`s the brain.
 - **Only the brain's own freeze is killed.** `brainLoopFreezeCause` reads page
-  faults, CPU and any open sync file call: for `memory` or `drive` it waits up to
-  5 minutes (`BRAIN_LOOP_MACHINE_WAIT_CEILING_MS`), refreshing the heartbeat so
-  the outside watchdog does not kill it.
+  faults, CPU and any open sync file call: for `memory` or `drive`, and for any
+  cause in the first 90 s after a wake, it waits up to 5 minutes
+  (`BRAIN_LOOP_MACHINE_WAIT_CEILING_MS`), refreshing the heartbeat so the
+  outside watchdog does not kill it. The logged cause is always the measured one.
 - On macOS a 2 s `/usr/bin/sample` names the blocking call.
 - Recovered delays log `brain.suspend_gap` (a sleep) or
   `brain.event_loop_near_miss` (with the blocked file call); a near miss starts a

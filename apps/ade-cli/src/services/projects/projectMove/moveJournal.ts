@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "../../../../../desktop/src/main/services/state/durableFile";
+import { writerProcessIsGone } from "../../../../../desktop/src/main/services/shared/lockFile";
 import { pathsEqual } from "../../../../../desktop/src/main/services/shared/pathCompare";
 import type { ProjectMoveRecord } from "../../../../../desktop/src/shared/types/projectMove";
 import { resolveMachineAdeDir } from "../machineLayout";
@@ -67,22 +68,16 @@ export function markMoveActive(moveId: string, active: boolean): void {
 }
 
 /**
- * Whether the process that ran a move is still running. A pid recorded before
- * a reboot (a power cut mid-copy) may now belong to an unrelated process, so
- * a different boot means it is gone.
+ * Whether the process that ran a move is still running. Its pid may belong to
+ * an unrelated process by now: after a reboot (a power cut mid-copy), or when
+ * that process started after the move did.
  */
-export function isMoveProcessAlive(record: Pick<ProjectMoveRecord, "moveId" | "pid" | "bootMinute">): boolean {
+export function isMoveProcessAlive(record: Pick<ProjectMoveRecord, "moveId" | "pid" | "bootMinute" | "startId" | "startedAt">): boolean {
   const { pid } = record;
   if (!pid) return false;
   if (pid === process.pid) return activeMoveIds.has(record.moveId);
-  if (record.bootMinute != null && Math.abs(record.bootMinute - currentBootMinute()) > 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the process exists but belongs to someone else.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+  if (!record.startId && record.bootMinute != null && Math.abs(record.bootMinute - currentBootMinute()) > 1) return false;
+  return !writerProcessIsGone({ pid, startId: record.startId, createdAtMs: record.startedAt });
 }
 
 function recordPath(moveId: string): string {
