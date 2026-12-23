@@ -266,6 +266,7 @@ import {
 } from "./services/git/git";
 import { ACTION_NOT_CALLABLE_CODE, codedError, GIT_UNTRUSTED_FOLDER_CODE, isCodedError, isUnsupportedAdeActionError, PROJECT_FOLDER_TOO_SLOW_CODE } from "../shared/codedError";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../shared/expectedError";
+import { isRuntimeUpdateInProgressError } from "../shared/runtimeErrors";
 import { createTranscriptionService } from "./services/transcription/transcriptionService";
 import { registerVoiceCaptureIpc } from "./services/transcription/voiceCaptureCoordinator";
 import { installEditableContextMenu } from "./editorContextMenu";
@@ -356,6 +357,7 @@ import { decodeProjectIconUpload, importProjectIconBytes } from "./services/proj
 import { normalizeStartupProjectState, resolveStartupProject } from "./services/projects/startupProjectResolver";
 import {
   buildUpdateWorkspaceWindowSnapshot,
+  repositoryTabsWithFolderInFront,
   selectUpdateWorkspaceRestore,
   type UpdateWorkspaceWindowState,
 } from "./services/updates/updateWorkspace";
@@ -568,7 +570,7 @@ import { createLiveVideoEncoderHost, isLiveVideoEncoderWindow } from "./services
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
 // `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
-import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
+import { LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS, LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
 import {
   blockPackagedLaunchForCrossChannelSyncConflict,
@@ -2087,13 +2089,10 @@ let dispatchAppNavigationForProjectRoot:
 const MAX_PENDING_APP_NAVIGATION_REQUESTS = 32;
 
 // How long a launch waits for the post-update transaction to release the pool
-// before going ahead without it. Every install recorded so far took two to four
-// seconds for the whole transaction, so this is the "this install is not going
-// the way it should" bound, not a budget the working case reaches — the pool
-// itself grants a service install 90s and its window 120s, but a launch has no
-// window on screen yet and holding one back that long reads as a hang. Past
-// this, a launch with something to open falls back to what it did before the
-// wait; the resume, which needs no window, does not (see below).
+// before its own project opens. Two to four seconds on a Mac, but a Windows PC
+// often needs 20 to 60 and has needed minutes. Past this the launch opens
+// nothing itself: its windows are on screen already and open their front tab
+// when the service answers. The resume waits as long as it takes (see below).
 const POST_UPDATE_TRANSACTION_WAIT_MS = 30_000;
 
 const dispatchOrQueueAppNavigationRequest = (request: AppNavigationRequest): void => {
@@ -4832,7 +4831,7 @@ app.whenReady().then(async () => {
   // The launch half of an install holds the pool in an update window until it
   // finishes, and nothing connects while that window is open. Launch work that
   // has to reach a runtime waits on this. Null on every launch that is not
-  // landing an install.
+  // landing an install, and again once the install finished or failed.
   let postUpdateTransactionDone: Promise<void> | null = null;
 
   // Startup work can begin before the first window exists. Remember the current
@@ -5951,6 +5950,7 @@ app.whenReady().then(async () => {
       .finally(() => {
         showStartupStep(null);
         localRuntimePool.endUpdateWindow("post_update_transaction");
+        postUpdateTransactionDone = null;
       });
   }
 
@@ -10817,7 +10817,7 @@ app.whenReady().then(async () => {
   };
 
   /**
-   * A project folder that is gone, or that is no longer a Git repository, is
+   * A project folder that is gone, or that has no Git repository, is
    * a typed failure, so the window shows the recovery screen and not git's
    * own words ("not a git repository"). Asked before git reads the folder.
    * ADE never creates the folder again here.
@@ -10835,8 +10835,8 @@ app.whenReady().then(async () => {
 
   /**
    * git's "not a repository" for a folder that holds ADE's data: a project
-   * whose `.git` folder was moved or deleted, not a plain folder the person
-   * just picked.
+   * whose `.git` folder was moved or deleted, or a plain folder ADE once
+   * wrote its data into. Nothing tells the two apart, so the words fit both.
    */
   const projectNotGitRepositoryError = (root: string, error: unknown): unknown => {
     if (expectedErrorKind(error) !== "user") return error;
@@ -10846,7 +10846,7 @@ app.whenReady().then(async () => {
     if (pathsEqual(root, os.homedir()) || (customAdeHome && pathsEqual(adeData, customAdeHome))) return error;
     if (!fs.existsSync(adeData) || hasGitEntryAbove(root)) return error;
     return markExpected(
-      codedError(`The project folder ${root} is no longer a Git repository. Its .git folder isn't there.`, "project_not_git_repository"),
+      codedError(`The project folder ${root} has no Git repository. There is no .git folder in it.`, "project_not_git_repository"),
       "user",
     );
   };
@@ -11102,6 +11102,12 @@ app.whenReady().then(async () => {
       startupRecovery?.noteProjectOpened();
       return ctx.project;
     } catch (error) {
+      if (isRuntimeUpdateInProgressError(error)) {
+        // Refused, not failed: the window's update notice opens it again when
+        // the service answers.
+        projectOpenLogger.info("project.open.refused_during_update", { selectedPath, repoRoot, durationMs: Date.now() - startedAt });
+        throw error;
+      }
       const failedRoot = repoRoot ?? normalizeProjectRoot(selectedPath);
       startupRecovery?.noteProjectOpenFailure({ projectRoot: failedRoot, label: path.basename(failedRoot), error });
       projectOpenLogger.error("project.open.failed", {
@@ -12653,10 +12659,23 @@ app.whenReady().then(async () => {
     return getWindowSession(win.id);
   };
 
+  // An update still replacing the background service refuses every open, and
+  // nothing asks again for a folder, file or link that arrived meanwhile. It
+  // waits, for as long as the pool may refuse. False when DAEX quits first.
+  const untilUpdateLetsOpen = async (): Promise<boolean> => {
+    if (postUpdateTransactionDone) {
+      await settledWithin(postUpdateTransactionDone, LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS, undefined);
+    }
+    return !shutdownRequested;
+  };
+
   const deliverAppNavigationToProject = async (
     targetProjectRoot: string,
     request: AppNavigationRequest,
   ): Promise<{ ok: true; windowId: number } | { ok: false; message: string }> => {
+    if (postUpdateTransactionDone && !(await untilUpdateLetsOpen())) {
+      return { ok: false, message: `${BRAND.NAME} is quitting.` };
+    }
     const normalizedRoot = normalizeProjectRoot(targetProjectRoot);
     const candidateWindows = adeWindows().filter(
       (win) => !win.isDestroyed(),
@@ -12963,6 +12982,7 @@ app.whenReady().then(async () => {
   };
 
   const openProjectFileRequest = async (filePath: string): Promise<void> => {
+    if (!(await untilUpdateLetsOpen())) return;
     const projectRoot = normalizeProjectPath(filePath);
     if (isLikelyRepoRoot(projectRoot)) {
       await openProjectRootFromFileRequest(projectRoot);
@@ -14233,34 +14253,34 @@ app.whenReady().then(async () => {
   // session waits on `startupProjectOpen`), so there is no welcome-screen
   // flash, and no launch without a window while a project opens.
   const opensProjectsAtLaunch = shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume;
-  const openLaunchProjects = async (): Promise<void> => {
+  // Answers false when an update outlasted the wait and nothing was opened.
+  const openLaunchProjects = async (): Promise<boolean> => {
     // The post-update transaction refuses every project while its update window is
     // open: opened during it, a project comes back as "ADE is applying an update"
     // and does not open at all. That costs the tab it was restoring and leaves the
     // resume with no project to ask — which is how a checked "resume chats" box
     // disappears without a trace. Only a launch that reaches a project waits; the
     // machine the transaction owns past the wait is one this launch cannot fix.
+    let transactionFinished = true;
     if (postUpdateTransactionDone && (shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume)) {
-      const transactionFinished = await settledWithin(
+      transactionFinished = await settledWithin(
         postUpdateTransactionDone.then(() => true),
         POST_UPDATE_TRANSACTION_WAIT_MS,
         false,
       );
       if (!transactionFinished) {
-        // An install slower than the wait. Everything below opens a project and
-        // will be refused by the pool's still-open window, so this launch falls
-        // back to what it did before the wait — the tabs the renderer restores
-        // itself, and a project to open by hand — rather than holding the
-        // window on its splash for as long as that install takes. The resume is
-        // not part of that fallback: it opens no project, so it is still armed
-        // below, the moment the transaction lets the pool go.
+        // An install slower than the wait. The pool would refuse every open
+        // below, so this launch opens nothing: its window was released with its
+        // tabs (`bindLaunchWindow`), says "Finishing the update" and opens the
+        // one in front when the service answers. The resume opens no project, so
+        // it is still armed below, the moment the transaction lets the pool go.
         updateLogger.warn("autoUpdate.post_update_transaction_wait_timeout", {
           waitMs: POST_UPDATE_TRANSACTION_WAIT_MS,
         });
       }
     }
 
-    if (shouldOpenStartupProject && startupProject.rootPath) {
+    if (transactionFinished && shouldOpenStartupProject && startupProject.rootPath) {
       try {
         showStartupStep({ kind: "project" });
         await switchProjectFromDialog(startupProject.rootPath);
@@ -14275,7 +14295,7 @@ app.whenReady().then(async () => {
       }
     }
 
-    if (warmsUpdateWorkspaceLocalRoots) {
+    if (transactionFinished && warmsUpdateWorkspaceLocalRoots) {
       const warmOrder = [
         ...updateWorkspaceRestore.localRoots.filter((root) => !pathsEqual(root, updateWorkspaceRestore.activeLocalRoot)),
         ...(updateWorkspaceRestore.activeLocalRoot ? [updateWorkspaceRestore.activeLocalRoot] : []),
@@ -14305,6 +14325,7 @@ app.whenReady().then(async () => {
           });
         });
     }
+    return transactionFinished;
   };
   // Handled at once: the window is created while this runs, and a failure here
   // must be a log line, not an unhandled rejection.
@@ -14313,6 +14334,7 @@ app.whenReady().then(async () => {
       getActiveContext().logger.warn("startup.project_open_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
+      return true;
     })
     : null;
   // Released only once the first window is bound, so no window session can
@@ -14390,6 +14412,12 @@ app.whenReady().then(async () => {
       requestShutdown: () => requestAppShutdown({ reason: "update_installed_on_quit", exitCode: 0 }),
     });
   }
+  // False when the splash ended before the launch's opens did, or an update kept
+  // them from running (its wait can end first when the page loads slowly). What
+  // is not open yet then belongs to the windows: each opens its own front tab, joins
+  // an open already on its way, and waits out an update with a notice. No other
+  // project stands in for it.
+  let launchOpensSettled = true;
   // Binds the first window to what the launch opened, as it was bound when it
   // was created after the opens.
   const bindLaunchWindow = (): void => {
@@ -14404,7 +14432,7 @@ app.whenReady().then(async () => {
       ? null
       : (
           primaryActiveLocal
-            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? restoredLocalRoots[0] ?? null)
+            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? (launchOpensSettled ? restoredLocalRoots[0] : null) ?? null)
             : null
         );
     const remoteBinding = shouldOpenStartupProject
@@ -14423,6 +14451,17 @@ app.whenReady().then(async () => {
     if (primaryRestoredWindow?.repositoryTabs && primaryRestoredWindow.repositoryTabs.tabs.length > 0) {
       windowRestoreRepositoryTabs.set(initialWindow.id, primaryRestoredWindow.repositoryTabs);
     }
+    // The folder this launch was asked for, else the one that was in front last
+    // time. An older build's saved state has only folders and no strip, so its
+    // other folders get their tabs here too.
+    const frontRoot = shouldOpenStartupProject ? startupProject.rootPath : primaryActiveLocal;
+    if (!launchOpensSettled && frontRoot) {
+      let strip = windowRestoreRepositoryTabs.get(initialWindow.id) ?? null;
+      for (const root of [...primaryLocalCandidates, frontRoot]) {
+        strip = repositoryTabsWithFolderInFront(strip, normalizeProjectRoot(root));
+      }
+      if (strip) windowRestoreRepositoryTabs.set(initialWindow.id, strip);
+    }
     // The opens made their project the foreground one already; this only
     // matters when another window's focus moved it meanwhile.
     if (windowProjectRoot && activeProjectRoot !== normalizeProjectRoot(windowProjectRoot)) {
@@ -14433,24 +14472,11 @@ app.whenReady().then(async () => {
     try {
       // Bounded: a project open that hangs (an unreachable mount, a brain that
       // stopped answering) must not hold the window on its splash. Past the
-      // wait the window binds what has opened and the open finishes on its own.
-      const opened = await settledWithin(
-        startupProjectOpenTask.then(() => true),
-        STARTUP_PROJECT_WINDOW_WAIT_MS,
-        false,
-      );
-      if (!opened) {
+      // wait the window binds what has opened and opens its front tab itself.
+      const opened = await settledWithin<boolean | null>(startupProjectOpenTask, STARTUP_PROJECT_WINDOW_WAIT_MS, null);
+      launchOpensSettled = opened === true;
+      if (opened === null) {
         getActiveContext().logger.warn("startup.project_open_wait_exceeded", { waitMs: STARTUP_PROJECT_WINDOW_WAIT_MS });
-        // The window answered without the project; give it the project once
-        // the open lands, unless the user picked something meanwhile.
-        void startupProjectOpenTask?.then(() => {
-          if (initialWindow.isDestroyed() || windowProjectRoots.get(initialWindow.id) || !activeProjectRoot) return;
-          bindWindowToProject(initialWindow.id, activeProjectRoot, { emit: true, foreground: false });
-        }).catch((error: unknown) => {
-          getActiveContext().logger.warn("startup.project_open_late_bind_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
       }
       bindLaunchWindow();
     } finally {
@@ -14473,7 +14499,7 @@ app.whenReady().then(async () => {
           ? null
           : (
               secondary.activeLocalRoot
-                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? secondaryLocalRoots[0] ?? null)
+                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? (launchOpensSettled ? secondaryLocalRoots[0] : null) ?? null)
                 : null
             );
         await openAdeWindow({
