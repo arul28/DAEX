@@ -776,10 +776,9 @@ export function createCrossMachineBatchSource(deps: {
       const submodule = await describeUnsavedSubmoduleWork(summary.worktreePath);
       if (submodule) return { changed: true, reason: `${label}: ${submodule}` };
       for (const name of localBranchNamesOfLaneRef(summary.branchRef)) {
-        if (!(await hasLocalBranch(summary.worktreePath, name, deps.runGit))) continue;
         const carried = await deps.runGit(["merge-base", "--is-ancestor", `refs/heads/${name}`, item.carriedHeadSha], { cwd: summary.worktreePath, timeoutMs: 30_000 });
         if (carried.exitCode === 1) return { changed: true, reason: `${label} has commits on its branch the move did not carry.` };
-        if (carried.exitCode !== 0) throw new Error(`${BRAND.NAME} could not read ${label}.`);
+        if (carried.exitCode !== 0 && (await hasLocalBranch(summary.worktreePath, name, deps.runGit))) throw new Error(`${BRAND.NAME} could not read ${label}.`);
       }
       if (work.lanes.some((lane) => lane.laneId === item.sourceLaneId && lane.setAside)) {
         return { changed: true, reason: `${label} has files set aside that the move did not carry.` };

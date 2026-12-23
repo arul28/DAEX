@@ -237,14 +237,14 @@ export function gitWouldShowSecrets(projectRoot: string, adeDir: string, exclude
     reportUnreadable("check_ignore", projectRoot, getErrorMessage(error));
     return true;
   }
-  // A link to a folder that is in no repository: nothing behind it can be committed.
-  const inNoRepository = heard.status === 128 && /not a git repository/i.test(heard.stderr);
+  // A link to a folder that is in no repository: nothing behind it can be committed, until someone makes one there.
+  if (heard.status === 128 && /not a git repository/i.test(heard.stderr)) return false;
   // 0: some are ignored, 1: none is.
-  if (heard.error || (heard.status !== 0 && heard.status !== 1 && !inNoRepository)) {
+  if (heard.error || (heard.status !== 0 && heard.status !== 1)) {
     reportUnreadable("check_ignore", projectRoot, heard.error?.message ?? heard.stderr.trim());
     return true;
   }
-  const answer = !inNoRepository && heard.stdout.split("\0").filter(Boolean).length < asked.length;
+  const answer = heard.stdout.split("\0").filter(Boolean).length < asked.length;
   if (kept) kept.shows = { rules, answer };
   return answer;
 }
