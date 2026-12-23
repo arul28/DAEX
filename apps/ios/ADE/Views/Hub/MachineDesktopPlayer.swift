@@ -291,6 +291,10 @@ struct MachineDesktopPlayer: View {
       guard !isPreview else { return }
       if !active { resetLocalViewerState() }
     }
+    .dropsHeldPicture(using: service) {
+      guard !isPreview else { return }
+      controller.session.dropHeldPicture()
+    }
     .task(id: !isPreview && playing && controller.isStreamActive && desktop.kind == "physical") {
       guard !isPreview && playing && controller.isStreamActive && desktop.kind == "physical" else { return }
       if refreshTarget == nil { refreshGeometry(controller.session, resize: false) }

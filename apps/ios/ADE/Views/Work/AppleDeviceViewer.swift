@@ -564,8 +564,17 @@ struct AppleDeviceViewer: View {
         transaction.animation = nil
         transaction.disablesAnimations = true
       }
-      .opacity(model.health.phase == .streaming || model.health.phase == .reconnecting ? 1 : 0.45)
+      .opacity(model.health.phase == .streaming || waitsForNewPicture ? 1 : 0.45)
       .allowsHitTesting(false)
+  }
+
+  /// The last picture is up while a new dial is on its way.
+  private var waitsForNewPicture: Bool {
+    guard hasRenderedPicture else { return false }
+    switch model.health.phase {
+    case .requestingTicket, .connecting, .reconnecting: return true
+    case .idle, .streaming, .stalled, .failed, .unsupported: return false
+    }
   }
 
   @ViewBuilder
@@ -649,8 +658,12 @@ struct AppleDeviceViewer: View {
             .transition(.opacity)
         }
         Spacer(minLength: 0)
-        if !showsPlaceholder, let message = model.overlayMessage {
-          statusOverlay(message)
+        if !showsPlaceholder {
+          if waitsForNewPicture {
+            LiveHeldPictureTag()
+          } else if let message = model.overlayMessage {
+            statusOverlay(message)
+          }
         }
         Spacer(minLength: 0)
         if !menuOpen, let hint {

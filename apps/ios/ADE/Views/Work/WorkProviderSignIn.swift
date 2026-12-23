@@ -145,6 +145,48 @@ func workProviderSignedOutBeforeSend(_ status: Any, provider: String) -> Bool {
     && connection["runtimeAvailable"] as? Bool == false
 }
 
+/// A computer's answer on whether a chat's agent has a login there.
+struct WorkProviderLoginAnswer: Equatable {
+  /// `providerSignInCardKey`: the computer and the provider it is about.
+  let cardKey: String
+  let signedOut: Bool
+}
+
+/// The agents each computer last said have no login, kept between launches: a
+/// chat left with the sign-in card on it comes back with the card, not with a
+/// prompt box the card then replaces. The computer's next answer decides.
+@MainActor
+enum WorkSignedOutAgents {
+  private static let defaultsKey = "ade.work.signedOutAgents.v1"
+  private static var known = Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
+
+  /// Names a computer: hashed.
+  private static func entry(_ provider: String, on host: ProviderAccountsHost) -> String? {
+    let machine = (host as? SyncService)?.focusedMachineKey ?? (host as? MachineConnection)?.machineKey
+    guard let machine else { return nil }
+    return DpopKeyService.sha256Hex("\(machine)|\(provider.lowercased())")
+  }
+
+  /// Only while the computer is there, or on its way: with it away the answer
+  /// may be old, and the chat must stay writable.
+  static func remembers(_ provider: String, on host: ProviderAccountsHost) -> Bool {
+    guard !known.isEmpty, let entry = entry(provider, on: host), known.contains(entry) else { return false }
+    let link = (host as? SyncService)?.presentedLink ?? (host as? MachineConnection)?.presentedLink
+    return link?.showsLive == true
+  }
+
+  static func record(_ provider: String, signedOut: Bool, on host: ProviderAccountsHost) {
+    guard let entry = entry(provider, on: host), known.contains(entry) != signedOut else { return }
+    if signedOut { known.insert(entry) } else { known.remove(entry) }
+    UserDefaults.standard.set(known.sorted(), forKey: defaultsKey)
+  }
+
+  static func removeAll() {
+    known = []
+    UserDefaults.standard.removeObject(forKey: defaultsKey)
+  }
+}
+
 /// A failed sign-in command in words. Transport and wake failures get the
 /// plain sync sentence; host refusals keep the machine's own message.
 func workSignInFailureMessage(_ error: Error) -> String {

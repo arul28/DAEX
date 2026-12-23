@@ -71,6 +71,8 @@ struct FilesWorkspacePickerDropdown: View {
     if workspace != nil, !isLive {
       subtitle = subtitle.isEmpty ? "Offline" : "\(subtitle) · Offline"
     }
+    // Before the first workspace: the height it will have.
+    if workspace == nil { subtitle = " " }
 
     return HStack(spacing: 8) {
       Group {

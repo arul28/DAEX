@@ -389,7 +389,6 @@ struct ProviderAccountsScreen: View {
       if !store.loaded { await store.load() }
       if machine.quota == nil { await machine.loadQuota() }
     }
-    .animation(.snappy, value: store.accounts)
     .adeToast($toast)
     .sheet(item: $signIn) { route in
       ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in

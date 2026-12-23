@@ -365,6 +365,14 @@ final class PrDirectPullsModel: ObservableObject {
     return pulls.first { $0.number == number }
   }
 
+  /// GitHub has said something worth showing about `repo`: its open PRs, or
+  /// what the person has to do first. Not a failure that a retry may fix.
+  func hasAnswer(for repo: GitHubDirectRepoRef) -> Bool {
+    guard repoKey == repo.key, loaded else { return false }
+    guard let error else { return true }
+    return !pulls.isEmpty || githubDirectIsPersonState(error.kind)
+  }
+
   private var repoKey: String?
   private var nextBackgroundAt: Date = .distantPast
   /// The repository of the read in flight, and which read is the newest.
@@ -631,22 +639,62 @@ struct PrDirectDetailScreen: View {
   let initialPull: GitHubDirectPull?
   let computerName: String?
   /// The part the person asked for. This page is one scroll, so it opens there.
-  var initialTab: PrDetailTab = .overview
+  let initialTab: PrDetailTab
 
   @Environment(\.openURL) private var openURL
   @ObservedObject private var connection = GitHubAccountConnection.shared
-  @State private var detail: GitHubDirectPullDetail?
-  @State private var checks: GitHubDirectChecks?
-  @State private var reviews: [GitHubDirectReview] = []
-  @State private var comments: [GitHubDirectComment] = []
-  @State private var files: [PrFile] = []
-  @State private var filesTruncated = false
+  @State private var copy: Copy
   @State private var error: GitHubDirectError?
   @State private var loading = false
-  /// A checks, reviews, comments or files read failed: that section is empty, not current.
-  @State private var partial = false
+
+  /// Everything read of the PR. Kept in memory, so the PR opened again draws
+  /// it at once and is brought up to date in place.
+  private struct Copy {
+    var detail: GitHubDirectPullDetail?
+    var checks: GitHubDirectChecks?
+    var reviews: [GitHubDirectReview] = []
+    var comments: [GitHubDirectComment] = []
+    var files: [PrFile] = []
+    var filesTruncated = false
+    /// A checks, reviews, comments or files read failed: that section is
+    /// from an earlier read, or empty.
+    var partial = false
+  }
+
+  private var detail: GitHubDirectPullDetail? { copy.detail }
+  private var checks: GitHubDirectChecks? { copy.checks }
+  private var reviews: [GitHubDirectReview] { copy.reviews }
+  private var comments: [GitHubDirectComment] { copy.comments }
+  private var files: [PrFile] { copy.files }
+  private var filesTruncated: Bool { copy.filesTruncated }
+  private var partial: Bool { copy.partial }
+  @State private var diffs = PrDiffPlaces()
   @State private var shownInitialTab = false
   @State private var toast: ADEToastMessage?
+
+  init(
+    repo: GitHubDirectRepoRef,
+    number: Int,
+    initialPull: GitHubDirectPull?,
+    computerName: String?,
+    initialTab: PrDetailTab = .overview
+  ) {
+    self.repo = repo
+    self.number = number
+    self.initialPull = initialPull
+    self.computerName = computerName
+    self.initialTab = initialTab
+    _copy = State(initialValue: ScreenMemory.shared.value(Self.memoryKey(repo, number), scope: Self.memoryScope) ?? Copy())
+  }
+
+  private static func memoryKey(_ repo: GitHubDirectRepoRef, _ number: Int) -> String {
+    "pr-direct:\(repo.key)#\(number)"
+  }
+
+  /// What one GitHub sign-in may read, another may not.
+  private static var memoryScope: String {
+    "github:\(GitHubAccountConnection.shared.state.login ?? "")"
+  }
 
   /// Nil while the part has nothing to show.
   private var initialSection: String? {
@@ -727,6 +775,7 @@ struct PrDirectDetailScreen: View {
                   files: files,
                   initialIndex: index,
                   canOpenFiles: false,
+                  diffs: diffs,
                   onOpenFile: { _ in },
                   onCopyPath: {
                     UIPasteboard.general.string = $0.filename
@@ -947,7 +996,9 @@ struct PrDirectDetailScreen: View {
     let client = GitHubDirectClient.shared
     switch await client.getPull(repo, number: number) {
     case .success(let value):
-      detail = value
+      // The checks belong to one commit.
+      if copy.detail?.pull.headSha != value.pull.headSha { copy.checks = nil }
+      copy.detail = value
       error = nil
     case .failure(let failure):
       error = failure
@@ -958,29 +1009,32 @@ struct PrDirectDetailScreen: View {
     async let reviewAnswer = client.listReviews(repo, number: number)
     async let commentAnswer = client.listComments(repo, number: number)
     async let fileAnswer = client.listPullFiles(repo, number: number)
-    var failed = false
+    // The parts land together: one at a time, each pushed down the one below
+    // it that was already being read. A part that failed keeps what it had.
+    var next = copy
+    next.partial = false
     switch await checkAnswer {
-    case .success(let value): checks = value
-    case .failure: checks = nil; failed = true  // older checks may belong to another commit
+    case .success(let value): next.checks = value
+    case .failure: next.partial = true
     }
     switch await reviewAnswer {
-    case .success(let value): reviews = value.filter { !$0.body.isEmpty || $0.state != "COMMENTED" }
-    case .failure: reviews = []; failed = true
+    case .success(let value): next.reviews = value.filter { !$0.body.isEmpty || $0.state != "COMMENTED" }
+    case .failure: next.partial = true
     }
     switch await commentAnswer {
-    case .success(let value): comments = value
-    case .failure: comments = []; failed = true
+    case .success(let value): next.comments = value
+    case .failure: next.partial = true
     }
     switch await fileAnswer {
     case .success(let value):
-      files = value.files
-      filesTruncated = value.truncated
+      next.files = value.files
+      next.filesTruncated = value.truncated
     case .failure:
-      files = []
-      filesTruncated = false
-      failed = true
+      next.partial = true
     }
-    partial = failed
+    guard !Task.isCancelled else { return }
+    copy = next
+    ScreenMemory.shared.store(copy, Self.memoryKey(repo, number), scope: Self.memoryScope)
   }
 }
 

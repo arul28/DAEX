@@ -481,6 +481,7 @@ struct WorkStreamGroupRowLayout {
 /// One cell of an expanded Workstream Group, shared by the Work list and its
 /// preview so the two cannot drift. The caller draws session rows (it owns
 /// their actions); lane headings and the quiet tails are drawn here.
+/// Goes in a `ListCell` that carries the list's row traits.
 struct WorkStreamGroupItemCell<Row: View>: View {
   let item: WorkStreamGroupItem
   let groupKey: String
@@ -490,7 +491,6 @@ struct WorkStreamGroupItemCell<Row: View>: View {
   let nextIsRow: Bool
   /// The Duo/iPad sessions column.
   let wide: Bool
-  let rowInsets: EdgeInsets
   /// Flip a persisted open marker (a quiet tail's).
   let onToggleMarker: (String) -> Void
   @ViewBuilder let row: (TerminalSessionSummary, WorkStreamGroupRowLayout) -> Row
@@ -506,7 +506,7 @@ struct WorkStreamGroupItemCell<Row: View>: View {
         isFirst: isFirst,
         isLast: isLast
       ))
-    case .laneHeader(let laneId, let name, let colorHex, let count):
+    case .laneHeader(_, let name, let colorHex, let count):
       WorkStreamLaneClusterHeader(
         name: name,
         color: LaneColorPalette.displayColor(forHex: colorHex),
@@ -519,10 +519,6 @@ struct WorkStreamGroupItemCell<Row: View>: View {
         gutter: WorkRootListScreen.workRailGutter(wide: wide, compact: false),
         isFirst: isFirst
       )
-      .id("work-group-lane:\(groupKey):\(laneId)")
-      .listRowInsets(rowInsets)
-      .listRowBackground(Color.clear)
-      .listRowSeparator(.hidden)
     case .tail(let kind, let count, let open):
       WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
         onToggleMarker(workStreamTailOpenMarker(kind, groupKey: groupKey))
@@ -534,9 +530,6 @@ struct WorkStreamGroupItemCell<Row: View>: View {
         isFirst: isFirst,
         isLast: isLast
       )
-      .listRowInsets(rowInsets)
-      .listRowBackground(Color.clear)
-      .listRowSeparator(.hidden)
     }
   }
 }

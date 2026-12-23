@@ -10,18 +10,24 @@ extension LanesTabView {
   }
 
   var emptyStatePresentation: LaneEmptyStatePresentation? {
-    laneRootEmptyState(
-      connectionState: syncService.connectionState,
+    // Connected and the lanes' first read is about to start: that is a wait.
+    guard !laneFirstReadIsDue else { return nil }
+    return laneRootEmptyState(
+      connectionState: syncService.presentedConnectionState,
       laneStatus: laneStatus,
       hasHostProfile: syncService.activeHostProfile != nil,
       hasLiveFleetMachines: hasLiveFleetLaneMachines
     )
   }
 
+  private var laneFirstReadIsDue: Bool {
+    syncService.presentedConnectionState == .connected && laneStatus.phase == .disconnected
+  }
+
   var liveActionNoticePresentation: LaneEmptyStatePresentation? {
     guard !laneSnapshots.isEmpty else { return nil }
     guard let notice = laneLiveActionNotice(
-      connectionState: syncService.connectionState,
+      connectionState: syncService.presentedConnectionState,
       laneStatus: laneStatus,
       hasHostProfile: syncService.activeHostProfile != nil,
       hasLiveFleetMachines: hasLiveFleetLaneMachines
@@ -39,14 +45,15 @@ extension LanesTabView {
   var laneLiveActionsWaiting: Bool {
     !laneSnapshots.isEmpty
       && !hasLiveFleetLaneMachines
-      && !laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: laneStatus)
+      && !canRunLiveActions
   }
 
   var showsLaneLoadingSkeletons: Bool {
     // The account view loads no computer's lanes: its rows are other
     // computers' (ADE Cloud), listed as they arrive.
     !syncService.isAccountProjectScope && laneSnapshots.isEmpty && (
-      syncService.connectionState == .connecting
+      syncService.presentedConnectionState == .connecting
+        || laneFirstReadIsDue
         || laneStatus.phase == .hydrating
         || laneStatus.phase == .syncingInitialData
     )

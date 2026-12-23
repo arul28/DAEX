@@ -47,6 +47,8 @@ struct PrFilesSections: View {
   /// The Duo's file list beside the diff: a row selects its file instead of
   /// pushing the diff page.
   var selection: Binding<String?>? = nil
+  let diffs: PrDiffPlaces
+  let onScreen: ListRowsOnScreen
 
   var body: some View {
     let groups = prFileFolderGroups(files)
@@ -85,6 +87,7 @@ struct PrFilesSections: View {
       ForEach(groups) { group in
         Section {
           ForEach(group.files) { entry in
+            Group {
             if let selection {
               Button {
                 selection.wrappedValue = entry.file.filename
@@ -107,6 +110,7 @@ struct PrFilesSections: View {
                   files: files,
                   initialIndex: entry.index,
                   canOpenFiles: canOpenFiles,
+                  diffs: diffs,
                   onOpenFile: onOpenFile,
                   onCopyPath: onCopyPath
                 )
@@ -115,6 +119,8 @@ struct PrFilesSections: View {
               }
               .adeFlatRow(insets: EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             }
+            }
+            .listPlaceRow(entry.file.filename, in: onScreen)
           }
         } header: {
           // Paths keep their case: the header is the folder, verbatim.
@@ -165,13 +171,15 @@ struct PrFileRow: View {
 struct PrFileDiffPage: View {
   let files: [PrFile]
   let canOpenFiles: Bool
+  let diffs: PrDiffPlaces
   let onOpenFile: (PrFile) -> Void
   let onCopyPath: (PrFile) -> Void
   @State private var index: Int
 
-  init(files: [PrFile], initialIndex: Int, canOpenFiles: Bool, onOpenFile: @escaping (PrFile) -> Void, onCopyPath: @escaping (PrFile) -> Void) {
+  init(files: [PrFile], initialIndex: Int, canOpenFiles: Bool, diffs: PrDiffPlaces, onOpenFile: @escaping (PrFile) -> Void, onCopyPath: @escaping (PrFile) -> Void) {
     self.files = files
     self.canOpenFiles = canOpenFiles
+    self.diffs = diffs
     self.onOpenFile = onOpenFile
     self.onCopyPath = onCopyPath
     _index = State(initialValue: min(max(initialIndex, 0), max(files.count - 1, 0)))
@@ -182,11 +190,8 @@ struct PrFileDiffPage: View {
   var body: some View {
     Group {
       if let file {
-        ScrollView(.vertical) {
-          PrFileDiffContent(file: file)
-            .padding(.bottom, 80)
-        }
-        .id(file.filename)
+        PrFileDiffScroll(file: file, places: diffs, bottomPadding: 80)
+          .id(file.filename)
       } else {
         PrFlatEmptyRow(title: "No file")
       }
@@ -244,11 +249,65 @@ struct PrFileDiffPage: View {
   }
 }
 
-/// One file's diff with its name, status, stat and path above it.
-struct PrFileDiffContent: View {
+/// One file's diff with its name, status, stat and path above it, in its own
+/// scroll view. The line at the top stays at the top through a turn, a fold and
+/// a second visit: every line has one height, so its place is a distance from
+/// the first line, whatever the name above wraps to.
+struct PrFileDiffScroll: View {
   let file: PrFile
+  let places: PrDiffPlaces
+  let bottomPadding: CGFloat
+
+  /// Not observed: scrolling draws nothing.
+  @MainActor
+  private final class Page {
+    let link = ScrollViewFinder.Link()
+    var headerHeight: CGFloat = 0
+  }
+  @State private var page = Page()
+
+  /// What moves the lines without a finger.
+  private struct Frame: Equatable {
+    var viewport: CGSize
+    var topInset: CGFloat
+    var contentHeight: CGFloat
+  }
 
   var body: some View {
+    ScrollView(.vertical) {
+      VStack(alignment: .leading, spacing: 0) {
+        header
+          .background(ScrollViewFinder(link: page.link))
+          .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+            page.headerHeight = height
+            scrollToPlace()
+          }
+        PrFlatDiffBody(file: file)
+      }
+      .padding(.bottom, bottomPadding)
+    }
+    .onScrollPhaseChange { _, phase in
+      guard phase == .idle, let y = page.link.contentY else { return }
+      places.fromFirstLine[file.filename] = y > 1 ? y - page.headerHeight : nil
+    }
+    .onScrollGeometryChange(for: Frame.self) { geometry in
+      Frame(
+        viewport: geometry.containerSize,
+        topInset: geometry.contentInsets.top,
+        contentHeight: geometry.contentSize.height
+      )
+    } action: { _, _ in
+      scrollToPlace()
+    }
+    .onAppear { scrollToPlace() }
+  }
+
+  private func scrollToPlace() {
+    guard page.headerHeight > 0, let y = places.fromFirstLine[file.filename] else { return }
+    page.link.scroll(toContentY: y + page.headerHeight)
+  }
+
+  private var header: some View {
     VStack(alignment: .leading, spacing: 0) {
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 8) {
@@ -271,7 +330,6 @@ struct PrFileDiffContent: View {
       .padding(.horizontal, 16)
       .padding(.vertical, 12)
       Rectangle().fill(ADEFlat.hairline).frame(height: 0.5)
-      PrFlatDiffBody(file: file)
     }
   }
 }

@@ -806,7 +806,7 @@ struct CloudLaneFolderScreen: View {
               .foregroundStyle(ADEColor.textSecondary)
           }
           ForEach(entries) { entry in
-            entryRow(entry)
+            ListCell { entryRow(entry) }
           }
         }
       } else {

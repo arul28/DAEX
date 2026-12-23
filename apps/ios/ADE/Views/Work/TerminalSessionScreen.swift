@@ -30,8 +30,13 @@ struct TerminalSessionScreen: View {
   /// Whether the connection the screen streams over still serves the
   /// session's machine. While false, the screen sends nothing.
   @State private var linkLive = true
+  /// That connection is being dialed again after a return to the app. The
+  /// screen stays as it was; only the stream follows `linkLive`.
+  @State private var linkResuming = false
   /// The remote terminal's controller is active on the machine's light link.
   @State private var remoteTerminalActivated = false
+  /// See `noteOpen`.
+  @State private var isNotedOpen = false
   @State private var keyboardVisible = false
   @State private var pasteboardHasStrings = false
   @State private var showReconnectingCaption = false
@@ -81,11 +86,14 @@ struct TerminalSessionScreen: View {
   private var lifecycleDecorated: some View {
     chromeDecorated
       .task(id: session.id) { handleAppear() }
+      .onAppear { noteOpen(true) }
       .onDisappear {
+        noteOpen(false)
         controller.deactivate()
         remoteTerminalActivated = false
       }
       .onChange(of: syncService.connectionState) { (_, _: RemoteConnectionState) in refreshLinkLive() }
+      .onChange(of: syncService.presentedLink) { (_, _: SyncPresentedLink) in refreshLinkLive() }
       .onChange(of: syncService.focusedMachineKey) { (_, _: String?) in refreshLinkLive() }
       .onReceive(fleetPublisher) { _ in
         activateRemoteTerminalWhenLinked()
@@ -205,6 +213,19 @@ struct TerminalSessionScreen: View {
     }
   }
 
+  /// Counts another machine's terminal among the open chats, as the chat
+  /// screen does for its own. Its stream ends only when this screen goes, so
+  /// the tabs must not stay mounted with it under the Hub.
+  private func noteOpen(_ open: Bool) {
+    guard remoteTerminal != nil, isNotedOpen != open else { return }
+    isNotedOpen = open
+    if open {
+      syncService.noteChatDestinationAppeared(sessionId: session.id)
+    } else {
+      syncService.noteChatDestinationDisappeared(sessionId: session.id)
+    }
+  }
+
   private func handleAppear() {
     activateTerminal()
     pasteboardHasStrings = controller.pasteboardHasStrings
@@ -254,21 +275,27 @@ struct TerminalSessionScreen: View {
   /// another machine, and the screen shows offline instead of sending there.
   private func refreshLinkLive() {
     let live: Bool
+    let resuming: Bool
     if remoteTerminal != nil {
       live = remoteConnection?.canStreamTerminals ?? false
+      resuming = remoteConnection?.presentedLink == .resuming
     } else if let sessionMachineKey {
       live = syncService.connectionState == .connected
         && syncService.focusedMachineKey == sessionMachineKey
         && syncService.focusedSocketMachineKey == sessionMachineKey
+      resuming = syncService.presentedLink == .resuming
+        && syncService.focusedMachineKey == sessionMachineKey
     } else {
       live = syncService.connectionState == .connected
+      resuming = syncService.presentedLink == .resuming
     }
     if linkLive != live { linkLive = live }
+    if linkResuming != resuming { linkResuming = resuming }
   }
 
-  /// The state of the connection this terminal streams over.
+  /// The state of the connection this terminal streams over, as it is drawn.
   private var terminalConnectionState: RemoteConnectionState {
-    guard remoteTerminal != nil || sessionMachineKey != nil else { return syncService.connectionState }
+    guard remoteTerminal != nil || sessionMachineKey != nil else { return syncService.presentedConnectionState }
     return linkLive ? .connected : .disconnected
   }
 
@@ -380,6 +407,9 @@ struct TerminalSessionScreen: View {
     if controller.hasExited {
       return ADEColor.textMuted
     }
+    if linkResuming {
+      return controller.subscribeError == nil ? ADEColor.success : ADEColor.warning
+    }
     switch terminalConnectionState {
     case .connected:
       return controller.isSubscribed ? ADEColor.success : ADEColor.warning
@@ -460,7 +490,7 @@ struct TerminalSessionScreen: View {
         }
       }
       .padding(.horizontal, 12)
-      if isPlainShell, remoteTerminal == nil, linkLive {
+      if isPlainShell, remoteTerminal == nil, linkLive || linkResuming {
         WorkShellAgentSessions(shell: session)
       }
     }
@@ -501,7 +531,8 @@ struct TerminalSessionScreen: View {
     do {
       let outcome: WorkCliTypeOutcome
       if remoteTerminal != nil {
-        guard let connection = remoteConnection, connection.isLive else {
+        // Dialing again after a return to the app: the send waits for it.
+        guard let connection = remoteConnection, connection.presentedLink.showsLive else {
           return .kept("That computer isn't connected. Your message stays here; send it once it reconnects.")
         }
         outcome = try await connection.typeIntoCli(sessionId: session.id, text: text, clientMessageId: clientMessageId)

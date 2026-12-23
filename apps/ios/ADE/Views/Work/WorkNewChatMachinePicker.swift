@@ -69,7 +69,7 @@ func workNewChatPrefersCloud(syncService: SyncService) -> Bool {
   if syncService.isAccountProjectScope { return true }
   if syncService.isCloudFleetKey(syncService.focusedMachineKey) { return true }
   return syncService.cloudServerReadFinished && !syncService.accountHasOwnComputer(AccountService.shared.machines)
-    && syncService.activeProject != nil && syncService.connectionState != .connected
+    && syncService.activeProject != nil && !syncService.presentedLink.showsLive
 }
 
 /// The options: the primary machine first (when a computer's project is
@@ -84,12 +84,12 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
   // not hold it, so it is no option.
   // No computer known or connected: no phantom "This machine" to pick.
   if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
-     syncService.focusedMachineKey != nil || syncService.connectionState == .connected {
+     syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
     options.append(WorkNewChatMachineOption(
       machineKey: nil,
       name: primaryName,
       symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: primaryName),
-      isLive: syncService.connectionState == .connected
+      isLive: syncService.presentedLink.showsLive
     ))
   }
   let others = syncService.remoteReposForActiveProject()

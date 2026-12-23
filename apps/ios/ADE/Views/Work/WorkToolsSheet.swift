@@ -51,10 +51,11 @@ struct WorkToolsSheet: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.dismiss) private var dismiss
-  /// The Duo's outer display, upright: its trailing column is the edge rail.
-  @State private var displayHasEdgeRail = false
+  @Environment(\.duoLayout) private var duoLayout
 
   @State private var state: WorkToolsLaneState?
+  /// The lane `state` was read for.
+  @State private var stateLaneId: String?
   @State private var loaded = false
   @State private var frame: UIImage?
   @State private var loadedFramePath: String?
@@ -419,11 +420,11 @@ struct WorkToolsSheet: View {
           // On the Duo's outer display the bar's trailing items are the edge
           // rail: close there as an ×, like the other screens, and leave the
           // top to the content (each card already names the tool).
-          .navigationTitle(displayHasEdgeRail || tool == .browser ? "" : (tool == .macDesktop && state?.macDesktop?.linuxDesktop != nil ? "Linux" : (tool == .macDesktop && state?.macDesktop?.windowsDesktop != nil ? "Windows" : tool.title)))
+          .navigationTitle(duoLayout.hasEdgeRail || tool == .browser ? "" : (tool == .macDesktop && state?.macDesktop?.linuxDesktop != nil ? "Linux" : (tool == .macDesktop && state?.macDesktop?.windowsDesktop != nil ? "Windows" : tool.title)))
           .navigationBarTitleDisplayMode(.inline)
           .toolbar(tool == .browser && previewExpandedInline ? .hidden : .visible, for: .navigationBar)
           .toolbar {
-            if displayHasEdgeRail {
+            if duoLayout.hasEdgeRail {
               ToolbarItem(placement: .topBarTrailing) {
                 Button { dismiss() } label: {
                   Image(systemName: "xmark")
@@ -435,11 +436,6 @@ struct WorkToolsSheet: View {
                 Button("Done") { dismiss() }
               }
             }
-          }
-          .onGeometryChange(for: Bool.self) { proxy in
-            workDisplayHasEdgeRail(proxy)
-          } action: { hasRail in
-            if displayHasEdgeRail != hasRail { displayHasEdgeRail = hasRail }
           }
       }
     }
@@ -1250,7 +1246,7 @@ struct WorkToolsSheet: View {
       Image(systemName: "desktopcomputer")
         .font(.title3.weight(.semibold))
         .foregroundStyle(ADEColor.textMuted)
-      Text(syncService.isCloudLane(laneId) && !syncService.isLaneMachineConnected(laneId: laneId)
+      Text(syncService.isCloudLane(laneId) && !syncService.laneMachineShowsLive(laneId: laneId)
         ? "Not connected to \(ADECloudMachine.name). If it's off, send a message to start it."
         : "Tools run on the desktop. Open \(Brand.name) on your computer to see them here.")
         .font(.footnote)
@@ -1707,12 +1703,20 @@ struct WorkToolsSheet: View {
     // drop the action while the sheet is open — and a 3s timer must not keep
     // putting an unknown command on the wire.
     guard syncService.supportsWorkToolsState(laneId: laneId) else {
+      dropStateOfAnotherLane()
       loaded = true
       return
     }
     let next = try? await syncService.fetchWorkToolsLaneState(laneId: laneId)
     guard !Task.isCancelled else { return }
-    state = next
+    if let next {
+      state = next
+      stateLaneId = laneId
+    } else {
+      // One read that failed is a slow link or a dropped connection. Without
+      // the last state the cards would go, with their pictures and the scroll.
+      dropStateOfAnotherLane()
+    }
     loaded = true
     if tool == .browser, syncService.supportsWorkToolsDevServers(laneId: laneId) {
       // The poll takes the list the lane state carries (no scan on the host);
@@ -1745,6 +1749,10 @@ struct WorkToolsSheet: View {
     macDesktopRefreshTick += 1
   }
 
+  private func dropStateOfAnotherLane() {
+    if stateLaneId != laneId { state = nil }
+  }
+
   private func loadFrameIfNeeded() async {
     guard let path = latestObservation?.path else {
       frame = nil
@@ -1772,7 +1780,8 @@ struct WorkToolsSheet: View {
     // about the file, not the link, so re-asking every 3s would spin forever.
     guard unreadableFramePath != path else { return }
     let cacheKey = "work-tools-observation::\(path)"
-    if let cached = ADEImageCache.shared.cachedImage(for: cacheKey) {
+    if let cached = await workSavedProofImage(cacheKey) {
+      guard !Task.isCancelled else { return }
       frame = cached
       loadedFramePath = path
       unreadableFramePath = nil
@@ -1787,17 +1796,19 @@ struct WorkToolsSheet: View {
       return
     }
     guard !Task.isCancelled else { return }
-    guard
-      let preview,
-      let data = Self.decodeDataUrl(preview.dataUrl),
-      let image = UIImage(data: data)
-    else {
+    // Megabytes of base64 and pixels, on every new frame: not on the main thread.
+    let data = await Task.detached(priority: .userInitiated) {
+      preview.flatMap { Self.decodeDataUrl($0.dataUrl) }
+    }.value
+    var image: UIImage?
+    if let data { image = await workStoredProofImage(data, cacheKey: cacheKey) }
+    guard !Task.isCancelled else { return }
+    guard let image else {
       // The host answered and had nothing to give: the file is gone, over the
       // size cap, or not an image type it serves. A retry cannot change that.
       unreadableFramePath = path
       return
     }
-    ADEImageCache.shared.store(data, for: cacheKey)
     frame = image
     loadedFramePath = path
     unreadableFramePath = nil
@@ -1808,12 +1819,12 @@ struct WorkToolsSheet: View {
   /// Retina full-screen capture while bounding what a malformed or oversized
   /// payload can make the phone allocate. This decode runs on every poll while
   /// the sheet is open, so an unbounded one is a repeatable allocation.
-  private static let observationPreviewMaxBytes = 8 * 1024 * 1024
+  private nonisolated static let observationPreviewMaxBytes = 8 * 1024 * 1024
 
   /// Splits a `data:<mime>;base64,<payload>` URL. The host only ever sends this
   /// shape, but a malformed one must produce no image rather than a crash — and
   /// the size is checked before the bytes are allocated.
-  static func decodeDataUrl(_ dataUrl: String) -> Data? {
+  nonisolated static func decodeDataUrl(_ dataUrl: String) -> Data? {
     guard dataUrl.hasPrefix("data:"), let commaIndex = dataUrl.firstIndex(of: ",") else { return nil }
     let payload = String(dataUrl[dataUrl.index(after: commaIndex)...])
     return WorkChatAttachmentImagePreview.base64DecodedImageData(

@@ -104,9 +104,11 @@ extension View {
   /// a home indicator the composer's box sits as far above the bottom edge as
   /// a bottom bar does (the edge bar's concentric inset) instead of on top of
   /// the whole safe area, and the list above it runs down to meet it. The
-  /// keyboard still pushes the column up.
-  func hubComposerAtScreenBottom() -> some View {
-    modifier(HubComposerScreenBottom())
+  /// keyboard still pushes the column up. `isActive` false changes nothing: the
+  /// edge bar has its own (`duoEdgeBarAlignedBottom`), and a turn between the
+  /// two must keep the composer.
+  func hubComposerAtScreenBottom(isActive: Bool = true) -> some View {
+    modifier(HubComposerScreenBottom(isActive: isActive))
   }
 
   /// Keeps a header row out of the status bar, and off the screen's top edge
@@ -165,25 +167,32 @@ private struct HubComposerScreenBottom: ViewModifier {
     var cornerCamera = false
   }
 
-  @State private var bottom = Bottom()
+  let isActive: Bool
+  /// Read before the first layout: the window is up by then.
+  @State private var bottom = HubComposerScreenBottom.reading() ?? Bottom()
 
   func body(content: Content) -> some View {
+    let pastIndicator = isActive && bottom.homeIndicator
     content
-      .padding(.bottom, bottom.homeIndicator ? max(0, DuoEdgeBar.bottomInset - HubInlineComposer.bottomPadding) : 0)
-      .environment(\.hubComposerCornerClearance, bottom.cornerCamera ? HubComposerScreenBottom.cameraClearance : 0)
-      .ignoresSafeArea(.container, edges: bottom.homeIndicator ? .bottom : [])
+      .padding(.bottom, pastIndicator ? max(0, DuoEdgeBar.bottomInset - HubInlineComposer.bottomPadding) : 0)
+      .environment(\.hubComposerCornerClearance, isActive && bottom.cornerCamera ? HubComposerScreenBottom.cameraClearance : 0)
+      .ignoresSafeArea(.container, edges: pastIndicator ? .bottom : [])
       .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
-        guard let window = hubKeyWindowScene()?.windows.first else { return }
-        let inset = window.safeAreaInsets.bottom
-        let landscape = window.bounds.width > window.bounds.height
-        // Held landscape an iPhone's home indicator takes ~21pt; a far deeper
-        // bottom inset is the outer display's camera, in its corner.
-        let next = Bottom(
-          homeIndicator: inset > DuoEdgeBar.bottomInset,
-          cornerCamera: landscape && inset > 60
-        )
-        if next != bottom { bottom = next }
+        if let next = HubComposerScreenBottom.reading(), next != bottom { bottom = next }
       }
+  }
+
+  @MainActor
+  private static func reading() -> Bottom? {
+    guard let window = hubKeyWindowScene()?.windows.first else { return nil }
+    let inset = window.safeAreaInsets.bottom
+    let landscape = window.bounds.width > window.bounds.height
+    // Held landscape an iPhone's home indicator takes ~21pt; a far deeper
+    // bottom inset is the outer display's camera, in its corner.
+    return Bottom(
+      homeIndicator: inset > DuoEdgeBar.bottomInset,
+      cornerCamera: landscape && inset > 60
+    )
   }
 
   /// From the screen's trailing edge to clear of the outer display's camera,
@@ -215,8 +224,37 @@ struct HubComposerClearsCorner<Content: View>: View {
   }
 }
 
+/// What the Hub's header measured on each display, so the Hub built again (a
+/// fold, a project closed) has its header in place on its first frame. The
+/// live reading still corrects it.
+@MainActor
+final class HubHeaderPlace {
+  static let shared = HubHeaderPlace()
+
+  struct Reading {
+    /// The band beside the clock (`hubStatusBandReading`), nil for a row of its own.
+    var band: CGSize?
+    var clearance: CGFloat = 0
+  }
+
+  /// By the window's size: a display, and how it is held.
+  private var readings: [String: Reading] = [:]
+
+  private var key: String? {
+    guard let size = hubKeyWindowScene()?.windows.first?.bounds.size else { return nil }
+    return "\(Int(size.width))x\(Int(size.height))"
+  }
+
+  var reading: Reading { key.flatMap { readings[$0] } ?? Reading() }
+
+  func note(_ change: (inout Reading) -> Void) {
+    guard let key else { return }
+    change(&readings[key, default: Reading()])
+  }
+}
+
 private struct HubStatusBarClearance: ViewModifier {
-  @State private var clearance: CGFloat = 0
+  @State private var clearance = HubHeaderPlace.shared.reading.clearance
 
   func body(content: Content) -> some View {
     content
@@ -226,7 +264,9 @@ private struct HubStatusBarClearance: ViewModifier {
         let underStatus = status.isEmpty ? 0 : status.maxY - frame.minY
         let offEdge = 8 - frame.minY
         let next = max(0, underStatus, offEdge)
-        if abs(next - clearance) > 0.5 { clearance = next }
+        guard abs(next - clearance) > 0.5 else { return }
+        clearance = next
+        HubHeaderPlace.shared.note { $0.clearance = next }
       }
   }
 }
@@ -505,6 +545,7 @@ struct HubProjectPresentation: Equatable, Identifiable {
   /// They are all Done chats: the host keeps every other chat in the roster.
   let olderChatCount: Int
   fileprivate let renderSignature: Int
+  fileprivate let tileSignature: Int
 
   var id: String { project.id }
 
@@ -521,12 +562,7 @@ struct HubProjectPresentation: Equatable, Identifiable {
   /// `buildHubProjectPresentation`, so folding the card away changes what is
   /// drawn and never what is counted. Child rows are counted too — see
   /// `HubChatRowPresentation.accumulateStateTally`.
-  var stateCounts: [HubStateCount] {
-    var tally: [ActivityBoardColumn: Int] = [:]
-    for lane in lanes { lane.accumulateStateTally(into: &tally) }
-    if olderChatCount > 0 { tally[.done, default: 0] += olderChatCount }
-    return hubTreeStateCounts(tally)
-  }
+  let stateCounts: [HubStateCount]
 
   init(
     project: MobileProjectSummary,
@@ -539,7 +575,9 @@ struct HubProjectPresentation: Equatable, Identifiable {
     attentionCount: Int = 0,
     runningCount: Int = 0,
     olderChatCount: Int = 0,
-    note: String? = nil
+    note: String? = nil,
+    /// A saved card keeps only its newest rows, so it brings its counts.
+    stateCounts: [HubStateCount]? = nil
   ) {
     self.project = project
     self.olderChatCount = olderChatCount
@@ -553,8 +591,27 @@ struct HubProjectPresentation: Equatable, Identifiable {
     self.runningCount = runningCount
     // An account project no reachable machine shows says where it is
     // instead of a lane count it cannot know.
-    self.metaLine = note ?? "\(laneCount) lane\(laneCount == 1 ? "" : "s")"
+    let metaLine = note ?? "\(laneCount) lane\(laneCount == 1 ? "" : "s")"
+    self.metaLine = metaLine
     self.metaLineIsNote = note != nil
+    let counts = stateCounts ?? {
+      var tally: [ActivityBoardColumn: Int] = [:]
+      for lane in lanes { lane.accumulateStateTally(into: &tally) }
+      if olderChatCount > 0 { tally[.done, default: 0] += olderChatCount }
+      return hubTreeStateCounts(tally)
+    }()
+    self.stateCounts = counts
+    var tile = Hasher()
+    tile.combine(project.id)
+    tile.combine(project.displayName)
+    tile.combine(project.rootPath)
+    tile.combine(hubProjectIconSignature(project.iconDataUrl))
+    tile.combine(isActive)
+    tile.combine(isSwitching)
+    tile.combine(metaLine)
+    tile.combine(note != nil)
+    tile.combine(counts)
+    self.tileSignature = tile.finalize()
     self.statusLine = hubProjectStatusLine(
       attentionCount: attentionCount,
       runningCount: runningCount
@@ -576,6 +633,12 @@ struct HubProjectPresentation: Equatable, Identifiable {
     lhs.renderSignature == rhs.renderSignature
   }
 
+  /// A tile shows counts, not chats: a chat's new time, title or preview
+  /// changes the card and leaves its tile as it is.
+  func drawsSameTile(as other: HubProjectPresentation) -> Bool {
+    tileSignature == other.tileSignature
+  }
+
   /// The same card under another name and icon: an account project's card
   /// shows the account's name, not the folder name of the machine that
   /// happened to come first.
@@ -595,7 +658,8 @@ struct HubProjectPresentation: Equatable, Identifiable {
       attentionCount: attentionCount,
       runningCount: runningCount,
       olderChatCount: olderChatCount,
-      note: metaLineIsNote ? metaLine : nil
+      note: metaLineIsNote ? metaLine : nil,
+      stateCounts: stateCounts
     )
   }
 }
@@ -1096,11 +1160,9 @@ struct HubProjectCard: View, Equatable {
 
       // The state breakdown stacked over the lane count, on the trailing edge.
       VStack(alignment: .trailing, spacing: 2) {
-        // Gated: a stack applies its spacing around an empty child. Bound to a
-        // local because `stateCounts` walks the whole lane tree on each ask.
-        let stateCounts = presentation.stateCounts
-        if !stateCounts.isEmpty {
-          HubStateSummary(counts: stateCounts)
+        // Gated: a stack applies its spacing around an empty child.
+        if !presentation.stateCounts.isEmpty {
+          HubStateSummary(counts: presentation.stateCounts)
         }
 
         Text(presentation.metaLine)
@@ -1236,7 +1298,6 @@ struct HubProjectTile: View, Equatable {
   }
 
   var body: some View {
-    // One tree walk for the counts, live edge and spoken summary.
     let counts = presentation.stateCounts
     Button(action: onOpenProject) {
       VStack(alignment: .leading, spacing: 0) {
@@ -1466,8 +1527,10 @@ struct HubProjectTile: View, Equatable {
     return parts.joined(separator: ", ")
   }
 
+  /// The closures are not compared, so they must look up what they act on when
+  /// they run, never keep the card they were made with.
   static func == (lhs: HubProjectTile, rhs: HubProjectTile) -> Bool {
-    lhs.presentation == rhs.presentation
+    lhs.presentation.drawsSameTile(as: rhs.presentation)
       && lhs.canChangeIcon == rhs.canChangeIcon
       && lhs.canMoveToTop == rhs.canMoveToTop
       && lhs.canPublish == rhs.canPublish
@@ -1884,7 +1947,7 @@ struct HubNoMachineState: View {
   var onConnectSuccess: () -> Void = {}
 
   var body: some View {
-    let failed = syncService.connectionState == .error
+    let failed = syncService.presentedConnectionState == .error
     HubCenteredPage {
       VStack(spacing: 16) {
         ADEEmptyStateView(
@@ -1953,7 +2016,7 @@ struct HubNoMachineState: View {
   }
 
   private var headline: String {
-    switch syncService.connectionState {
+    switch syncService.presentedConnectionState {
     case .error:
       return statusText
     default:
@@ -1962,7 +2025,7 @@ struct HubNoMachineState: View {
   }
 
   private var message: String {
-    if syncService.connectionState == .error {
+    if syncService.presentedConnectionState == .error {
       return "Check that \(Brand.name) is running on it and that both are online."
     }
     if hasSavedMachine {
@@ -1984,7 +2047,7 @@ struct HubNoMachineState: View {
   }
 
   private var statusText: String {
-    if syncService.connectionState == .error {
+    if syncService.presentedConnectionState == .error {
       let subject = syncConnectionSubjectMachineName(
         transport: .unreachable,
         attemptMachineName: syncService.connectAttemptTarget?.machineName,
@@ -2000,6 +2063,24 @@ struct HubNoMachineState: View {
 }
 
 // MARK: - Created toast (after a drawer send)
+
+extension View {
+  /// Shows `toast` over the bottom of the view. The animation stays inside the
+  /// overlay, so the list under it never moves with the toast.
+  func hubCreatedToast(_ toast: HubCreatedChat?, onOpen: @escaping (HubCreatedChat) -> Void, onDismiss: @escaping () -> Void) -> some View {
+    overlay(alignment: .bottom) {
+      ZStack(alignment: .bottom) {
+        if let toast {
+          HubCreatedToast(toast: toast, onOpen: { onOpen(toast) }, onDismiss: onDismiss)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 78)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+      }
+      .animation(.spring(response: 0.35, dampingFraction: 0.85), value: toast)
+    }
+  }
+}
 
 struct HubCreatedToast: View {
   let toast: HubCreatedChat

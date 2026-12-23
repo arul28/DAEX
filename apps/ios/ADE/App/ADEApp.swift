@@ -76,6 +76,8 @@ struct ADEApp: App {
     #if DEBUG
     MainStackMonitor.printPeakIfAsked()
     #endif
+    // Read off the main thread while the first screen is built.
+    ADEImageCache.shared.warmFaces()
     // The launch update gate's cover: from the first scene on, a phone below
     // its minimum shows only "Update ADE to keep working".
     PhoneUpdateGateWindows.shared.start()
@@ -213,6 +215,22 @@ struct ADEApp: App {
             return
           }
           guard newPhase == .active else { return }
+          // The link is first: what is on screen reads through it. A link that
+          // still waits for its dial is never throttled away.
+          let now = Date()
+          let resumesLink = didBootstrapSync
+            && (syncService.presentedLink == .resuming || now.timeIntervalSince(lastActivationSyncAt) > 1.0)
+          if resumesLink { lastActivationSyncAt = now }
+          syncService.noteReturnedToApp(resumesLink: resumesLink)
+          Task {
+            if resumesLink { await syncService.handleForegroundTransition() }
+            // Nothing on screen waits for these, so they do not compete with
+            // the dial. A dial that fails ends too, and they run then.
+            PushNotificationService.shared.sendMachineRemovals()
+            await appUpdateAdvisor.checkForUpdates()
+            // Chats muted on another device since the app was last open.
+            await PushNotificationService.shared.refreshAccountMutedSessions()
+          }
           if didBootstrapSync { machineFleet.setAppActive(true) }
           accountService.startAttentionPolling()
           if didEnterBackground {
@@ -220,13 +238,9 @@ struct ADEApp: App {
             ProductAnalytics.shared.captureAppOpened(.foreground)
           }
           // Clear the badge on every foreground, independent of the sync
-          // throttle below — a lingering count after re-entry reads as stale.
+          // throttle above — a lingering count after re-entry reads as stale.
           Task { await PushNotificationService.shared.clearAppBadge() }
-          PushNotificationService.shared.sendMachineRemovals()
-          // Chats muted on another device since the app was last open.
-          Task { await PushNotificationService.shared.refreshAccountMutedSessions() }
           Task { await accountService.updateAttentionAppForeground(true) }
-          Task { await appUpdateAdvisor.checkForUpdates() }
           ClientUpdateGateStore.shared.appBecameActive()
           // Defense-in-depth: drain intent commands queued by an extension
           // process while the bridge wasn't reachable (cold launch drains via
@@ -235,13 +249,6 @@ struct ADEApp: App {
           Task { await accountService.refreshAttentionSnapshot() }
           // The account's project list: the changes since the last read.
           AccountProjectStore.shared.refreshOnForeground()
-          guard didBootstrapSync else { return }
-          let now = Date()
-          guard now.timeIntervalSince(lastActivationSyncAt) > 1.0 else { return }
-          lastActivationSyncAt = now
-          Task {
-            await syncService.handleForegroundTransition()
-          }
         }
         .onOpenURL { url in
           if accountService.handleOAuthCallbackURL(url) { return }

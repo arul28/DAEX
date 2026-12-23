@@ -15,8 +15,7 @@ extension WorkChatSessionView {
   @ViewBuilder
   func timelineRenderEntryView(
     for entry: WorkTimelineRenderEntry,
-    streamingAssistantMessageId: String?,
-    maxUserBubbleWidth: CGFloat?
+    streamingAssistantMessageId: String?
   ) -> some View {
     let isReplyHighlighted = highlightedReplyEntryId == entry.sourceEntryId
     Group {
@@ -24,8 +23,7 @@ extension WorkChatSessionView {
       case .entry(let timelineEntry):
         timelineEntryView(
           for: timelineEntry,
-          streamingAssistantMessageId: streamingAssistantMessageId,
-          maxUserBubbleWidth: maxUserBubbleWidth
+          streamingAssistantMessageId: streamingAssistantMessageId
         )
       case .assistantMarkdownBlock(let model):
         WorkAssistantMarkdownBlockRow(
@@ -38,7 +36,6 @@ extension WorkChatSessionView {
       case .userSegment(let model):
         WorkChatMessageBubble(
           message: model.message,
-          maxUserBubbleWidth: maxUserBubbleWidth,
           userSegment: model.segment,
           onRunUnprocessed: onRunUnprocessedMessage,
           onEditUnprocessed: onEditUnprocessedMessage,
@@ -120,7 +117,7 @@ extension WorkChatSessionView {
     // First reveal any already-loaded buffered entries above the current paging window.
     if hiddenTimelineCount > 0 {
       let revealCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + hiddenTimelineCount
-      olderRevealRequestedCount = revealCount
+      olderRevealRequested = OlderRowsReveal(visibleCount: revealCount, before: timelinePresentation)
       thread.updateOverlays { $0.visibleTimelineCount = revealCount }
       return
     }
@@ -142,6 +139,9 @@ extension WorkChatSessionView {
           reactionToast = ADEToastMessage(text: "Original message unavailable", kind: .info)
           return
         }
+        // The page has it, but the transcript does not have the page's rows
+        // yet: the jump runs when they are in (`resolvePendingReplyJumpIfLoaded`).
+        if replyTargetMatch(for: requestedTargetKey) != nil { return }
         continuePendingReplyJump()
       }
       return
@@ -394,15 +394,13 @@ extension WorkChatSessionView {
   @ViewBuilder
   func timelineEntryView(
     for entry: WorkTimelineEntry,
-    streamingAssistantMessageId: String?,
-    maxUserBubbleWidth: CGFloat?
+    streamingAssistantMessageId: String?
   ) -> some View {
     switch entry.payload {
     case .message(let message):
       WorkChatMessageBubble(
         message: withAssistantReactionOverride(message),
         isStreaming: message.id == streamingAssistantMessageId,
-        maxUserBubbleWidth: maxUserBubbleWidth,
         onRunUnprocessed: onRunUnprocessedMessage,
         onEditUnprocessed: onEditUnprocessedMessage,
         onDismissUnprocessed: onDismissUnprocessedMessage,
@@ -598,16 +596,11 @@ extension WorkChatSessionView {
         onDismiss: timelineQuestionDismissHandler(question.id, dismissible: question.dismissible),
         onFreeformFocusChange: { focused in
           guard focused else { return }
-          // Wait for the keyboard to start animating in so the transcript's
-          // bottom inset is updated before we ask it to bring the focused card
-          // above the keyboard.
-          Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            transcriptScroller.scrollRowIntoView(
-              id: entry.id,
-              reason: "question-freeform-focus"
-            )
-          }
+          transcriptScroller.scrollRowIntoView(
+            id: entry.id,
+            forKeyboard: true,
+            reason: "question-freeform-focus"
+          )
         },
         fallbackProvider: chatSummaryContext.provider,
         applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),

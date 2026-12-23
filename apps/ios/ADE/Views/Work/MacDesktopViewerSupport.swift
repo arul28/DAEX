@@ -180,7 +180,11 @@ func macDesktopViewerOverlay(
       offersReconnect: false
     )
   case .waitingForKeyframe:
-    return MacDesktopViewerOverlay(message: "Starting the picture…", busy: true, offersReconnect: false)
+    return MacDesktopViewerOverlay(
+      message: hasFrame ? "Reconnecting…" : "Starting the picture…",
+      busy: true,
+      offersReconnect: false
+    )
   case .ended(let reason, let message):
     let fallback = reason == "display_destroyed" ? "This lane's desktop closed." : "The stream stopped."
     let text = hostMessage ?? macDesktopVisibleMessage(message) ?? fallback

@@ -11,7 +11,7 @@ private let settingsUsageLog = Logger(subsystem: "com.ade.ios", category: "Setti
 ///   metric strip → breakdown
 ///
 /// Everything numeric is precomputed into `SettingsUsagePageModel` when the
-/// payload changes, never in `body`.
+/// payload lands (`MobileUsageQuotaStore`), never in `body`.
 
 // MARK: - Page model
 
@@ -189,21 +189,15 @@ struct SettingsUsagePage: View {
 
   @ObservedObject private var store = MobileUsageQuotaStore.shared
   @AppStorage("ade.settings.usageRange.v1") private var rangeRaw = "30d"
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  @State private var model = SettingsUsagePageModel()
-  @State private var modelRange: String?
   @State private var finishedStatsRange: String?
   @State private var estimationSheetPresented = false
   @State private var breakdownView: SettingsUsageBreakdownView = .models
-  @State private var breakdown: MobileAdeUsageCostBreakdown?
   @State private var breakdownLane: (id: String, name: String)?
-  @State private var billing: MobileAdeUsageCostBreakdownTotals?
-  @State private var ledgerAvailable = false
   @State private var breakdownFailed = false
+  /// The range whose billing line was asked for and did not come.
+  @State private var billingFailedRange: String?
   @State private var topSessionsProvider = "all"
-  @State private var topSessions: MobileAdeTurnUsageLedgerSummary?
-  @State private var topSessionsLoading = false
   @State private var topSessionsFailed = false
   @State private var topSessionsReloadTick = 0
 
@@ -215,21 +209,46 @@ struct SettingsUsagePage: View {
     ("today", "Today"), ("7d", "7d"), ("30d", "30d"), ("year", "Year"), ("all", "All"),
   ]
 
-  /// Recomputing the page model is keyed on the payload identity, not on every
-  /// published change, so a quota tick does not re-fold the daily series.
-  private var modelKey: String {
-    "\(store.statsRange ?? "-"):\(store.stats?.generatedAt ?? "-")"
+  /// This range as last read on this computer; nil while it was never read,
+  /// so zeros are never shown for it.
+  private var activity: MobileUsageQuotaStore.RangeActivity? { store.activity(range: rangeRaw, on: syncService) }
+  private var hasStats: Bool { activity != nil }
+  private var model: SettingsUsagePageModel { activity?.page ?? SettingsUsagePageModel() }
+
+  /// The reads run when the computer answers, and once when it is really away
+  /// (they say why there is nothing). While the link of a return to the app
+  /// dials, they wait for the change that ends it instead of asking twice.
+  private var linkKey: String { "\(syncService.connectionState == .connected):\(syncService.presentedLink.showsLive)" }
+  private var linkIsSettled: Bool {
+    syncService.connectionState == .connected || !syncService.presentedLink.showsLive
   }
 
-  // Keep a cached result during refresh. A new range needs both the payload
-  // and its derived model before the initial zero values mean anything.
-  private var hasStats: Bool {
-    store.stats != nil && store.statsRange == rangeRaw && modelRange == rangeRaw
-  }
+  /// The breakdowns are read again when new stats land.
+  private var modelKey: String { "\(rangeRaw):\(activity?.generatedAt ?? "-")" }
 
   private var loadingStats: Bool {
-    if store.stats != nil, store.statsRange == rangeRaw { return modelRange != rangeRaw }
-    return store.statsLoading || finishedStatsRange != rangeRaw
+    !hasStats && (store.statsLoading || finishedStatsRange != rangeRaw)
+  }
+
+  private var ledgerAvailable: Bool { syncService.supportsRemoteAction("usage.getCostBreakdown") }
+
+  /// Billed vs plan value for ADE's own chats, from the host's ledger.
+  private var billing: MobileAdeUsageCostBreakdown? { store.breakdown(by: "account", range: rangeRaw, on: syncService) }
+  private var billingLine: String? {
+    guard let billing else {
+      // The line keeps its place until it is known.
+      return ledgerAvailable && billingFailedRange != rangeRaw ? " " : nil
+    }
+    guard billing.available, billing.totals.turns > 0 else { return nil }
+    return "\(Brand.name) chats: \(adeUsageCost(billing.totals.billedUsd)) billed · \(adeUsageCost(billing.totals.planValueUsd)) plan value"
+  }
+
+  private var breakdown: MobileAdeUsageCostBreakdown? {
+    store.breakdown(by: breakdownView.rawValue, range: rangeRaw, laneId: breakdownLane?.id, on: syncService)
+  }
+
+  private var topSessions: MobileAdeTurnUsageLedgerSummary? {
+    store.topSessions(range: rangeRaw, provider: activeTopSessionsProvider, on: syncService)
   }
 
   var body: some View {
@@ -279,71 +298,63 @@ struct SettingsUsagePage: View {
         .accessibilityLabel("Refresh usage")
       }
     }
-    .task(id: "\(rangeRaw):\(syncService.connectionState.rawValue)") {
+    .task(id: "\(rangeRaw):\(linkKey)") {
+      guard linkIsSettled else { return }
       let range = rangeRaw
       await store.loadStats(range: range, using: syncService)
       if !Task.isCancelled { finishedStatsRange = range }
     }
-    .task(id: syncService.connectionState.rawValue) {
+    .task(id: linkKey) {
+      guard linkIsSettled else { return }
       await store.load(using: syncService)
     }
-    .task(id: modelKey) {
-      let next = SettingsUsagePageModel.build(from: store.stats)
-      withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-        model = next
-        modelRange = store.stats == nil ? nil : store.statsRange
-      }
-      // Billed vs plan value for ADE's own chats, from the host's ledger.
-      let totals = try? await syncService.fetchUsageCostBreakdown(by: "account", preset: rangeRaw)
-      ledgerAvailable = totals != nil
-      // The picker hides with the ledger; a ledger view left selected would
-      // spin with no way back to Models.
-      if !ledgerAvailable {
+    .task(id: "\(modelKey):\(linkKey)") {
+      // Hides with the ledger; a ledger view left selected would spin with no
+      // way back to Models.
+      guard ledgerAvailable else {
         breakdownView = .models
         breakdownLane = nil
+        return
       }
-      billing = totals?.available == true ? totals?.totals : nil
-    }
-    .task(id: "\(modelKey):\(breakdownView):\(breakdownLane?.id ?? "")") {
-      guard breakdownView != .models else { breakdown = nil; return }
-      breakdownFailed = false
+      guard hasStats, linkIsSettled else { return }
+      let range = rangeRaw
       do {
-        breakdown = try await syncService.fetchUsageCostBreakdown(by: breakdownView.rawValue, preset: rangeRaw, laneId: breakdownLane?.id)
-        breakdownFailed = breakdown == nil
+        _ = try await store.loadBreakdown(by: "account", range: range, using: syncService)
+        billingFailedRange = nil
       } catch {
         if Task.isCancelled || error is CancellationError { return }
-        breakdown = nil
+        billingFailedRange = range
+      }
+    }
+    .task(id: "\(modelKey):\(breakdownView):\(breakdownLane?.id ?? "")") {
+      breakdownFailed = false
+      guard breakdownView != .models else { return }
+      do {
+        let read = try await store.loadBreakdown(by: breakdownView.rawValue, range: rangeRaw, laneId: breakdownLane?.id, using: syncService)
+        breakdownFailed = !read
+      } catch {
+        if Task.isCancelled || error is CancellationError { return }
         breakdownFailed = true
       }
     }
-    .task(id: "\(syncService.connectionState.rawValue):\(syncService.canReadTurnUsageSummary):\(rangeRaw):\(activeTopSessionsProvider):\(topSessionsReloadTick)") {
-      guard syncService.canReadTurnUsageSummary else {
-        topSessions = nil
-        topSessionsLoading = false
-        topSessionsFailed = false
-        return
-      }
-      topSessionsLoading = true
+    .task(id: "\(linkKey):\(syncService.canReadTurnUsageSummary):\(rangeRaw):\(activeTopSessionsProvider):\(topSessionsReloadTick)") {
+      guard linkIsSettled else { return }
       topSessionsFailed = false
+      guard syncService.canReadTurnUsageSummary else { return }
       let window = turnUsageWindow(for: rangeRaw)
       do {
-        let fetched = try await syncService.fetchTurnUsageSummary(
+        try await store.loadTopSessions(
+          range: rangeRaw,
+          provider: activeTopSessionsProvider,
           days: window.days,
           sinceMs: window.sinceMs,
-          groupBy: "session",
-          provider: activeTopSessionsProvider == "all" ? nil : activeTopSessionsProvider,
-          limit: 10
+          using: syncService
         )
-        guard !Task.isCancelled else { return }
-        topSessions = fetched
-        topSessionsFailed = false
       } catch {
         if Task.isCancelled || error is CancellationError { return }
         settingsUsageLog.error("Failed to fetch top sessions usage summary: \(error.localizedDescription, privacy: .public)")
-        topSessions = nil
         topSessionsFailed = true
       }
-      topSessionsLoading = false
     }
     .refreshable { await refresh() }
     .sheet(isPresented: $estimationSheetPresented) {
@@ -426,9 +437,7 @@ struct SettingsUsagePage: View {
         ADEKitStat(
           label: "At full API rates",
           value: adeUsageCost(model.totalCostUsd),
-          detail: billing.flatMap { $0.turns > 0
-            ? "\(Brand.name) chats: \(adeUsageCost($0.billedUsd)) billed · \(adeUsageCost($0.planValueUsd)) plan value"
-            : nil },
+          detail: billingLine,
           size: 30
         )
 
@@ -505,7 +514,7 @@ struct SettingsUsagePage: View {
           }
         }
       } else {
-        Text(syncService.connectionState == .connected
+        Text(syncService.presentedLink.showsLive
           ? "Waiting for \(syncService.machineDisplayName) to check its limits."
           : "Connect an up-to-date \(Brand.name) computer to see live limits.")
           .font(.system(size: 13))
@@ -747,12 +756,12 @@ struct SettingsUsagePage: View {
             .fixedSize(horizontal: false, vertical: true)
         }
 
-        if topSessionsLoading && rows.isEmpty {
-          ADELoadingStateView(title: "Loading top sessions…")
-        } else if topSessionsFailed {
+        if topSessions == nil, topSessionsFailed {
           Text("Couldn't load top sessions.")
             .font(ADEUsageType.detailFont())
             .foregroundStyle(ADEColor.textSecondary)
+        } else if topSessions == nil {
+          ADELoadingStateView(title: "Loading top sessions…")
         } else if let topSessions, !topSessions.available {
           Text("This host does not keep a per-turn ledger.")
             .font(ADEUsageType.detailFont())

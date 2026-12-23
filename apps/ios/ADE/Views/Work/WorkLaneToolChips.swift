@@ -474,9 +474,14 @@ final class WorkLaneToolsModel: ObservableObject {
     guard !trimmed.isEmpty else { return }
     await refresh(laneId: trimmed, syncService: syncService)
     while !Task.isCancelled {
-      let interval: Duration = (syncService.isCellularOrExpensivePath || syncService.prefersReducedSyncLoad)
-        ? .seconds(25)
-        : Self.refreshInterval
+      // Opened with the computer away: ask soon after it connects, not up to
+      // a whole interval later.
+      let awaitsLink = lastTools == nil && !syncService.canSendLiveRequests()
+      let interval: Duration = awaitsLink
+        ? .seconds(2)
+        : (syncService.isCellularOrExpensivePath || syncService.prefersReducedSyncLoad)
+          ? .seconds(25)
+          : Self.refreshInterval
       try? await Task.sleep(for: interval)
       guard !Task.isCancelled else { return }
       guard !paused else { continue }
@@ -509,15 +514,18 @@ final class WorkLaneToolsModel: ObservableObject {
     if !Task.isCancelled {
       let tools = workToolsStateAfterRead(fetched: fetched, previous: lastTools, supported: readTools)
       lastTools = tools
-      appleStatus = apple
-      androidStatus = android
+      // As with the lane's state: a read that failed keeps the last answer.
+      let shownApple = readApple ? apple ?? appleStatus : nil
+      let shownAndroid = readAndroid ? android ?? androidStatus : nil
+      appleStatus = shownApple
+      androidStatus = shownAndroid
       macDesktopState = tools?.macDesktop
       appControlState = tools?.appControl
       appControlStream = syncService.supportsAppControlStream
       localChips = workToolChips(
         state: tools,
-        appleDevice: apple,
-        android: android,
+        appleDevice: shownApple,
+        android: shownAndroid,
         canOpenDevServers: syncService.canOpenWorkToolsBrowserTab(laneId: laneId)
       )
       publishChips()

@@ -5,13 +5,6 @@ import AVKit
 struct WorkSessionHeader: View {
   let session: TerminalSessionSummary
   let chatSummary: AgentChatSessionSummary?
-  // transitionNamespace is retained on the init for caller compatibility but
-  // intentionally unused in body: navigationTransition(.zoom(sourceID:)) on
-  // the container already interpolates child layouts during the push, so
-  // this destination must NOT emit per-element matchedGeometryEffect for
-  // work-icon/title/status — the list row is the sole isSource=true view
-  // in each matched-geometry group.
-  let transitionNamespace: Namespace.ID?
   let onOpenLane: (() -> Void)?
 
   private var status: String {
@@ -601,6 +594,68 @@ struct WorkChatSessionMenuItems: View {
   }
 }
 
+/// The person's side of the thread: a bubble at the trailing edge, as wide as
+/// its text asks for and never more than its share of the row.
+///
+/// The cap comes from the width the row itself is offered, so a row's first
+/// layout is its last. A cap handed down from the screen's measured width came
+/// one layout late, and every bubble wrapped twice.
+///
+/// The last subview is the bubble with what hangs under it; a first one, if
+/// there are two, is the small mark beside its top.
+struct WorkUserMessageRowLayout: Layout {
+  /// For a surface that is not the thread's column (`maxUserBubbleWidth`).
+  var fixedMaxWidth: CGFloat? = nil
+
+  private static let share: CGFloat = 0.88
+  private static let markSpacing: CGFloat = 8
+
+  private struct Measured {
+    var row: CGSize
+    var mark: CGSize?
+    var bubble: CGSize
+    var bubbleMaxWidth: CGFloat
+  }
+
+  private func measure(_ width: CGFloat?, _ subviews: Subviews) -> Measured? {
+    guard let bubble = subviews.last else { return nil }
+    let mark = subviews.count > 1 ? subviews.first?.sizeThatFits(.unspecified) : nil
+    let markWidth = mark.map { $0.width + Self.markSpacing } ?? 0
+    let rowWidth = width.flatMap { $0.isFinite ? max(0, $0) : nil }
+    var limit = fixedMaxWidth ?? workChatBodyWidth
+    if let rowWidth {
+      if fixedMaxWidth == nil { limit = min(limit, rowWidth * Self.share) }
+      limit = max(0, min(limit, rowWidth - markWidth))
+    }
+    let size = bubble.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+    return Measured(
+      row: CGSize(width: rowWidth ?? size.width + markWidth, height: max(size.height, mark?.height ?? 0)),
+      mark: mark,
+      bubble: size,
+      bubbleMaxWidth: limit
+    )
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    measure(proposal.width, subviews)?.row ?? .zero
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    guard let measured = measure(bounds.width, subviews) else { return }
+    let bubbleX = bounds.maxX - measured.bubble.width
+    subviews.last?.place(
+      at: CGPoint(x: bubbleX, y: bounds.minY),
+      proposal: ProposedViewSize(width: measured.bubbleMaxWidth, height: nil)
+    )
+    if let mark = measured.mark {
+      subviews.first?.place(
+        at: CGPoint(x: bubbleX - Self.markSpacing - mark.width, y: bounds.minY),
+        proposal: .unspecified
+      )
+    }
+  }
+}
+
 /// Desktop-shaped message row.
 ///
 /// Assistant messages live inside a dark rounded card with only a small
@@ -623,8 +678,9 @@ struct WorkChatMessageBubble: View, Equatable {
   /// Switches its markdown block parsing to the bounded streaming parser so
   /// each delta re-parses only the visible preview instead of the full message.
   var isStreaming: Bool = false
-  /// Computed once by the parent transcript view. Avoids installing one
-  /// GeometryReader per user row while preserving the desktop-style max width.
+  /// A fixed cap for a surface that draws one bubble on its own. The thread
+  /// leaves it nil: its bubbles take their share of the row
+  /// (`WorkUserMessageRowLayout`).
   var maxUserBubbleWidth: CGFloat? = nil
   /// Set when this row draws one piece of a long user message. The pieces are
   /// separate transcript rows that draw as one bubble: only the outer ends are
@@ -873,19 +929,15 @@ struct WorkChatMessageBubble: View, Equatable {
     // Desktop parity: the user message is the ONLY bubble — right-aligned, an
     // accent→violet 135° gradient, white text, inset top highlight + soft
     // drop shadow. Attachments render inside the same bubble (not below it).
-    // Capped at ~92% of the measured column width on mobile so long prompts
-    // use more horizontal space and less vertical scroll.
     let segment = userSegment
     let isLastPiece = segment?.isLast ?? true
     let attachments = isLastPiece ? (message.attachments ?? []) : []
     let hasAttachments = !attachments.isEmpty
     let bubbleText = segment?.text ?? message.markdown
     let hasText = !bubbleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    let maxBubbleWidth = maxUserBubbleWidth ?? 360
     let shape = WorkUserBubbleShape(segment: segment)
 
-    return HStack(alignment: .top, spacing: 8) {
-      Spacer(minLength: 0)
+    return WorkUserMessageRowLayout(fixedMaxWidth: maxUserBubbleWidth) {
       if message.provenance?.source == .cto, segment?.isFirst ?? true {
         // The CTO sent it for the person: their bubble, with a crown beside it.
         WorkCtoSentBadge().padding(.top, 10)
@@ -955,7 +1007,6 @@ struct WorkChatMessageBubble: View, Equatable {
             }
           }
           .animation(ADEMotion.emphasis(reduceMotion: reduceMotion), value: message.ctoReaction)
-          .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
           .fixedSize(horizontal: false, vertical: true)
         }
         // The CTO answers mid-task input on its own, so its thread shows no
@@ -963,7 +1014,6 @@ struct WorkChatMessageBubble: View, Equatable {
         if isLastPiece, let deliveryBadge,
            accentHexOverride == nil || deliveryBadge == .sendFailed || deliveryBadge == .steerFailed || deliveryBadge == .stoppedUnread {
           WorkDeliveryBadge(state: deliveryBadge)
-            .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
         }
         if isLastPiece, message.deliveryState == "unprocessed" {
           WorkUnprocessedMessageActions(
@@ -972,11 +1022,9 @@ struct WorkChatMessageBubble: View, Equatable {
             onEdit: onEditUnprocessed,
             onDismiss: onDismissUnprocessed
           )
-          .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
         }
       }
     }
-    .frame(maxWidth: .infinity)
     .adeContextMenu {
       Button {
         UIPasteboard.general.string = message.markdown

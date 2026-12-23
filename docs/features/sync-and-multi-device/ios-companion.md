@@ -19,7 +19,9 @@ Wire, pairing and security rules shared with the desktop are in the
 Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
 
 - `ADE/App/` — `ADEApp.swift`, `ADEAppDelegate.swift` (APNs callbacks),
-  `ContentView.swift` (account gate, Hub when no project, else five tabs),
+  `ContentView.swift` (account gate, Hub when no project, else five tabs; an
+  opened project's tabs stay mounted under the Hub, except on a Duo and while a
+  chat, a device stream, dictation or a sheet is open: `canStayUnderHub`),
   `DeepLinkRouter.swift` (`daex://`, `ade://`, `daex-beta://`, `ade-beta://`,
   `https://ade-app.dev/open`).
 - `ADE/Models/RemoteModels.swift`, `RemoteRosterModels.swift`,
@@ -113,7 +115,9 @@ computer name; routes are never part of the name.
 3. Pick a project.
 
 A signed-out launch shows the account choice first; a phone with a paired host
-may **Continue to your work** on cached data.
+may **Continue to your work** on cached data. A phone that already holds an
+account opens on its first frame, before Clerk answers (`accountLaunchOwner`),
+and goes to the choice only when the account settles as signed out.
 
 - **Secret kept after adoption.** `syncResolveAccountHelloPairedSecret` mirrors
   `resolveAccountHelloPairing` (`apps/desktop/src/shared/accountDirectory.ts`):
@@ -159,7 +163,8 @@ They share no data or pairings and one build-number sequence, so
   build per track comes from `GET /releases/latest`. `updateInstallMode:
   "manual_download"` shows **Download the update**. DAEX Cloud computers update
   themselves.
-- **App Store check** (`AppUpdateAdvisor`): at most once in 6 h.
+- **App Store check** (`AppUpdateAdvisor`): at most once in 6 h. The version it
+  finds is saved; its prompt shows over the Hub from that page's first frame.
 
 ## Slim mobile chat wire
 
@@ -219,19 +224,23 @@ The phone sends `mobileChatSlimV1`; the host applies
   `ade-pending-upload://` placeholder. Echo suppression counts rows
   (`workUnrepresentedLocalEchoMessages`), so two identical sends both show.
 - **The transcript is a `UICollectionView`** (`WorkChatTranscriptCollectionView`)
-  with SwiftUI rows in hosting cells, because UIKit compensates its offset when
-  a cell self-sizes. Heights are cached by row id, width and revision; a row
-  whose content changed is reconfigured, never re-inserted
-  (`workChatTranscriptRowRevision`).
+  with SwiftUI rows in hosting cells and its own layout
+  (`WorkChatTranscriptLayout`). Heights are cached by row id, width and
+  revision, and the layout uses each one exactly; a row not measured yet gets
+  the average of the others. UIKit's list layout guessed again on every width
+  or content change, which moved the page under a scroll. A row whose content
+  changed is reconfigured, never re-inserted (`workChatTranscriptRowRevision`).
 - **The thread and composer fill the column on every display** — phone, iPad and
   the Duo's split. There is no fixed readable-width cap, so an iPad does not pay
   wide empty bands beside the transcript; the row's own 16 pt inset is the only
   horizontal margin.
 - **One latch decides scroll writes** (`workChatFollowLatch`, unit-tested). Only
   `performScrollWrite` moves the viewport and it ignores writes under 0.5 pt.
-  While not following, the reader's top row is the anchor and is restored after
-  each layout pass. A chat opens at the tail in one frame. Revealing buffered
-  history requires not-following.
+  While not following, the reader's top row is the anchor and is restored in
+  each layout pass, also during a drag or a fling (`shiftOffsetUnderReader`,
+  which keeps the fling's speed). A chat opens at the tail in one frame.
+  Revealing buffered history requires not-following; it starts one and a half
+  screens before the top, so a fast scroll does not reach the end of the rows.
 - `ADEUITests/WorkChatScrollBenchUITests.swift` is the acceptance test.
 - **Messages render whole**; "Open full response" (`WorkOutputViewerScreen`) is a
   searchable reader. Boxed renderers clip and open the viewer. **Copy is always
@@ -261,7 +270,8 @@ comment.
 - Every indicator reads `SyncConnectionHealth` (`SyncService.connectionHealth`):
   `transport` (`disconnected`, `connecting`, `connected`, `unreachable`) and
   `load` (`strained` after recent timeouts). There is no "syncing" state;
-  hydration is `SyncDomainStatus`. "Attached?" is `SyncService.isAttached`.
+  hydration is `SyncDomainStatus`, which stays `ready` while rows that were
+  ready are read again. "Attached?" is `SyncService.isAttached`.
 - The toolbar control (`ADERootToolbarControls`) shows dot, state and machine
   on every screen; screens show no offline cards of their own. The Hub shows
   `HubNoMachineState` with Reconnect.
@@ -269,7 +279,7 @@ comment.
   after an authenticated connect.
 - **Project host not ready.** On `host_unavailable`, a verified conflict opens
   `ProjectHostRecoveryScreen` (mirror of `shared/syncHostRecoveryUi.ts`); a
-  starting failure retries 2/4/8 s behind one banner. **Fix connection** calls
+  starting failure retries 2/4/8 s behind one floating pill. **Fix connection** calls
   `sync.recoverHost`.
 - **Domain failures** show one card per tab (`SyncDomainFailureNotice`) with
   Retry. Failed turns show an instruction card, never "Error".
@@ -294,7 +304,11 @@ and the words change ("Waking <machine>…"). `MachineWakeCard`
 (`SyncService+MachineWake.swift`) runs confirm → waking → failed. Links carry
 `accountMachineKey`; `DeepLinkRouter.routeOwned` waits for the account, connects
 the machine (Wake & open), waits for the live catalog, then opens the item. Only
-external links infer an owner, never a cold-launch restore.
+external links infer an owner. A launch restore makes no navigation request
+(`WorkLaunchChat`): Work opens on `takeRestoredWorkSessionId`, a chat of the
+computer the app reconnects to, or on another computer's chat left open
+(`WorkSavedRemoteChat`) when the phone already lists it. That neither switches
+to the other computer nor wakes it.
 
 ## Sharing your screen
 
@@ -376,8 +390,8 @@ chats, and provider accounts omit individual cloud computers.
   sends `chat.startCrossMachineBatchMove` to the lane's computer; DAEX Cloud is
   never a destination.
 - **CTO, Linear, Settings.** The CTO account copy (`GET /cloud/cto`); Linear via
-  `POST /cloud/integrations/linear/query` (2 pages per load; writes need a
-  computer); Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
+  `POST /cloud/integrations/linear/query` (2 pages per load, more only to read
+  a longer list again; writes need a computer); Settings › DAEX Cloud reads `/cloud/account`, `/cloud/instances`,
   `/cloud/limits` and `/cloud/sign-ins` (status only); Settings › Machines shows
   one DAEX Cloud row.
 - **Linear issue list** (`Views/Linear/LinearIssueListScreen.swift`,
@@ -437,8 +451,8 @@ affected projection revision bumps.
    retries shrink windows (64 rows / 64 KB down to 1 row / 4 KB).
 7. **Disconnect.** Seven fast attempts (1 → 16 s), then `unreachable` with a
    quiet 30–40 s retry. `SyncReconnectFlapTracker` backs off when a host keeps
-   closing right after hello. A project route used in the last 24 h restores on
-   launch.
+   closing right after hello. A project open when the app was last left, up to
+   24 h ago, opens again on launch, an account project included.
 8. **Lane presence**: announce on open, release on leave, 30 s heartbeat.
 
 ### Foreground resume
@@ -447,6 +461,51 @@ iOS suspends background sockets without a close. `syncForegroundResumeAction`:
 a gap of 10 s or more rebuilds the session; under 10 s refreshes and probes
 liveness in parallel; a cold start only refreshes. Every foreground resets the
 reconnect ladder.
+
+The screens do not show that dial. `SyncService.presentedLink` (and
+`MachineConnection.presentedLink` for the other computers) stays `.resuming`,
+which draws as live, until the hello or a real failure. Draw from it or from
+`presentedConnectionState`; `connectionState`, `canSendLiveRequests()` and
+`MachineFleet.hasLink` say what can be sent now. A command asked for meanwhile
+waits for the dial (`waitForResumingLink`) and is then sent once, to the same
+computer, or fails. A gate in front of a person's tap asks
+`canAskForLiveRequests()`, which is also true during the dial.
+
+### Coming back to where it was left
+
+A return, a relaunch, a fold and a turn show the same screen on their first
+frame, with nothing sliding, blanking or reloading.
+
+- **What a screen showed** is in `ScreenMemory` (this run only) under
+  `SyncService.screenScope`; a screen's first `body` draws from it. A relaunch
+  has the saved rosters and Hub cards, and one database read of at most 30 ms
+  (`firstFrameRead`). What only the computer says and the phone's database
+  lacks is saved when the app leaves the screen: each chat's model, state and
+  last activity, which order the Work list (`WorkListSavedChats`), the open
+  chat's details (`ChatLogStore.saveOpenChat`), an agent with no login there
+  (`WorkSignedOutAgents`), the project's icon and the transcript's first layout. Add to these when a first frame needs a new fact;
+  a row that fills in or moves a second after launch is the sign of one missing.
+- **The link.** A launch starts as `.resuming` when the open project's computer
+  was connected as the app left, so nothing says "offline" while it dials.
+- **What was open** (tab, chat, lane, PR, file, page) is in `AppRestorationStore`
+  for 24 h and is cleared at sign-out.
+- **Where a list was** is kept by `ListPlaceKeeper` (a `List`),
+  `WorkListPlaceKeeper`, or `ScrollViewFinder` for a page that needs its exact
+  offset. New data changes what rows say at once; rows only change places while
+  the list rests.
+- **Duo.** iOS names the display's fold about 0.4 s after a launch's first
+  frame; `DuoFoldMemory` knows it from an earlier run, so the edge bar is right
+  at once. The tab bar controller draws the bar items of every navigation stack,
+  and a stack taken away with its items leaves empty glass behind. A column
+  that gets a new stack for each selection says so with `duoReplacesStack(_:)`,
+  which empties the bars in the same update. Hand the open item to the new
+  layout's path before the layout swaps (`laidOutWide` in `WorkRootScreen`): a
+  stack built without it stays on its first page. A tab's own stack is a
+  `StackOpensWithPages`, not a `NavigationStack`: iOS reports a new stack's first
+  page as shown while the tab bar changes, and the open page would be lost. A
+  tab picks its one-column or split body with `DuoLayoutSwitch`: the old stack
+  needs one update in the new layout before it goes, or the next page's bar
+  buttons stay dead.
 
 ### Switching machines
 
@@ -483,7 +542,8 @@ host was reached.
   back (at most once per 10 minutes per machine). Personal chats subscribe with
   `chatScope: "personal"` and call `personalChats.*`.
 - **Roster.** `roster_snapshot` then `roster_delta`; `toolType` routes chats to
-  the chat view and CLI rows to the terminal. When the host advertises
+  the chat view and CLI rows to the terminal. Older chats the person loaded stay
+  listed over a new snapshot while they are read again. When the host advertises
   `features.rosterFocusV1`, `roster_subscribe` carries `focusProjectId` while
   inside a single project so steady-state `roster_delta` pushes suppress
   background preview/timestamp churn while still delivering turn-state and
@@ -956,6 +1016,11 @@ dropped in `WorkTimelineHelpers.swift`).
   publishes while a context menu is open (a connected phone publishes ~15×/s and
   SwiftUI rebuilds open menus). Use `@ObservedObject private var syncPublishes =
   SyncMenuSafePublisher.shared`, never `@EnvironmentObject var syncService`.
+- **A `List` row that varies goes in a `ListCell`.** With a `switch`, an `if`, an
+  `AnyView` or an `.id()` at the root of a `ForEach` element, or in a modifier on
+  it, `List` builds every element on every update to count its rows (1,000 chats
+  to show 13). `ListCell` (`Views/Components/ListCell.swift`) is always one row.
+  `LazyVStack` does not need it.
 - **Every menu is an `ADEMenu`.** A screen also re-renders for its other stores
   (the machine fleet, the cloud stores), and each re-render rebuilt an open
   menu: it flickered and a scrolled one snapped to its top. `ADEMenu`,

@@ -59,7 +59,7 @@ private enum WorkGitHubLinkReader {
 @MainActor
 private func workGitHubLinkReader(_ link: WorkGitHubLink, sync: SyncService) async -> WorkGitHubLinkReader? {
   let action = link.kind == .pullRequest ? "prs.getMobileGithubDetail" : "github.getIssue"
-  if sync.connectionState == .connected, sync.projectHostIsLive, sync.activeProjectId != nil,
+  if sync.canAskForLiveRequests(), sync.projectHostIsLive, sync.activeProjectId != nil,
      sync.supportsRemoteAction(action) {
     return .computer
   }

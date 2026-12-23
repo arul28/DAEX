@@ -81,6 +81,22 @@ actor ChatThreadEngine {
   var boundaryPageRequested = false
   var loadFailure: String?
   var pendingHistoryReset = false
+  /// The host rewrote this chat's history and its snapshot is on the way. The
+  /// log is already empty, but the rows on screen stay until the snapshot
+  /// replaces them in one frame: a chat never goes blank to be drawn again.
+  var awaitingReplacement = false
+  /// The reader's saved place, from the disk load until the first frame that
+  /// can show it: the paging window opens wide enough to hold that row.
+  var openingPlace: ChatReaderPlace?
+  /// The place is older than the first disk slice. No frame goes out until the
+  /// rest is read, or the chat would open at its tail and then jump.
+  var awaitingOpeningPlace = false
+  /// See `ChatThreadFrame.lostPlace`.
+  var lostPlace: ChatReaderPlace?
+  /// See `ChatThreadFrame.catchUpCount`.
+  var catchUpCount = 0
+  /// See `ChatThreadFrame.diskLoadFinished`.
+  var diskLoadFinished = false
   var ingestDiagnostics = ChatThreadIngestDiagnostics()
 
   // MARK: Fold state
@@ -316,19 +332,62 @@ actor ChatThreadEngine {
   // MARK: - Public API
 
   /// Load the disk tail: a small first slice for the first paint, then the
-  /// rest of what the store holds.
-  func loadCache(firstSliceEvents: Int = 200, fullEvents: Int = 5_000) async {
-    guard let store else { return }
+  /// rest of what the store holds. A chat left up in its history (`readerPlace`)
+  /// paints first with the slice that holds that row.
+  func loadCache(
+    firstSliceEvents: Int = 200,
+    fullEvents: Int = 5_000,
+    readerPlace: ChatReaderPlace? = nil
+  ) async {
+    guard let store else {
+      noteDiskLoadFinished()
+      flushNow()
+      return
+    }
     enqueuePersist(.touch)
     let logKey = key.logKey
+    if let readerPlace {
+      overlays.readerIsAboveTail = true
+      openingPlace = readerPlace
+      awaitingOpeningPlace = true
+    }
     let first = await store.loadTail(logKey, maxEvents: firstSliceEvents, maxBytes: 512 * 1024)
     ingest(.cached(meta: first.meta, events: first.events))
-    flushNow()
     // The first slice is capped by count and bytes; read the rest only when
     // the store holds more than it returned.
-    guard (first.meta?.eventCount ?? 0) > first.events.count else { return }
+    let holdsMore = (first.meta?.eventCount ?? 0) > first.events.count
+    if awaitingOpeningPlace, !holdsMore || logReaches(readerPlace) { awaitingOpeningPlace = false }
+    if !awaitingOpeningPlace { noteDiskLoadFinished() }
+    flushNow()
+    guard holdsMore else { return }
     let full = await store.loadTail(logKey, maxEvents: fullEvents, maxBytes: 2_000_000)
     ingest(.cached(meta: full.meta, events: full.events))
+    if awaitingOpeningPlace {
+      // One read is capped too: the place can be further up on disk.
+      while !logReaches(readerPlace), await loadOlderFromDisk(maxEvents: 1_000) > 0 {}
+      awaitingOpeningPlace = false
+      noteDiskLoadFinished()
+      flushNow()
+    }
+  }
+
+  /// Needs a frame of its own when the read brought no rows: a chat with
+  /// nothing saved would otherwise look like one still being read.
+  private func noteDiskLoadFinished() {
+    guard !diskLoadFinished else { return }
+    diskLoadFinished = true
+    pendingTimeline = max(pendingTimeline, .presentationOnly)
+  }
+
+  private func logReaches(_ place: ChatReaderPlace?) -> Bool {
+    guard let time = place?.timestamp, let oldest = sequenced.first?.envelope.timestamp else { return false }
+    return oldest <= time
+  }
+
+  /// Whether the row of `place`, or the nearest one in time, is among the rows
+  /// loaded: the log goes back to it, or there is nothing older to load.
+  private func holds(_ place: ChatReaderPlace) -> Bool {
+    logReaches(place) || !(hasOlderHistory || diskHoldsOlderRows)
   }
 
   func ingest(_ input: ChatThreadIngest) {
@@ -338,6 +397,10 @@ actor ChatThreadEngine {
     case .snapshot(let snapshotInput):
       applySnapshot(snapshotInput)
     case .live(let events):
+      applyLive(events)
+    case .catchUp(let events):
+      catchUpCount &+= 1
+      pendingUrgent = true
       applyLive(events)
     case .olderPage(let page):
       applyOlderPage(page)
@@ -373,6 +436,7 @@ actor ChatThreadEngine {
     let previous = overlays
     guard next != previous else { return lastFrame }
     overlays = next
+    if !next.readerIsAboveTail { lostPlace = nil }
 
     var work: TimelineWork = .none
     var urgent = false
@@ -625,6 +689,8 @@ actor ChatThreadEngine {
 
   @discardableResult
   func flushNow() -> ChatThreadFrame? {
+    // The pending work stays pending for the read that lets it out.
+    guard !awaitingOpeningPlace else { return lastFrame }
     if foldScheduled {
       scheduledFoldTask?.cancel()
       scheduledFoldTask = nil
@@ -632,8 +698,11 @@ actor ChatThreadEngine {
       scheduledFoldIsDelayed = false
       foldTaskGeneration &+= 1
     }
+    // Until the replacement lands, only what the view adds (a sent message, an
+    // answered card) folds, on the rows that are still on screen.
+    let transcriptWork = awaitingReplacement ? .none : pendingTranscript
     let hasTranscriptWork: Bool = {
-      if case .none = pendingTranscript { return false }
+      if case .none = transcriptWork { return false }
       return true
     }()
     guard hasTranscriptWork || pendingTimeline != .none else { return lastFrame }
@@ -643,11 +712,12 @@ actor ChatThreadEngine {
       chatThreadSignposter.endInterval("thread.fold", state)
     }
 
-    let transcriptWork = pendingTranscript
     let appendedEnvelopes = pendingAppendedEnvelopes
     var timelineWork = pendingTimeline
-    pendingTranscript = .none
-    pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
+    if !awaitingReplacement {
+      pendingTranscript = .none
+      pendingAppendedEnvelopes.removeAll(keepingCapacity: false)
+    }
     pendingTimeline = .none
 
     // 1. Transcript.
@@ -783,7 +853,10 @@ actor ChatThreadEngine {
   func buildFrame() -> ChatThreadFrame {
     let summary = overlays.summary
     let sessionStatus = overlays.sessionStatus ?? ""
-    let effectiveHint = hostTurnActiveHint ?? overlays.turnActiveHint
+    // What the kept rows were drawn with, while their replacement is on its way.
+    let kept = awaitingReplacement ? lastFrame : nil
+    let hostHint = hostTurnActiveHint ?? kept?.hostTurnActiveHint
+    let effectiveHint = hostHint ?? overlays.turnActiveHint
     let rowEnded = chatThreadRowEndedAfterLatestTranscript(
       sessionStatus: sessionStatus,
       rowEndedAtCandidates: summary.rowEndedAtCandidates,
@@ -809,14 +882,17 @@ actor ChatThreadEngine {
       toolActivity: toolActivity,
       isStreaming: isStreaming
     )
+    let windowStart = presentationWindowStart()
     var next = makeWorkTimelinePresentation(
       timeline: presented,
       visibleCount: visibleTimelineCount,
       assistantPreviewCache: assistantPreviewCache,
       streamingAssistantMessageId: streamingAssistantMessageId,
       expandedTurnIds: overlays.expandedTurnIds,
-      toolActivity: toolActivity
+      toolActivity: toolActivity,
+      windowStart: windowStart
     )
+    visibleTimelineCount = max(visibleTimelineCount, next.visibleCount)
     // Older history landed above the window: grow the window by what was
     // prepended so the rows on screen stay the rows on screen.
     let timelineDelta = next.timelineCount - presentation.timelineCount
@@ -837,10 +913,17 @@ actor ChatThreadEngine {
         assistantPreviewCache: assistantPreviewCache,
         streamingAssistantMessageId: streamingAssistantMessageId,
         expandedTurnIds: overlays.expandedTurnIds,
-        toolActivity: toolActivity
+        toolActivity: toolActivity,
+        windowStart: windowStart
       )
+      visibleTimelineCount = max(visibleTimelineCount, next.visibleCount)
     }
     presentation = next
+    let openingRowId = openingPlace?.rowId
+    if !next.renderEntries.isEmpty, let place = openingPlace {
+      if overlays.readerIsAboveTail, !holds(place) { lostPlace = place }
+      openingPlace = nil
+    }
 
     let rowRevisions = next.rowRevisions
     var changed = Set<String>()
@@ -854,9 +937,24 @@ actor ChatThreadEngine {
         changed.insert(id)
       }
     }
+    // Which proof each row draws, read again only for the rows that changed.
+    var rowProofIds = (lastFrame?.rowProofIds ?? [:]).filter {
+      rowRevisions[$0.key] != nil && !changed.contains($0.key)
+    }
+    for entry in next.renderEntries where changed.contains(entry.id) {
+      let proofIds = workTimelineRowProofIds(entry)
+      if !proofIds.isEmpty { rowProofIds[entry.id] = proofIds }
+    }
     let tailStart = max(next.renderEntries.count - 48, 0)
     if lastFrame == nil {
-      chatThreadWarmMarkdownCaches(next.renderEntries[tailStart...])
+      // The rows of the first layout come ready with the frame. The others
+      // follow by themselves, so they do not hold up the opening of the chat.
+      let entries = next.renderEntries
+      let opening = entries.firstIndex { $0.id == openingRowId } ?? entries.count
+      let shown = max(0, opening - 16)..<min(entries.count, opening + 16)
+      chatThreadWarmMarkdownCaches(entries[shown])
+      let rest = Array(entries[..<shown.lowerBound]) + Array(entries[shown.upperBound...])
+      Task.detached(priority: .userInitiated) { chatThreadWarmMarkdownCaches(rest.reversed()) }
     } else if !changed.isEmpty {
       // Warm only changed tail entries so streaming deltas do not re-hash and
       // re-lookup all 48 unchanged tail blocks on every token batch.
@@ -866,7 +964,7 @@ actor ChatThreadEngine {
     }
     // New rows outside the tail: an older page prepends block rows the
     // collection view measures on the main thread as they come into view.
-    if tailStart > 0, !changed.isEmpty {
+    if lastFrame != nil, tailStart > 0, !changed.isEmpty {
       chatThreadWarmMarkdownCaches(
         next.renderEntries[..<tailStart].lazy.filter { changed.contains($0.id) }.prefix(96)
       )
@@ -920,7 +1018,8 @@ actor ChatThreadEngine {
     let loadState: WorkChatTranscriptLoadState
     if let loadFailure, snapshot.timeline.isEmpty {
       loadState = .failed(loadFailure)
-    } else if sequenced.isEmpty && unsequenced.isEmpty && !hostSnapshotReceived && overlays.localEchoMessages.isEmpty {
+    } else if sequenced.isEmpty && unsequenced.isEmpty && !hostSnapshotReceived && overlays.localEchoMessages.isEmpty,
+              kept == nil {
       loadState = .loading
     } else {
       loadState = .idle
@@ -931,7 +1030,7 @@ actor ChatThreadEngine {
     case (true, true): origin = .mixed
     case (true, false): origin = .disk
     case (false, true): origin = .host
-    case (false, false): origin = .none
+    case (false, false): origin = kept?.cacheOrigin ?? .none
     }
 
     let previous = lastFrame
@@ -946,14 +1045,15 @@ actor ChatThreadEngine {
     var frameIngestDiagnostics = ingestDiagnostics
     frameIngestDiagnostics.hasDiskRows = hasDiskRows
     frameIngestDiagnostics.awaitingBoundaryPage = awaitingBoundaryPage
-    let didReset = pendingHistoryReset
-    pendingHistoryReset = false
+    let didReset = pendingHistoryReset && kept == nil
+    if didReset { pendingHistoryReset = false }
     return ChatThreadFrame(
       revision: frameRevision,
       snapshot: snapshot,
       presentation: next,
       turnToolActivity: toolActivity,
       rowRevisions: rowRevisions,
+      rowProofIds: rowProofIds,
       changedRowIds: changed,
       canonicalPendingInputs: canonicalPending,
       pendingInputs: pending,
@@ -966,9 +1066,9 @@ actor ChatThreadEngine {
       latestReasoningCardId: latestReasoningCardId,
       isReasoningLive: isStreaming && latestReasoningCardId != nil,
       transcriptIndicatesActiveTurn: snapshot.transcriptIndicatesActiveTurn,
-      hostTurnActiveHint: hostTurnActiveHint,
-      hasOlderHistory: hasOlderHistory || diskHoldsOlderRows,
-      olderHistoryState: olderState,
+      hostTurnActiveHint: hostHint,
+      hasOlderHistory: kept?.hasOlderHistory ?? (hasOlderHistory || diskHoldsOlderRows),
+      olderHistoryState: kept?.olderHistoryState ?? olderState,
       loadState: loadState,
       cacheOrigin: origin,
       sessionDeleted: sessionDeleted,
@@ -982,7 +1082,32 @@ actor ChatThreadEngine {
       usageRevision: usageRevision,
       transcript: transcript,
       ingestDiagnostics: frameIngestDiagnostics,
-      metadataRevision: metadataRevision
+      metadataRevision: metadataRevision,
+      catchUpCount: catchUpCount,
+      diskLoadFinished: diskLoadFinished,
+      lostPlace: lostPlace
+    )
+  }
+
+  /// The oldest entry this frame's paging window must keep. The window counts
+  /// from the newest entry, so without it every new one pushes the oldest shown
+  /// one out, and the row someone is reading can be that one.
+  private func presentationWindowStart() -> WorkTimelineWindowStart? {
+    if let openingPlace {
+      // By time, a place above every loaded row would open the window to all.
+      guard holds(openingPlace) else { return nil }
+      return WorkTimelineWindowStart(timestamp: openingPlace.timestamp, margin: 12)
+    }
+    let caughtUp = lastFrame.map { $0.catchUpCount != catchUpCount } ?? false
+    guard overlays.readerIsAboveTail || caughtUp else { return nil }
+    // Pending inputs from before the window are shown ahead of it.
+    let pinned = max(0, presentation.visibleEntries.count - visibleTimelineCount)
+    guard let first = presentation.visibleEntries.dropFirst(pinned).first else { return nil }
+    // For a follower only the entry itself counts: by time, a history with a
+    // gap would open the window to everything after it.
+    return WorkTimelineWindowStart(
+      entryId: first.id,
+      timestamp: overlays.readerIsAboveTail ? first.timestamp : nil
     )
   }
 }
@@ -1042,22 +1167,64 @@ func chatThreadActivityPresentation(_ transcript: [WorkChatEnvelope]) -> WorkAct
   WorkActivityIndicator.derivePresentation(from: transcript)
 }
 
-/// Pre-render inline markdown for the rows about to be shown, so
-/// `cellForItem` only hits the caches. The caches are `NSCache` (thread-safe).
+/// Renders what the rows about to be shown draw (inline markdown with its
+/// chips, table cells, highlighted code), so `cellForItem` only hits the
+/// caches. The caches are thread-safe.
 func chatThreadWarmMarkdownCaches<S: Sequence>(_ entries: S) where S.Element == WorkTimelineRenderEntry {
-  for entry in entries {
-    guard case .assistantMarkdownBlock(let model) = entry.payload else { continue }
-    let intermediate = model.isStreamingTail
-    switch model.block.kind {
+  let directory = WorkThreadEntityDirectory.current
+
+  func warm(_ text: String, isGrowing: Bool) {
+    if isGrowing {
+      // Only the plain text of a growing block is cached; its chips are not.
+      _ = markdownAttributedString(text, intermediate: true)
+    } else {
+      _ = workThreadEntityRenderResult(
+        text,
+        intermediate: false,
+        lookup: directory.lookup,
+        lookupRevision: directory.structureRevision,
+        revealedTimes: []
+      )
+    }
+  }
+
+  func warm(_ block: WorkMarkdownBlock, isGrowing: Bool) {
+    switch block.kind {
     case .paragraph(let text), .heading(_, let text):
-      _ = markdownAttributedString(text, intermediate: intermediate)
+      warm(text, isGrowing: isGrowing)
     case .list(let items):
-      for item in items { _ = markdownAttributedString(item.text, intermediate: intermediate) }
+      for item in items { warm(item.text, isGrowing: isGrowing) }
     case .blockquote(let lines):
-      for line in lines { _ = markdownAttributedString(line, intermediate: intermediate) }
-    case .table, .code, .rule, .proofCitation, .proofCompare:
+      for line in lines { warm(line, isGrowing: isGrowing) }
+    case .table(let headers, let rows, _):
+      for cell in headers { warm(cell, isGrowing: isGrowing) }
+      for cell in rows.joined() { warm(cell, isGrowing: isGrowing) }
+    case .code(let language, let code):
+      guard !workIsSceneFenceLanguage(language) else { return }
+      let detected = workCodeBlockLanguage(language)
+      if isGrowing {
+        _ = SyntaxHighlighter.highlightedAttributedString(code, as: detected)
+      } else {
+        SyntaxHighlighter.warm(code, as: detected)
+      }
+    case .rule, .proofCitation, .proofCompare:
       // Proof blocks draw their own artifact views; there is no markdown text
       // here to pre-render.
+      return
+    }
+  }
+
+  for entry in entries {
+    switch entry.payload {
+    case .assistantMarkdownBlock(let model):
+      warm(model.block, isGrowing: model.isStreamingTail)
+    case .entry(let timelineEntry):
+      // A short finished answer draws whole, in one row.
+      guard case .message(let message) = timelineEntry.payload, message.role == "assistant",
+            let preview = message.assistantPreview, !preview.usesMonospacedRendering
+      else { continue }
+      for block in parseMarkdownBlocks(preview.text) { warm(block, isGrowing: false) }
+    case .userSegment, .assistantMonospaced:
       continue
     }
   }

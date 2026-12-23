@@ -20,7 +20,7 @@ enum LaneListScope: String, CaseIterable, Identifiable {
 
 /// The Lanes tab's one-tap filters (the chip row under the search field).
 /// Running and Needs you read the lane's live chats, Changes its working tree.
-enum LaneQuickFilter: String, CaseIterable, Identifiable {
+enum LaneQuickFilter: String, CaseIterable, Identifiable, Codable {
   case active
   case running
   case attention
@@ -62,6 +62,14 @@ enum LaneQuickFilter: String, CaseIterable, Identifiable {
     case .dirty: return snapshot.lane.archivedAt == nil && snapshot.lane.status.dirty
     }
   }
+}
+
+/// The two pages of a lane's screen.
+enum LaneDetailPage: String, CaseIterable, Identifiable {
+  case overview = "Overview"
+  case git = "Git"
+
+  var id: String { rawValue }
 }
 
 enum LaneDetailSection: String, CaseIterable, Identifiable {
@@ -117,79 +125,6 @@ enum LaneGitConfirmation: Identifiable {
     case .rebaseLane: return "Rebase lane"
     case .forcePush: return "Force push"
     case .rebaseAndPush: return "Rebase and push"
-    }
-  }
-
-  var actionLabel: String {
-    switch self {
-    case .rebaseLane: return "rebase lane"
-    case .forcePush: return "force push"
-    case .rebaseAndPush: return "rebase and push"
-    }
-  }
-}
-
-enum LaneFileConfirmation: Identifiable {
-  case discardUnstaged(FileChange)
-  case discardAllUnstaged([FileChange])
-  case restoreStaged(FileChange)
-  case restoreAllStaged([FileChange])
-
-  var id: String {
-    switch self {
-    case .discardUnstaged(let file): return "discard:\(file.id)"
-    case .discardAllUnstaged(let files): return "discard-all:\(files.count):\(files.map(\.id).joined(separator: ","))"
-    case .restoreStaged(let file): return "restore:\(file.id)"
-    case .restoreAllStaged(let files): return "restore-all:\(files.count):\(files.map(\.id).joined(separator: ","))"
-    }
-  }
-
-  var title: String {
-    switch self {
-    case .discardUnstaged: return "Discard changes?"
-    case .discardAllUnstaged: return "Discard all unstaged changes?"
-    case .restoreStaged: return "Discard staged changes?"
-    case .restoreAllStaged: return "Discard all staged changes?"
-    }
-  }
-
-  var message: String {
-    switch self {
-    case .discardUnstaged:
-      return "Unstaged changes to this file will be permanently lost."
-    case .discardAllUnstaged(let files):
-      return "Unstaged changes to \(files.count) file\(files.count == 1 ? "" : "s") will be permanently lost."
-    case .restoreStaged:
-      return "Staged changes to this file will be removed from the index and worktree. Unstaged edits to the same file will also be permanently lost."
-    case .restoreAllStaged(let files):
-      return "Staged changes to \(files.count) file\(files.count == 1 ? "" : "s") will be removed from the index and worktree. Unstaged edits to the same file\(files.count == 1 ? "" : "s") will also be permanently lost."
-    }
-  }
-
-  var confirmTitle: String {
-    switch self {
-    case .discardUnstaged: return "Discard"
-    case .discardAllUnstaged: return "Discard all"
-    case .restoreStaged: return "Discard staged"
-    case .restoreAllStaged: return "Discard staged"
-    }
-  }
-
-  var actionLabel: String {
-    switch self {
-    case .discardUnstaged: return "discard file"
-    case .discardAllUnstaged: return "discard all"
-    case .restoreStaged: return "discard staged file"
-    case .restoreAllStaged: return "discard staged files"
-    }
-  }
-
-  var file: FileChange? {
-    switch self {
-    case .discardUnstaged(let file), .restoreStaged(let file):
-      return file
-    case .discardAllUnstaged, .restoreAllStaged:
-      return nil
     }
   }
 }
@@ -305,7 +240,7 @@ struct LaneDetailSheetTarget: Identifiable {
   let initialSection: LaneDetailSection
 }
 
-struct LaneDiffRequest: Identifiable {
+struct LaneDiffRequest: Identifiable, Hashable, Codable {
   var id: String { "\(laneId):\(mode):\(path ?? "none"):\(compareRef ?? "none"):\(compareTo ?? "none")" }
   let laneId: String
   let path: String?

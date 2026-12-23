@@ -125,9 +125,8 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
 }
 
 /// `ADEGlassComposerCard` around a plain text field, for the start-a-chat
-/// surfaces (New Chat, Hub, new personal chat). Owns the fold, the field's
-/// measured height, and dictation; the caller owns the draft, focus,
-/// attachments, and what send does.
+/// surfaces (New Chat, Hub, new personal chat). Owns the fold and dictation;
+/// the caller owns the draft, focus, attachments, and what send does.
 struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
   @Binding var text: String
   @Binding var isFocused: Bool
@@ -148,16 +147,11 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
   @ViewBuilder let controls: () -> Controls
 
   @State private var collapsed = true
-  @State private var measuredHeight: CGFloat = 24
   @EnvironmentObject private var dictationController: DictationController
   private var isDictating: Bool {
     dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
   }
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
-
-  private var foldedHeight: CGFloat {
-    workComposerFoldedFieldHeight(lineHeight: workComposerBodyFont().lineHeight)
-  }
 
   var body: some View {
     ADEGlassComposerCard(
@@ -175,20 +169,19 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
         }
       },
       field: {
-        WorkPlainComposerTextView(
-          text: $text,
-          isFocused: $isFocused,
-          measuredHeight: $measuredHeight,
-          placeholder: placeholder,
-          acceptsPastedImages: acceptsPastedImages,
-          onPasteImages: { images in
-            workChatInputPasteImages(images, into: $attachments, reserved: reservedAttachmentCount)
-          }
-        )
-        // Measured height, clipped to one whole line while folded, so folding
-        // a long draft animates one frame instead of re-laying the text out.
-        .frame(height: measuredHeight)
-        .frame(height: collapsed ? min(measuredHeight, foldedHeight) : measuredHeight, alignment: .top)
+        // Its own height, cut to one whole line while folded, so folding a long
+        // draft does not lay the text out again.
+        WorkComposerFoldedFieldLayout(collapsed: collapsed) {
+          WorkPlainComposerTextView(
+            text: $text,
+            isFocused: $isFocused,
+            placeholder: placeholder,
+            acceptsPastedImages: acceptsPastedImages,
+            onPasteImages: { images in
+              workChatInputPasteImages(images, into: $attachments, reserved: reservedAttachmentCount)
+            }
+          )
+        }
         .clipped()
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(minHeight: 44)

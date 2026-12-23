@@ -803,8 +803,9 @@ struct WorkSessionListRow: View {
   let lane: LaneSummary?
   var pullRequest: LanePrTag? = nil
   let chatSummary: AgentChatSessionSummary?
+  /// The chat's model until its summary is read.
+  var savedModel: String? = nil
   let isArchived: Bool
-  let transitionNamespace: Namespace.ID?
   /// The computer it runs on: named in the long-press menu, never on the row.
   var machineName: String? = nil
   var compact: Bool = false
@@ -1038,11 +1039,11 @@ struct WorkSessionListRow: View {
       lane: lane,
       pullRequest: pullRequest,
       chatSummary: chatSummary,
+      savedModel: savedModel,
       status: rowStatus,
       isArchived: isArchived,
       isMuted: isMuted,
-      transitionNamespace: transitionNamespace,
-      isSelectedTransitionSource: selectedSessionId == session.id,
+      isSelected: selectedSessionId == session.id,
       compact: compact,
       subagentMark: subagentMark,
       showsLaneIdentity: showsLaneIdentity,
@@ -1081,7 +1082,9 @@ struct WorkSessionListRow: View {
         }
       }
     }
-    .buttonStyle(.plain)
+    // The press is the tap's whole feedback on a phone: nothing marks the row
+    // once its page is on the way.
+    .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false, shape: .sidebar))
     // No raw `LongPressGesture` here. A 0.45s press competed with the very same
     // long press that opens `.contextMenu`, so whichever recogniser won was a
     // coin toss and the menu felt broken. The menu's own "Select" item is the
@@ -2233,6 +2236,7 @@ struct WorkRootHeader: View {
   var showsCloud = false
   /// Non-nil while multi-select is on; the row becomes "N selected · Cancel".
   let selectionCount: Int?
+  var notice: WorkHeaderNotice? = nil
   let actions: WorkRootHeaderActions
   /// New chat and ⋯ at the row's end. False on the Duo's outer display, where
   /// they are the edge bar's buttons instead.
@@ -2301,6 +2305,7 @@ struct WorkRootHeader: View {
         // filter chip inside it, then new chat and the overflow menu.
         titleCluster
         searchField
+        if let notice { WorkHeaderNoticeButton(notice: notice) }
         trailingActions
       }
     }
@@ -2320,6 +2325,59 @@ struct WorkRootHeader: View {
       // Under a side rail too, so the header never stops short of the edge.
       .ignoresSafeArea(edges: [.top, .horizontal])
       .allowsHitTesting(false)
+    }
+  }
+}
+
+/// Why the rows may be out of date. It is in the header, whose height never
+/// changes: as a card above the rows it moved all of them each time it came or
+/// went.
+struct WorkHeaderNotice {
+  let title: String
+  let message: String
+  var technicalDetail: String? = nil
+  let retry: () -> Void
+}
+
+struct WorkHeaderNoticeButton: View {
+  let notice: WorkHeaderNotice
+  @State private var isOpen = false
+
+  var body: some View {
+    Button { isOpen = true } label: {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.system(size: 15, weight: .semibold))
+        .foregroundStyle(ADEColor.warning)
+        .frame(width: 32, height: 44)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(notice.title)
+    .accessibilityHint("Shows what happened, with Retry")
+    .accessibilityIdentifier("Work.Header.Notice")
+    .popover(isPresented: $isOpen) {
+      VStack(alignment: .leading, spacing: 10) {
+        Text(notice.title)
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(notice.message)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+        if let technicalDetail = notice.technicalDetail {
+          ADETechnicalDetailsFold(text: technicalDetail)
+        }
+        Button {
+          isOpen = false
+          notice.retry()
+        } label: {
+          Text("Retry").frame(minHeight: 44)
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+      }
+      .padding(16)
+      .frame(maxWidth: 320, alignment: .leading)
+      .presentationCompactAdaptation(.popover)
     }
   }
 }

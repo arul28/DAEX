@@ -159,16 +159,8 @@ struct AccountAvatar: View {
         .fill(identity.accent.opacity(0.18))
       if streamerMode {
         Image(systemName: "person.fill").foregroundStyle(identity.accent)
-      } else if let url = identity.imageURL {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().aspectRatio(contentMode: .fill)
-          } else {
-            initialsView
-          }
-        }
       } else {
-        initialsView
+        ADEAvatarImage(url: identity.imageURL) { initialsView }
       }
     }
     .frame(width: 44, height: 44)

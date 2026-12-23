@@ -14,11 +14,12 @@ extension LanesTabView {
       preferredListWidth: 344,
       minimumDetailWidth: 420,
       adaptive: true,
-      selection: duoSelectedLaneId
+      selection: openLaneId
     ) { _ in
       duoLanesListColumn
     } detail: {
       duoLaneDetailColumn
+        .duoReplacesStack(openLaneId)
     }
     .adeScreenBackground()
   }
@@ -43,15 +44,17 @@ extension LanesTabView {
   /// header: ‹ project logo and "Lanes", then search (with the filter inside
   /// it), Add lane and ⋯ (Activity, Settings).
   var lanesListContent: some View {
+    ListPlaceKeeper(place: model.place, rows: { listedLaneIds }) { _, onScreen in
+      lanesList(onScreen: onScreen)
+    }
+    // Another project's list starts over, at its own place.
+    .id(model.scope)
+  }
+
+  private func lanesList(onScreen: ListRowsOnScreen) -> some View {
     List {
       Section {
         laneNoticeRows
-        if showsLaneLoadingSkeletons {
-          ForEach(0..<5, id: \.self) { _ in
-            LaneRowSkeleton()
-              .adeFlatRow(insets: laneRowInsets)
-          }
-        }
         if !openLaneSnapshots.isEmpty {
           openLanesTray
             .padding(.vertical, duoLayout.isWide ? 12 : 0)
@@ -79,7 +82,7 @@ extension LanesTabView {
             .adeFlatRow(insets: EdgeInsets(), separator: .hidden)
         }
       }
-      laneListSections
+      laneListSections(onScreen: onScreen)
       if quickFilter == .archived {
         // The same list as Settings › Deleted & Archived, lanes only (with
         // the chats that went with each), from every live machine.
@@ -173,7 +176,7 @@ extension LanesTabView {
       }
       .pickerStyle(.inline)
     }
-    Picker("Show", selection: $quickFilter) {
+    Picker("Show", selection: $model.quickFilter) {
       ForEach(LaneQuickFilter.allCases) { filter in
         let count = laneQuickFilterCount(filter)
         Text("\(filter.title) (\(count))").tag(filter)
@@ -240,12 +243,12 @@ extension LanesTabView {
 
   @ViewBuilder
   var duoLaneDetailColumn: some View {
-    if let laneId = duoSelectedLaneId, duoLaneIsAvailable(laneId) {
+    if let laneId = openLaneId, duoLaneIsAvailable(laneId) || model.isWaiting(forLane: laneId) {
       // A fresh screen per lane: the detail's own state (diffs, commit field,
       // disclosures) belongs to one lane, never the previous one. Its own
       // stack, so held landscape its toolbar is the edge bar.
       NavigationStack {
-        laneDestination(LaneRoute(laneId: laneId), showsBackButton: false)
+        laneDestination(laneId, showsBackButton: false)
           // Activity and Settings live in the list column's ⋯ inside a
           // project, never on the rail: the rail's bottom is the five tabs.
           .toolbar { DuoAppTabsToolbar(includesUtilities: !duoLayout.hasEdgeBar) }
@@ -264,10 +267,7 @@ extension LanesTabView {
   /// A selected lane can be this machine's or another machine's row, or a
   /// lane ADE Cloud kept without a computer (its kept-lane page).
   func duoLaneIsAvailable(_ laneId: String) -> Bool {
-    laneSnapshots.contains { $0.lane.id == laneId }
-      || remoteLanes.machines.contains { machine in
-        machine.snapshots.contains { $0.lane.id == laneId }
-      }
+    model.knowsLane(laneId)
       // A kept lane opens under its namespaced id (`fleet|<machine>|<lane>`); its record has the plain one.
       || inputs.keptCloudLanes.contains { $0.laneId == (workParseRemoteLaneId(laneId)?.laneId ?? laneId) }
   }

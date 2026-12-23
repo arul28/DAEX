@@ -1,37 +1,41 @@
 import Foundation
 
-/// The short wait after the app comes back while several computers reconnect.
+/// Keeps the Hub as it was left while its computers come back.
 ///
-/// Each computer comes back on its own within a few seconds, and each one's
-/// roster re-sorts the chat rows by latest activity, so rows moved under the
-/// person's finger once per computer. While the window is open a rebuild's
-/// rows wait, and the window's end publishes them as one update. A chat that
-/// newly needs the person (an approval, a question, a failed turn) is never
-/// held: it publishes at once, with everything else that changed.
+/// iOS closes the app's connections in the background, so after a return (and
+/// at a launch) each computer connects again on its own, within a few
+/// seconds. Until it does, its folders read as offline, and each one that
+/// answers re-sorts the chats. The Hub's cards wait as one value until every
+/// computer it listed has answered or failed, then change once, in place.
+///
+/// The end is each computer's own answer, never a time: `HubCardsModel` says
+/// which ones have one. A chat that newly needs the person (an approval, a
+/// question, a failed turn) is never held: it shows at once, with everything
+/// else that changed.
 struct HubResumeSettle: Equatable {
-  /// About how long two or three computers take to reconnect.
-  static let window: TimeInterval = 2.5
+  /// The computers that have not answered yet, by the phone's key for each.
+  private(set) var waitingFor: Set<String> = []
 
-  private(set) var deadline: Date?
+  var isHolding: Bool { !waitingFor.isEmpty }
 
-  /// One computer reconnects once, so there is nothing to batch.
-  static func applies(computerCount: Int) -> Bool {
-    computerCount >= 2
+  mutating func begin(waitingFor computers: Set<String>) {
+    waitingFor = computers
   }
 
-  mutating func begin(now: Date = Date()) {
-    deadline = now.addingTimeInterval(Self.window)
+  /// Drops every computer that answered or failed. It is not waited for again.
+  mutating func settle(where hasAnswered: (String) -> Bool) {
+    waitingFor = waitingFor.filter { !hasAnswered($0) }
   }
 
   mutating func end() {
-    deadline = nil
+    waitingFor = []
   }
 
-  /// Whether a rebuild's rows should wait instead of replacing `shown`. Never
-  /// when nothing is on screen yet (nothing can jump), after the window, or
-  /// when `next` has a chat needing the person that `shown` does not.
-  func holds(shown: [HubProjectPresentation], next: [HubProjectPresentation], now: Date = Date()) -> Bool {
-    guard let deadline, now < deadline, !shown.isEmpty else { return false }
+  /// Whether new cards should wait instead of replacing `shown`. Never when
+  /// nothing is on screen yet (nothing can jump), or when `next` has a chat
+  /// needing the person that `shown` does not.
+  func holds(shown: [HubProjectPresentation], next: [HubProjectPresentation]) -> Bool {
+    guard isHolding, !shown.isEmpty else { return false }
     return hubNeedsYouChatIds(next).isSubset(of: hubNeedsYouChatIds(shown))
   }
 }

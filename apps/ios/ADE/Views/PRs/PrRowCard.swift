@@ -105,7 +105,7 @@ struct PrDiffStat: View {
 }
 
 /// An author's avatar: a known bot in its brand color with its initial, a
-/// person's GitHub picture (initials while it loads or when it fails).
+/// person's GitHub picture (initials the first time it loads or when it fails).
 struct PrAvatar: View {
   let login: String?
   var isBot: Bool? = nil
@@ -119,24 +119,12 @@ struct PrAvatar: View {
   private var imageURL: URL? {
     if let avatarUrl, let url = URL(string: avatarUrl) { return url }
     guard let login, !login.isEmpty, !identity.isBot else { return nil }
-    let px = Int(size * 2)
-    return URL(string: "https://avatars.githubusercontent.com/\(login)?size=\(px)")
+    // One size for every row and page, so a face seen in one is known in all.
+    return URL(string: "https://avatars.githubusercontent.com/\(login)?size=96")
   }
 
   var body: some View {
-    Group {
-      if let url = imageURL {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().scaledToFill()
-          } else {
-            initials
-          }
-        }
-      } else {
-        initials
-      }
-    }
+    ADEAvatarImage(url: imageURL) { initials }
     .frame(width: size, height: size)
     .clipShape(Circle())
     .overlay(Circle().stroke(ADEFlat.hairline, lineWidth: 0.5))

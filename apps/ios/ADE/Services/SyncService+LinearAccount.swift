@@ -69,6 +69,14 @@ extension SyncService {
     return activeProjectId == nil || connectionState != .connected || !projectHostIsLive
   }
 
+  /// The same once the dial of a return to the app is over: a read of that
+  /// second belongs to the computer again as soon as it answers, and the
+  /// account's shorter list would replace the one on screen.
+  func linearReadsThroughAccountAfterResuming() async -> Bool {
+    try? await waitForResumingLink(targetProjectId: nil)
+    return linearReadsThroughAccount
+  }
+
   /// Issue pages per pane load: fewer through the account (its request budget).
   var linearMaxPagesPerLoad: Int { linearReadsThroughAccount ? 2 : 10 }
 

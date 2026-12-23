@@ -1,18 +1,21 @@
 import SwiftUI
 
 extension FilesRootContent {
-  var filesStatus: SyncDomainStatus {
-    syncService.status(for: .files)
-  }
+  var filesStatus: SyncDomainStatus { inputs.filesStatus }
 
-  var selectedWorkspace: FilesWorkspace? {
-    workspaces.first(where: { $0.id == selectedWorkspaceId }) ?? workspaces.first
-  }
+  var selectedWorkspace: FilesWorkspace? { browser.selectedWorkspace }
 
+  /// The person's own pick: the open file belongs to the workspace they left.
   var selectedWorkspaceBinding: Binding<String> {
     Binding(
-      get: { selectedWorkspaceId ?? selectedWorkspace?.id ?? "" },
-      set: { selectedWorkspaceId = $0 }
+      // The one whose tree is drawn, also while the selected one is not listed.
+      get: { selectedWorkspace?.id ?? selectedWorkspaceId ?? "" },
+      set: { workspaceId in
+        guard workspaceId != selectedWorkspaceId else { return }
+        browser.shown.selectedWorkspaceId = workspaceId
+        browser.shown.navigationPath = []
+        workspacePicks += 1
+      }
     )
   }
 
@@ -20,6 +23,9 @@ extension FilesRootContent {
     ADEMotion.allowsMatchedGeometry(reduceMotion: reduceMotion) ? fileTransitionNamespace : nil
   }
 
+  /// The workspace's computer counts as online on screen. A link that is
+  /// coming back after a pause in the background still does: a read then
+  /// waits for it.
   var canUseLiveFileActions: Bool {
     if let workspace = selectedWorkspace, workspace.machineName != nil {
       if let parsed = workParseRemoteLaneId(workspace.id) {
@@ -27,11 +33,11 @@ extension FilesRootContent {
       }
       return true
     }
-    return syncService.connectionState == .connected && syncService.projectHostIsLive
+    return inputs.connectionState == .connected && inputs.projectHostIsLive
   }
 
   var needsRepairing: Bool {
-    syncService.activeHostProfile == nil && !workspaces.isEmpty
+    !inputs.hasHostProfile && !workspaces.isEmpty
   }
 
   @MainActor
@@ -49,18 +55,19 @@ extension FilesRootContent {
   @MainActor
   func reloadCachedWorkspaces() async {
     let requestedProjectId = syncService.activeProjectId
+    let localIsSent = syncService.laneComputerLink(nil) == .up
     let cached = await syncService.cachedFilesWorkspaces()
     guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
-    applyWorkspaces(local: cached, localLanes: nil, final: hasLoadedWorkspaces)
+    applyWorkspaces(local: cached, localLanes: nil, localIsSent: localIsSent, final: hasLoadedWorkspaces)
   }
 
   /// Lists the workspaces. The phone's cached list paints first, then asks this
   /// machine and the other live machines (in parallel, each slow or failing one
-  /// adds nothing), repainting as each answers.
+  /// changes nothing), repainting as each answers.
   @MainActor
   func reload(refreshRemote: Bool = false) async {
     let requestedProjectId = syncService.activeProjectId
-    if localWorkspaces.isEmpty {
+    if browser.shown.localWorkspaces.isEmpty {
       let cached = await syncService.cachedFilesWorkspaces()
       guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       if !cached.isEmpty {
@@ -68,13 +75,17 @@ extension FilesRootContent {
       }
     }
     let previousSelectedWorkspaceId = selectedWorkspaceId
+    var localIsSent = false
     do {
       if refreshRemote {
         try? await syncService.refreshLaneSnapshots()
       }
       async let loadedLanesTask = syncService.fetchLanes()
+      // Without its computer that is the phone's saved list.
+      let asksComputer = syncService.laneComputerLink(nil) == .up
       let loadedWorkspaces = try await syncService.listWorkspaces()
-      let loadedLanes = (try? await loadedLanesTask) ?? localLanes
+      localIsSent = asksComputer
+      let loadedLanes = (try? await loadedLanesTask) ?? browser.shown.localLanes
       guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       applyWorkspaces(local: loadedWorkspaces, localLanes: loadedLanes, final: false)
       if errorMessage != nil {
@@ -89,12 +100,15 @@ extension FilesRootContent {
         errorMessage = message
       }
     }
-    let remote = await filesRemoteMachineWorkspaces(syncService: syncService)
+    let remote = await filesRemoteMachineLanes(syncService: syncService)
     guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
-    if remoteWorkspaces != remote.workspaces { remoteWorkspaces = remote.workspaces }
-    if remoteLanes != remote.lanes { remoteLanes = remote.lanes }
-    applyWorkspaces(local: localWorkspaces, localLanes: nil, final: true)
-    hasLoadedWorkspaces = true
+    applyWorkspaces(
+      local: browser.shown.localWorkspaces,
+      localLanes: nil,
+      localIsSent: localIsSent,
+      remote: remote,
+      final: true
+    )
     if previousSelectedWorkspaceId == selectedWorkspaceId {
       await loadProofArtifacts()
       lastHandledProofArtifactsReloadKey = proofArtifactsReloadKey
@@ -102,28 +116,47 @@ extension FilesRootContent {
   }
 
   /// Merges this machine's and the other machines' lists and keeps the
-  /// selection. Before the other machines have answered (`final` false) a
-  /// selected workspace that is not listed yet stays selected.
+  /// selection. A selected workspace that is not listed stays selected until
+  /// its own machine has answered without it: before the machines were asked
+  /// (`final` false), and while this machine's list is only the saved one
+  /// (`localIsSent` false).
   @MainActor
-  func applyWorkspaces(local: [FilesWorkspace], localLanes nextLocalLanes: [LaneSummary]?, final: Bool) {
-    if localWorkspaces != local { localWorkspaces = local }
-    if let nextLocalLanes, localLanes != nextLocalLanes { localLanes = nextLocalLanes }
-    let merged = localWorkspaces + remoteWorkspaces
-    if workspaces != merged { workspaces = merged }
-    let mergedLanes = localLanes + remoteLanes
-    if lanes != mergedLanes { lanes = mergedLanes }
+  func applyWorkspaces(
+    local: [FilesWorkspace],
+    localLanes nextLocalLanes: [LaneSummary]?,
+    localIsSent: Bool = false,
+    remote: [String: [FilesRemoteLane]]? = nil,
+    final: Bool
+  ) {
+    var shown = browser.shown
+    shown.localWorkspaces = local
+    if let nextLocalLanes { shown.localLanes = nextLocalLanes }
+    if let remote {
+      shown.takeRemote(
+        remote,
+        listed: syncService.listedRemoteReposForActiveProject().map(\.machineKey),
+        inUse: browser.workspacesInUse
+      )
+    }
+    shown.merge()
+    if final { shown.hasLoadedWorkspaces = true }
+    let merged = shown.workspaces
     // A pane opens on the chat's own lane workspace; every other caller keeps
     // the first workspace (or the one the user already chose).
     let preferredLaneWorkspaceId = preferredLaneId.flatMap { laneId in
       merged.first(where: { $0.laneId == laneId })?.id
     }
-    let current = selectedWorkspaceId.flatMap { candidate in
-      merged.contains(where: { $0.id == candidate }) || !final ? candidate : nil
+    let current = shown.selectedWorkspaceId.flatMap { candidate in
+      let mayCome = !final || (!localIsSent && workParseRemoteLaneId(candidate) == nil)
+      return mayCome || merged.contains(where: { $0.id == candidate }) ? candidate : nil
     }
     let next = current ?? preferredLaneWorkspaceId ?? merged.first?.id
-    if selectedWorkspaceId != next {
-      selectedWorkspaceId = next
+    if shown.selectedWorkspaceId != next {
+      // The open file's workspace is gone.
+      if shown.selectedWorkspaceId != nil { shown.navigationPath = [] }
+      shown.selectedWorkspaceId = next
     }
+    if browser.shown != shown { browser.shown = shown }
   }
 
   @MainActor
@@ -163,7 +196,8 @@ extension FilesRootContent {
   @MainActor
   func handleRequestedNavigation() async {
     guard let request = syncService.requestedFilesNavigation else { return }
-    if workspaces.isEmpty {
+    // Only the open file's workspace may be listed yet.
+    if workspaces.isEmpty || (!hasLoadedWorkspaces && resolveFilesWorkspace(for: request, in: workspaces) == nil) {
       await reload()
     }
     guard let workspace = resolveFilesWorkspace(for: request, in: workspaces) else {
@@ -173,9 +207,6 @@ extension FilesRootContent {
       }
       syncService.requestedFilesNavigation = nil
       return
-    }
-    if selectedWorkspaceId != workspace.id {
-      suppressNextWorkspaceNavigationReset = true
     }
     selectedWorkspaceId = workspace.id
     if let searchQuery = request.searchQuery, !searchQuery.isEmpty {
@@ -201,11 +232,7 @@ extension FilesRootContent {
   /// Shows a folder: the tree expands down to it (and the phone pops back to
   /// the tree).
   func openDirectory(_ parentPath: String, in workspace: FilesWorkspace) {
-    if selectedWorkspaceId != workspace.id {
-      suppressNextWorkspaceNavigationReset = true
-    }
     selectedWorkspaceId = workspace.id
-    treeModel.attach(syncService)
     treeModel.reveal(parentPath, isDirectory: true, in: workspace.id)
     if !duoLayout.isWide || embeddedInPane {
       navigationPath = []
@@ -213,58 +240,48 @@ extension FilesRootContent {
   }
 
   func openFile(_ relativePath: String, in workspace: FilesWorkspace, focusLine: Int?) {
-    if selectedWorkspaceId != workspace.id {
-      suppressNextWorkspaceNavigationReset = true
-    }
     selectedWorkspaceId = workspace.id
     selectedFileTransitionPath = relativePath
-    treeModel.attach(syncService)
+    // A file that is open already stays where it is, or goes to the line.
+    let open = duoWindowPrimaryEditor
+    if open?.workspaceId != workspace.id || open?.path != relativePath {
+      FilesDetailModel.startOver(
+        relativePath,
+        workspaceId: workspace.id,
+        slot: embeddedInPane ? .pane : .main,
+        scope: syncService.screenScope
+      )
+    }
     treeModel.reveal(relativePath, isDirectory: false, in: workspace.id)
     treeModel.noteOpened(relativePath, in: workspace.id)
     navigationPath = [.editor(workspaceId: workspace.id, relativePath: relativePath, focusLine: focusLine)]
   }
 }
 
-/// The Files workspaces of this project's lanes on the other live machines.
-/// A lane's workspace id is its (namespaced) lane id, so reads of it route to
-/// that machine (`SyncService.remoteWorkspaceFileRoute`).
+/// This project's lanes on the other live machines, by machine. A machine that
+/// is not live, or whose read failed, is not in it.
 @MainActor
-func filesRemoteMachineWorkspaces(syncService: SyncService) async -> (workspaces: [FilesWorkspace], lanes: [LaneSummary]) {
-  let repos = syncService.remoteReposForActiveProject().filter { repo in
+func filesRemoteMachineLanes(syncService: SyncService) async -> [String: [FilesRemoteLane]] {
+  let repos = syncService.listedRemoteReposForActiveProject().filter { repo in
     syncService.machineFleet?.isLive(repo.machineKey) == true
   }
-  guard !repos.isEmpty else { return ([], []) }
-  var snapshotsByMachine: [String: [LaneListSnapshot]] = [:]
-  await withTaskGroup(of: (WorkRemoteMachineRepo, [LaneListSnapshot]).self) { group in
+  guard !repos.isEmpty else { return [:] }
+  var answers: [String: [FilesRemoteLane]] = [:]
+  await withTaskGroup(of: (WorkRemoteMachineRepo, [LaneListSnapshot]?).self) { group in
     for repo in repos {
       group.addTask { @MainActor in
-        let snapshots = (try? await syncService.fetchRemoteLaneSnapshots(
+        let snapshots = try? await syncService.fetchRemoteLaneSnapshots(
           repo: repo,
           timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
-        )) ?? []
+        )
         return (repo, snapshots)
       }
     }
     for await (repo, snapshots) in group {
-      snapshotsByMachine[repo.machineKey] = snapshots
+      answers[repo.machineKey] = snapshots?.map(\.lane).filter { $0.archivedAt == nil }.map {
+        FilesRemoteLane(lane: $0, machineName: repo.machineName)
+      }
     }
   }
-  var workspaces: [FilesWorkspace] = []
-  var lanes: [LaneSummary] = []
-  for repo in repos {
-    for lane in (snapshotsByMachine[repo.machineKey] ?? []).map(\.lane) where lane.archivedAt == nil {
-      lanes.append(lane)
-      workspaces.append(FilesWorkspace(
-        id: lane.id,
-        kind: lane.laneType == "primary" ? "primary" : "worktree",
-        laneId: lane.id,
-        name: lane.name,
-        branchRef: lane.branchRef,
-        rootPath: lane.worktreePath,
-        isReadOnlyByDefault: false,
-        machineName: repo.machineName
-      ))
-    }
-  }
-  return (workspaces, lanes)
+  return answers
 }

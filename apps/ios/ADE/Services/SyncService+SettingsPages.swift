@@ -385,6 +385,13 @@ extension SyncService {
 
   // Chat
 
+  /// `getFastModeEnabled` with a failed read (nil) told apart from "off".
+  func readFastModeEnabled() async -> Bool? {
+    guard supportsRemoteAction("chat.getFastModeEnabled") else { return false }
+    let raw = try? await sendCommand(action: "chat.getFastModeEnabled", args: [:])
+    return (raw as? [String: Any])?["enabled"] as? Bool
+  }
+
   func fetchProjectChatConfig() async throws -> SettingsProjectChatConfig {
     let raw = try await sendCommand(action: "projectConfig.get", args: [:], disconnectOnTimeout: false)
     if isQueued(raw) { throw QueuedRemoteCommandError(action: "projectConfig.get") }

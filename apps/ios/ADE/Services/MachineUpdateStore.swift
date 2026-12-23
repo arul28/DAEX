@@ -622,7 +622,7 @@ final class MachineUpdateStore: ObservableObject {
     #endif
     guard let syncService else { return false }
     if machineKey == syncService.focusedMachineKey {
-      return syncService.connectionState == .connected
+      return syncService.canAskForLiveRequests()
         && syncService.supportsRemoteAction(machineUpdateAndRestartRemoteAction)
     }
     guard let connection = fleet?.connection(for: machineKey), fleet?.machine(for: machineKey)?.state == .live else { return false }

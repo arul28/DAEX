@@ -183,6 +183,15 @@ final class PushNotificationService: ObservableObject {
         }
     }
 
+    /// Every return to the app reads these again, and most answers are the ones
+    /// already here. An equal write would still redraw each screen that watches.
+    private func publishIfChanged<Value: Equatable>(
+        _ field: ReferenceWritableKeyPath<PushNotificationService, Value>,
+        _ value: Value
+    ) {
+        if self[keyPath: field] != value { self[keyPath: field] = value }
+    }
+
     // MARK: - Enablement
 
     /// Refreshes the local system authorization snapshot without prompting or
@@ -190,7 +199,7 @@ final class PushNotificationService: ObservableObject {
     /// changed in the iOS Settings app cannot leave the published UI stale.
     func refreshNotificationSettings() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        permissionStatus = settings.authorizationStatus
+        publishIfChanged(\.permissionStatus, settings.authorizationStatus)
         updateLiveActivitiesAuthorization(
             ActivityAuthorizationInfo().areActivitiesEnabled
         )
@@ -203,7 +212,7 @@ final class PushNotificationService: ObservableObject {
         guard SyncService.shared?.hasPairedHost == true
                 || AccountService.shared.isSignedIn else {
             setRegistrationState(.unsupported)
-            relayRefreshError = nil
+            publishIfChanged(\.relayRefreshError, nil)
             return
         }
         if liveActivityTokenClearPending {
@@ -212,7 +221,7 @@ final class PushNotificationService: ObservableObject {
 
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
-        permissionStatus = settings.authorizationStatus
+        publishIfChanged(\.permissionStatus, settings.authorizationStatus)
 
         switch settings.authorizationStatus {
         case .denied:
@@ -221,7 +230,7 @@ final class PushNotificationService: ObservableObject {
         case .notDetermined:
             do {
                 let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-                permissionStatus = granted ? .authorized : .denied
+                publishIfChanged(\.permissionStatus, granted ? .authorized : .denied)
                 guard granted else {
                     setRegistrationState(.permissionDenied)
                     return
@@ -260,7 +269,7 @@ final class PushNotificationService: ObservableObject {
             }
         }
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        permissionStatus = settings.authorizationStatus
+        publishIfChanged(\.permissionStatus, settings.authorizationStatus)
         switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
             if apnsTokenHex != nil {
@@ -287,12 +296,12 @@ final class PushNotificationService: ObservableObject {
         prefsSyncRetrier.cancel()
         sessionMuteRetrier.cancel()
         pendingSessionMutes = [:]
-        accountDeliveryPausedOwnerId = nil
-        accountWidePauseOwnerId = nil
-        accountPreferencesLoaded = false
-        accountNotificationsEnabled = true
-        accountEventPolicies = [:]
-        accountDesktopFirstDelaySeconds = 120
+        publishIfChanged(\.accountDeliveryPausedOwnerId, nil)
+        publishIfChanged(\.accountWidePauseOwnerId, nil)
+        publishIfChanged(\.accountPreferencesLoaded, false)
+        publishIfChanged(\.accountNotificationsEnabled, true)
+        publishIfChanged(\.accountEventPolicies, [:])
+        publishIfChanged(\.accountDesktopFirstDelaySeconds, 120)
         accountDeviceDeliveryEnabled = true
         pendingAccountPreferencePatch = nil
         accountPreferenceEpoch &+= 1
@@ -314,8 +323,8 @@ final class PushNotificationService: ObservableObject {
         center.removeAllDeliveredNotifications()
         Task { try? await center.setBadgeCount(0) }
         guard SyncService.shared?.hasPairedHost != true else { return }
-        relayStatus = nil
-        relayRefreshError = nil
+        publishIfChanged(\.relayStatus, nil)
+        publishIfChanged(\.relayRefreshError, nil)
         setRegistrationState(.unsupported)
     }
 
@@ -401,7 +410,7 @@ final class PushNotificationService: ObservableObject {
     }
 
     func updateLiveActivitiesAuthorization(_ enabled: Bool) {
-        liveActivitiesAuthorized = enabled
+        publishIfChanged(\.liveActivitiesAuthorized, enabled)
         if enabled {
             didRequestAuthorizationOffTokenClear = false
             return
@@ -458,7 +467,7 @@ final class PushNotificationService: ObservableObject {
                 guard sync.canSendPushCommands else {
                     if accountRegistered {
                         setRegistrationState(.registered)
-                        relayRefreshError = nil
+                        publishIfChanged(\.relayRefreshError, nil)
                         updateDiagnostics { diag in
                             diag.lastRegisteredAt = Date()
                             diag.lastError = nil
@@ -509,7 +518,7 @@ final class PushNotificationService: ObservableObject {
                     )
                     markLiveActivityTokenRegisteredIfPresent()
                     setRegistrationState(.registered)
-                    relayRefreshError = nil
+                    publishIfChanged(\.relayRefreshError, nil)
                     updateDiagnostics { diag in
                         diag.lastRegisteredAt = Date()
                         diag.lastError = nil
@@ -517,7 +526,7 @@ final class PushNotificationService: ObservableObject {
                 } catch {
                     if accountRegistered {
                         setRegistrationState(.registered)
-                        relayRefreshError = nil
+                        publishIfChanged(\.relayRefreshError, nil)
                         updateDiagnostics { diag in
                             diag.lastRegisteredAt = Date()
                             diag.lastError = nil
@@ -528,7 +537,7 @@ final class PushNotificationService: ObservableObject {
                     ) {
                         setRegistrationWaitingForMachine(message: message)
                     } else {
-                        relayRefreshError = nil
+                        publishIfChanged(\.relayRefreshError, nil)
                         setRegistrationState(.failed, error: PushNotificationService.shortError(error))
                     }
                 }
@@ -540,7 +549,7 @@ final class PushNotificationService: ObservableObject {
                     hadAnyRoute: accountRouteRequired
                 )
                 setRegistrationState(accountRegistered ? .registered : .unsupported)
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
                 if accountRegistered {
                     updateDiagnostics { diag in
                         diag.lastRegisteredAt = Date()
@@ -726,21 +735,21 @@ final class PushNotificationService: ObservableObject {
 
     private func applyOptimisticAccountPatch(_ patch: AccountAttentionAccountPatch, ownerId: String) {
         if let enabled = patch.notificationsEnabled {
-            accountNotificationsEnabled = enabled
+            publishIfChanged(\.accountNotificationsEnabled, enabled)
             recomputeAccountDeliveryPaused(ownerId: ownerId)
         }
         if let updates = patch.eventPolicies {
             for (k, v) in updates { accountEventPolicies[k] = v }
         }
         if let delay = patch.desktopFirstDelaySeconds {
-            accountDesktopFirstDelaySeconds = delay
+            publishIfChanged(\.accountDesktopFirstDelaySeconds, delay)
         }
     }
 
     private func recomputeAccountDeliveryPaused(ownerId: String) {
         let paused = !accountNotificationsEnabled || !accountDeviceDeliveryEnabled
-        accountDeliveryPausedOwnerId = paused ? ownerId : nil
-        accountWidePauseOwnerId = accountNotificationsEnabled ? nil : ownerId
+        publishIfChanged(\.accountDeliveryPausedOwnerId, paused ? ownerId : nil)
+        publishIfChanged(\.accountWidePauseOwnerId, accountNotificationsEnabled ? nil : ownerId)
     }
 
     private static func mergeAccountPatch(
@@ -766,13 +775,13 @@ final class PushNotificationService: ObservableObject {
         _ delivery: AccountAttentionDeliveryPreferences,
         ownerId: String
     ) {
-        accountPreferencesLoaded = true
-        accountNotificationsEnabled = delivery.accountNotificationsEnabled
+        publishIfChanged(\.accountPreferencesLoaded, true)
+        publishIfChanged(\.accountNotificationsEnabled, delivery.accountNotificationsEnabled)
         accountDeviceDeliveryEnabled = delivery.deviceDeliveryEnabled
-        accountEventPolicies = delivery.eventPolicies
-        accountDesktopFirstDelaySeconds = delivery.desktopFirstDelaySeconds
-        accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil
-        accountWidePauseOwnerId = delivery.accountNotificationsEnabled ? nil : ownerId
+        publishIfChanged(\.accountEventPolicies, delivery.eventPolicies)
+        publishIfChanged(\.accountDesktopFirstDelaySeconds, delivery.desktopFirstDelaySeconds)
+        publishIfChanged(\.accountDeliveryPausedOwnerId, delivery.notificationsPaused ? ownerId : nil)
+        publishIfChanged(\.accountWidePauseOwnerId, delivery.accountNotificationsEnabled ? nil : ownerId)
     }
 
     /// Re-read the account mute list and notification policies, then move any
@@ -783,10 +792,10 @@ final class PushNotificationService: ObservableObject {
         if accountMutedOwnerId != ownerId {
             pendingSessionMutes = [:]
             sessionMuteRetrier.cancel()
-            accountPreferencesLoaded = false
-            accountEventPolicies = [:]
-            accountNotificationsEnabled = true
-            accountDesktopFirstDelaySeconds = 120
+            publishIfChanged(\.accountPreferencesLoaded, false)
+            publishIfChanged(\.accountEventPolicies, [:])
+            publishIfChanged(\.accountNotificationsEnabled, true)
+            publishIfChanged(\.accountDesktopFirstDelaySeconds, 120)
         }
         guard let delivery = await AccountService.shared.fetchAttentionDeliveryPreferences(),
               AccountService.shared.identity?.userId == ownerId else { return }
@@ -953,22 +962,22 @@ final class PushNotificationService: ObservableObject {
             && !accountPreferencesSynced
         guard let sync = SyncService.shared, sync.hasPairedHost else {
             if accountSynced {
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
             } else if accountPreferencesFailed {
-                relayRefreshError = PushNotificationService.accountPrefsUnavailableMessage
+                publishIfChanged(\.relayRefreshError, PushNotificationService.accountPrefsUnavailableMessage)
                 clearTransientDiagnosticsError()
             }
             return !accountRouteExpected || accountSynced
         }
         guard sync.canSendPushCommands else {
             if accountSynced {
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
                 return true
             } else if accountPreferencesFailed {
-                relayRefreshError = PushNotificationService.accountPrefsUnavailableMessage
+                publishIfChanged(\.relayRefreshError, PushNotificationService.accountPrefsUnavailableMessage)
                 clearTransientDiagnosticsError()
             } else {
-                relayRefreshError = PushNotificationService.machinePrefsUnavailableMessage
+                publishIfChanged(\.relayRefreshError, PushNotificationService.machinePrefsUnavailableMessage)
                 clearTransientDiagnosticsError()
             }
             return false
@@ -981,30 +990,30 @@ final class PushNotificationService: ObservableObject {
             _ = try await sync.sendPushCommand(action: "push.setPrefs", args: args)
             guard !Task.isCancelled else { return true }
             if accountPreferencesFailed {
-                relayRefreshError = PushNotificationService.accountPrefsUnavailableMessage
+                publishIfChanged(\.relayRefreshError, PushNotificationService.accountPrefsUnavailableMessage)
                 clearTransientDiagnosticsError()
                 return false
             } else {
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
                 return true
             }
         } catch {
             guard !Task.isCancelled else { return true }
             if accountSynced {
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
                 updateDiagnostics { $0.lastError = nil }
                 return true
             } else if accountPreferencesFailed {
-                relayRefreshError = PushNotificationService.accountPrefsUnavailableMessage
+                publishIfChanged(\.relayRefreshError, PushNotificationService.accountPrefsUnavailableMessage)
                 clearTransientDiagnosticsError()
             } else if let message = PushNotificationService.machineUnavailableMessage(
                 for: error,
                 fallback: PushNotificationService.machinePrefsUnavailableMessage
             ) {
-                relayRefreshError = message
+                publishIfChanged(\.relayRefreshError, message)
                 clearTransientDiagnosticsError()
             } else {
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
                 updateDiagnostics { $0.lastError = PushNotificationService.shortError(error) }
             }
             return false
@@ -1018,12 +1027,12 @@ final class PushNotificationService: ObservableObject {
     /// push (which needs brain support the app can't drive alone).
     func refreshStatus() async {
         guard let sync = SyncService.shared, sync.hasPairedHost else {
-            relayStatus = nil
-            relayRefreshError = nil
+            publishIfChanged(\.relayStatus, nil)
+            publishIfChanged(\.relayRefreshError, nil)
             return
         }
         guard sync.canSendPushCommands else {
-            relayRefreshError = PushNotificationService.machineRefreshUnavailableMessage
+            publishIfChanged(\.relayRefreshError, PushNotificationService.machineRefreshUnavailableMessage)
             clearTransientDiagnosticsError()
             return
         }
@@ -1035,17 +1044,17 @@ final class PushNotificationService: ObservableObject {
                 action: "push.getStatus",
                 args: ["deviceId": sync.activeHostDeviceId]
             )
-            relayStatus = PushRelayStatus(raw)
-            relayRefreshError = nil
+            publishIfChanged(\.relayStatus, PushRelayStatus(raw))
+            publishIfChanged(\.relayRefreshError, nil)
         } catch {
             if let message = PushNotificationService.machineUnavailableMessage(
                 for: error,
                 fallback: PushNotificationService.machineRefreshUnavailableMessage
             ) {
-                relayRefreshError = message
+                publishIfChanged(\.relayRefreshError, message)
                 clearTransientDiagnosticsError()
             } else {
-                relayRefreshError = nil
+                publishIfChanged(\.relayRefreshError, nil)
                 updateDiagnostics { $0.lastError = PushNotificationService.shortError(error) }
             }
         }
@@ -1124,8 +1133,8 @@ final class PushNotificationService: ObservableObject {
                 await LiveActivityService.shared.endAll(immediate: true)
             }
         }
-        relayStatus = nil
-        relayRefreshError = nil
+        publishIfChanged(\.relayStatus, nil)
+        publishIfChanged(\.relayRefreshError, nil)
         if preserveAccountAttention {
             setRegistrationState(apnsTokenHex == nil ? .awaitingToken : .registering)
         } else {
@@ -1145,9 +1154,9 @@ final class PushNotificationService: ObservableObject {
     // MARK: - State plumbing
 
     private func setRegistrationState(_ state: PushRegistrationState, error: String? = nil) {
-        registrationState = state
+        publishIfChanged(\.registrationState, state)
         if error != nil {
-            relayRefreshError = nil
+            publishIfChanged(\.relayRefreshError, nil)
         }
         updateDiagnostics { diag in
             diag.registrationStateRaw = state.rawValue
@@ -1157,8 +1166,8 @@ final class PushNotificationService: ObservableObject {
 
     private func setRegistrationWaitingForMachine(message: String? = nil) {
         let resolvedMessage = message ?? PushNotificationService.machineSetupUnavailableMessage
-        registrationState = .waitingForMachine
-        relayRefreshError = resolvedMessage
+        publishIfChanged(\.registrationState, .waitingForMachine)
+        publishIfChanged(\.relayRefreshError, resolvedMessage)
         updateDiagnostics { diag in
             diag.registrationStateRaw = PushRegistrationState.waitingForMachine.rawValue
             diag.lastError = nil

@@ -31,8 +31,11 @@ enum DuoFold: Equatable {
 /// environment: is there room for desktop-style panes, and is the screen
 /// folded. Set once at the root with `.duoLayoutRoot()`.
 struct DuoLayout: Equatable {
-  /// Regular width: the Duo's inner display (or an iPad). Panes appear only
-  /// here; the outer display and every other iPhone keep the phone layout.
+  /// Room for panes: the Duo's inner display, or an iPad. The outer display
+  /// and every other iPhone keep the phone layout, in both orientations. iOS
+  /// calls the largest iPhones regular width while they are held sideways
+  /// (with a compact height), and following that rebuilt the whole app as the
+  /// iPad layout on every turn.
   var isWide = false
   /// The fold, in the root view's coordinate space.
   var fold: DuoFold = .none
@@ -43,6 +46,12 @@ struct DuoLayout: Equatable {
   var hasFold = false
   /// The window is wider than tall.
   var isLandscape = false
+  /// The Duo's closed outer display, held upright: a camera and clock column
+  /// along the trailing edge, with the tab bar and a screen's controls in it.
+  var hasEdgeRail = false
+  /// That display in either orientation. Both are facts of the display, read
+  /// here once so a screen's first frame already has its controls in place.
+  var hasSideRail = false
 
   /// Something else stands along the curved edge (Activity's column), so
   /// the screen under it does not reach the edge and gets no edge bar.
@@ -99,8 +108,29 @@ extension View {
   }
 }
 
+/// A tab that is one navigation stack on a phone and columns on a wide
+/// display, given the one to draw.
+///
+/// The stacks change one step after `\.duoLayout`, in the same update. The old
+/// ones first take their buttons off the bars themselves: replaced at once,
+/// they left a dead ⋯ on the Duo's outer display where the page's Back button
+/// belongs.
+struct DuoLayoutSwitch<Content: View>: View {
+  @Environment(\.duoLayout) private var duo
+  @State private var laidOutWide: Bool?
+  @ViewBuilder let content: (_ isWide: Bool) -> Content
+
+  var body: some View {
+    Group { content(laidOutWide ?? duo.isWide) }
+      .onChange(of: duo.isWide, initial: true) { _, wide in
+        adeWithoutAnimation { laidOutWide = wide }
+      }
+  }
+}
+
 private struct DuoLayoutRootModifier: ViewModifier {
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.verticalSizeClass) private var verticalSizeClass
   @State private var hingeAngle: Double?
   /// The fold, held rather than read straight out of the geometry, for two
   /// reasons. Its rect moves continuously while the hinge bends and while the
@@ -113,21 +143,28 @@ private struct DuoLayoutRootModifier: ViewModifier {
 
   func body(content: Content) -> some View {
     GeometryReader { proxy in
+      let reportsFold = DuoFoldReading.hasFold(in: proxy)
+      let hasFold = reportsFold || DuoFoldMemory.hasFold(windowOf: proxy.sizeWithSafeAreas)
       content
         .environment(\.duoLayout, DuoLayout(
-          isWide: horizontalSizeClass == .regular,
+          isWide: horizontalSizeClass == .regular && (verticalSizeClass == .regular || hasFold),
           fold: fold,
           hingeAngle: hingeAngle,
           // Read live: both are stable (a display either has a fold or does
           // not; landscape flips once), and the edge bar depends on them, so
           // holding them would cost a frame of the wrong chrome at launch.
-          hasFold: DuoFoldReading.hasFold(in: proxy),
-          isLandscape: proxy.isLandscapeIgnoringKeyboard
+          hasFold: hasFold,
+          isLandscape: proxy.isLandscapeIgnoringKeyboard,
+          hasEdgeRail: workDisplayHasEdgeRail(proxy),
+          hasSideRail: workDisplayHasSideRail(proxy)
         ))
         .onGeometryChange(for: DuoFold.self) { proxy in
           DuoFoldReading.fold(in: proxy)
         } action: { next in
           adeWithoutAnimation { fold = next }
+        }
+        .onChange(of: reportsFold, initial: true) { _, reportsFold in
+          if reportsFold { DuoFoldMemory.note(windowOf: proxy.sizeWithSafeAreas) }
         }
     }
     .modifier(DuoHingeObserver(angle: $hingeAngle))
@@ -182,6 +219,32 @@ enum DuoFoldReading {
     #else
     return false
     #endif
+  }
+}
+
+/// The size of the display that has a fold, from an earlier run. iOS names the
+/// fold only some 0.4 s after a launch's first frame, and until then the inner
+/// display got an iPad's bars: one tab menu, which then opened into the edge
+/// bar's tabs.
+@MainActor
+private enum DuoFoldMemory {
+  private static let defaultsKey = "ade.duo.foldDisplaySize"
+  private static var known = UserDefaults.standard.array(forKey: defaultsKey) as? [Double]
+
+  static func hasFold(windowOf size: CGSize) -> Bool {
+    known.map { $0 == sides(size) } ?? false
+  }
+
+  static func note(windowOf size: CGSize) {
+    let sides = sides(size)
+    guard known != sides else { return }
+    known = sides
+    UserDefaults.standard.set(sides, forKey: defaultsKey)
+  }
+
+  /// The same held upright and on its side.
+  private static func sides(_ size: CGSize) -> [Double] {
+    [Double(size.width), Double(size.height)].map { ($0 * 2).rounded() / 2 }.sorted()
   }
 }
 

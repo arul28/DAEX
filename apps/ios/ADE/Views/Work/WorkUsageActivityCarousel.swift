@@ -241,8 +241,13 @@ struct WorkUsageActivityCarousel: View {
 
   private var tab: WorkUsageTab { WorkUsageTab(rawValue: tabRaw) ?? .activity }
   private var range: WorkUsageRange { WorkUsageRange(rawValue: rangeRaw) ?? .all }
+  /// The socket, so a reconnect reads again, and the link as it is drawn: the
+  /// socket can stay down while the panel stops waiting for it.
+  private var linkKey: String {
+    "\(syncService.connectionState.rawValue):\(syncService.presentedLink.showsLive)"
+  }
   private var loadKey: String {
-    "\(tabRaw):\(rangeRaw):\(syncService.connectionState.rawValue):\(refreshRevision)"
+    "\(tabRaw):\(rangeRaw):\(linkKey):\(refreshRevision)"
   }
 
   #if DEBUG
@@ -298,7 +303,9 @@ struct WorkUsageActivityCarousel: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel(accessibilitySummary)
     .task(id: loadKey) { await loadStats() }
-    .task(id: syncService.connectionState.rawValue) {
+    .task(id: linkKey) {
+      // The dial after a return to the app: what is shown stays until it ends.
+      guard syncService.presentedLink != .resuming else { return }
       await quotaStore.load(using: syncService)
     }
     .onChange(of: rangeRaw) { _, _ in selection = nil }
@@ -527,6 +534,8 @@ struct WorkUsageActivityCarousel: View {
       return
     }
     loading = loadedRange != requestedRange
+    // The dial after a return to the app: what is shown stays until it ends.
+    guard syncService.presentedLink != .resuming else { return }
     do {
       let first = try await syncService.fetchAdeUsageStats(preset: requestedRange)
       guard !Task.isCancelled, range.rawValue == requestedRange else { return }

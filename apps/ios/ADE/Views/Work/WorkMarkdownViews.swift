@@ -917,6 +917,11 @@ extension EnvironmentValues {
   }
 }
 
+/// The language a code fence is highlighted as.
+func workCodeBlockLanguage(_ language: String?) -> FilesLanguage {
+  FilesLanguage.detect(languageId: language, filePath: "snippet.\(language ?? "txt")")
+}
+
 /// A ```markdown or ```md fence, any case.
 func workIsMarkdownFenceLanguage(_ language: String?) -> Bool {
   guard let language = language?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
@@ -934,7 +939,7 @@ struct WorkCodeBlockView: View {
   @Environment(\.workMarkdownPreviewDepth) private var previewDepth
 
   var detectedLanguage: FilesLanguage {
-    FilesLanguage.detect(languageId: language, filePath: "snippet.\(language ?? "txt")")
+    workCodeBlockLanguage(language)
   }
 
   private var offersPreview: Bool {

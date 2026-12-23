@@ -97,7 +97,7 @@ func focusedMachineVersionBlock(
   guard let key = sync.focusedMachineKey,
         let version = sync.hostAppVersionByMachineKey[key],
         let requirement = gate.desktopRequirement(forMachineVersion: version) else { return nil }
-  let connected = sync.connectionState == .connected
+  let connected = sync.presentedLink.showsLive
   let name = sync.machineDisplayName
   if sync.cloudMachineFleetKeys.contains(key) {
     guard connected else { return nil }
@@ -205,7 +205,7 @@ struct MachineVersionBlockScreen: View {
   private func desktopUpdate(_ target: MachineUpdateTarget) -> some View {
     let key = block.machineKey
     let attempt = updates.attempts[key]
-    let live = syncService.connectionState == .connected
+    let live = syncService.presentedLink.showsLive
     let status = attempt.map {
       describeMachineUpdateAttempt($0, live: live, version: target.version, facts: syncService.hostUpdateFactsByMachineKey[key], now: updates.clock)
     }

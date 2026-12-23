@@ -31,7 +31,7 @@ struct LaneDetailGitActionsPane: View {
   let onStashApply: (_ ref: String) -> Void
   let onStashPop: (_ ref: String) -> Void
   let onStashDrop: (_ ref: String) -> Void
-  let onOpenCommitDiff: (GitCommitSummary) async -> Void
+  let onOpenCommitDiff: (GitCommitSummary) -> Void
   let onCopyCommitMessage: (GitCommitSummary) async -> Void
   let onRevertCommit: (GitCommitSummary) -> Void
   let onCherryPickCommit: (GitCommitSummary) -> Void
@@ -42,15 +42,20 @@ struct LaneDetailGitActionsPane: View {
   let onOpenLinkedPullRequest: (PullRequestListItem) -> Void
   /// A new lane from this lane's branch with a copy of its uncommitted changes.
   let onCreateLaneFromChanges: () -> Void
-  /// Reads the lane's branch changes; nil when the host predates branch diffs.
-  var loadBranchChanges: (() async throws -> BranchDiffChanges)? = nil
+  /// The lane's branch changes; nil when the host predates branch diffs.
+  var branch: LaneBranchState? = nil
+  var branchExpanded: Binding<Bool> = .constant(false)
+  /// The row the list was left on.
+  var place = ListPlace()
   var onOpenBranchDiff: ((FileChange) -> Void)? = nil
 
   @State private var pullMode: String = "rebase"
   @State private var pendingCommitConfirmation: CommitHistoryConfirmation?
-  @State private var branchExpanded = false
-  @State private var branchChanges: BranchDiffChanges?
-  @State private var branchError: String?
+  /// The row last tapped: it shows the progress of the command it asked for.
+  @State private var tappedRow: String?
+  /// The commit form stays for the visit: the last staged file must not take
+  /// it, and everything under it, away.
+  @State private var showedCommitForm = false
   @FocusState private var commitFieldFocused: Bool
 
   private var stagedFiles: [FileChange] { detail.diffChanges?.staged ?? [] }
@@ -67,17 +72,26 @@ struct LaneDetailGitActionsPane: View {
   /// header already names the lane, its branch and its state, and the
   /// toolbar's ⋯ (and pull to refresh) refreshes, so neither repeats here.
   var body: some View {
+    ListPlaceKeeper(place: place, rows: { rowIds }) { _, onScreen in
+      list(onScreen: onScreen)
+    }
+    .onChange(of: hasCommittableWork, initial: true) { _, hasWork in
+      if hasWork { showedCommitForm = true }
+    }
+  }
+
+  private func list(onScreen: ListRowsOnScreen) -> some View {
     List {
-      if hasCommittableWork {
-        commitSection
+      if showsCommitForm {
+        commitSection(onScreen: onScreen)
       }
-      syncSection
-      changesSections
-      if loadBranchChanges != nil {
-        branchSection
+      syncSection(onScreen: onScreen)
+      changesSections(onScreen: onScreen)
+      if let branch {
+        branchSection(branch, onScreen: onScreen)
       }
-      stashesSection
-      historySection
+      stashesSection(onScreen: onScreen)
+      historySection(onScreen: onScreen)
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
@@ -93,8 +107,8 @@ struct LaneDetailGitActionsPane: View {
         message: Text(confirmation.message),
         primaryButton: .destructive(Text(confirmation.confirmTitle)) {
           switch confirmation.kind {
-          case .revert: onRevertCommit(confirmation.commit)
-          case .cherryPick: onCherryPickCommit(confirmation.commit)
+          case .revert: act(confirmation.commit.sha) { onRevertCommit(confirmation.commit) }
+          case .cherryPick: act(confirmation.commit.sha) { onCherryPickCommit(confirmation.commit) }
           }
         },
         secondaryButton: .cancel()
@@ -102,7 +116,51 @@ struct LaneDetailGitActionsPane: View {
     }
   }
 
+  /// The rows in list order, for `place`.
+  private var rowIds: [String] {
+    var ids = showsCommitForm ? ["commit-message", "commit-amend", "commit"] : []
+    ids += ["push", "pull", "rebase", "more", "no-changes"]
+    ids += unstagedFiles.map(\.unstagedRowId) + stagedFiles.map(\.stagedRowId)
+    ids.append("branch")
+    if branchExpanded.wrappedValue { ids += (branch?.changes?.files ?? []).map(\.branchRowId) }
+    ids.append("stash")
+    ids += detail.stashes.map(\.rowId)
+    ids.append("no-commits")
+    return ids + detail.recentCommits.map(\.sha)
+  }
+
+  // MARK: - Progress
+
+  private func act(_ row: String, _ action: () -> Void) {
+    tappedRow = row
+    action()
+  }
+
+  /// The conflict card shows its own two commands.
+  private func isBusy(_ row: String) -> Bool {
+    guard let busyAction, busyAction != "continue", busyAction != "abort" else { return false }
+    // Built again while the command runs: the tapped row is not known.
+    return (tappedRow ?? "more") == row
+  }
+
+  /// A row's trailing slot: its value, or a spinner in the value's place.
+  private func trailing<Value: View>(_ row: String, @ViewBuilder value: () -> Value) -> some View {
+    let busy = isBusy(row)
+    return value()
+      .opacity(busy ? 0 : 1)
+      .overlay(alignment: .trailing) {
+        if busy {
+          ProgressView()
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityLabel("Running \(busyAction ?? "")")
+        }
+      }
+  }
+
   // MARK: - Commit
+
+  private var showsCommitForm: Bool { showedCommitForm || hasCommittableWork }
 
   private var hasCommittableWork: Bool {
     amendCommit || !stagedFiles.isEmpty || !unstagedFiles.isEmpty || !commitMessage.isEmpty
@@ -114,16 +172,18 @@ struct LaneDetailGitActionsPane: View {
     return "Commit \(stagedFiles.count) staged file\(stagedFiles.count == 1 ? "" : "s")"
   }
 
-  private var commitSection: some View {
+  private func commitSection(onScreen: ListRowsOnScreen) -> some View {
     Section("Commit") {
+      // Writing the message needs no computer: a push that runs, or a link
+      // that drops, must not take the keyboard away.
       TextField("Commit message", text: $commitMessage, axis: .vertical)
         .lineLimit(1...4)
         .font(.subheadline)
         .focused($commitFieldFocused)
-        .disabled(!actionsEnabled)
+        .fixedPlaceRow("commit-message", in: onScreen)
       Toggle("Amend", isOn: $amendCommit)
         .font(.subheadline)
-        .disabled(!actionsEnabled)
+        .fixedPlaceRow("commit-amend", in: onScreen)
       let canCommit = actionsEnabled && (amendCommit || !stagedFiles.isEmpty)
       Button {
         commitFieldFocused = false
@@ -134,6 +194,7 @@ struct LaneDetailGitActionsPane: View {
           .foregroundStyle(canCommit ? ADEColor.accent : ADEColor.textMuted)
       }
       .disabled(!canCommit)
+      .fixedPlaceRow("commit", in: onScreen)
     }
   }
 
@@ -165,43 +226,55 @@ struct LaneDetailGitActionsPane: View {
   /// upstream has commits, Rebase while the base moved on, then the rest.
   /// Pull only shows when there is something to pull: a greyed Pull beside
   /// "behind base" read as broken, and catching up with the base is a rebase.
-  private var syncSection: some View {
+  private func syncSection(onScreen: ListRowsOnScreen) -> some View {
     Section("Sync") {
       if syncStatus?.hasUpstream == false {
-        actionRow("Publish branch", systemImage: "icloud.and.arrow.up", value: "Not pushed") { onPush(false) }
+        actionRow("push", "Publish branch", systemImage: "icloud.and.arrow.up", value: "Not pushed") { onPush(false) }
           .disabled(!actionsEnabled)
+          .fixedPlaceRow("push", in: onScreen)
       } else {
-        actionRow("Push", systemImage: "arrow.up", value: pushValue) { onPush(false) }
+        actionRow("push", "Push", systemImage: "arrow.up", value: pushValue) { onPush(false) }
           .disabled(!actionsEnabled || !shouldPush || (syncStatus?.diverged ?? false))
+          .fixedPlaceRow("push", in: onScreen)
         if shouldPull {
-          actionRow("Pull", systemImage: "arrow.down", value: pullValue) { onPull(pullMode) }
+          actionRow("pull", "Pull", systemImage: "arrow.down", value: pullValue) { onPull(pullMode) }
             .disabled(!actionsEnabled)
             .accessibilityHint("Pulls with \(pullMode)")
+            .fixedPlaceRow("pull", in: onScreen)
         }
       }
       if snapshot.lane.status.behind > 0, snapshot.lane.laneType != "primary" {
         actionRow(
+          "rebase",
           "Rebase onto \(normalizedPrBranchName(detail.lane.baseRef))",
           systemImage: "arrow.triangle.branch",
           value: "\(snapshot.lane.status.behind) behind",
           action: onRebaseLane
         )
         .disabled(!actionsEnabled)
+        .fixedPlaceRow("rebase", in: onScreen)
       }
       moreActionsMenu
+        .fixedPlaceRow("more", in: onScreen)
     }
   }
 
   private func actionRow(
+    _ row: String,
     _ title: String,
     systemImage: String,
     value: String,
     action: @escaping () -> Void
   ) -> some View {
-    Button(action: action) {
+    Button {
+      act(row, action)
+    } label: {
       LabeledContent {
-        Text(value)
-          .foregroundStyle(ADEColor.textSecondary)
+        trailing(row) {
+          // Never empty: the spinner sits where the value is.
+          Text(value.isEmpty ? " " : value)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
       } label: {
         Label(title, systemImage: systemImage)
           .foregroundStyle(ADEColor.textPrimary)
@@ -215,7 +288,7 @@ struct LaneDetailGitActionsPane: View {
   private var moreActionsMenu: some View {
     ADEMenu {
       Section {
-        Button { onPull(pullMode) } label: { Label("Pull", systemImage: "arrow.down") }
+        Button { act("more") { onPull(pullMode) } } label: { Label("Pull", systemImage: "arrow.down") }
         // A submenu showing the current choice, not two inline rows.
         Picker(selection: $pullMode) {
           Label("Rebase", systemImage: "arrow.triangle.branch").tag("rebase")
@@ -224,24 +297,25 @@ struct LaneDetailGitActionsPane: View {
           Label("Pull with", systemImage: "slider.horizontal.3")
         }
         .pickerStyle(.menu)
-        Button { onFetch() } label: { Label("Fetch only", systemImage: "arrow.down.circle") }
+        Button { act("more", onFetch) } label: { Label("Fetch only", systemImage: "arrow.down.circle") }
       }
       Section {
         Button { onSwitchBranch() } label: { Label("Switch branch", systemImage: "arrow.triangle.branch") }
-        Button { onStashPush(stashMessage) } label: { Label("Stash changes", systemImage: "tray.and.arrow.down") }
+        Button { act("more") { onStashPush(stashMessage) } } label: { Label("Stash changes", systemImage: "tray.and.arrow.down") }
       }
       Section {
-        Button { onRebaseLane() } label: { Label("Rebase lane", systemImage: "arrow.triangle.branch") }
-        Button { onRebaseAndPush() } label: { Label("Rebase and push", systemImage: "arrow.up.and.down.text.horizontal") }
+        Button { act("more", onRebaseLane) } label: { Label("Rebase lane", systemImage: "arrow.triangle.branch") }
+        Button { act("more", onRebaseAndPush) } label: { Label("Rebase and push", systemImage: "arrow.up.and.down.text.horizontal") }
       }
       Section {
-        Button(role: .destructive) { onForcePush() } label: { Label("Force push (lease)", systemImage: "arrow.up.forward.circle") }
+        Button(role: .destructive) { act("more", onForcePush) } label: { Label("Force push (lease)", systemImage: "arrow.up.forward.circle") }
       }
     } label: {
       Label("More git actions", systemImage: "ellipsis.circle")
         .font(.subheadline)
         .foregroundStyle(ADEColor.textPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .trailing) { trailing("more") { Color.clear.frame(width: 20, height: 20) } }
         .contentShape(Rectangle())
     }
     .disabled(!actionsEnabled)
@@ -251,18 +325,21 @@ struct LaneDetailGitActionsPane: View {
   // MARK: - Changes
 
   @ViewBuilder
-  private var changesSections: some View {
+  private func changesSections(onScreen: ListRowsOnScreen) -> some View {
     if stagedFiles.isEmpty && unstagedFiles.isEmpty {
       Section("Changes") {
-        Text("No uncommitted changes")
+        // The computer answered without its changes when it could not read them.
+        Text(detail.diffChanges == nil ? "The changes could not be read" : "No uncommitted changes")
           .font(.subheadline)
           .foregroundStyle(ADEColor.textSecondary)
+          .fixedPlaceRow("no-changes", in: onScreen)
       }
     } else {
       if !unstagedFiles.isEmpty {
         Section {
-          ForEach(unstagedFiles) { file in
+          ForEach(unstagedFiles, id: \.unstagedRowId) { file in
             fileRow(file, staged: false)
+              .listPlaceRow(file.unstagedRowId, in: onScreen)
           }
         } header: {
           changesHeader(title: "Unstaged", count: unstagedFiles.count) {
@@ -284,8 +361,9 @@ struct LaneDetailGitActionsPane: View {
       }
       if !stagedFiles.isEmpty {
         Section {
-          ForEach(stagedFiles) { file in
+          ForEach(stagedFiles, id: \.stagedRowId) { file in
             fileRow(file, staged: true)
+              .listPlaceRow(file.stagedRowId, in: onScreen)
           }
         } header: {
           changesHeader(title: "Staged", count: stagedFiles.count) {
@@ -420,20 +498,17 @@ struct LaneDetailGitActionsPane: View {
   /// Everything the lane changed since its base, read-only: the files a
   /// committed lane's PR is made of, which the changes above cannot show
   /// once the work is committed.
-  private var branchSection: some View {
+  private func branchSection(_ branch: LaneBranchState, onScreen: ListRowsOnScreen) -> some View {
     Section {
-      if let branchError {
-        Text(branchError)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
-      } else if let branchChanges {
+      if let branchChanges = branch.changes {
         if branchChanges.files.isEmpty {
           Text("No changes since \(branchChanges.baseRef)")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
+            .fixedPlaceRow("branch", in: onScreen)
         } else {
-          DisclosureGroup(isExpanded: $branchExpanded) {
-            ForEach(branchChanges.files) { file in
+          DisclosureGroup(isExpanded: branchExpanded) {
+            ForEach(branchChanges.files, id: \.branchRowId) { file in
               Button {
                 onOpenBranchDiff?(file)
               } label: {
@@ -449,6 +524,7 @@ struct LaneDetailGitActionsPane: View {
                 .contentShape(Rectangle())
               }
               .buttonStyle(.plain)
+              .listPlaceRow(file.branchRowId, in: onScreen)
             }
           } label: {
             LabeledContent {
@@ -458,54 +534,51 @@ struct LaneDetailGitActionsPane: View {
                 .foregroundStyle(ADEColor.textPrimary)
             }
             .font(.subheadline)
+            .fixedPlaceRow("branch", in: onScreen)
           }
           .tint(ADEColor.textMuted)
         }
+      } else if let error = branch.error {
+        Text(error)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedPlaceRow("branch", in: onScreen)
       } else {
-        ProgressView()
-          .frame(maxWidth: .infinity)
+        LabeledContent("Files", value: "+00 −00")
+          .font(.subheadline)
+          .redacted(reason: .placeholder)
+          .accessibilityLabel("Loading the branch's changes")
+          .fixedPlaceRow("branch", in: onScreen)
       }
     } header: {
-      Text(branchChanges.map { "Branch vs \(normalizedPrBranchName($0.baseRef))" } ?? "Branch")
-    }
-    .task(id: "\(detail.recentCommits.first?.sha ?? ""):\(stagedFiles.count):\(unstagedFiles.count)") {
-      await reloadBranchChanges()
-    }
-  }
-
-  private func reloadBranchChanges() async {
-    guard let loadBranchChanges else { return }
-    do {
-      branchChanges = try await loadBranchChanges()
-      branchError = nil
-    } catch {
-      // A newer reload replaced this one (`.task(id:)` cancels it); that is not a failure.
-      if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { return }
-      branchError = error.localizedDescription
+      Text("Branch vs \(normalizedPrBranchName(branch.changes?.baseRef ?? detail.lane.baseRef))")
     }
   }
 
   // MARK: - Stashes
 
-  private var stashesSection: some View {
+  private func stashesSection(onScreen: ListRowsOnScreen) -> some View {
     Section("Stashes") {
       if detail.stashes.isEmpty {
-        actionRow("Stash changes", systemImage: "tray.and.arrow.down", value: "None saved") {
+        actionRow("stash", "Stash changes", systemImage: "tray.and.arrow.down", value: "None saved") {
           onStashPush(stashMessage)
         }
         .disabled(!actionsEnabled || (stagedFiles.isEmpty && unstagedFiles.isEmpty))
+        .fixedPlaceRow("stash", in: onScreen)
       } else {
-        ForEach(detail.stashes) { stash in
+        ForEach(detail.stashes, id: \.rowId) { stash in
           ADEMenu {
-            Button { onStashApply(stash.ref) } label: { Label("Apply", systemImage: "tray.and.arrow.down") }
-            Button { onStashPop(stash.ref) } label: { Label("Pop", systemImage: "tray.and.arrow.up") }
+            Button { act(stash.rowId) { onStashApply(stash.ref) } } label: { Label("Apply", systemImage: "tray.and.arrow.down") }
+            Button { act(stash.rowId) { onStashPop(stash.ref) } } label: { Label("Pop", systemImage: "tray.and.arrow.up") }
             Divider()
-            Button(role: .destructive) { onStashDrop(stash.ref) } label: { Label("Drop", systemImage: "trash") }
+            Button(role: .destructive) { act(stash.rowId) { onStashDrop(stash.ref) } } label: { Label("Drop", systemImage: "trash") }
           } label: {
             LabeledContent {
-              Text(stash.ref)
-                .font(.adeMono(11))
-                .foregroundStyle(ADEColor.textMuted)
+              trailing(stash.rowId) {
+                Text(stash.ref)
+                  .font(.adeMono(11))
+                  .foregroundStyle(ADEColor.textMuted)
+              }
             } label: {
               Text(stash.subject.isEmpty ? stash.ref : stash.subject)
                 .foregroundStyle(ADEColor.textPrimary)
@@ -515,6 +588,7 @@ struct LaneDetailGitActionsPane: View {
             .contentShape(Rectangle())
           }
           .disabled(!actionsEnabled)
+          .listPlaceRow(stash.rowId, in: onScreen)
         }
       }
     }
@@ -522,25 +596,47 @@ struct LaneDetailGitActionsPane: View {
 
   // MARK: - History
 
-  private var historySection: some View {
+  private func historySection(onScreen: ListRowsOnScreen) -> some View {
     Section("History") {
       if detail.recentCommits.isEmpty {
         Text("No commits yet")
           .font(.subheadline)
           .foregroundStyle(ADEColor.textSecondary)
+          .fixedPlaceRow("no-commits", in: onScreen)
       } else {
         ForEach(Array(detail.recentCommits.enumerated()), id: \.element.id) { index, commit in
-          historyRow(commit: commit, isHead: index == 0)
+          ListCell {
+            if commit.isPending {
+              pendingCommitRow(commit)
+            } else {
+              historyRow(commit: commit, isHead: index == 0)
+            }
+          }
+          .listPlaceRow(commit.sha, in: onScreen)
         }
       }
     }
+  }
+
+  /// A commit the computer is still making, in the shape of its row.
+  private func pendingCommitRow(_ commit: GitCommitSummary) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(commit.subject)
+        .font(.subheadline)
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(2)
+      Text("Committing…")
+        .font(.caption)
+        .foregroundStyle(ADEColor.textMuted)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   /// The Overview's history row: the subject, then sha, author and age.
   /// A tap lists the commit's files; the long-press menu has the rest.
   private func historyRow(commit: GitCommitSummary, isHead: Bool) -> some View {
     Button {
-      Task { await onOpenCommitDiff(commit) }
+      onOpenCommitDiff(commit)
     } label: {
       VStack(alignment: .leading, spacing: 3) {
         Text(commit.subject)
@@ -573,12 +669,13 @@ struct LaneDetailGitActionsPane: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
+      .overlay(alignment: .trailing) { trailing(commit.sha) { Color.clear.frame(width: 20, height: 20) } }
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .adeContextMenu {
       Button {
-        Task { await onOpenCommitDiff(commit) }
+        onOpenCommitDiff(commit)
       } label: {
         Label("View files", systemImage: "doc.text.magnifyingglass")
       }
@@ -593,14 +690,33 @@ struct LaneDetailGitActionsPane: View {
       } label: {
         Label("Revert", systemImage: "arrow.uturn.backward")
       }
-      .disabled(!canRunLiveActions)
+      .disabled(!actionsEnabled)
       Button {
         pendingCommitConfirmation = CommitHistoryConfirmation(kind: .cherryPick, commit: commit)
       } label: {
         Label("Cherry-pick", systemImage: "arrow.triangle.merge")
       }
-      .disabled(!canRunLiveActions)
+      .disabled(!actionsEnabled)
     }
+  }
+}
+
+/// One row's id in the list: the same file can be staged, unstaged and in the
+/// branch's changes at once.
+private extension FileChange {
+  var unstagedRowId: String { "unstaged:\(path)" }
+  var stagedRowId: String { "staged:\(path)" }
+  var branchRowId: String { "branch:\(path)" }
+}
+
+private extension GitStashSummary {
+  var rowId: String { "stash:\(ref)" }
+}
+
+private extension View {
+  /// A row outside a `ForEach`, which has no id of its own to scroll to.
+  func fixedPlaceRow(_ id: String, in onScreen: ListRowsOnScreen) -> some View {
+    self.id(id).listPlaceRow(id, in: onScreen)
   }
 }
 

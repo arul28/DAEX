@@ -301,8 +301,7 @@ struct SettingsMachinesPreviewHost: View {
 struct WorkLoadNoticePreviewHost: View {
   private let notice = SyncDomainStatus(
     phase: .failed,
-    lastError: "Request list_sessions timed out after 15s (relay 4501: host sync listener unavailable)",
-    lastHydratedAt: nil
+    lastError: "Request list_sessions timed out after 15s (relay 4501: host sync listener unavailable)"
   ).inlineHydrationFailureNotice(for: .work)
 
   var body: some View {

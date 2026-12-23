@@ -38,11 +38,12 @@ struct SettingsAccountPage: View {
   @State private var copiedAccountId = false
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
-  @State private var referral: CloudPhoneReferral?
+  @State private var referral: CloudPhoneReferral? = SettingsAccountMemory.referral
   /// The latest referral read: an older read that answers late can't undo a newer one.
   @State private var referralRead = 0
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
-  @State private var connectionRoutes: SettingsConnectionRoutes?
+  @State private var connectionRoutes: SettingsConnectionRoutes? = SettingsAccountMemory.routes(SyncService.shared?.focusedMachineKey)
+  @State private var routesMachineKey: String? = SyncService.shared?.focusedMachineKey
   @State private var refreshingRoutes = false
   @State private var routesError: String?
 
@@ -50,7 +51,10 @@ struct SettingsAccountPage: View {
     referralRead += 1
     let read = referralRead
     let latest = await syncService.readCloudReferral()
-    if read == referralRead { referral = latest }
+    // Nil is no answer: the invite box read before stays.
+    guard read == referralRead, let latest else { return }
+    if referral != latest { referral = latest }
+    SettingsAccountMemory.note(latest)
   }
 
   var body: some View {
@@ -96,8 +100,14 @@ struct SettingsAccountPage: View {
     }
     // The invite box is part of DAEX Cloud: read from the account server when
     // signed in, else through the computer; no answer, no box.
-    .task(id: "\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
+    .task(id: "\(account.identity?.userId ?? "-"):\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
       await readReferral()
+    }
+    // Another account signed in on this page: the last one's invite box, and a
+    // read still out for it, are not this one's.
+    .onChange(of: account.identity?.userId) { _, _ in
+      referralRead += 1
+      referral = SettingsAccountMemory.referral
     }
     // The invite held at sign-in was just entered: the box this page offers is spent.
     .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
@@ -106,8 +116,13 @@ struct SettingsAccountPage: View {
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
       let machineKey = syncService.focusedMachineKey
-      guard syncService.connectionState == .connected,
-            syncService.supportsRemoteAction("account.getConnectionRoutes") else {
+      if routesMachineKey != machineKey {
+        connectionRoutes = SettingsAccountMemory.routes(machineKey)
+        routesMachineKey = machineKey
+        routesError = nil
+      }
+      guard syncService.connectionState == .connected else { return }
+      guard syncService.supportsRemoteAction("account.getConnectionRoutes") else {
         connectionRoutes = nil
         routesError = nil
         return
@@ -117,6 +132,7 @@ struct SettingsAccountPage: View {
         guard syncService.focusedMachineKey == machineKey else { return }
         connectionRoutes = fetched
         routesError = nil
+        SettingsAccountMemory.note(fetched, machineKey: machineKey)
       } catch {
         settingsAccountLog.notice("connection_routes.load_failed error=\(error.localizedDescription, privacy: .public)")
       }
@@ -234,7 +250,7 @@ struct SettingsAccountPage: View {
 
   @ViewBuilder
   private var connectionRoutesSection: some View {
-    if let routes = connectionRoutes, syncService.connectionState == .connected {
+    if let routes = connectionRoutes, syncService.presentedLink.showsLive {
       ADESettingsSection(
         "Connections",
         hint: "How \(syncService.machineDisplayName) accepts connections from your devices.",
@@ -282,6 +298,7 @@ struct SettingsAccountPage: View {
                 let next = try await syncService.fetchConnectionRoutes(refresh: true)
                 guard syncService.focusedMachineKey == machineKey else { return }
                 connectionRoutes = next
+                SettingsAccountMemory.note(next, machineKey: machineKey)
               } catch {
                 guard syncService.focusedMachineKey == machineKey else { return }
                 settingsAccountLog.notice("connection_routes.refresh_failed error=\(error.localizedDescription, privacy: .public)")
@@ -510,10 +527,12 @@ struct SettingsAccountPage: View {
   }
 
   private func loadGitHub() async {
-    githubNotConnected = false
-    guard account.phase == .signedIn,
-          !repoBridgeDismissed,
-          syncService.connectionState == .connected,
+    guard account.phase == .signedIn, !repoBridgeDismissed else {
+      githubNotConnected = false
+      return
+    }
+    // The row keeps its last answer while the link is down and being read.
+    guard syncService.connectionState == .connected,
           syncService.activeProject != nil,
           syncService.supportsRemoteAction("github.getStatus") else { return }
     do {
@@ -710,5 +729,29 @@ struct SettingsInviteSection: View {
     }
     if referral.enterCodeUntil == nil { return "Couldn't check this code. Try again soon." }
     return referral.pastCodeDeadline ? "Codes are for new accounts" : CloudPhonePromoUse.refusal
+  }
+}
+
+/// The two sections of the account page that another service answers, as they
+/// were last read, so they open in their place instead of pushing the page
+/// apart. Kept in `ScreenMemory` per account (and computer).
+@MainActor
+private enum SettingsAccountMemory {
+  private static var userId: String { AccountService.shared.identity?.userId ?? "-" }
+
+  static var referral: CloudPhoneReferral? {
+    ScreenMemory.shared.value("settings-account-referral", scope: userId)
+  }
+
+  static func note(_ referral: CloudPhoneReferral) {
+    ScreenMemory.shared.store(referral, "settings-account-referral", scope: userId)
+  }
+
+  static func routes(_ machineKey: String?) -> SettingsConnectionRoutes? {
+    ScreenMemory.shared.value("settings-account-routes", scope: "\(userId)|\(machineKey ?? "none")")
+  }
+
+  static func note(_ routes: SettingsConnectionRoutes, machineKey: String?) {
+    ScreenMemory.shared.store(routes, "settings-account-routes", scope: "\(userId)|\(machineKey ?? "none")")
   }
 }

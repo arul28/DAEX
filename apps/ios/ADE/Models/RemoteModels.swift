@@ -621,10 +621,11 @@ enum SyncDomainPhase: String, Codable, Equatable {
   case failed
 }
 
+/// `.syncingInitialData` and `.hydrating` are for a first load: a list whose
+/// rows already loaded for this project stays `.ready` while it is read again.
 struct SyncDomainStatus: Equatable {
   var phase: SyncDomainPhase
   var lastError: String?
-  var lastHydratedAt: Date?
 
   static let disconnected = SyncDomainStatus(phase: .disconnected)
 }

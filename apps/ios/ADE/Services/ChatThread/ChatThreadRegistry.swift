@@ -30,9 +30,13 @@ final class ChatThreadRegistry {
   }
 
   private var models: [ChatThreadKey: ChatThreadModel] = [:]
+  private var openedByLaunch: ChatThreadKey?
   private var nextEngineInstanceId: UInt64 = 0
   private var engineInstanceIdByKey: [ChatThreadKey: UInt64] = [:]
   private var touchedAt: [ChatThreadKey: UInt64] = [:]
+  /// The older page on its way for a chat. Whoever asks meanwhile (a jump to a
+  /// quoted message while scrolling back loads one) waits for that page.
+  private var olderLoads: [ChatThreadKey: Task<WorkChatOlderHistoryLoadResult, Never>] = [:]
   private var touchClock: UInt64 = 0
   private var attachCounts: [ChatThreadKey: Int] = [:]
   /// Monotonic per-key attach/detach transition counter so an out-of-order
@@ -110,11 +114,33 @@ final class ChatThreadRegistry {
       return existing
     }
     let model = makeModel(key: key)
-    Task(priority: .userInitiated) { [engine = model.engine] in
-      await engine.loadCache()
-    }
+    loadSavedLog(of: model, priority: .userInitiated)
     trimToWarmLimit()
     return model
+  }
+
+  /// The model for the page that is about to draw the chat, with its saved
+  /// transcript in the first layout. The chat a launch opens on can wait longer:
+  /// the launch screen is still up.
+  func modelForFirstLayout(_ key: ChatThreadKey) -> ChatThreadModel {
+    let model = model(for: key)
+    let opensLaunch = key == openedByLaunch
+    if opensLaunch { openedByLaunch = nil }
+    model.showSavedFrame(within: opensLaunch ? 0.4 : 0.03)
+    return model
+  }
+
+  /// Reads the chat this launch opens on, before anything is drawn.
+  func openAtLaunch(_ key: ChatThreadKey) {
+    openedByLaunch = key
+    model(for: key)
+  }
+
+  /// Off the main actor from its first step: a launch keeps that one busy.
+  private func loadSavedLog(of model: ChatThreadModel, priority: TaskPriority) {
+    Task.detached(priority: priority) { [engine = model.engine, place = model.readerPlace] in
+      await engine.loadCache(readerPlace: place)
+    }
   }
 
   func existingModel(for key: ChatThreadKey) -> ChatThreadModel? {
@@ -175,9 +201,7 @@ final class ChatThreadRegistry {
     for key in keys where models[key] == nil {
       let model = makeModel(key: key)
       touch(key)
-      Task(priority: priority) { [engine = model.engine] in
-        await engine.loadCache()
-      }
+      loadSavedLog(of: model, priority: priority)
     }
     trimToWarmLimit()
   }
@@ -271,8 +295,28 @@ final class ChatThreadRegistry {
     }
   }
 
+  // MARK: - Reader places
+
+  /// Keeps where the reader is for the next open and the next launch. Only for
+  /// a chat this registry still holds: a view that closes after a sign-out must
+  /// not write its place back.
+  func readerPlaceChanged(_ place: ChatReaderPlace?, of model: ChatThreadModel) {
+    guard store != nil, models[model.key] === model else { return }
+    ChatReaderPlaceStore.set(place, for: model.key)
+  }
+
+  /// A notification, a widget or a link is about the chat's newest message, so
+  /// it opens there and not where the reader last was.
+  func openAtNewest(sessionId: String) {
+    ChatReaderPlaceStore.removeChat(sessionId: sessionId)
+    for (key, model) in models where key.sessionId == sessionId {
+      model.openAtNewest()
+    }
+  }
+
   /// Forget/unpair: drop every warm chat of that machine and its disk cache.
   func purgeMachine(_ machineKey: String) {
+    ChatReaderPlaceStore.removeMachine(machineKey)
     let matchingKeys = Array(models.keys.filter { $0.machineKey == machineKey })
     let engines = matchingKeys.compactMap { models[$0]?.engine }
     for key in matchingKeys {
@@ -296,6 +340,7 @@ final class ChatThreadRegistry {
 
   /// Sign-out / account switch.
   func purgeAll() {
+    ChatReaderPlaceStore.removeAll()
     let engines = models.values.map(\.engine)
     for key in Array(models.keys) { evict(key) }
     for engine in engines {
@@ -317,6 +362,7 @@ final class ChatThreadRegistry {
   /// `purgeAll()` that returns once the store has closed and deleted its
   /// files: a sign-out waits for it before it clears its marker.
   func purgeAllAndWait() async {
+    ChatReaderPlaceStore.removeAll()
     // An evicted chat can still hold queued saves. Close each chat's save
     // queue and wait for what it already took, so no save reopens the store
     // and writes the old account's transcript after the files are deleted.
@@ -332,7 +378,18 @@ final class ChatThreadRegistry {
   // MARK: - Older history
 
   func loadOlder(_ key: ChatThreadKey) async -> WorkChatOlderHistoryLoadResult {
+    if let load = olderLoads[key] { return await load.value }
     guard let model = models[key] else { return .failed }
+    let load = Task { @MainActor in
+      let result = await loadOlderPage(key, model: model)
+      if models[key] === model { olderLoads[key] = nil }
+      return result
+    }
+    olderLoads[key] = load
+    return await load.value
+  }
+
+  private func loadOlderPage(_ key: ChatThreadKey, model: ChatThreadModel) async -> WorkChatOlderHistoryLoadResult {
     let engine = model.engine
     let before = model.frame?.presentation.timelineCount ?? 0
     // Disk first: it costs no network.
@@ -523,12 +580,14 @@ final class ChatThreadRegistry {
     nextEngineInstanceId &+= 1
     let engineInstanceId = nextEngineInstanceId
     engineInstanceIdByKey[key] = engineInstanceId
+    let savedFrame = ChatThreadSavedFrame()
     let engine = ChatThreadEngine(
       key: key,
       store: store,
       initiallyAttached: initiallyAttached,
       initialAttachGeneration: initialAttachGeneration
     ) { [weak self] signal in
+      if case .frame(let frame) = signal { savedFrame.offer(frame) }
       Task { @MainActor in
         self?.handle(signal, key: key, engineInstanceId: engineInstanceId)
       }
@@ -537,7 +596,9 @@ final class ChatThreadRegistry {
       key: key,
       engine: engine,
       engineInstanceId: engineInstanceId,
-      registry: self
+      registry: self,
+      readerPlace: store == nil ? nil : ChatReaderPlaceStore.place(for: key),
+      savedFrame: savedFrame
     )
     models[key] = model
     let (stream, continuation) = AsyncStream.makeStream(of: EngineQueueCommand.self)
@@ -593,7 +654,7 @@ final class ChatThreadRegistry {
         ])
       }
       self.endCatchUp(key)
-      self.flushLiveBatch(for: key)
+      self.flushLiveBatch(for: key, isCatchUp: true)
     }
   }
 
@@ -602,9 +663,9 @@ final class ChatThreadRegistry {
     catchUpFlushTasks.removeValue(forKey: key)?.cancel()
   }
 
-  private func flushLiveBatch(for key: ChatThreadKey) {
+  private func flushLiveBatch(for key: ChatThreadKey, isCatchUp: Bool = false) {
     guard let batch = liveBatches.removeValue(forKey: key), !batch.isEmpty else { return }
-    enqueue(.live(batch), key: key)
+    enqueue(isCatchUp ? .catchUp(batch) : .live(batch), key: key)
   }
 
   private func touch(_ key: ChatThreadKey) {
@@ -641,6 +702,7 @@ final class ChatThreadRegistry {
     ingestQueues.removeValue(forKey: key)?.finish()
     models.removeValue(forKey: key)
     engineInstanceIdByKey.removeValue(forKey: key)
+    olderLoads.removeValue(forKey: key)
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)
     metadataRevisionByKey.removeValue(forKey: key)

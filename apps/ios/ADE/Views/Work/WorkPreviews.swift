@@ -666,7 +666,6 @@ func workPreviewChatSessionView(
     queueAwareStopAvailable: true,
     transportHealth: .connected,
     composerDraftRestore: nil,
-    transitionNamespace: nil,
     actions: actions,
     actionsAvailabilityMask: actions.availabilityMask,
     resolvedSessionStatus: compactFirst ? "idle" : normalizedWorkChatSessionStatus(
@@ -1119,7 +1118,6 @@ private struct WorkReportBackMenuPreviewHost: View {
             lane: WorkPreviewData.lane,
             chatSummary: summary,
             isArchived: false,
-            transitionNamespace: nil,
             selectedSessionId: $selectedSessionId,
             isSelecting: false,
             isChecked: false,
@@ -1165,7 +1163,6 @@ private struct WorkPreviewSessionListScreen: View {
             lane: WorkPreviewData.lane,
             chatSummary: WorkPreviewData.chatSummary,
             isArchived: false,
-            transitionNamespace: nil,
             selectedSessionId: $selectedSessionId,
             isSelecting: false,
             isChecked: false,
@@ -1247,7 +1244,6 @@ private struct WorkRootPreviewHarness: View {
                   lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
                   chatSummary: WorkPreviewData.rootChatSummaries[session.id],
                   isArchived: false,
-                  transitionNamespace: nil,
                   selectedSessionId: $selectedSessionId,
                   isSelecting: false,
                   isChecked: false,
@@ -1359,7 +1355,6 @@ private struct WorkStreamGroupsPreviewHost: View {
       lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,
-      transitionNamespace: nil,
       compact: compact,
       showsLaneIdentity: showsLaneIdentity,
       selectedSessionId: $selectedSessionId,
@@ -1401,31 +1396,30 @@ private struct WorkStreamGroupsPreviewHost: View {
           Section {
             if !collapsed(bucket) {
               ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                WorkStreamGroupItemCell(
-                  item: item,
-                  groupKey: bucket.canonicalKey,
-                  railColor: rail,
-                  isFirst: index == 0,
-                  isLast: index == items.count - 1,
-                  nextIsRow: index + 1 < items.count && items[index + 1].isRow,
-                  wide: false,
-                  rowInsets: rowInsets,
-                  onToggleMarker: toggleCollapsed
-                ) { session, layout in
-                  row(
-                    session,
-                    compact: layout.compact,
-                    showsLaneIdentity: layout.showsLane,
+                ListCell {
+                  WorkStreamGroupItemCell(
+                    item: item,
+                    groupKey: bucket.canonicalKey,
                     railColor: rail,
-                    isFirst: layout.isFirst,
-                    isLast: layout.isLast,
-                    showsDivider: layout.showsDivider,
-                    cluster: layout.cluster
-                  )
-                  .listRowInsets(rowInsets)
-                  .listRowBackground(Color.clear)
-                  .listRowSeparator(.hidden)
+                    isFirst: index == 0,
+                    isLast: index == items.count - 1,
+                    nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+                    wide: false,
+                    onToggleMarker: toggleCollapsed
+                  ) { session, layout in
+                    row(
+                      session,
+                      compact: layout.compact,
+                      showsLaneIdentity: layout.showsLane,
+                      railColor: rail,
+                      isFirst: layout.isFirst,
+                      isLast: layout.isLast,
+                      showsDivider: layout.showsDivider,
+                      cluster: layout.cluster
+                    )
+                  }
                 }
+                .workListCellTraits(insets: rowInsets)
               }
             }
           } header: {

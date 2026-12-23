@@ -45,13 +45,22 @@ final class MachineConnection {
   let machineKey: String
   private(set) var profile: HostConnectionProfile
   private(set) var phase: Phase = .idle
+  /// What the screens draw for this link. `phase` and `isLive` are the socket.
+  private(set) var presentedLink: SyncPresentedLink = .offline {
+    didSet { if presentedLink != .resuming { resumingWaiters.releaseAll() } }
+  }
+  private let resumingWaiters = SyncResumingWaiters()
   private(set) var rosterProjects: [RemoteRosterProject]
   private(set) var rosterRevision = 0
+  /// The live link brought its roster, or said that nothing changed. False
+  /// from the hello until then, while the rows are the last link's.
+  private(set) var rosterAnswered = false
   private(set) var liveMetaRevision = 0
   /// Older chats the user loaded per project id (`rosterChatPagesV1`), beyond
-  /// the roster's head rows. Not persisted; a full snapshot drops them.
+  /// the roster's head rows. Not persisted; a full snapshot has them read again.
   private(set) var rosterOlderChats: [String: RosterOlderChats] = [:]
   private var rosterOlderChatsGeneration = 0
+  private var rosterOlderChatsReread: Task<Void, Never>?
 
   /// The roster with the older chats the user loaded.
   var rosterProjectsIncludingOlderChats: [RemoteRosterProject] {
@@ -132,6 +141,9 @@ final class MachineConnection {
   private(set) var gaveUp = false
   /// The route the live socket took (nil while not live).
   private(set) var liveRouteKind: SyncConnectionRouteKind?
+  /// The route of the last live socket, for the screens while the link is
+  /// dialed again after a return to the app.
+  private(set) var presentedRouteKind: SyncConnectionRouteKind?
   /// The address the live socket dialed (nil while not live). A side channel
   /// to this machine (the Apple device video) resolves against it, never
   /// against the focused machine's address.
@@ -187,8 +199,8 @@ final class MachineConnection {
     let lateWrite: LateWriteWaiter?
   }
 
-  /// App Group key of this machine's offline roster (shared with the focused
-  /// connection's cache for the same machine).
+  /// `RosterCacheStore` key of this machine's offline roster (shared with the
+  /// focused connection's cache for the same machine).
   private let rosterCacheKey: String?
 
   init(
@@ -205,7 +217,7 @@ final class MachineConnection {
     self.registry = registry
     let cacheKey = syncService.fleetRosterCacheKey(for: profile)
     self.rosterCacheKey = cacheKey
-    self.rosterProjects = cacheKey.map(MachineConnection.loadCachedRoster(cacheKey:)) ?? []
+    self.rosterProjects = cacheKey.map(RosterCacheStore.shared.roster(for:)) ?? []
     self.hostName = nonEmptyTrimmed(profile.hostName)
   }
 
@@ -246,10 +258,15 @@ final class MachineConnection {
   /// that needed attention. Ordinary disconnects/backgrounding flush any
   /// pending coalesced roster save so recent updates survive offline relaunch;
   /// sign-out and machine removal pass `discardPendingRoster: true`.
-  func stop(reason: String, clearAttention: Bool = false, discardPendingRoster: Bool = false) {
+  /// `resumes` is for an app that leaves the screen: a link that was live keeps
+  /// its place on the screens until the fleet dials it again.
+  func stop(reason: String, clearAttention: Bool = false, discardPendingRoster: Bool = false, resumes: Bool = false) {
     generation &+= 1
     runTask?.cancel()
     runTask = nil
+    presentedLink = resumes && presentedLink.showsLive ? .resuming : .offline
+    // What a person asked for before they left the app does not run later.
+    resumingWaiters.releaseAll()
     if discardPendingRoster {
       discardPendingRosterSave()
       rosterOlderChatsGeneration &+= 1
@@ -310,6 +327,16 @@ final class MachineConnection {
       machineConnectionLog.notice("fleet probe unanswered machine=\(self.machineKey, privacy: .public) trigger=\(trigger, privacy: .public)")
       self.heartbeatClosedSocket = socket
       socket.cancel(with: .goingAway, reason: nil)
+    }
+  }
+
+  /// The app leaves the screen. A link that already gave up, or waits for the
+  /// user, keeps saying so.
+  func stopForBackground() {
+    if isRunning || isLive {
+      stop(reason: "App in background.", resumes: true)
+    } else {
+      flushPendingRosterSave()
     }
   }
 
@@ -431,6 +458,10 @@ final class MachineConnection {
         }
         setPhase(.offline(message: SyncUserFacingError.message(for: error)))
       }
+      if presentedLink != .offline {
+        presentedLink = .offline
+        onChange?()
+      }
       consecutiveFailures += 1
       guard let delay = machineConnectionBackoffNanoseconds(failures: consecutiveFailures) else {
         machineConnectionLog.notice("fleet gives up machine=\(self.machineKey, privacy: .public) failures=\(self.consecutiveFailures)")
@@ -499,10 +530,12 @@ final class MachineConnection {
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
+    presentedRouteKind = liveRouteKind
     liveAddress = result.address
     liveSinceUptime = ProcessInfo.processInfo.systemUptime
     lastInboundUptime = ProcessInfo.processInfo.systemUptime
     lastUpdateAt = Date()
+    rosterAnswered = false
     setPhase(.live)
     startHeartbeat(
       intervalNanoseconds: syncClientHeartbeatIntervalNanoseconds(serverIntervalMs: payload["heartbeatIntervalMs"]),
@@ -512,6 +545,8 @@ final class MachineConnection {
     if pipelinedAccepted < 1 || (supportsRosterFocus && rosterFocusProjectId != dialedFocusProjectId) {
       subscribeRoster()
     }
+    // Older chats whose read again the last link did not finish.
+    readStaleOlderRosterChatsAgain()
     restoreChatSubscriptions()
     restoreTerminalSubscriptions()
     // Over the relay the host closes this socket when the account proof in
@@ -578,6 +613,12 @@ final class MachineConnection {
       "phase": String(describing: next).prefix(160).description,
     ])
     phase = next
+    switch next {
+    case .live: presentedLink = .live
+    // A dial after a return to the app keeps `.resuming` until it ends.
+    case .idle, .connecting: break
+    case .offline, .needsUpdate, .needsAttention: presentedLink = .offline
+    }
     onChange?()
   }
 
@@ -903,6 +944,14 @@ final class MachineConnection {
     return true
   }
 
+  /// Holds what is asked for while the link dials again after a return to the
+  /// app. It is then sent once, over that dial, or fails as with no link.
+  func waitForResumingLink() async throws {
+    guard presentedLink == .resuming else { return }
+    await resumingWaiters.wait()
+    try Task.checkCancellation()
+  }
+
   func request(
     type: String,
     payload: [String: Any],
@@ -914,6 +963,7 @@ final class MachineConnection {
     lateWriteAction: String? = nil,
     lateWriteMachineName: String? = nil
   ) async throws -> Any {
+    try await waitForResumingLink()
     guard socket != nil, phase == .live else {
       throw NSError(
         domain: "ADE",
@@ -1289,7 +1339,7 @@ final class MachineConnection {
   /// True while this live connection still has older roster chats to page in
   /// for `projectId`.
   func hasMoreOlderRosterChats(projectId: String) -> Bool {
-    guard isLive,
+    guard presentedLink.showsLive,
           let project = rosterProjects.first(where: { $0.projectId == projectId })
     else { return false }
     if let older = rosterOlderChats[projectId] {
@@ -1312,8 +1362,10 @@ final class MachineConnection {
   /// Load older chats of a project (`roster_chats_request`): the next page,
   /// or with `all` every page left. Does nothing when the host sent every chat.
   func loadOlderRosterChats(projectId: String, all: Bool = false) async {
+    // The next page starts where a read that is running ends.
+    await rosterOlderChatsReread?.value
     for _ in 0..<(all ? 40 : 1) {
-      guard isLive,
+      guard presentedLink.showsLive,
             let project = rosterProjects.first(where: { $0.projectId == projectId }),
             project.unloadedChatCount > 0 || rosterOlderChats[projectId] != nil
       else { return }
@@ -1347,7 +1399,7 @@ final class MachineConnection {
   @discardableResult
   func loadRosterChats(projectId: String, ids: [String]) async -> Bool {
     let wanted = ids.filter { !$0.isEmpty }
-    guard !wanted.isEmpty, isLive,
+    guard !wanted.isEmpty, presentedLink.showsLive,
           let project = rosterProjects.first(where: { $0.projectId == projectId }),
           project.chatTotal != nil,
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
@@ -1391,14 +1443,20 @@ final class MachineConnection {
     send(type: "roster_subscribe", requestId: nil, payload: rosterSubscribePayload(includeSinceSeq: false))
   }
 
+  private func noteRosterAnswered() {
+    guard !rosterAnswered else { return }
+    rosterAnswered = true
+    onChange?()
+  }
+
   private func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {
     let next = snapshot.projects.map { $0.excludingIdentityChats() }
     rosterSeq = snapshot.seq
-    // A full snapshot is a fresh start: older chats loaded before it may have
-    // changed or gone, so the user loads them again.
     rosterOlderChatsGeneration &+= 1
-    if !rosterOlderChats.isEmpty {
-      rosterOlderChats = [:]
+    let older = rosterOlderChatsAfterSnapshot(rosterOlderChats, previous: rosterProjects, next: next)
+    let olderChatsChanged = rosterOlderChats.contains { $0.value.chats != older[$0.key]?.chats }
+    rosterOlderChats = older
+    if olderChatsChanged {
       rosterRevision &+= 1
       onChange?()
     }
@@ -1409,7 +1467,34 @@ final class MachineConnection {
       schedulePersistRoster()
       onChange?()
     }
+    noteRosterAnswered()
     applyRosterFreshness(next)
+    readStaleOlderRosterChatsAgain()
+  }
+
+  /// Reads the older chats a full snapshot left stale again and puts each
+  /// project's rows in place at once. A read that fails keeps the rows.
+  private func readStaleOlderRosterChatsAgain() {
+    rosterOlderChatsReread?.cancel()
+    rosterOlderChatsReread = nil
+    let stale = rosterOlderChats.filter(\.value.isStale)
+    guard !stale.isEmpty else { return }
+    let generation = rosterOlderChatsGeneration
+    rosterOlderChatsReread = Task { @MainActor [weak self] in
+      for (projectId, older) in stale {
+        guard let self, !Task.isCancelled, generation == self.rosterOlderChatsGeneration else { return }
+        guard let project = self.rosterProjects.first(where: { $0.projectId == projectId }),
+              let fresh = await rosterOlderChatsReadAgain(older, project: project, request: { payload in
+                await self.requestRosterChats(payload: payload)
+              }),
+              !Task.isCancelled, generation == self.rosterOlderChatsGeneration
+        else { continue }
+        RosterChatLiveMetaStore.shared.ingest(fresh.chats)
+        self.rosterOlderChats[projectId] = fresh
+        self.rosterRevision &+= 1
+        self.onChange?()
+      }
+    }
   }
 
   private func applyRosterDelta(_ delta: RemoteRosterDeltaPayload) {
@@ -1435,14 +1520,18 @@ final class MachineConnection {
           changedProjectIds: changedProjectIds
         )
         rosterProjects = next
-        schedulePersistRoster()
         if liveMetaOnly {
+          // Kept for the flush as the app leaves; a preview is not worth
+          // writing the whole roster every few seconds.
+          rosterPersistDirty = true
           liveMetaRevision &+= 1
         } else {
+          schedulePersistRoster()
           rosterRevision &+= 1
           onChange?()
         }
       }
+      noteRosterAnswered()
       applyRosterFreshness(delivered)
     }
   }
@@ -1472,12 +1561,6 @@ final class MachineConnection {
     registry.applyRosterFreshness(machineKey: machineKey, generationBySessionId: generations)
   }
 
-  static func loadCachedRoster(cacheKey: String) -> [RemoteRosterProject] {
-    guard let data = ADESharedContainer.defaults.data(forKey: cacheKey),
-          let projects = try? JSONDecoder().decode([RemoteRosterProject].self, from: data)
-    else { return [] }
-    return projects.map { $0.excludingIdentityChats() }
-  }
 
   /// Drops a roster save that waits to run. The fleet calls it when the
   /// account leaves: the account change purges the roster caches, and a save
@@ -1496,38 +1579,25 @@ final class MachineConnection {
     rosterPersistTask = nil
     rosterPersistDirty = false
     guard let key = rosterCacheKey else { return }
-    if let data = try? JSONEncoder().encode(rosterProjects) {
-      ADESharedContainer.defaults.set(data, forKey: key)
-    }
+    RosterCacheStore.shared.saveBeforeSuspension(rosterProjects, for: key)
   }
 
   private func schedulePersistRoster() {
     guard let key = rosterCacheKey else { return }
     rosterPersistDirty = true
-    // Leading-window 3s coalescing: keep the active window's deadline running
-    // during sustained delta streams so offline state advances periodically,
-    // encode off `@MainActor`, and serialize the final generation/cancellation
-    // check with the UserDefaults write on `@MainActor`.
+    // Leading-window 3s coalescing: the window that is open keeps its deadline
+    // during a sustained delta stream, so offline state advances with it.
     guard rosterPersistTask == nil else { return }
+    let accountGeneration = syncService?.accountDataGeneration
     rosterPersistTask = Task { @MainActor [weak self] in
-      while let self, !Task.isCancelled, self.rosterPersistDirty {
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-        guard !Task.isCancelled, self.rosterPersistDirty else { break }
-        let snapshot = self.rosterProjects
-        let accountGeneration = self.syncService?.accountDataGeneration
-        self.rosterPersistDirty = false
-        let data = await Task.detached(priority: .utility) {
-          try? JSONEncoder().encode(snapshot)
-        }.value
-        guard !Task.isCancelled,
-              let data,
-              accountGeneration == self.syncService?.accountDataGeneration
-        else { break }
-        ADESharedContainer.defaults.set(data, forKey: key)
-      }
-      if let self, !Task.isCancelled {
-        self.rosterPersistTask = nil
-      }
+      try? await Task.sleep(nanoseconds: 3_000_000_000)
+      guard let self, !Task.isCancelled else { return }
+      self.rosterPersistTask = nil
+      guard self.rosterPersistDirty else { return }
+      self.rosterPersistDirty = false
+      // An account that left in between took this roster with it.
+      guard accountGeneration == self.syncService?.accountDataGeneration else { return }
+      RosterCacheStore.shared.save(self.rosterProjects, for: key)
     }
   }
 

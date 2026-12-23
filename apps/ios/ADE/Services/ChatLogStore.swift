@@ -146,6 +146,34 @@ actor ChatLogStore {
     for suffix in ["", "-wal", "-shm", "-journal"] {
       try? FileManager.default.removeItem(atPath: base + suffix)
     }
+    try? FileManager.default.removeItem(at: openChatURL)
+  }
+
+  // MARK: - The open chat
+
+  private static var openChatURL: URL {
+    defaultDirectoryURL.appendingPathComponent("open-chat.json")
+  }
+
+  /// The chat that is open as the app leaves the screen, beside its messages:
+  /// its model, mode and goal decide what a launch draws around them (the
+  /// bubble's colour, the prompt box's row), and no computer has said them yet
+  /// in the first frame. `nil`: no chat is open.
+  nonisolated static func saveOpenChat(_ summary: AgentChatSessionSummary?) {
+    guard let summary, let data = try? JSONEncoder().encode(summary) else {
+      try? FileManager.default.removeItem(at: openChatURL)
+      return
+    }
+    try? FileManager.default.createDirectory(at: defaultDirectoryURL, withIntermediateDirectories: true)
+    try? data.write(to: openChatURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+  }
+
+  nonisolated static func openChat(sessionId: String) -> AgentChatSessionSummary? {
+    guard let data = try? Data(contentsOf: openChatURL),
+          let summary = try? JSONDecoder().decode(AgentChatSessionSummary.self, from: data),
+          summary.sessionId == sessionId
+    else { return nil }
+    return summary
   }
 
   init(directoryURL: URL? = nil, perChatByteBudget: Int = 1_500_000, totalByteBudget: Int = 150_000_000) {

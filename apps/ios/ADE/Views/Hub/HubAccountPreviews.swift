@@ -297,11 +297,9 @@ struct HubAccountStatesPreviewHost: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   private let notices: [(String, HubAccountNotice)] = [
     ("List read failed", .savedProjects),
-    ("Connecting", .connecting(machineName: "Mac Studio")),
     ("Computer offline", .noComputerOnline(machineName: "Mac Studio", lastSeen: "2 hours ago", failed: false, byUser: false)),
     ("Connection failed", .noComputerOnline(machineName: "Mac Studio", lastSeen: nil, failed: true, byUser: false)),
     ("Disconnected by you", .noComputerOnline(machineName: "Mac Studio", lastSeen: nil, failed: false, byUser: true)),
-    ("Computers on the account", .noComputer),
   ]
   private let empties: [(String, HubAccountEmptyKind)] = [
     ("Loading", .loading),
@@ -315,7 +313,7 @@ struct HubAccountStatesPreviewHost: View {
       VStack(alignment: .leading, spacing: 14) {
         ForEach(notices, id: \.0) { label, notice in
           caption(label)
-          HubAccountStatusCard(notice: notice)
+          HubAccountNoticeMenu(notice: notice)
         }
         ForEach(empties, id: \.0) { label, kind in
           caption(label)

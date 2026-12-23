@@ -7,10 +7,15 @@ import SwiftUI
 /// passes in a minute on the PRs tab).
 struct LanesRootInputs: Equatable {
   var isActive = false
+  /// The open project, as the rows and the tab's place are keyed.
+  var scope = ""
   var activeProjectId: String?
   var requestedLaneNavigationId: String?
   // Tracked only while the tab is visible.
-  var connectionState: RemoteConnectionState = .disconnected
+  /// The link's own state: a list read while it was down is read again.
+  var isConnected = false
+  /// The link as the screen shows it: a return to the app changes nothing.
+  var presentedConnectionState: RemoteConnectionState = .disconnected
   var laneStatus = SyncDomainStatus.disconnected
   var suppressHydrationNotices = false
   var activeLaneDeletionError: String?
@@ -37,12 +42,14 @@ struct LanesRootInputs: Equatable {
   @MainActor
   init(_ sync: SyncService, fleet: MachineFleet, isActive: Bool) {
     self.isActive = isActive
+    scope = sync.screenScope
     // The account view (no computer's copy open) is a project too: its ADE
     // Cloud lanes poll and reset on a switch like a computer's project.
     activeProjectId = sync.activeProjectId ?? sync.activeAccountProjectId.map { "account:\($0)" }
     requestedLaneNavigationId = sync.requestedLaneNavigation?.id
     guard isActive else { return }
-    connectionState = sync.connectionState
+    isConnected = sync.connectionState == .connected
+    presentedConnectionState = sync.presentedConnectionState
     laneStatus = sync.status(for: .lanes)
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
     activeLaneDeletionError = sync.activeLaneDeletionError
@@ -99,7 +106,8 @@ struct LanesTabView: View, Equatable {
   /// Deliberately not observed: what the body draws arrives in `inputs`.
   let syncService: SyncService
   let machineFleet: MachineFleet
-  @StateObject var remoteLanes = LaneRemoteMachinesModel()
+  /// The rows, what is open, and the other machines' lanes.
+  @StateObject var model: LanesRootModel
   @Namespace private var laneTransitionNamespace
   let isActive: Bool
   let inputs: LanesRootInputs
@@ -108,21 +116,38 @@ struct LanesTabView: View, Equatable {
     lhs.isActive == rhs.isActive && lhs.inputs == rhs.inputs
   }
 
-  @State var laneSnapshots: [LaneListSnapshot] = []
-  @State var pullRequests: [PullRequestListItem] = []
-  @State var laneListPresentation = LaneListPresentation.empty
+  init(syncService: SyncService, machineFleet: MachineFleet, isActive: Bool, inputs: LanesRootInputs) {
+    self.syncService = syncService
+    self.machineFleet = machineFleet
+    self.isActive = isActive
+    self.inputs = inputs
+    _model = StateObject(wrappedValue: LanesRootModel(
+      sync: syncService,
+      fleet: machineFleet,
+      isActive: isActive,
+      pinnedLaneIds: Self.pinnedLaneIds(UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
+    ))
+  }
+
+  var laneSnapshots: [LaneListSnapshot] { model.laneSnapshots }
+  var pullRequests: [PullRequestListItem] { model.pullRequests }
+  var laneListPresentation: LaneListPresentation { model.presentation }
+  var remoteLanes: LaneRemoteMachinesModel { model.remoteLanes }
   @State var errorMessage: String?
   /// The last pull couldn't read the account's machines or ADE Cloud computers.
   @State var cloudReadFailed = false
   @State var searchText = ""
-  @State var quickFilter: LaneQuickFilter = .active
-  @State var lanePath = NavigationPath()
-  /// The lane the Duo's inner display shows in its detail column. A selection,
-  /// not a push: changing it replaces the detail instead of stacking.
-  @State var duoSelectedLaneId: String?
+  var quickFilter: LaneQuickFilter {
+    get { model.quickFilter }
+    nonmutating set { model.quickFilter = newValue }
+  }
+  /// The open lane, on every display: pushed on a phone, the detail column
+  /// (a selection, not a push) beside the list.
+  var openLaneId: String? { model.route.laneId }
   @State var addLaneSheetPresented = false
   @State var openLaneIds: [String] = []
-  @AppStorage("ade.lanes.pinnedIds") private var pinnedLaneIdsStorage: String = ""
+  private static let pinnedLaneIdsKey = "ade.lanes.pinnedIds"
+  @AppStorage(LanesTabView.pinnedLaneIdsKey) private var pinnedLaneIdsStorage: String = ""
   /// How the list is cut (desktop's Group by State / List).
   @AppStorage("ade.lanes.groupBy") var laneGroupByRaw = LaneListGroupBy.state.rawValue
   /// State-group collapse markers. Groups that start folded record an explicit
@@ -137,11 +162,13 @@ struct LanesTabView: View, Equatable {
   @State var batchManageLaneIds: [String] = []
   @State var batchManagePresented = false
   @State var refreshFeedbackToken = 0
-  @State var selectedLaneTransitionId: String?
   @State private var lastLanesLocalProjectionReload = Date.distantPast
   @State private var lastHandledLanesProjectionKey: String?
   /// Which machines' lanes the list shows (the filter chips).
-  @State var machineFilter: LaneMachineFilter = .all
+  var machineFilter: LaneMachineFilter {
+    get { model.machineFilter }
+    nonmutating set { model.machineFilter = newValue }
+  }
   /// Live lane actions have been waiting long enough to say so (see
   /// `liveActionNoticePresentation`).
   @State var laneLiveActionWaitIsLong = false
@@ -153,11 +180,15 @@ struct LanesTabView: View, Equatable {
 
   var pinnedLaneIds: Set<String> {
     get {
-      Set(pinnedLaneIdsStorage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+      Self.pinnedLaneIds(pinnedLaneIdsStorage)
     }
     nonmutating set {
       pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
     }
+  }
+
+  private static func pinnedLaneIds(_ storage: String) -> Set<String> {
+    Set(storage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
   }
 
   var laneGroupBy: LaneListGroupBy {
@@ -177,8 +208,10 @@ struct LanesTabView: View, Equatable {
     syncService.status(for: .lanes)
   }
 
+  /// Whether the lane actions are drawn as usable. A command tapped while the
+  /// link is coming back waits for it.
   var canRunLiveActions: Bool {
-    laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: laneStatus)
+    laneAllowsLiveActions(connectionState: syncService.presentedConnectionState, laneStatus: laneStatus)
   }
 
   /// Fleet-aware live-action check for a specific lane row: remote lanes on a
@@ -186,7 +219,7 @@ struct LanesTabView: View, Equatable {
   func canRunLiveActions(for laneId: String) -> Bool {
     laneAllowsLiveActions(
       laneId: laneId,
-      focusedConnectionState: syncService.connectionState,
+      focusedConnectionState: syncService.presentedConnectionState,
       focusedLaneStatus: laneStatus,
       focusedMachineKey: syncService.focusedMachineKey,
       isFleetMachineLive: { machineKey in
@@ -210,7 +243,7 @@ struct LanesTabView: View, Equatable {
 
   var lanesProjectionReloadKey: String? {
     guard isActive else { return nil }
-    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)|\(syncService.connectionState == .connected)"
+    return "\(inputs.scope)|\(syncService.lanesProjectionRevision)|\(syncService.presentedConnectionState == .connected)"
   }
 
   var primaryBranchReloadKey: String? {
@@ -238,28 +271,36 @@ struct LanesTabView: View, Equatable {
     return inputs.activeProjectId ?? ""
   }
 
+  /// Nil while the tab is hidden, so it regroups nothing there.
+  private var laneRegroupTime: Date? {
+    isActive ? laneListPresentation.stateGrouping.nextBoundary : nil
+  }
+
+  /// The lane other devices see as open here. A lane whose ADE Cloud computer
+  /// is not up has nobody to tell.
+  private var presenceLaneId: String? {
+    guard isActive, let laneId = openLaneId, model.knowsLane(laneId) else { return nil }
+    if let fleetKey = workParseRemoteLaneId(laneId)?.machineKey ?? syncService.focusedMachineKey,
+       cloudLaneShowsAtRest(fleetKey: fleetKey, sync: syncService) { return nil }
+    return laneId
+  }
+
   private var lanesRootContent: some View {
-    Group {
+    DuoLayoutSwitch { isWide in
       // The Duo's inner display has room for the list beside a lane's detail;
-      // every other size keeps the phone's push navigation.
-      if duoLayout.isWide {
+      // every other size keeps the phone's push navigation. Both show the
+      // model's route, so a fold keeps the lane and the file on screen.
+      if isWide {
         duoLanesSplitBody
       } else {
         lanesPhoneBody
       }
     }
+    .adeToast($model.toast)
     .sensoryFeedback(.success, trigger: refreshFeedbackToken)
-    // Folding keeps the lane on screen: the split's selected lane is pushed
-    // when the window turns compact, and a phone's pop clears the selection.
-    .onChange(of: duoLayout.isWide) { _, wide in
-      if wide {
-        lanePath = NavigationPath()
-      } else if let laneId = duoSelectedLaneId {
-        lanePath = NavigationPath([LaneRoute(laneId: laneId)])
-      }
-    }
-    .onChange(of: lanePath.count) { _, count in
-      if !duoLayout.isWide, count == 0 { duoSelectedLaneId = nil }
+    .onChange(of: presenceLaneId, initial: true) { previous, laneId in
+      if let previous, previous != laneId { syncService.releaseLaneOpen(laneId: previous) }
+      if let laneId { syncService.announceLaneOpen(laneId: laneId) }
     }
     // Times the "Waiting for live lane actions" notice: shown only if the wait
     // outlasts the routine re-sync a visit starts.
@@ -298,11 +339,16 @@ struct LanesTabView: View, Equatable {
       }
       lastLanesLocalProjectionReload = Date()
       let needsInitialRemoteHydration = laneSnapshots.isEmpty
-        && syncService.connectionState == .connected
+        && syncService.presentedConnectionState == .connected
         && laneStatus.phase != .ready
       await reload(refreshRemote: needsInitialRemoteHydration)
       guard !Task.isCancelled, lanesProjectionReloadKey == reloadKey else { return }
       lastHandledLanesProjectionKey = reloadKey
+    }
+    // Their lanes are listed from what this phone holds, before any answer.
+    .onChange(of: remoteLanesPollKey, initial: true) { _, key in
+      guard key != nil else { return }
+      remoteLanes.showKnown(sync: syncService, fleet: machineFleet)
     }
     .task(id: remoteLanesPollKey) {
       guard remoteLanesPollKey != nil else { return }
@@ -311,31 +357,30 @@ struct LanesTabView: View, Equatable {
         try? await Task.sleep(nanoseconds: LaneRemoteMachinesModel.refreshIntervalNanoseconds)
       }
     }
-    .onChange(of: inputs.activeProjectId) { _, _ in
-      // The tab stays mounted across a project switch: drop the previous
-      // project's lanes so they never show while the new project loads.
-      remoteLanes.reset()
-      machineFilter = .all
-      laneSnapshots = []
-      pullRequests = []
-      laneListPresentation = .empty
+    .onChange(of: isActive) { _, active in
+      if active { model.readPhoneForFirstFrame() }
+    }
+    .onChange(of: inputs.scope) { _, scope in
+      // The tab stays mounted across a project switch: the new project's own
+      // rows take the place of the previous one's in this same frame.
+      model.adopt(scope: scope, isActive: isActive)
       lastHandledLanesProjectionKey = nil
       openLaneIds = []
       primaryBranches = []
       primaryBranchLaneId = nil
-      selectedLaneTransitionId = nil
-      duoSelectedLaneId = nil
       errorMessage = nil
-      lanePath = NavigationPath()
     }
     // Keyed on the tab being active and the request id, so it runs on
-    // appear, when the tab comes forward, and for each new request.
+    // appear, when the tab comes forward, and for each new request. A lane
+    // this phone knows opens in the frame the tab appears in.
+    .onChange(of: laneNavigationRequestKey, initial: true) { _, key in
+      if key != nil { openRequestedLaneIfKnown() }
+    }
     .task(id: laneNavigationRequestKey) {
       guard laneNavigationRequestKey != nil else { return }
       await handleRequestedLaneNavigation()
     }
     .onChange(of: searchText) { _, _ in refreshLaneListPresentation() }
-    .onChange(of: quickFilter) { _, _ in refreshLaneListPresentation() }
     .onChange(of: pinnedLaneIdsStorage) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
@@ -343,8 +388,8 @@ struct LanesTabView: View, Equatable {
     // A lane leaves Active (or turns Stale) when its window ends, with no new
     // data to say so: regroup at that moment. Replaced whenever the grouping
     // changes, and cancelled while the tab is off screen.
-    .task(id: laneListPresentation.stateGrouping.nextBoundary) {
-      guard let boundary = laneListPresentation.stateGrouping.nextBoundary else { return }
+    .task(id: laneRegroupTime) {
+      guard let boundary = laneRegroupTime else { return }
       let wait = boundary.timeIntervalSinceNow + 1
       if wait > 0 {
         try? await Task.sleep(for: .seconds(wait))
@@ -353,14 +398,10 @@ struct LanesTabView: View, Equatable {
       refreshLaneListPresentation()
     }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
-    .onChange(of: syncService.rosterRevision) { _, _ in
-      let next = laneSnapshotsByHubRule(
-        laneSnapshots,
-        roster: syncService.activeProject.flatMap { syncService.rosterProject(for: $0) }
-      )
-      guard next != laneSnapshots else { return }
-      laneSnapshots = next
-      refreshLaneListPresentation()
+    .onChange(of: syncService.rosterRevision) { _, _ in model.recountFromRoster() }
+    .onChange(of: remoteLanes.hasRead) { _, _ in model.forgetRestoredLaneIfGone() }
+    .task(id: isActive && model.needsRowsForRestoredLane) {
+      if isActive, model.needsRowsForRestoredLane { await reload() }
     }
     .onChange(of: remoteLanes.machines) { _, machines in
       // A machine that left the list cannot stay the filter: it would hide
@@ -377,25 +418,13 @@ struct LanesTabView: View, Equatable {
         if !stillListed { machineFilter = .all }
       }
       refreshLaneListPresentation()
+      model.forgetRestoredLaneIfGone()
     }
     .onChange(of: syncService.pendingLaneDeletionIds) { _, _ in
       refreshLaneListPresentation()
       let pendingIds = syncService.pendingLaneDeletionIds
       openLaneIds.removeAll { pendingIds.contains($0) }
-      if let selectedLaneTransitionId, pendingIds.contains(selectedLaneTransitionId) {
-        self.selectedLaneTransitionId = nil
-      }
-      if let duoSelectedLaneId, pendingIds.contains(duoSelectedLaneId) {
-        self.duoSelectedLaneId = nil
-      }
-    }
-    .onChange(of: syncService.connectionState) { oldValue, newValue in
-      guard isActive else { return }
-      let wasOnline = oldValue == .connected
-      let nowOnline = newValue == .connected
-      if wasOnline && !nowOnline {
-        ADEHaptics.warning()
-      }
+      if let openLaneId, pendingIds.contains(openLaneId) { model.closeLane() }
     }
     .sheet(isPresented: $addLaneSheetPresented) {
       StartOnAccountHost {
@@ -464,10 +493,15 @@ struct LanesTabView: View, Equatable {
   /// The phone layout: the same list as the inner display's left column,
   /// with each lane's detail (the same Overview | Git screen) pushed on top.
   private var lanesPhoneBody: some View {
-    NavigationStack(path: $lanePath) {
+    StackOpensWithPages(path: Binding(get: { model.stack }, set: { model.popped(to: $0) })) {
       lanesListContent
-        .navigationDestination(for: LaneRoute.self) { route in
-          laneDestination(route)
+        .navigationDestination(for: LanesStackPage.self) { page in
+          switch page {
+          case .lane(let laneId):
+            laneDestination(laneId)
+          case .diff(let request):
+            LaneDiffScreen(request: request, pushed: true, isActive: isActive) { model.closeDiff() }
+          }
         }
     }
   }

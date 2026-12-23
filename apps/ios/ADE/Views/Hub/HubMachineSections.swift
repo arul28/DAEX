@@ -10,7 +10,7 @@ import SwiftUI
 // (`SettingsMachineFleet.swift`), not here.
 
 /// Where a Hub chat or lane from another machine really lives.
-struct HubRemoteOwner: Equatable {
+struct HubRemoteOwner: Codable, Equatable {
   let machineKey: String
   /// That machine's project (its own id and root).
   let project: MobileProjectSummary
@@ -510,7 +510,7 @@ func hubSendProjectIcon(
   for location in locations {
     let name = fleet.machine(for: location.machineKey)?.name ?? "Another computer"
     guard let connection = fleet.connection(for: location.machineKey),
-          connection.isLive, connection.supportsProjectIcon else {
+          connection.presentedLink.showsLive, connection.supportsProjectIcon else {
       failures.append("\(name): can’t reach it, or its \(Brand.name) is too old")
       continue
     }

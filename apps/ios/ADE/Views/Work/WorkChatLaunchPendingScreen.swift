@@ -111,7 +111,7 @@ struct WorkChatLaunchPendingScreen: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 16)
-        .animation(ADEMotion.standard(reduceMotion: reduceMotion), value: snapshot.queuedMessages)
+        .animation(ADEMotion.standard(reduceMotion: reduceMotion), value: snapshot.queuedMessages.map(\.id))
       }
       // Open at the newest content, as a chat does, and keep it in view while the card grows.
       .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -150,7 +150,6 @@ struct WorkChatLaunchPendingScreen: View {
         itemId: nil,
         attachments: snapshot.prompt.attachments.isEmpty ? nil : snapshot.prompt.attachments
       ),
-      maxUserBubbleWidth: 320,
       onOpenFullOutput: {}
     )
   }
@@ -328,7 +327,6 @@ struct WorkChatLaunchFailedSendView: View {
           itemId: nil,
           attachments: message.attachments
         ),
-        maxUserBubbleWidth: 320,
         onOpenFullOutput: {}
       )
       .opacity(0.7)

@@ -642,6 +642,9 @@ final class ProviderLoginsModel: ObservableObject {
   private let host: ProviderAccountsHost?
   private let answersStatus: () -> Bool
   private let writable: () -> Bool
+  /// Whose status it is (account and computer), for `ScreenMemory`. Nil where
+  /// the model starts from an answer it was given.
+  private var memoryScope: () -> String? = { nil }
   private var changeWatch: AnyCancellable?
   /// Bumped by each read and write: only the newest one's answer lands.
   private var request = 0
@@ -650,7 +653,18 @@ final class ProviderLoginsModel: ObservableObject {
     self.host = host
     answersStatus = { [weak host] in host?.supportsRemoteAction("providerLogins.status") ?? false }
     writable = { [weak host] in host?.canInvokeRemoteAction("providerLogins.use") ?? false }
+    memoryScope = { [weak host] in
+      host.map { "\(AccountService.shared.identity?.userId ?? "-")|\($0.focusedMachineKey ?? "none")" }
+    }
+    if let scope = memoryScope() {
+      status = ScreenMemory.shared.value("provider-logins", scope: scope)
+    }
     watchChanges(host)
+  }
+
+  private func remember(_ scope: String?) {
+    guard let scope, scope == memoryScope(), let status else { return }
+    ScreenMemory.shared.store(status, "provider-logins", scope: scope)
   }
 
   /// Reads and writes on `readHost` (a chat's own cloud computer that
@@ -692,11 +706,13 @@ final class ProviderLoginsModel: ObservableObject {
     guard let host, supported else { return }
     request += 1
     let mine = request
+    let scope = memoryScope()
     do {
       let read = try await ProviderLoginsPhoneStatus.read(on: host)
       guard mine == request else { return }
-      status = read
-      failed = false
+      if status != read { status = read }
+      if failed { failed = false }
+      remember(scope)
     } catch {
       guard mine == request else { return }
       failed = status == nil
@@ -725,9 +741,13 @@ final class ProviderLoginsModel: ObservableObject {
     error = nil
     request += 1
     let mine = request
+    let scope = memoryScope()
     do {
       let written = try await ProviderLoginsPhoneStatus.write(method, args: args, on: host)
-      if mine == request { status = written }
+      if mine == request {
+        status = written
+        remember(scope)
+      }
     } catch {
       self.error = "\(Brand.name) couldn't change that. \(SyncUserFacingError.message(for: error))"
       ADEHaptics.error()

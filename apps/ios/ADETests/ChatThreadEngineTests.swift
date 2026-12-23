@@ -271,7 +271,7 @@ final class ChatThreadEngineTests: XCTestCase {
     let frame = await engine.flush()
 
     XCTAssertEqual(texts(frame), ["user:new question", "assistant:new answer"])
-    XCTAssertTrue(frame?.didResetHistory == true, "view must drop its anchor and pin to the bottom")
+    XCTAssertTrue(frame?.didResetHistory == true, "the rows this frame adds are not new messages")
     XCTAssertEqual(frame?.resumePoint, ChatThreadResumePoint(sinceSequence: 2, generation: 2))
 
     await engine.flushPersistence()
@@ -389,7 +389,9 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(sequences, [1], "unsequenced rows are never stored")
   }
 
-  func testHistoryInvalidatedDropsEverythingAndAsksForASnapshot() async {
+  /// The phone's copy goes at once, but the rows on screen stay until the
+  /// replacement is here: a blank thread in between is a flash and a lost place.
+  func testHistoryInvalidatedDropsTheCopyAndSwapsTheRowsWithTheReplacement() async {
     let store = makeStore()
     let signals = SignalBox()
     let engine = makeEngine(store: store, signals: signals)
@@ -400,13 +402,18 @@ final class ChatThreadEngineTests: XCTestCase {
     let frame = await engine.flush()
 
     XCTAssertTrue(signals.needsSnapshotCount >= 1)
-    XCTAssertEqual(texts(frame), [])
-    XCTAssertEqual(frame?.loadState, .loading)
-    XCTAssertTrue(frame?.didResetHistory == true)
-    XCTAssertNil(frame?.resumePoint)
+    XCTAssertEqual(texts(frame), ["user:go", "assistant:ok"])
+    XCTAssertNotEqual(frame?.didResetHistory, true)
+    let resumePoint = await engine.resumePoint
+    XCTAssertNil(resumePoint, "nothing resumes from the kept rows")
     await engine.flushPersistence()
     let sequences = await storedSequences(store)
     XCTAssertEqual(sequences, [])
+
+    await engine.ingest(snapshot([user(1, "go again"), text(2, "rewritten")], generation: 2))
+    let replaced = await engine.flush()
+    XCTAssertEqual(texts(replaced), ["user:go again", "assistant:rewritten"])
+    XCTAssertEqual(replaced?.didResetHistory, true)
   }
 
   // MARK: - 6. Steers, resolutions, retractions
@@ -618,6 +625,31 @@ final class ChatThreadEngineTests: XCTestCase {
     XCTAssertEqual(added, 10)
     let frame = await engine.flush()
     XCTAssertEqual(messages(frame).count, 15)
+  }
+
+  /// A chat left up in its history opens on that row, although the row is past
+  /// the first slice read from disk and past the newest page.
+  func testAChatLeftInItsHistoryOpensWithThatRow() async throws {
+    let store = makeStore()
+    let rows = (1...120).map { (row: Int) in user(row, "row \(row)", turn: "t\(row)") }
+    await store.append(key.logKey, events: rows.map(stored), generation: 1)
+    await store.flush()
+    let earlier = makeEngine(store: store)
+    await earlier.loadCache()
+    let shown = await earlier.flush()
+    let left = try XCTUnwrap(shown?.snapshot.timeline.first { entry in
+      if case .message(let message) = entry.payload { return message.markdown == "row 10" }
+      return false
+    })
+    XCTAssertFalse(shown?.presentation.renderEntries.contains { $0.id == left.id } ?? true)
+
+    let engine = makeEngine(store: store)
+    await engine.loadCache(
+      firstSliceEvents: 20,
+      readerPlace: ChatReaderPlace(rowId: left.id, timestamp: left.timestamp, offsetFromTop: 120)
+    )
+    let first = await engine.flush()
+    XCTAssertTrue(first?.presentation.renderEntries.contains { $0.id == left.id } ?? false)
   }
 
   // MARK: - Resumable timeline fold: fallbacks and cross-checkpoint references

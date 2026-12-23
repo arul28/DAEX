@@ -18,7 +18,10 @@ import UIKit
 /// or, moved, drags. Two fingers still zoom the phone's picture and never
 /// reach the app, so a zoomed-in picture is a precise one. Control ends with
 /// Stop control, when the app or the picture goes away, when the pane loses
-/// focus, and on every stop of the stream.
+/// focus, and on every pause or stop of the stream.
+///
+/// A trip to the background, a dropped connection and an inspect pause the
+/// stream: the last picture stays, marked as not live, until a new one.
 ///
 /// Keys, shortcuts, the app's windows, page sizes, reload and the app's log
 /// are in the bar and its More menu, each only where the host has it.
@@ -226,7 +229,7 @@ struct AppControlViewer: View {
         .accessibilityHidden(true)
       }
       if let session {
-        AppControlSessionMirror(session: session) { mirror = $0 }
+        AppControlSessionMirror(session: session, attached: isLive) { mirror = $0 }
       }
     }
     .sheet(isPresented: $showsLog) { logSheet }
@@ -304,6 +307,11 @@ struct AppControlViewer: View {
       // into no change, and the stream would not restart.
       .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in updateLifecycle() }
       .onChange(of: isLiveCapable) { _, _ in updateLifecycle() }
+      .dropsHeldPicture(using: syncService) {
+        guard session?.phase == .paused else { return }
+        stopSession()
+        updateLifecycle()
+      }
   }
 
   // MARK: - Stage
@@ -364,7 +372,7 @@ struct AppControlViewer: View {
       }
       AppControlStageMessage(
         isPreview: isPreview, supported: syncService.supportsAppControlStream,
-        hasApp: appControl != nil, loaded: loaded, connected: syncService.connectionState == .connected,
+        hasApp: appControl != nil, loaded: loaded, connected: syncService.presentedLink.showsLive,
         subscribed: session != nil, mirror: mirror, isLive: isLive, reconnect: reconnect
       )
       .frame(width: area.width, height: area.height)
@@ -623,11 +631,11 @@ struct AppControlViewer: View {
       // Inspect stops the stream, so while controlling it waits in More.
       items.append(DeviceControlItem(
         id: "inspect", title: "Inspect", symbol: "viewfinder",
-        dimmed: !mirror.hasFrame, priority: 5, inBar: !controlling,
+        dimmed: !canInspect, priority: 5, inBar: !controlling,
         hint: "Freezes the picture so you can pick an element and mark it up.",
         identifier: "AppControlViewer.Inspect"
       ) {
-        if mirror.hasFrame { beginInspect() } else { flashHint("Inspect needs the live picture.") }
+        if canInspect { beginInspect() } else { flashHint("Inspect needs the live picture.") }
       })
     }
     if supportsLogs {
@@ -710,6 +718,8 @@ struct AppControlViewer: View {
   private var offersInspect: Bool {
     isPreview || (session != nil && syncService.supportsViewerRemoteAction("appControl.inspectPoint"))
   }
+
+  private var canInspect: Bool { mirror.hasFrame && !mirror.holdsOldPicture }
 
   private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows }
   private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload }
@@ -910,7 +920,7 @@ struct AppControlViewer: View {
     if let session {
       switch session.phase {
       case .ended, .failed:
-        if isLiveCapable, scenePhase == .active, syncService.connectionState == .connected {
+        if isLiveCapable, inspect == nil, canStream {
           Task { await session.start(using: syncService) }
         }
       default: break
@@ -918,25 +928,49 @@ struct AppControlViewer: View {
     }
   }
 
+  /// Frames can arrive now. Control Center only covers the app, so the picture
+  /// keeps running under it.
+  private var canStream: Bool {
+    scenePhase != .background && syncService.connectionState == .connected
+  }
+
   private func updateLifecycle() {
     guard !isPreview else { return }
-    let shouldRun = isLiveCapable
-      && inspect == nil
-      && scenePhase == .active
-      && syncService.connectionState == .connected
-    if shouldRun {
-      guard session == nil else { return }
-      // Distinct from the card's id so the two cannot unsubscribe each other.
-      let next = mountAppControlLiveSession(
-        laneId: laneId,
-        subscriptionId: workLiveStreamSubscriptionId(deviceId: syncService.deviceId, kind: "app-control-viewer", laneId: laneId),
-        using: syncService
-      )
-      session = next
-      Task { await next.start(using: syncService) }
-    } else {
+    // What the computer can do is known only while it is connected.
+    guard appControl != nil, !canStream || syncService.supportsAppControlStream else {
       stopSession()
+      return
     }
+    guard canStream, inspect == nil else {
+      pauseSession()
+      return
+    }
+    if let session {
+      guard session.phase == .paused else { return }
+      Task { await session.start(using: syncService) }
+      return
+    }
+    // Distinct from the card's id so the two cannot unsubscribe each other.
+    let next = AppControlLiveSession(
+      laneId: laneId,
+      subscriptionId: workLiveStreamSubscriptionId(deviceId: syncService.deviceId, kind: "app-control-viewer", laneId: laneId),
+      viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
+    )
+    session = next
+    Task { await next.start(using: syncService) }
+  }
+
+  /// Keeps the picture for the return. With none yet there is nothing to keep.
+  private func pauseSession() {
+    guard let current = session, current.hasFrame else {
+      stopSession()
+      return
+    }
+    control.end(notice: "Control ended. The picture stopped.")
+    clearTouchState()
+    current.pause(using: syncService)
+    windows = []
+    pageSize = nil
   }
 
   private func stopSession() {
@@ -962,7 +996,7 @@ struct AppControlViewer: View {
 
   // MARK: - Inspect
 
-  /// Freezes the last frame, then stops the subscription. The app itself keeps
+  /// Freezes the last frame, then pauses the subscription. The app itself keeps
   /// running on the computer — only the stream stops, which is what makes a
   /// hit-test a still picture rather than one that moves under the finger.
   private func beginInspect() {
@@ -979,7 +1013,7 @@ struct AppControlViewer: View {
       using: syncService
     )
     inspect = model
-    stopSession()
+    pauseSession()
   }
 
   private func exitInspect() {

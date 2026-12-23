@@ -402,7 +402,6 @@ private struct CloudWorkFixture: View {
       lane: lane,
       chatSummary: summary,
       isArchived: false,
-      transitionNamespace: nil,
       selectedSessionId: .constant(nil),
       isSelecting: false,
       isChecked: false,

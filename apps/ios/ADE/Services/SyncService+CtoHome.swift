@@ -61,19 +61,26 @@ extension SyncService {
   /// Whether the CTO's home cannot be reached right now. The primary machine's
   /// home is offline when its own socket is; any other when its roster link is
   /// not live. A machine still dialing is not offline: the screen waits.
+  /// Only for drawing: a link that dials again on a return to the app counts
+  /// as there, so the thread is not swapped for the asleep card and back.
   var ctoHomeIsOffline: Bool {
     guard !ctoHomeNeedsChoice else { return false }
     guard let key = ctoHomeMachineKey, key != focusedMachineKey else {
-      return connectionState.isHostUnreachable
+      return presentedConnectionState.isHostUnreachable
     }
+    if machineFleet?.connection(for: key)?.presentedLink.showsLive == true { return false }
     guard let machine = machineFleet?.machine(for: key) else { return false }
     switch machine.state {
-    case .live, .connecting, .inactive:
+    case .live, .connecting:
       return false
     case .offline, .paused, .needsUpdate, .needsAttention:
       return true
     }
   }
+
+  /// Whose CTO a screen shows: the project's, on its home machine. The
+  /// `ScreenMemory` scope of what the CTO screens last drew.
+  var ctoMemoryScope: String { "\(ctoHomeMachineKey ?? focusedMachineKey ?? "none")|\(screenScope)" }
 
   /// Dials the CTO's home again: another machine's roster link, or this
   /// machine's own connection. For an ADE Cloud home the dial is the phone's
@@ -106,7 +113,7 @@ extension SyncService {
           let key = ctoHomeMachineKey,
           key != focusedMachineKey
     else { return self }
-    guard let connection = machineFleet?.connection(for: key), connection.phase == .live else { return nil }
+    guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return nil }
     return connection
   }
 
@@ -118,7 +125,7 @@ extension SyncService {
           let key = ctoHomeMachineKey,
           key != focusedMachineKey
     else { return supportsRemoteAction(action) }
-    guard let connection = machineFleet?.connection(for: key), connection.phase == .live else { return nil }
+    guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return nil }
     return connection.supportsAction(action)
   }
 

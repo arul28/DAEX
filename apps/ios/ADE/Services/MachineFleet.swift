@@ -21,7 +21,8 @@ private let machineFleetLog = Logger(subsystem: "com.ade.ios", category: "fleet"
 /// - At most 8 machines live at once, the focused ("primary") one included.
 ///   A wanted machine past the limit is parked: its rows show, dimmed.
 /// - All roster connections close when the app goes to the background, and
-///   open again on foreground.
+///   open again on foreground. The screens keep a machine that was live as
+///   live until that dial ends (`MachineConnection.presentedLink`).
 /// - A roster connection never runs to the focused machine (the host keeps one
 ///   socket per phone per machine).
 @MainActor
@@ -37,15 +38,15 @@ final class MachineFleet: ObservableObject {
   private static let connectedSetMigratedKey = "ade.fleet.connectedSetMigrated.v2"
   private static let needsUpdateRetryInterval: TimeInterval = 30 * 60
 
+  /// What the screens show for a machine.
   enum MachineState: Equatable {
+    /// Connected, or dialing again after a return to the app (`SyncPresentedLink`).
     case live
     case connecting
     case offline(message: String?)
     /// Not in the user's connected set: listed as available, shows its last
     /// roster, connects on demand.
     case paused
-    /// The app is in the background (all roster connections closed).
-    case inactive
     case needsUpdate
     case needsAttention(message: String)
   }
@@ -66,6 +67,12 @@ final class MachineFleet: ObservableObject {
     let machineKey: String
     var name: String
     var state: MachineState
+    /// The link is up now. `state` also reads live while it is dialed again
+    /// after a return to the app; whatever sends or streams goes by this.
+    var hasLink: Bool = false
+    /// `hasLink`, and its roster came over this link: `projects` are its rows
+    /// of now, not the last link's.
+    var rosterAnswered: Bool = false
     var projects: [RemoteRosterProject]
     var rosterRevision: Int
     var lastUpdateAt: Date?
@@ -115,6 +122,8 @@ final class MachineFleet: ObservableObject {
       guard lhs.machineKey == rhs.machineKey,
             lhs.name == rhs.name,
             lhs.state == rhs.state,
+            lhs.hasLink == rhs.hasLink,
+            lhs.rosterAnswered == rhs.rosterAnswered,
             lhs.connectionIncarnation == rhs.connectionIncarnation,
             lhs.rosterRevision == rhs.rosterRevision,
             lhs.usesSavedProjects == rhs.usesSavedProjects,
@@ -279,8 +288,8 @@ final class MachineFleet: ObservableObject {
   /// Paired machines in total, the focused one included.
   @Published private(set) var pairedMachineCount = 0
 
-  /// The machines with a live link, by key, sorted: a stable key for work
-  /// that reruns when a machine's link comes or goes.
+  /// The machines the screens show live, by key, sorted: a stable key for work
+  /// that reruns when a machine comes or goes.
   var liveMachineKeys: [String] {
     machines.filter { $0.state == .live }.map(\.machineKey).sorted()
   }
@@ -392,6 +401,7 @@ final class MachineFleet: ObservableObject {
     // A copy's computer maps to a paired machine, and comes online, through
     // the account's machine list, which can load after the project opens.
     AccountService.shared.$machines
+      .merge(with: AccountService.shared.machinesRead)
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
         MainActor.assumeIsolated {
@@ -462,9 +472,10 @@ final class MachineFleet: ObservableObject {
         MainActor.assumeIsolated { self?.hiddenMachines.setAccountScope(userId) }
       }
       .store(in: &hiddenCancellables)
-    Publishers.CombineLatest(account.$machines, account.$machinesState)
+    // `machinesRead`: a read that found nothing new still counts as one here.
+    Publishers.CombineLatest3(account.$machines, account.$machinesState, account.machinesRead.map { _ in () }.prepend(()))
       .receive(on: DispatchQueue.main)
-      .sink { [weak self] machines, state in
+      .sink { [weak self] machines, state, _ in
         // Only a loaded list says anything about presence. An empty list while
         // loading would read as "every hidden machine left the account" and
         // bring them all back on the next load.
@@ -526,9 +537,7 @@ final class MachineFleet: ObservableObject {
     if !active {
       listedWhenBackgrounded = Set(machines.filter(\.listsWork).map(\.machineKey))
       focusedListedWhenBackgrounded = syncService?.focusedMachineListsWork ?? true
-      for connection in connections.values {
-        connection.stop(reason: "App in background.")
-      }
+      for connection in connections.values { connection.stopForBackground() }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
       resetCellularDialSlots()
@@ -688,14 +697,21 @@ final class MachineFleet: ObservableObject {
     accountAwakeKeys.contains(machineKey)
   }
 
-  /// The machine has a live roster link now.
+  /// The screens show this machine live. What is asked of it while its link is
+  /// dialed again waits for that dial (`MachineConnection.waitForResumingLink`).
   func isLive(_ machineKey: String) -> Bool {
     machine(for: machineKey)?.state == .live
   }
 
+  /// The machine has a live roster link now: for a choice that needs a machine
+  /// that surely answers (a wake, a failover).
+  func hasLink(_ machineKey: String) -> Bool {
+    machine(for: machineKey)?.hasLink == true
+  }
+
   /// The machine answers now: a live roster link, or the phone's primary link.
   private func isServing(_ machineKey: String) -> Bool {
-    if isLive(machineKey) { return true }
+    if hasLink(machineKey) { return true }
     guard let syncService else { return false }
     return syncService.focusedMachineKey == machineKey && syncService.connectionState == .connected
   }
@@ -713,7 +729,7 @@ final class MachineFleet: ObservableObject {
     wake: Bool = false,
     wakeReason: CloudWakeReason? = nil
   ) async -> Bool {
-    if isLive(machineKey) { return true }
+    if hasLink(machineKey) { return true }
     if !wake, isRestingCloudKey(machineKey) { return false }
     // An asleep ADE Cloud computer is woken first and given the time it
     // needs to start. A Connect or Disconnect the user chose meanwhile wins:
@@ -721,7 +737,7 @@ final class MachineFleet: ObservableObject {
     let choiceBeforeWake = keepLiveChoices
     let waking = wake ? (await syncService?.beginCloudWakeIfAsleep(fleetKey: machineKey, reason: wakeReason ?? .userCommand) ?? false) : false
     defer { if waking { syncService?.endCloudWake(fleetKey: machineKey) } }
-    if isLive(machineKey) { return true }
+    if hasLink(machineKey) { return true }
     guard choiceBeforeWake == keepLiveChoices else { return false }
     // The wake was refused (the screen says why): nothing comes up to wait for.
     if !waking, syncService?.cloudWakeFailure(fleetKey: machineKey) != nil { return false }
@@ -773,7 +789,7 @@ final class MachineFleet: ObservableObject {
         try? await Task.sleep(for: .milliseconds(250))
         continue
       }
-      if machine.state == .live { return true }
+      if machine.hasLink { return true }
       if case .needsAttention = machine.state { break }
       if machine.gaveUp {
         // A computer that is still starting runs through the short retries
@@ -1024,7 +1040,7 @@ final class MachineFleet: ObservableObject {
     // this phone never connected to) subscribes on the new link.
     for key in added { syncService.subscribeOpenRemoteChats(onMachine: key) }
     // The focused machine keeps its full connection in SyncService.
-    if let focusedKey, let focused = connections[focusedKey], focused.isRunning || focused.isLive {
+    if let focusedKey, let focused = connections[focusedKey], holdsLink(focused) {
       focused.stop(reason: "Machine focused.")
     }
 
@@ -1057,11 +1073,17 @@ final class MachineFleet: ObservableObject {
           }
         }
         connection.start()
-      } else if connection.isRunning || connection.isLive {
+      } else if holdsLink(connection) {
         connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
       }
     }
     publish(order: order, liveKeys: liveKeys)
+  }
+
+  /// Running, live, or (with the app in front) shown live for a dial that a
+  /// machine that is no longer wanted does not get.
+  private func holdsLink(_ connection: MachineConnection) -> Bool {
+    connection.isRunning || connection.isLive || (appActive && connection.presentedLink == .resuming)
   }
 
   /// Pinned machines first (in the user's order), then the rest in the order
@@ -1123,8 +1145,8 @@ final class MachineFleet: ObservableObject {
       let state: MachineState
       if !liveKeys.contains(key) {
         state = .paused
-      } else if !appActive {
-        state = .inactive
+      } else if connection.presentedLink.showsLive {
+        state = .live
       } else {
         switch connection.phase {
         case .live: state = .live
@@ -1151,6 +1173,8 @@ final class MachineFleet: ObservableObject {
           machines: AccountService.shared.machines
         ) ?? "Machine",
         state: state,
+        hasLink: connection.isLive && liveKeys.contains(key),
+        rosterAnswered: connection.isLive && connection.rosterAnswered && liveKeys.contains(key),
         projects: resolvedProjects.projects,
         rosterRevision: connection.rosterRevision,
         lastUpdateAt: connection.lastUpdateAt,
@@ -1159,7 +1183,7 @@ final class MachineFleet: ObservableObject {
         isParked: isParked,
         isDisconnectedByUser: userDisconnectedKeys.contains(key),
         gaveUp: connection.gaveUp,
-        routeKind: state == .live ? connection.liveRouteKind : nil,
+        routeKind: state == .live ? connection.presentedRouteKind : nil,
         appVersion: connection.hostAppVersion,
         updateFacts: connection.hostUpdateFacts,
         hostLiveUpdating: connection.hostLiveUpdating,
@@ -1204,7 +1228,7 @@ final class MachineFleet: ObservableObject {
       // and a fleet machine just came live (or published its matching roster),
       // trigger automatic failover without any polling timer.
       if let syncService, !syncService.focusedMachineListsWork,
-         next.contains(where: { $0.state == .live }) {
+         next.contains(where: \.hasLink) {
         syncService.attemptOfflineFailoverIfNeeded(now: now)
       }
     }

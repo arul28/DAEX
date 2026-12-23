@@ -14,6 +14,35 @@ struct LaneEmptyStatePresentation: Equatable {
   let action: LaneConnectionNoticeAction?
 }
 
+/// Whether the computer a lane is on can be asked something.
+enum LaneComputerLink: Equatable {
+  case up
+  /// Being dialed, so an answer is expected soon.
+  case coming
+  case down
+}
+
+extension SyncService {
+  /// `laneId` may name another machine's lane (`fleet|machine|lane`); anything
+  /// else is on the focused computer.
+  func laneComputerLink(_ laneId: String?) -> LaneComputerLink {
+    if let laneId, let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+      guard let machine = machineFleet?.machine(for: remote.machineKey) else {
+        // The machines load just after the first frame.
+        return (machineFleet?.pairedMachineCount ?? 0) == 0 ? .coming : .down
+      }
+      if machine.hasLink { return .up }
+      switch machine.state {
+      case .live, .connecting: return .coming
+      default: return .down
+      }
+    }
+    // Connected, its project services can still be starting.
+    if canSendLiveRequests() { return projectHostIsLive ? .up : .coming }
+    return presentedConnectionState.isHostUnreachable ? .down : .coming
+  }
+}
+
 func laneAllowsLiveActions(connectionState: RemoteConnectionState, laneStatus: SyncDomainStatus) -> Bool {
   connectionState == .connected && laneStatus.phase == .ready
 }

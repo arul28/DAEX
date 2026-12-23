@@ -571,7 +571,8 @@ struct LaneShareLinkSheet: View {
       }
       .buttonStyle(LaneShareTactileButtonStyle(wide: true))
     }
-    .task(id: "\(visit.ownerLaneId ?? "")|\(machine?.id ?? "")|\(syncService.connectionState == .connected)") {
+    // The phone's own computer has an empty id, so no computer needs a key of its own.
+    .task(id: "\(visit.ownerLaneId ?? "")|\(machine.map { "on:\($0.id)" } ?? "none")") {
       guard let machine, let laneId else { return }
       let sync = syncService
       let request = LaneNavigationRequest(laneId: machine.navigationLaneId(laneId), projectName: visit.projectLabel)

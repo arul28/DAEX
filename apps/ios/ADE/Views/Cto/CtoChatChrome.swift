@@ -42,6 +42,20 @@ final class CtoLiveModel: ObservableObject {
 
   init() {}
 
+  /// Wears the look and name this project's CTO last had, from the first frame.
+  static func remembered() -> CtoLiveModel {
+    let live = CtoLiveModel()
+    guard let sync = SyncService.shared else { return live }
+    live.offline = sync.presentedConnectionState.isHostUnreachable
+    let known: CtoSnapshot? = ScreenMemory.shared.value("cto-snapshot", scope: sync.ctoMemoryScope)
+    guard let identity = known?.identity else { return live }
+    live.look = identity.avatar
+    let name = identity.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !name.isEmpty { live.name = name }
+    live.noModel = identity.needsModelPick
+    return live
+  }
+
   var asleep: Bool { offline || noModel }
 
   /// "Idle", "Working…", "Writing…", "Waiting on you", "Asleep" (desktop `ctoStatusPhrase`).

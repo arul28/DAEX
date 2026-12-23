@@ -408,7 +408,6 @@ struct WorkChatScrollBenchScreen: View {
       queueAwareStopAvailable: true,
       transportHealth: .connected,
       composerDraftRestore: nil,
-      transitionNamespace: nil,
       actions: actions,
       actionsAvailabilityMask: actions.availabilityMask,
       lanesRenderSignature: workLaneListRenderSignature([]),

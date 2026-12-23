@@ -2,13 +2,21 @@ import SwiftUI
 
 /// What the PRs screen draws from `SyncService` and the fleet, narrowed so an
 /// unrelated publish does not re-render it. While the tab is hidden only
-/// navigation requests and the project are tracked.
+/// navigation requests and the project are tracked, and the rest stays as it
+/// was last drawn.
 struct PrsRootInputs: Equatable {
   var isActive = false
+  /// Whose rows the tab shows (`SyncService.screenScope`).
+  var scope = "no-project"
   var activeProjectId: String?
   var requestedPrNavigationId: String?
   // Tracked only while the tab is visible.
+  /// As the screens present it: a return to the app changes nothing here.
   var connectionState: RemoteConnectionState = .disconnected
+  /// The link's own state: reads wait for it, nothing is drawn from it.
+  var isConnected = false
+  /// Nothing has answered or failed yet, so the computer may be online.
+  var isDialing = false
   var prsStatus = SyncDomainStatus.disconnected
   var projectHostIsLive = false
   var suppressHydrationNotices = false
@@ -29,13 +37,19 @@ struct PrsRootInputs: Equatable {
   /// The computer the lane info waits for, from the account's copies.
   var directComputerName: String?
 
+  /// `lastDrawn` is what the tab showed before it was hidden.
   @MainActor
-  init(_ sync: SyncService, fleet: MachineFleet, isActive: Bool, rootActionKey: String) {
+  init(_ sync: SyncService, fleet: MachineFleet, isActive: Bool, rootActionKey: String, lastDrawn: PrsRootInputs? = nil) {
+    let scope = sync.screenScope
+    if !isActive, let lastDrawn, lastDrawn.scope == scope { self = lastDrawn }
     self.isActive = isActive
+    self.scope = scope
     activeProjectId = sync.activeProjectId
     requestedPrNavigationId = sync.requestedPrNavigation?.id
     guard isActive else { return }
-    connectionState = sync.connectionState
+    connectionState = sync.presentedConnectionState
+    isConnected = sync.connectionState == .connected
+    isDialing = connectionState == .connecting && sync.lastConnectAttemptFailure == nil
     prsStatus = sync.status(for: .prs)
     projectHostIsLive = sync.projectHostIsLive
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
@@ -50,8 +64,9 @@ struct PrsRootInputs: Equatable {
     focusedRunningCount = sync.activeProject.flatMap { sync.rosterProject(for: $0) }?.runningCount ?? 0
     liveMachineKeys = fleet.liveMachineKeys
     // Not connected covers a computer the phone is still trying to reach: an
-    // offline computer stays "connecting" while the phone retries.
-    if sync.connectionState != .connected,
+    // offline computer stays "connecting" while the phone retries. A link that
+    // is only coming back after a pause in the background is not offline.
+    if !sync.presentedLink.showsLive,
        AccountService.shared.phase == .signedIn,
        GitHubAccountConnection.shared.state != .unsupported,
        let project = sync.activeProject {
@@ -106,15 +121,33 @@ struct PRsTabShell: View {
   @ObservedObject private var laneLabels = CloudLaneComputerLabelsRevision.shared
   var isActive = true
 
+  @MainActor
+  private final class LastDrawn {
+    var inputs: PrsRootInputs?
+  }
+  @State private var lastDrawn = LastDrawn()
+
+  private var inputs: PrsRootInputs {
+    let next = PrsRootInputs(
+      syncService,
+      fleet: machineFleet,
+      isActive: isActive,
+      rootActionKey: PRsTabView.rootActionKey,
+      lastDrawn: lastDrawn.inputs
+    )
+    lastDrawn.inputs = next
+    return next
+  }
+
   var body: some View {
     if syncService.projectSupportsPullRequests {
-    PRsTabView(
-      syncService: syncService,
-      machineFleet: machineFleet,
-      isActive: isActive,
-      inputs: PrsRootInputs(syncService, fleet: machineFleet, isActive: isActive, rootActionKey: PRsTabView.rootActionKey)
-    )
-    .equatable()
+      PRsTabView(
+        syncService: syncService,
+        machineFleet: machineFleet,
+        isActive: isActive,
+        inputs: inputs
+      )
+      .equatable()
     }
   }
 }

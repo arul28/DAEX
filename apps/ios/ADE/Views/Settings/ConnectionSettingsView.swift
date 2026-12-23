@@ -3,12 +3,37 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+/// Which account was last clearly told it has ADE Cloud. The Settings row
+/// follows it while the next answer is out, instead of dropping into the list
+/// a moment after it opened. Nothing is kept for a "no" or for no answer, so
+/// an account that never had ADE Cloud never sees the row. Removed at sign-out.
+@MainActor
+enum CloudAccessMemory {
+  private static let key = "ade.cloud.settingsAccess.v1"
+
+  static var hadAccess: Bool {
+    guard let userId = AccountService.shared.identity?.userId, !userId.isEmpty else { return false }
+    return UserDefaults.standard.string(forKey: key) == userId
+  }
+
+  static func note(_ enabled: Bool) {
+    guard enabled, let userId = AccountService.shared.identity?.userId, !userId.isEmpty else {
+      forget()
+      return
+    }
+    UserDefaults.standard.set(userId, forKey: key)
+  }
+
+  static func forget() {
+    UserDefaults.standard.removeObject(forKey: key)
+  }
+}
+
 struct ConnectionSettingsView: View {
   let syncService: SyncService
   let pairingOnly: Bool
 
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.duoLayout) private var duo
   @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
 
   @StateObject private var presentationModel = SettingsConnectionPresentationModel()
@@ -58,43 +83,25 @@ struct ConnectionSettingsView: View {
     // the left, the page a row opens on the right. It opens on the first row,
     // Machines. Everywhere else it is one pushed stack.
     Group {
-      if duo.isWide && !pairingOnly {
+      if pairingOnly {
+        NavigationStack {
+          settingsRootBar(
+            ScrollView {
+              pairingOnlyGroup
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 36)
+            }
+          )
+        }
+        .environment(\.settingsClose, { dismiss() })
+        .hubHeaderStaysOnTop()
+      } else {
         DuoSettingsSplit(onClose: { dismiss() }, landingTitle: SettingsRoute.machines.title, openPage: openPage) {
           settingsRootBar(settingsList)
-        } landing: {
-          machinesPage
         } page: { title in
           page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
         }
-      } else {
-        NavigationStack(path: Binding(
-          get: { pairingOnly ? [] : (openPage.wrappedValue.map { [$0] } ?? []) },
-          set: { openPage.wrappedValue = $0.first }
-        )) {
-          settingsRootBar(
-            Group {
-              if pairingOnly {
-                ScrollView {
-                  pairingOnlyGroup
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 36)
-                }
-              } else {
-                settingsList
-                  .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
-              }
-            }
-          )
-          .navigationDestination(for: String.self) { title in
-            page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
-              .environment(\.settingsRootPush, nil)
-          }
-        }
-        .environment(\.settingsClose, { dismiss() })
-        // On the Duo's outer display the bar stays across the top, as the
-        // Hub's does, instead of a rail that costs the list its width.
-        .hubHeaderStaysOnTop()
       }
     }
     // Keep lifecycle binding, sheets, toasts, and alerts outside the stack root:
@@ -109,14 +116,18 @@ struct ConnectionSettingsView: View {
     )
     .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
     .overlay(alignment: .top) {
-      if let label = syncService.accountConnectSuccessLabel {
-        AccountConnectStatusToast(label: label)
-          .padding(.horizontal, 20)
-          .padding(.top, 12)
-          .transition(.move(edge: .top).combined(with: .opacity))
+      // Animated in here only: a computer that connects changes rows of the
+      // page in the same update, and those must not move with the toast.
+      ZStack(alignment: .top) {
+        if let label = syncService.accountConnectSuccessLabel {
+          AccountConnectStatusToast(label: label)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
       }
+      .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     }
-    .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     .machineViewerHost()
     .adeToast($machineController.toast)
     // Settings is a sheet over the app root, which hides the root's toast: a
@@ -137,8 +148,8 @@ struct ConnectionSettingsView: View {
     .settingsMachineLimitDialog(machineController)
     // Ask again whether the account has ADE Cloud each time Settings opens
     // or the connection comes back: the phone may now be on a machine of
-    // another account. Until the answer, the ADE Cloud row stays hidden
-    // (`SyncService` clears `cloudAvailable` whenever the phone leaves a machine).
+    // another account. Until the answer, the ADE Cloud row follows the last
+    // clear one (`CloudAccessMemory`).
     .task(id: syncService.connectionState == .connected) {
       guard syncService.connectionState == .connected else { return }
       await syncService.refreshCloudAvailability()
@@ -283,7 +294,7 @@ struct ConnectionSettingsView: View {
   /// The project pages act on the open project, so they show only while the
   /// phone has one, as the desktop shows them only with a project open.
   /// ADE Cloud shows only for an account with access, on a machine that can
-  /// run the page: unknown or no is hidden. Account shows as a row only where
+  /// run the page: a "no" or a never known answer is hidden. Account shows as a row only where
   /// the profile header cannot draw itself, so the list never offers the same
   /// page twice. Spend cap is reached from Usage, which is where the desktop's
   /// own description puts it, so it takes no line of its own; it stays a real
@@ -331,7 +342,7 @@ struct ConnectionSettingsView: View {
       let live = machineController.liveCount(list)
       if live > 0 { return "\(live) live" }
       // "Offline" only where there is a computer to be offline from.
-      guard !list.isEmpty, syncService.connectionState != .connected else { return nil }
+      guard !list.isEmpty, !syncService.presentedLink.showsLive else { return nil }
       return "Offline"
     case .notifications:
       if push.accountDeliveryPaused { return "Paused" }
@@ -1043,7 +1054,7 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
       &connectionSnapshot,
       to: SettingsConnectionSnapshot(
         health: health,
-        connectionState: syncService.connectionState,
+        connectionState: syncService.presentedConnectionState,
         routeKind: health.transport.isConnected ? syncService.lastConnectedRouteKind : nil,
         hostDisplayName: subjectMachineName,
         connectAttemptHostName: health.transport == .connecting || health.transport == .unreachable

@@ -1129,7 +1129,8 @@ extension SyncService {
   /// phone reads the account server itself with its own sign-in.
   var cloudSettingsOffered: Bool {
     if cloudAvailable && cloudSupported { return true }
-    return CloudPaneStore.readsDirect(self) && AccountService.shared.isSignedIn
+    // On a computer that has not answered yet, the last clear answer holds.
+    return AccountService.shared.isSignedIn && (CloudPaneStore.readsDirect(self) || CloudAccessMemory.hadAccess)
   }
 
   /// The open project's GitHub repository, for direct GitHub reads.

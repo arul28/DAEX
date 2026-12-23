@@ -31,7 +31,8 @@ final class HubPhoneHiddenList: ObservableObject {
   private static let defaultsPrefix = "ade.hub.hiddenOnPhone.v1|"
   private static let groupsPrefix = "ade.hub.hiddenOnPhone.groups.v1|"
 
-  /// Loads the list of `scope` (an account user id, or a machine key).
+  /// Loads the list of `scope` (`HubCardsModel.currentScope`: an account, or a
+  /// machine when signed out).
   func use(scope: String?) {
     guard scope != self.scope else { return }
     self.scope = scope
@@ -63,9 +64,11 @@ final class HubPhoneHiddenList: ObservableObject {
     save()
   }
 
-  /// Removes an account's phone-hidden project list on sign-out / switch.
-  func clear(scope ownerScope: String) {
-    guard !ownerScope.isEmpty else { return }
+  /// Removes the hidden list of the account with this user id, on sign-out or
+  /// a switch.
+  func clear(scope ownerId: String) {
+    guard !ownerId.isEmpty else { return }
+    let ownerScope = HubCardsModel.accountScopePrefix + ownerId
     UserDefaults.standard.removeObject(forKey: Self.defaultsPrefix + ownerScope)
     UserDefaults.standard.removeObject(forKey: Self.groupsPrefix + ownerScope)
     if scope == ownerScope {
@@ -193,7 +196,7 @@ struct HubCardComputer: Equatable {
 }
 
 /// Something the user hid on this phone that the Hub would otherwise show.
-struct HubHiddenEntry: Identifiable, Equatable {
+struct HubHiddenEntry: Codable, Identifiable, Equatable {
   /// The stored key (`hubHiddenAccountKey` / `hubHiddenFolderKey`).
   let key: String
   let name: String
@@ -219,7 +222,7 @@ func hubRemoveCopy(_ copy: HubRemovalCopy, sync: SyncService, fleet: MachineFlee
     try await sync.removeProjectFromFocusedMachine(projectId: copy.projectId, rootPath: copy.rootPath)
     return
   }
-  guard let connection = fleet?.connection(for: phoneKey), connection.isLive else {
+  guard let connection = fleet?.connection(for: phoneKey), connection.presentedLink.showsLive else {
     throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage])
   }
   try await connection.forgetProject(projectId: copy.projectId, rootPath: copy.rootPath)
@@ -736,8 +739,9 @@ func hubRemovalNames(_ names: [String], shown: Int = 3) -> String {
 // MARK: - List header and select mode
 
 /// Above the project grid: the list's name, how many it holds, what this
-/// phone hides, and Select.
-struct HubProjectsHeader: View {
+/// phone hides, what is wrong now, and Select. One row whatever it says, so
+/// nothing in it moves the grid.
+struct HubProjectsHeader<Notice: View>: View {
   let title: String
   /// Every project, the ones hidden on this phone included.
   let count: Int
@@ -747,6 +751,7 @@ struct HubProjectsHeader: View {
   let canSelect: Bool
   let onToggleSelect: () -> Void
   var onShowHidden: (Set<String>) -> Void = { _ in }
+  @ViewBuilder var notice: () -> Notice
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -761,6 +766,7 @@ struct HubProjectsHeader: View {
         hiddenMenu
       }
       Spacer(minLength: 8)
+      if !selecting { notice() }
       // Done stays while selecting, even when the last selectable row left
       // the list, so select mode can always end.
       if canSelect || selecting {
@@ -772,6 +778,7 @@ struct HubProjectsHeader: View {
           .contentShape(Rectangle())
       }
     }
+    .frame(minHeight: 32)
     .padding(.horizontal, 2)
     .accessibilityElement(children: .contain)
   }

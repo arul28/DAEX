@@ -626,8 +626,8 @@ func workPendingSettingsAfterBackgroundShortLabel(_ settings: [String]?) -> Stri
 }
 
 /// A setting change the host holds until the chat's background work ends
-/// (desktop's "Effort pending" composer chip). Read-only status that floats
-/// just above the prompt box in the Compact first pill's style, so the narrow
+/// (desktop's "Effort pending" composer chip). Read-only status in the pill row
+/// above the prompt box, in the Compact first pill's style, so the narrow
 /// control strip never scrolls it out of view.
 struct WorkPendingSettingsChip: View {
   let model: WorkPendingSettingsChipModel
@@ -642,13 +642,12 @@ struct WorkPendingSettingsChip: View {
     }
     .foregroundStyle(ADEColor.textSecondary)
     .padding(.horizontal, 10)
-    .padding(.vertical, 6)
+    .frame(minHeight: workChatComposerChipRowHeight)
     .workChatGlass(in: Capsule(style: .continuous))
     .overlay(
       Capsule(style: .continuous)
         .stroke(ADEColor.textSecondary.opacity(0.22), lineWidth: 0.75)
     )
-    .padding(.bottom, 8)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(model.spoken)
     .accessibilityIdentifier("Work.Chat.Composer.PendingSettingsChip")
@@ -660,7 +659,9 @@ struct WorkPendingSettingsChip: View {
 /// shape (`providerSignInSlot.css`), a tab on the box in the newer model's
 /// tint, with Switch and ×. Only a suggestion: ADE never changes the model
 /// itself. With Fast on and no Fast on the newer model (Opus 5.5 to 5.6), the
-/// sentence ends "without Fast", since switching turns it off.
+/// sentence ends "without Fast", since switching turns it off. In an open chat
+/// it is a pill in the pill row (`inRow`): it comes after the machine's model
+/// list and leaves for each turn, and there neither moves the thread.
 struct WorkModelUpgradeStrip: View {
   let upgrade: WorkModelUpgrade
   var isBusy = false
@@ -668,6 +669,7 @@ struct WorkModelUpgradeStrip: View {
   var fastOn = false
   /// The chat's provider, for the Fast lookups.
   var provider = ""
+  var inRow = false
   let onSwitch: () -> Void
   let onDismiss: () -> Void
 
@@ -693,10 +695,12 @@ struct WorkModelUpgradeStrip: View {
       .accessibilityHidden(true)
       // Narrow: "Fable 5.2 is out".
       ViewThatFits(in: .horizontal) {
-        HStack(spacing: 0) {
-          Text("A newer version is out: ").foregroundStyle(ADEColor.textSecondary)
-          Text(upgrade.toName).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
-          Text(losesFast ? ", without Fast." : ".").foregroundStyle(ADEColor.textSecondary)
+        if !inRow {
+          HStack(spacing: 0) {
+            Text("A newer version is out: ").foregroundStyle(ADEColor.textSecondary)
+            Text(upgrade.toName).fontWeight(.semibold).foregroundStyle(ADEColor.textPrimary)
+            Text(losesFast ? ", without Fast." : ".").foregroundStyle(ADEColor.textSecondary)
+          }
         }
         Text("\(upgrade.toName) is out\(losesFast ? ", without Fast" : "")")
           .foregroundStyle(ADEColor.textSecondary)
@@ -704,7 +708,7 @@ struct WorkModelUpgradeStrip: View {
       }
       .font(.caption)
       .lineLimit(1)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: inRow ? nil : .infinity, alignment: .leading)
       .accessibilityElement(children: .combine)
       Button(action: onSwitch) {
         Text("Switch")
@@ -733,10 +737,26 @@ struct WorkModelUpgradeStrip: View {
     }
     .padding(.leading, 10)
     .padding(.trailing, 4)
-    .frame(height: Self.height)
-    .modifier(WorkComposerTabSurface(tint: tint))
+    .frame(height: inRow ? workChatComposerChipRowHeight : Self.height)
+    .modifier(WorkComposerUpgradeSurface(tint: tint, inRow: inRow))
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("Work.Composer.ModelUpgrade")
+  }
+}
+
+private struct WorkComposerUpgradeSurface: ViewModifier {
+  let tint: Color
+  let inRow: Bool
+
+  func body(content: Content) -> some View {
+    if inRow {
+      content
+        .background(tint.opacity(0.07), in: Capsule(style: .continuous))
+        .workChatGlass(in: Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.24), lineWidth: 0.75))
+    } else {
+      content.modifier(WorkComposerTabSurface(tint: tint))
+    }
   }
 }
 

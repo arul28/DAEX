@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension SyncService {
+  /// Whose answers a Settings page shows: the computer the phone works on and
+  /// the open project. The `ScreenMemory` scope of what a page last read.
+  var settingsScope: String { "\(focusedMachineKey ?? "none")|\(screenScope)" }
+}
+
 enum SettingsPairSheetRoute: Identifiable {
   case discover
   case scan

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // The Duo's app shell.
 //
@@ -39,15 +40,130 @@ final class DuoShellChrome: ObservableObject {
     guard hubHostsActivity != hosts else { return }
     hubHostsActivity = hosts
   }
+}
 
-  /// Bumped when a screen swaps the navigation stack under the edge bar for
-  /// another one (Work's detail column: a chat, New chat, nothing picked).
-  /// The edge bar kept the old stack's items as empty glass over the new
-  /// one; the root tab view re-binds its bars, as it does after a fold.
-  @Published private(set) var barRebindToken = 0
+/// Takes a tab's buttons off the system bars just before the navigation
+/// stacks that put them there are replaced.
+///
+/// On the Duo the root tab bar controller draws every stack's buttons itself,
+/// along the curved edge or in the outer display's rail, and it only hears
+/// about a change from a stack that is still attached. A stack thrown away
+/// with its buttons on the bar left them there for good, as empty glass over
+/// the screen: a circle and a capsule at the bottom, or a capsule that came
+/// back after leaving the chat that was open during the fold. Emptying the
+/// bars first, in the same update as the swap, leaves nothing behind, so
+/// nothing has to be blanked or stepped to another tab to hide it.
+@MainActor
+enum DuoBarHandover {
+  private struct Buttons {
+    weak var screen: UIViewController?
+    let leading: [UIBarButtonItemGroup]
+    let center: [UIBarButtonItemGroup]
+    let trailing: [UIBarButtonItemGroup]
+    let pinned: UIBarButtonItemGroup?
+    let bottom: [UIBarButtonItem]?
+  }
 
-  func requestBarRebind() {
-    barRebindToken &+= 1
+  /// What a bar holds after its buttons were taken. It draws nothing, and it
+  /// tells a bar nobody touched since from one that SwiftUI emptied on purpose:
+  /// buttons given back to that one had nothing left to show but their glass.
+  private static let emptied = UIBarButtonItemGroup(barButtonItems: [], representativeItem: nil)
+  private static let emptiedBottom = UIBarButtonItem(systemItem: .flexibleSpace)
+  /// Taken in this turn of the main queue and not given back yet.
+  private static var taken: [Buttons] = []
+
+  /// Call in the update that replaces a stack: the shell does for a fold or a
+  /// turn, a screen's own column with `duoReplacesStack`.
+  static func releaseBars() {
+    guard let tab = currentTab() else { return }
+    // A fold can call twice in one update (its width, then its edge bar): what
+    // the first call took from a bar that is still empty is what it had.
+    let earlier = taken
+    taken = []
+    UIView.performWithoutAnimation {
+      for screen in stacks(in: tab).flatMap(\.viewControllers) {
+        let item = screen.navigationItem
+        let before = earlier.first { $0.screen === screen }
+        func held(_ now: [UIBarButtonItemGroup], _ was: [UIBarButtonItemGroup]?) -> [UIBarButtonItemGroup] {
+          now.first === emptied ? was ?? [] : now
+        }
+        taken.append(Buttons(
+          screen: screen,
+          leading: held(item.leadingItemGroups, before?.leading),
+          center: held(item.centerItemGroups, before?.center),
+          trailing: held(item.trailingItemGroups, before?.trailing),
+          pinned: item.pinnedTrailingGroup === emptied ? before?.pinned : item.pinnedTrailingGroup,
+          bottom: screen.toolbarItems?.first === emptiedBottom ? before?.bottom : screen.toolbarItems
+        ))
+        if !item.leadingItemGroups.isEmpty { item.leadingItemGroups = [emptied] }
+        if !item.centerItemGroups.isEmpty { item.centerItemGroups = [emptied] }
+        if !item.trailingItemGroups.isEmpty { item.trailingItemGroups = [emptied] }
+        if item.pinnedTrailingGroup != nil { item.pinnedTrailingGroup = emptied }
+        if screen.toolbarItems?.isEmpty == false { screen.toolbarItems = [emptiedBottom] }
+      }
+    }
+    // A stack that is still here after the swap (the list beside the chat, a
+    // display that only turned) gets back the buttons SwiftUI left alone.
+    DispatchQueue.main.async {
+      let buttons = taken
+      taken = []
+      UIView.performWithoutAnimation { buttons.forEach(giveBack) }
+    }
+  }
+
+  private static func giveBack(_ buttons: Buttons) {
+    guard let screen = buttons.screen,
+      screen.navigationController?.viewIfLoaded?.window != nil
+    else { return }
+    let item = screen.navigationItem
+    if item.leadingItemGroups.first === emptied { item.leadingItemGroups = buttons.leading }
+    if item.centerItemGroups.first === emptied { item.centerItemGroups = buttons.center }
+    if item.trailingItemGroups.first === emptied { item.trailingItemGroups = buttons.trailing }
+    if item.pinnedTrailingGroup === emptied { item.pinnedTrailingGroup = buttons.pinned }
+    if screen.toolbarItems?.first === emptiedBottom { screen.toolbarItems = buttons.bottom }
+  }
+
+  private static func currentTab() -> UIViewController? {
+    for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+      for window in scene.windows {
+        guard let root = window.rootViewController, let tabs = tabController(in: root) else { continue }
+        return tabs.selectedViewController
+      }
+    }
+    return nil
+  }
+
+  private static func tabController(in controller: UIViewController) -> UITabBarController? {
+    if let tabs = controller as? UITabBarController { return tabs }
+    for child in controller.children {
+      if let tabs = tabController(in: child) { return tabs }
+    }
+    return nil
+  }
+
+  private static func stacks(in controller: UIViewController) -> [UINavigationController] {
+    let own = (controller as? UINavigationController).map { [$0] } ?? []
+    return own + controller.children.flatMap(stacks(in:))
+  }
+}
+
+extension View {
+  /// For a column of the inner display that holds one navigation stack or
+  /// another: `stack` names the one it holds now. Every open chat, lane, PR
+  /// and file is a stack of its own (see `DuoBarHandover`).
+  func duoReplacesStack(_ stack: some Equatable) -> some View {
+    modifier(DuoStackReplacement(stack: stack))
+  }
+}
+
+private struct DuoStackReplacement<Stack: Equatable>: ViewModifier {
+  let stack: Stack
+  @Environment(\.duoLayout) private var duo
+
+  func body(content: Content) -> some View {
+    content.onChange(of: stack) { _, _ in
+      if duo.hasEdgeBar { DuoBarHandover.releaseBars() }
+    }
   }
 }
 
@@ -63,57 +179,34 @@ final class DuoShellChrome: ObservableObject {
 struct DuoAdaptableTabShell<SelectionValue: Hashable, Content: TabContent>: View
 where Content.TabValue == SelectionValue {
   @Binding private var selection: SelectionValue
-  /// Every tab's value, so a fold can step the bar off the current tab and
-  /// back (see `rebindBars()`).
-  private let values: [SelectionValue]
   private let content: Content
   @Environment(\.duoLayout) private var duo
   @Environment(\.verticalSizeClass) private var verticalSizeClass
-  /// The tab the bar shows for a moment while it rebinds; nil the rest of
-  /// the time. The app's selection (and so every tab's `isActive`) never
-  /// moves.
-  @ObservedObject private var chrome = DuoShellChrome.shared
-  @State private var steppedSelection: SelectionValue?
-  @State private var previousSelection: SelectionValue?
 
   init(
     selection: Binding<SelectionValue>,
-    values: [SelectionValue] = [],
     @TabContentBuilder<SelectionValue> content: () -> Content
   ) {
     _selection = selection
-    self.values = values
     self.content = content()
   }
 
   var body: some View {
-    TabView(selection: Binding(
-      get: { steppedSelection ?? selection },
-      set: { next in
-        steppedSelection = nil
-        selection = next
-      }
-    )) {
+    TabView(selection: $selection) {
       content
     }
     // The outer display held landscape folded the rail's five tabs down to
     // the current one whenever a screen was pushed: the tabs are how the
     // user leaves, so they never collapse.
     .tabBarMinimizeBehavior(.never)
-    .onChange(of: selection) { old, _ in previousSelection = old }
     // A fold, or the inner display turning between landscape (edge bar) and
-    // upright, swaps the items a screen puts on its bars: one re-bind per
-    // change. Keep the binding constant on iPad and ordinary iPhones.
-    // Stepping through a tab there would flash it on every size-class change.
-    .onChange(of: barBinding) { _, _ in rebindBars() }
-    .onChange(of: chrome.barRebindToken) { _, _ in
-      guard duo.hasFold else { return }
-      rebindBars(after: .milliseconds(400))
-    }
+    // upright, replaces the stacks and the buttons they put on the bars.
+    // Constant on iPad and ordinary iPhones, whose bars stay their own.
+    .onChange(of: barBinding) { _, _ in DuoBarHandover.releaseBars() }
   }
 
   /// What a screen's bars are bound to right now. Only a foldable display can
-  /// change it (see the re-bind above).
+  /// change it.
   private struct BarBinding: Equatable {
     let isWide: Bool
     let hasEdgeBar: Bool
@@ -129,33 +222,6 @@ where Content.TabValue == SelectionValue {
       hasEdgeBar: duo.hasEdgeBar,
       compactHeight: verticalSizeClass == .compact
     )
-  }
-
-  /// Opening or closing the Duo swaps the current tab's toolbars (the inner
-  /// display's split columns for the phone's one stack). iOS kept the bars
-  /// bound to the stacks that were gone: the outer display showed their
-  /// empty glass (a circle and a capsule at the bottom, a dead ⋯ on the
-  /// edge) and none of the new stack's items, until the user changed tabs.
-  /// Changing tabs for one frame, and back, makes it bind the live stack.
-  private func rebindBars(after delay: Duration = .milliseconds(350)) {
-    let current = selection
-    guard let other = previousSelection.flatMap({ $0 != current ? $0 : nil })
-      ?? values.first(where: { $0 != current })
-    else { return }
-    // After the fold has swapped the tab's stacks (stepping in the same
-    // update rebinds to the stacks on their way out), for one frame.
-    Task { @MainActor in
-      try? await Task.sleep(for: delay)
-      guard selection == current else { return }
-      // Both halves of the step, with no motion: animated, the tab view slid
-      // the other tab's content in and back out, which is the flash this is
-      // supposed to be invisible enough to avoid.
-      adeWithoutAnimation { steppedSelection = other }
-      try? await Task.sleep(for: .milliseconds(50))
-      if steppedSelection == other {
-        adeWithoutAnimation { steppedSelection = nil }
-      }
-    }
   }
 }
 
@@ -323,12 +389,10 @@ struct DuoAppTabsToolbar: ToolbarContent {
   /// rail carries the tabs, so this screen draws none (they would land in a
   /// bar under its content).
   @Environment(\.duoLayout) private var duo
-  @Environment(\.duoRailRetired) private var retired
 
   var body: some ToolbarContent {
-    // `retired`: the wide layout is leaving, so it hands its group back first.
     // (No empty branch: Xcode 26's toolbar builder rejects one.)
-    if !retired, navigation.hasEdgeBar {
+    if navigation.hasEdgeBar {
       // Exactly the five tabs, on every screen and in every state: the rail's
       // bottom never changes shape. Activity and Settings live in the
       // screen's own ⋯ (or the Hub's), never at the rail's bottom.
@@ -338,7 +402,7 @@ struct DuoAppTabsToolbar: ToolbarContent {
       if !duo.edgeBarYielded, navigation.selectedId != "home" {
         DuoAppDestinationsToolbarGroup(navigation: navigation)
       }
-    } else if !retired, navigation.family != .compact {
+    } else if navigation.family != .compact {
       DuoAppTabsMenuItem(navigation: navigation, includesUtilities: includesUtilities)
     }
   }
@@ -616,7 +680,7 @@ private struct DuoShellFixtureScreen: View {
   @State private var selection = "files"
 
   var body: some View {
-    DuoAdaptableTabShell(selection: $selection, values: ["work", "lanes", "prs", "files", "cto"]) {
+    DuoAdaptableTabShell(selection: $selection) {
       tab("work", "Work", "terminal")
       tab("lanes", "Lanes", "square.stack.3d.up")
       tab("prs", "PRs", "arrow.triangle.pull")

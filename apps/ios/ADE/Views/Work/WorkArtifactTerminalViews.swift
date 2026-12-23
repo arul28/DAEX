@@ -269,7 +269,6 @@ struct WorkTerminalSessionView: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   var syncService: SyncService { syncPublishes.service }
   let session: TerminalSessionSummary
-  let transitionNamespace: Namespace.ID?
   let onOpenLane: (() -> Void)?
 
   /// Phone-friendly terminal input: keep the text visible while the user types,
@@ -341,7 +340,6 @@ struct WorkTerminalSessionView: View {
       WorkSessionHeader(
         session: session,
         chatSummary: nil,
-        transitionNamespace: transitionNamespace,
         onOpenLane: onOpenLane
       )
     }

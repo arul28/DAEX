@@ -234,7 +234,9 @@ them in PostHog and update this list in the same branch.
 - **Session replay**: recording on, minimum duration 5 seconds, console and
   performance capture off, project masking of inputs only. The desktop masks
   all text in code; the site keeps public text so replays show what people
-  read. Heatmaps on (site). See `docs/logging.md` › Session replay.
+  read. Heatmaps on (site). The iOS app may record in 10% of its launches
+  (`LaunchRecorder` in `SessionReplay.swift`), so its replay counts are a sample.
+  See `docs/logging.md` › Session replay.
 - **Transformation "Fill release_channel from app_version"**: builds before
   1.2.128 do not send `release_channel`. For `ade_*` app events missing it,
   it is inferred from `app_version` (`-beta` → beta, `-alpha` → alpha, a

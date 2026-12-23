@@ -14,7 +14,6 @@ struct BotRoutinesPage: View {
   @State private var busyIds: Set<String> = []
   @State private var runningIds: Set<String> = []
   @State private var error: String?
-  @State private var eventTriggers: [BotEventTrigger] = []
   @State private var deletingTrigger: BotEventTrigger?
 
   private var upcoming: [AgentChatScheduledWorkItem] {
@@ -51,7 +50,7 @@ struct BotRoutinesPage: View {
         }
 
         if upcoming.isEmpty {
-          if model.loading.contains("routines") {
+          if !model.knows("routines") {
             ADELoadingStateView(title: "Loading routines…")
               .adeKitCard(padding: nil)
           } else {
@@ -88,10 +87,10 @@ struct BotRoutinesPage: View {
           }
         }
 
-        if !eventTriggers.isEmpty {
+        if !model.eventTriggers.isEmpty {
           ADESettingsSection("Event triggers", hint: "Skipped events never wake \(bot.name): 0 tokens") {
             ADESettingsRows {
-              ForEach(eventTriggers) { trigger in
+              ForEach(model.eventTriggers) { trigger in
                 eventTriggerRow(trigger)
               }
             }
@@ -107,14 +106,8 @@ struct BotRoutinesPage: View {
         )
       }
     }
-    .refreshable {
-      await model.loadRoutines(bot, sync: syncService)
-      await loadEventTriggers()
-    }
-    .task {
-      await model.loadRoutines(bot, sync: syncService)
-      await loadEventTriggers()
-    }
+    .refreshable { await load() }
+    .task(id: home.live) { await load() }
     .alert(
       "Delete \"\(deletingTrigger?.ruleName ?? "this trigger")\"?",
       isPresented: Binding(get: { deletingTrigger != nil }, set: { if !$0 { deletingTrigger = nil } }),
@@ -178,17 +171,26 @@ struct BotRoutinesPage: View {
   }
 
   @MainActor
+  private func load() async {
+    async let routines: Void = model.loadRoutines(bot, sync: syncService)
+    async let triggers: Void = loadEventTriggers()
+    _ = await (routines, triggers)
+  }
+
+  @MainActor
   private func loadEventTriggers() async {
     guard home.live, !model.isFixture else { return }
     do {
       let rows = try await syncService.botsCall(bot, method: "listEventTriggers", args: [:], as: [BotEventTriggerLossy].self)
-      eventTriggers = rows.compactMap(\.value)
+      model.eventTriggers = rows.compactMap(\.value)
     } catch let failure {
-      eventTriggers = []
-      // An older home doesn't know the method: it has no event triggers to show.
+      guard !Task.isCancelled else { return }
       let code = (failure as NSError).userInfo["ADEErrorCode"] as? String
       let text = failure.localizedDescription
-      if code != "unknown_method" && !text.contains("isn't a call a") {
+      if code == "unknown_method" || text.contains("isn't a call a") {
+        // An older home doesn't know the method: it has no event triggers to show.
+        model.eventTriggers = []
+      } else {
         error = text
       }
     }
@@ -201,7 +203,7 @@ struct BotRoutinesPage: View {
     defer { busyIds.remove(trigger.id) }
     do {
       let rows = try await syncService.botsCall(bot, method: "setEventTriggerEnabled", args: ["ruleId": trigger.ruleId, "enabled": enabled], as: [BotEventTriggerLossy].self)
-      eventTriggers = rows.compactMap(\.value)
+      model.eventTriggers = rows.compactMap(\.value)
     } catch let failure {
       error = failure.localizedDescription
     }
@@ -235,7 +237,7 @@ struct BotRoutinesPage: View {
     defer { busyIds.remove(trigger.id) }
     do {
       let rows = try await syncService.botsCall(bot, method: "deleteEventTrigger", args: ["ruleId": trigger.ruleId], as: [BotEventTriggerLossy].self)
-      eventTriggers = rows.compactMap(\.value)
+      model.eventTriggers = rows.compactMap(\.value)
     } catch let failure {
       error = failure.localizedDescription
     }

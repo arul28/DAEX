@@ -10,22 +10,26 @@ import SwiftUI
 // uncommitted switch so the next tap can start a different one.
 
 extension View {
-  func hubChatCover(target: Binding<HubChatTarget?>) -> some View {
-    modifier(HubChatCoverModifier(target: target))
+  /// `onShown`: the chat is up, over the Hub.
+  func hubChatCover(target: Binding<HubChatTarget?>, onShown: @escaping () -> Void) -> some View {
+    modifier(HubChatCoverModifier(target: target, onShown: onShown))
   }
 }
 
 private struct HubChatCoverModifier: ViewModifier {
   @Binding var target: HubChatTarget?
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
+  let onShown: () -> Void
   @EnvironmentObject private var dictationController: DictationController
 
   func body(content: Content) -> some View {
+    // Not observed: the cover's launch gate and the chat watch it themselves,
+    // so a publish redraws neither this nor the Hub under it.
+    let syncService = SyncMenuSafePublisher.shared.service
     content.fullScreenCover(item: $target) { target in
       HubChatCover(target: target, syncService: syncService) { self.target = nil }
         .environmentObject(syncService)
         .environmentObject(dictationController)
+        .onAppear(perform: onShown)
     }
   }
 }
@@ -250,11 +254,7 @@ private struct HubChatCover: View {
       return
     }
     let ownerIsActive = syncService.isActiveProject(target.project)
-    let canPaint = hubChatCanPaintFromRosterStub(
-      hasChatStub: stub != nil,
-      ownerIsActive: ownerIsActive,
-      supportsCrossProjectChat: syncService.supportsCrossProjectChat
-    )
+    let canPaint = Self.canPaint(target, hasChatStub: stub != nil, ownerIsActive: ownerIsActive, sync: syncService)
     let requiresActivation = hubChatRequiresProjectActivation(isActiveProject: ownerIsActive)
     _mode = State(
       initialValue: hubChatLeavesDecidingWithoutActivationWait(
@@ -264,12 +264,26 @@ private struct HubChatCover: View {
     )
   }
 
+  /// A chat a launch reopens paints from its saved row: nothing is connected
+  /// yet, so what the computer supports is not known, and its messages are on
+  /// this phone.
+  private static func canPaint(
+    _ target: HubChatTarget, hasChatStub: Bool, ownerIsActive: Bool, sync: SyncService
+  ) -> Bool {
+    hubChatCanPaintFromRosterStub(
+      hasChatStub: hasChatStub,
+      ownerIsActive: ownerIsActive,
+      supportsCrossProjectChat: target.isRestored || sync.supportsCrossProjectChat
+    )
+  }
+
   var body: some View {
     NavigationStack {
       Group {
         switch mode {
         case .deciding:
-          HubChatOpeningPlaceholder(projectName: target.project.displayName, onClose: onClose)
+          HubChatOpeningPlaceholder(projectName: target.project.displayName)
+            .hubChatHeader(target, machineName: machineName, onClose: onClose)
         case .activated(let sessionStub):
           // A chat still being launched into a new lane shows its setup
           // first, then hands over to the chat for the same session id. A
@@ -307,7 +321,6 @@ private struct HubChatCover: View {
                 initialChatSummary: handOver != nil ? handOver?.chat : (hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey)
                   ? target.chat.rosterChatSummary
                   : nil),
-                transitionNamespace: nil,
                 isLive: true,
                 navigationChrome: .pushedDetail,
                 lanes: target.lane.map { [$0.asLaneSummary()] } ?? [],
@@ -324,9 +337,9 @@ private struct HubChatCover: View {
           HubChatActivationFailedView(
             projectName: target.project.displayName,
             message: message,
-            onRetry: { Task { await retryOpen() } },
-            onClose: onClose
+            onRetry: { Task { await retryOpen() } }
           )
+          .hubChatHeader(target, machineName: machineName, onClose: onClose)
         }
       }
     }
@@ -342,16 +355,16 @@ private struct HubChatCover: View {
     }
   }
 
+  private var machineName: String? {
+    workChatHeaderSubtitle(machineName: syncService.chatMachineName(sessionId: target.chat.id))
+  }
+
   private func decideAndOpen() async {
     guard !hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) else { return }
     let generation = beginActivationAttempt()
     let sessionStub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
     let ownerIsActive = syncService.isActiveProject(target.project)
-    let canPaint = hubChatCanPaintFromRosterStub(
-      hasChatStub: sessionStub != nil,
-      ownerIsActive: ownerIsActive,
-      supportsCrossProjectChat: syncService.supportsCrossProjectChat
-    )
+    let canPaint = Self.canPaint(target, hasChatStub: sessionStub != nil, ownerIsActive: ownerIsActive, sync: syncService)
     let requiresActivation = hubChatRequiresProjectActivation(isActiveProject: ownerIsActive)
     if hubChatLeavesDecidingWithoutActivationWait(
       canPaintFromStub: canPaint,
@@ -432,7 +445,6 @@ private struct HubChatCover: View {
 /// project activation. Replaces the old spinner-in-a-blank-box.
 private struct HubChatOpeningPlaceholder: View {
   let projectName: String
-  let onClose: () -> Void
 
   var body: some View {
     ZStack {
@@ -452,19 +464,15 @@ private struct HubChatOpeningPlaceholder: View {
       .accessibilityLabel("Opening \(projectName)")
       .accessibilityAddTraits(.updatesFrequently)
     }
-    .safeAreaInset(edge: .top, spacing: 0) {
-      HubChatBackBar(onClose: onClose)
-    }
   }
 }
 
-/// Activation failed or timed out. Always offers Retry plus the Hub back
-/// affordance so the cover is never a dead end.
+/// Activation failed or timed out. Always offers Retry, under the header's Back,
+/// so the cover is never a dead end.
 private struct HubChatActivationFailedView: View {
   let projectName: String
   let message: String
   let onRetry: () -> Void
-  let onClose: () -> Void
 
   var body: some View {
     ZStack {
@@ -479,31 +487,20 @@ private struct HubChatActivationFailedView: View {
       }
       .padding(.horizontal, 20)
     }
-    .safeAreaInset(edge: .top, spacing: 0) {
-      HubChatBackBar(onClose: onClose)
-    }
   }
 }
 
-/// The cover's own Back control. The chat is a full-screen cover over the hub,
-/// so there is no navigation bar to inherit one from.
-private struct HubChatBackBar: View {
-  let onClose: () -> Void
-
-  var body: some View {
-    HStack {
-      Button(action: onClose) {
-        HStack(spacing: 4) {
-          Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
-          Text("Hub")
-        }
-        .foregroundStyle(ADEColor.accent)
-      }
-      .buttonStyle(.plain)
-      Spacer()
-    }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 10)
+private extension View {
+  /// The header of the chat that opens here, so it stays where it is when the
+  /// chat takes over.
+  func hubChatHeader(_ target: HubChatTarget, machineName: String?, onClose: @escaping () -> Void) -> some View {
+    workSessionNavigationChrome(
+      mode: .pushedDetail,
+      title: target.chat.title ?? "Session",
+      subtitle: machineName,
+      onBack: onClose,
+      trailingControls: { EmptyView() }
+    )
   }
 }
 
@@ -517,16 +514,6 @@ struct HubChatTarget: Identifiable, Equatable {
   /// Set when the chat lives on another paired machine: it opens through that
   /// machine's roster connection and never activates the project.
   var machineKey: String? = nil
-}
-
-/// While a chat opened from the hub is presented, keep the presenter mounted
-/// but collapse its expensive roster/list tree. `fullScreenCover` keeps the
-/// presenting hierarchy alive; leaving the whole hub underneath chat detail
-/// makes roster updates diff both screens during streaming and scrolling.
-struct HubCoverParkingSurface: View {
-  var body: some View {
-    ADEColor.pageBackground
-      .ignoresSafeArea()
-      .accessibilityHidden(true)
-  }
+  /// The chat the last run left open over the Hub.
+  var isRestored = false
 }

@@ -210,6 +210,18 @@ struct BotRegistryParse {
   func isDeleted(_ id: String) -> Bool { deleted.contains { $0.id == (merged[id] ?? id) } }
 }
 
+extension BotRegistryParse: Equatable {
+  // Written out for the tuples of `deleted`.
+  static func == (lhs: BotRegistryParse, rhs: BotRegistryParse) -> Bool {
+    lhs.bots == rhs.bots
+      && lhs.skipped == rhs.skipped
+      && lhs.pins == rhs.pins
+      && lhs.groups == rhs.groups
+      && lhs.merged == rhs.merged
+      && lhs.deleted.elementsEqual(rhs.deleted) { $0 == $1 }
+  }
+}
+
 /// One account settings row, as the relay returns it.
 struct BotRegistryRowInput {
   var scope: String
@@ -1167,8 +1179,10 @@ extension SyncService {
     }
   }
 
+  /// As the screens show it: a call to a home that is dialed again after a
+  /// return to the app waits for that dial.
   private func botFleetKeyIsLive(_ fleetKey: String) -> Bool {
-    if fleetKey == focusedMachineKey { return connectionState == .connected }
+    if fleetKey == focusedMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(fleetKey) == true
   }
 
@@ -1216,6 +1230,14 @@ extension SyncService {
     allowWake: Bool? = nil
   ) async throws -> Any {
     let payload: [String: Any] = ["botId": bot.id, "method": method, "args": args]
+    if let fleetKey = botHomeView(bot).fleetKey {
+      // A home dialed again after a return to the app may be gone or asleep:
+      // that dial says which way below the call takes.
+      try await waitForResumingLink(
+        targetProjectId: syncFleetMarkedProjectId(machineKey: fleetKey, projectId: ""),
+        actsInOpenProject: false
+      )
+    }
     let view = botHomeView(bot)
     switch view.kind {
     case .none:
@@ -1311,7 +1333,7 @@ extension SyncService {
 
   /// A live brain that serves `bots.call`: the focused machine first.
   private func anyLiveBotsBrain() -> String? {
-    if let focused = focusedMachineKey, connectionState == .connected, supportsRemoteAction("bots.call") { return focused }
+    if let focused = focusedMachineKey, canAskForLiveRequests(), supportsRemoteAction("bots.call") { return focused }
     return machineFleet?.liveMachineKeys.first { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
   }
 
@@ -1404,7 +1426,7 @@ extension SyncService {
         id: "machine:\(deviceId.lowercased())",
         name: focusedMachineDisplayName,
         symbol: machineSymbol(machineKey: focused, name: focusedMachineDisplayName),
-        live: connectionState == .connected,
+        live: canAskForLiveRequests(),
         isCloud: false,
         deviceId: deviceId
       ))
@@ -1608,10 +1630,13 @@ final class BotsStore: ObservableObject {
     if let readTask { await readTask.value; return }
     restoreCache()
     let started = generation
+    // Every return to the app reads the list again, and most answers are the
+    // list on screen. `loading` is drawn only for a first read and a retry, and
+    // an equal value would still redraw every screen that watches this object.
+    if !loaded || lastError != nil { loading = true }
     let task = Task { @MainActor in
-      loading = true
       defer {
-        loading = false
+        if loading { loading = false }
         // Cleared before anyone awaiting it resumes, so a read asked for
         // after this one ends always starts a new one.
         if started == generation { readTask = nil }
@@ -1620,12 +1645,13 @@ final class BotsStore: ObservableObject {
         let fresh = try await client.readAll()
         guard started == generation else { return }
         apply(rows: fresh)
-        lastError = nil
+        if lastError != nil { lastError = nil }
       } catch {
         guard started == generation else { return }
-        lastError = error.localizedDescription
+        let message = error.localizedDescription
+        if lastError != message { lastError = message }
       }
-      loaded = true
+      if !loaded { loaded = true }
     }
     readTask = task
     await task.value
@@ -1702,7 +1728,7 @@ final class BotsStore: ObservableObject {
     let parsed = BotRegistry.parse(next)
     guard parsed.bots.first(where: { $0.id == botId })?.status != nil else { return false }
     rows = next
-    registry = parsed
+    if registry != parsed { registry = parsed }
     scheduleCacheSave()
     BotChatStreams.shared.resubscribeIfEmptyLive(botId: botId)
     return true
@@ -1748,8 +1774,9 @@ final class BotsStore: ObservableObject {
   private func apply(rows next: [BotRegistryRowInput], fromCache: Bool = false) {
     rows = next.filter { $0.scope == BotRegistry.scope && $0.key.hasPrefix(BotRegistry.keyPrefix) }
       + next.filter { $0.key == "cto.homeMachine" }
-    registry = BotRegistry.parse(rows)
-    restoredFromCache = fromCache
+    let parsed = BotRegistry.parse(rows)
+    if registry != parsed { registry = parsed }
+    if restoredFromCache != fromCache { restoredFromCache = fromCache }
     guard !fromCache else { return }
     scheduleCacheSave()
     // A home may have changed or resolved the scout locally: open scout chats
@@ -2786,9 +2813,9 @@ extension SyncService {
   /// Computer screen then lists the windows without Watch).
   func supportsBotScreen(machineKey: String) -> Bool {
     if machineKey == focusedMachineKey {
-      return connectionState == .connected && supportsRemoteAction("bots.screenSubscribe")
+      return canAskForLiveRequests() && supportsRemoteAction("bots.screenSubscribe")
     }
-    guard let connection = machineFleet?.connection(for: machineKey), connection.isLive else { return false }
+    guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return false }
     return connection.supportsAction("bots.screenSubscribe")
   }
 
@@ -2805,7 +2832,8 @@ extension SyncService {
 
   /// Ends this viewer's stream. Best effort: a closed socket already ended it.
   func botScreenUnsubscribe(machineKey: String, subscriptionId: String) async {
-    guard supportsBotScreen(machineKey: machineKey) else { return }
+    guard machineKey == focusedMachineKey ? canSendLiveRequests() : machineFleet?.hasLink(machineKey) == true,
+          supportsBotScreen(machineKey: machineKey) else { return }
     _ = try? await sendBotScreenCommand("bots.screenUnsubscribe", args: ["subscriptionId": subscriptionId], machineKey: machineKey)
   }
 
@@ -2825,9 +2853,9 @@ extension SyncService {
   func supportsBotAdopt(machineKey: String?) -> Bool {
     guard let key = machineKey ?? focusedMachineKey else { return false }
     if key == focusedMachineKey {
-      return connectionState == .connected && supportsRemoteAction("bots.adoptChat")
+      return canAskForLiveRequests() && supportsRemoteAction("bots.adoptChat")
     }
-    guard let connection = machineFleet?.connection(for: key), connection.isLive else { return false }
+    guard let connection = machineFleet?.connection(for: key), connection.presentedLink.showsLive else { return false }
     return connection.supportsAction("bots.adoptChat")
   }
 
@@ -2835,8 +2863,8 @@ extension SyncService {
   /// the command needs an update).
   func botAdoptMachineLive(machineKey: String?) -> Bool {
     guard let key = machineKey ?? focusedMachineKey else { return false }
-    if key == focusedMachineKey { return connectionState == .connected }
-    return machineFleet?.connection(for: key)?.isLive == true
+    if key == focusedMachineKey { return canAskForLiveRequests() }
+    return machineFleet?.isLive(key) == true
   }
 
   /// Makes a plain chat a scout on the chat's own machine (runtime scope, no

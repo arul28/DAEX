@@ -9,12 +9,18 @@ struct FilesProofArtifactsReloadKey: Hashable {
 /// Every `SyncService` value the Files browser draws from or keys work on.
 /// `FilesRootContent` re-renders for nothing else the service publishes, so a
 /// value its body (or a helper the body calls) reads must be here too. While
-/// the tab is hidden only the project and the deep link are tracked.
+/// the tab is hidden only the project and the deep link are tracked, and the
+/// rest stays as it was last drawn.
 struct FilesRootInputs: Equatable {
+  /// Whose files these are (`SyncService.screenScope`).
+  var scope = "no-project"
   var activeProjectId: String?
   var requestedFilesNavigationId: String?
   // Tracked only while the browser is on screen.
+  /// As the screens present it: a return to the app changes nothing here.
   var connectionState: RemoteConnectionState = .disconnected
+  /// The link's own state: a read that waited for it runs again.
+  var isConnected = false
   var projectHostIsLive = false
   var suppressHydrationNotices = false
   var filesStatus = SyncDomainStatus.disconnected
@@ -26,13 +32,20 @@ struct FilesRootInputs: Equatable {
   /// Another computer's workspace is usable while that computer is live
   /// (`canUseLiveFileActions`).
   var liveMachineKeys: [String] = []
+  /// Whether another computer can be asked (`SyncService.laneComputerLink`).
+  var machineLinks: [String: LaneComputerLink] = [:]
 
+  /// `lastDrawn` is what the browser showed before it was hidden.
   @MainActor
-  init(_ sync: SyncService, isActive: Bool) {
+  init(_ sync: SyncService, isActive: Bool, lastDrawn: FilesRootInputs? = nil) {
+    let scope = sync.screenScope
+    if !isActive, let lastDrawn, lastDrawn.scope == scope { self = lastDrawn }
+    self.scope = scope
     activeProjectId = sync.activeProjectId
     requestedFilesNavigationId = sync.requestedFilesNavigation?.id
     guard isActive else { return }
-    connectionState = sync.connectionState
+    connectionState = sync.presentedConnectionState
+    isConnected = sync.connectionState == .connected
     projectHostIsLive = sync.projectHostIsLive
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
     filesStatus = sync.status(for: .files)
@@ -42,6 +55,11 @@ struct FilesRootInputs: Equatable {
     hasHostProfile = sync.activeHostProfile != nil
     needsRelayAuthorization = sync.relayAuthorizationRequirement != nil
     liveMachineKeys = sync.machineFleet?.liveMachineKeys ?? []
+    let machineKeys = (sync.machineFleet?.machines ?? []).map(\.machineKey)
+    machineLinks = Dictionary(
+      machineKeys.map { ($0, sync.laneComputerLink(workRemoteLaneId(machineKey: $0, laneId: "any"))) },
+      uniquingKeysWith: { first, _ in first }
+    )
   }
 }
 
@@ -56,6 +74,12 @@ struct FilesRootScreen: View {
   private let initialWorkspaceId: String?
   private let initialNavigationPath: [FilesRoute]
   private let initialTransitionPath: String?
+
+  @MainActor
+  private final class LastDrawn {
+    var inputs: FilesRootInputs?
+  }
+  @State private var lastDrawn = LastDrawn()
 
   init(
     isTabActive: Bool = true,
@@ -73,11 +97,16 @@ struct FilesRootScreen: View {
     initialTransitionPath = selectedFileTransitionPath
   }
 
+  private var inputs: FilesRootInputs {
+    let next = FilesRootInputs(syncPublishes.service, isActive: isTabActive, lastDrawn: lastDrawn.inputs)
+    lastDrawn.inputs = next
+    return next
+  }
+
   var body: some View {
-    let syncService = syncPublishes.service
     FilesRootContent(
-      syncService: syncService,
-      inputs: FilesRootInputs(syncService, isActive: isTabActive),
+      syncService: syncPublishes.service,
+      inputs: inputs,
       isTabActive: isTabActive,
       preferredLaneId: preferredLaneId,
       embeddedInPane: embeddedInPane,
@@ -92,6 +121,7 @@ struct FilesRootScreen: View {
 struct FilesRootContent: View, Equatable {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.duoLayout) var duoLayout
+  @Environment(\.scenePhase) private var scenePhase
   /// Deliberately not observed: what the body reads from it is in `inputs`.
   let syncService: SyncService
   let inputs: FilesRootInputs
@@ -117,9 +147,14 @@ struct FilesRootContent: View, Equatable {
     self.isTabActive = isTabActive
     self.preferredLaneId = preferredLaneId
     self.embeddedInPane = embeddedInPane
-    _selectedWorkspaceId = State(initialValue: selectedWorkspaceId)
-    _navigationPath = State(initialValue: navigationPath)
-    _selectedFileTransitionPath = State(initialValue: selectedFileTransitionPath)
+    _browser = StateObject(wrappedValue: FilesBrowserModel(
+      sync: syncService,
+      preferredLaneId: preferredLaneId,
+      embeddedInPane: embeddedInPane,
+      selectedWorkspaceId: selectedWorkspaceId,
+      navigationPath: navigationPath,
+      selectedFileTransitionPath: selectedFileTransitionPath
+    ))
   }
 
   nonisolated static func == (lhs: FilesRootContent, rhs: FilesRootContent) -> Bool {
@@ -130,16 +165,24 @@ struct FilesRootContent: View, Equatable {
       && lhs.syncService === rhs.syncService
   }
 
-  @StateObject var treeModel = FilesTreeModel()
-  @State var workspaces: [FilesWorkspace] = []
-  @State var lanes: [LaneSummary] = []
-  /// This machine's workspaces and lanes, and the other live machines', kept
-  /// apart so a cached repaint never drops the other machines' rows.
-  @State var localWorkspaces: [FilesWorkspace] = []
-  @State var localLanes: [LaneSummary] = []
-  @State var remoteWorkspaces: [FilesWorkspace] = []
-  @State var remoteLanes: [LaneSummary] = []
-  @State var selectedWorkspaceId: String?
+  /// What is listed and what is open. It outlives this view.
+  @StateObject var browser: FilesBrowserModel
+  var treeModel: FilesTreeModel { browser.tree }
+  var workspaces: [FilesWorkspace] { browser.shown.workspaces }
+  var lanes: [LaneSummary] { browser.shown.lanes }
+  var hasLoadedWorkspaces: Bool { browser.shown.hasLoadedWorkspaces }
+  var selectedWorkspaceId: String? {
+    get { browser.shown.selectedWorkspaceId }
+    nonmutating set { browser.shown.selectedWorkspaceId = newValue }
+  }
+  var navigationPath: [FilesRoute] {
+    get { browser.shown.navigationPath }
+    nonmutating set { browser.shown.navigationPath = newValue }
+  }
+  var selectedFileTransitionPath: String? {
+    get { browser.shown.selectedFileTransitionPath }
+    nonmutating set { browser.shown.selectedFileTransitionPath = newValue }
+  }
   @State var isSearchPresented = false
   /// Seed for the search field, set when a chat file link matched several files.
   @State var pendingSearchQuery = ""
@@ -147,17 +190,17 @@ struct FilesRootContent: View, Equatable {
   @State var proofErrorMessage: String?
   @State var selectedProofArtifact: ComputerUseArtifactSummary?
   @State var errorMessage: String?
-  @State var navigationPath: [FilesRoute] = []
   @State var refreshFeedbackToken = 0
-  @State var selectedFileTransitionPath: String?
+  /// Bumped when the person picks a workspace, for the haptic.
+  @State var workspacePicks = 0
   @State var lastFilesLocalProjectionReload = Date.distantPast
   @State var lastHandledProofArtifactsReloadKey: FilesProofArtifactsReloadKey?
-  @State var suppressNextWorkspaceNavigationReset = false
-  @State var hasLoadedWorkspaces = false
 
   var filesLiveReloadKey: String? {
     guard isTabActive else { return nil }
-    return "\(syncService.activeProjectId ?? "")|\(syncService.connectionState == .connected)|\(syncService.projectHostIsLive)"
+    // Another machine's lanes are read when it comes.
+    let machines = inputs.liveMachineKeys.joined(separator: ",")
+    return "\(inputs.scope)|\(inputs.isConnected)|\(inputs.projectHostIsLive)|\(machines)"
   }
 
   var filesProjectionReloadKey: Int? {
@@ -182,9 +225,25 @@ struct FilesRootContent: View, Equatable {
     isTabActive ? selectedWorkspace?.id : nil
   }
 
-  var projectIconDataUrl: String? {
-    syncService.projects.first { $0.id == syncService.activeProjectId }?.iconDataUrl
+  /// The tree asks its workspace's computer again once that can answer.
+  var treeReadKey: String? {
+    treeKey.map { "\($0)|\(syncService.laneComputerLink($0))" }
   }
+
+  /// Why the workspace of an open file is not listed. Nil while it may come.
+  func missingWorkspaceMessage(_ workspaceId: String) -> String? {
+    guard hasLoadedWorkspaces else { return nil }
+    // Another computer's workspace leaves the list only when that computer
+    // says so. This one's list may still be the saved one.
+    let link: LaneComputerLink = workParseRemoteLaneId(workspaceId) == nil ? syncService.laneComputerLink(nil) : .up
+    switch link {
+    case .up: return "The workspace for this file is no longer available."
+    case .coming: return nil
+    case .down: return "The computer this file is on is not connected."
+    }
+  }
+
+  var projectIconDataUrl: String? { inputs.projectIconDataUrl }
 
   /// Load notices above the tree. Shared by the phone layout and the wide
   /// tree column.
@@ -192,12 +251,12 @@ struct FilesRootContent: View, Equatable {
   var filesListPreamble: some View {
     // Suppress connection-caused load failure banners; the top-right
     // gear dot is the single source of truth for host reachability.
-    if !syncService.connectionState.isHostUnreachable,
-      !syncService.shouldSuppressDomainHydrationNotices,
+    if !inputs.connectionState.isHostUnreachable,
+      !inputs.suppressHydrationNotices,
       let hydrationNotice = adeVisibleHydrationNotice(
         filesStatus.inlineHydrationFailureNotice(for: .files),
         statusError: filesStatus.lastError,
-        connecting: syncService.connectionState == .connecting,
+        connecting: inputs.connectionState == .connecting,
         hasVisibleRows: !workspaces.isEmpty
       )
     {
@@ -209,7 +268,7 @@ struct FilesRootContent: View, Equatable {
     }
     if let errorMessage,
       filesStatus.phase == .ready,
-      !syncService.connectionState.isHostUnreachable
+      !inputs.connectionState.isHostUnreachable
     {
       ADENoticeCard(
         title: "Files view error",
@@ -226,9 +285,9 @@ struct FilesRootContent: View, Equatable {
   /// No workspace to browse: a machine is missing, or it exposes none.
   @ViewBuilder
   var filesNoWorkspaceState: some View {
-    let needsPairing = syncService.activeHostProfile == nil
-    let isConnecting = syncService.connectionState == .connecting
-      && syncService.relayAuthorizationRequirement == nil
+    let needsPairing = !inputs.hasHostProfile
+    let isConnecting = inputs.connectionState == .connecting
+      && !inputs.needsRelayAuthorization
     if isConnecting && !needsPairing {
       ADELoadingStateView(title: "Connecting…")
         .frame(maxWidth: 520)
@@ -236,7 +295,7 @@ struct FilesRootContent: View, Equatable {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       let isDisconnected = needsPairing
-        || syncService.connectionState.isHostUnreachable
+        || inputs.connectionState.isHostUnreachable
         || (!canUseLiveFileActions && filesStatus.phase == .disconnected)
       let failure = errorMessage ?? filesStatus.lastError
       let actionTitle = needsPairing ? "Open Settings" : (isDisconnected ? "Reconnect" : "Refresh Files")
@@ -281,7 +340,7 @@ struct FilesRootContent: View, Equatable {
   }
 
   private func filesTreeState(_ workspace: FilesWorkspace, failure: String?) -> some View {
-    let offline = failure != nil && workspace.machineName == nil && syncService.connectionState.isHostUnreachable
+    let offline = failure != nil && workspace.machineName == nil && inputs.connectionState.isHostUnreachable
     return List {
       filesListPreamble
       ADEEmptyStateView(
@@ -364,19 +423,19 @@ struct FilesRootContent: View, Equatable {
 
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.filesBody)
-    Group {
+    DuoLayoutSwitch { isWide in
       // Wide windows (the Duo's inner display, an iPad) put the tree beside
       // the viewer; embedded inside Work Tools uses a dedicated stack-free
       // pane body so it never creates a nested NavigationStack or Files tab bar.
       if embeddedInPane {
         filesEmbeddedPaneBody
-      } else if duoLayout.isWide {
+      } else if isWide {
         duoFilesWindowBody
       } else {
         filesPhoneBody
       }
     }
-    .sensoryFeedback(.selection, trigger: selectedWorkspaceId)
+    .sensoryFeedback(.selection, trigger: workspacePicks)
     .sensoryFeedback(.success, trigger: refreshFeedbackToken)
     // Opening the tab, switching projects, or coming online: paint the cached
     // workspaces first, then ask the machines.
@@ -386,21 +445,26 @@ struct FilesRootContent: View, Equatable {
     }
     // Showing Files (a tab switch or a project open) checks the connection the
     // way Settings used to by accident; it never blocks the tree.
-    .task(id: "\(isTabActive)|\(syncService.activeProjectId ?? "")") {
+    .task(id: "\(isTabActive)|\(inputs.scope)") {
       guard isTabActive else { return }
       syncService.recoverConnectionsIfStale(reason: "files.appear")
     }
-    .onChange(of: syncService.activeProjectId) { _, _ in
-      localWorkspaces = []
-      localLanes = []
-      remoteWorkspaces = []
-      remoteLanes = []
-      workspaces = []
-      lanes = []
-      selectedWorkspaceId = nil
-      hasLoadedWorkspaces = false
+    .onChange(of: inputs.scope) { _, scope in
+      // The tab stays mounted across a project switch: the new project's own
+      // browser takes the place of the previous one's in this same frame.
+      guard browser.adopt(scope: scope) else { return }
       errorMessage = nil
-      navigationPath = []
+      proofArtifacts = []
+      proofErrorMessage = nil
+      lastHandledProofArtifactsReloadKey = nil
+    }
+    // Where it was left is saved when it leaves the screen: a scroll or an
+    // opened folder is no reason to write.
+    .onChange(of: scenePhase) { _, phase in
+      if phase != .active { browser.saveRoute() }
+    }
+    .onChange(of: isTabActive) { _, isActive in
+      if !isActive { browser.saveRoute() }
     }
     // A projection bump (often this tab's own cache writes) re-reads the
     // phone's cache only; it never asks the machine again, so it cannot loop.
@@ -414,14 +478,19 @@ struct FilesRootContent: View, Equatable {
       lastFilesLocalProjectionReload = Date()
       await reloadCachedWorkspaces()
     }
-    .task(id: treeKey) {
-      treeModel.attach(syncService)
+    // Before the frame that names the workspace: never another one's rows.
+    .onChange(of: treeKey, initial: true) { _, workspaceId in
+      if let workspaceId, treeModel.workspaceId != workspaceId { treeModel.open(workspaceId) }
+    }
+    .task(id: treeReadKey) {
       guard let treeKey else { return }
-      treeModel.show(workspaceId: treeKey, refresh: true)
-      // The open file's folders stay expanded (a restored or folded window).
-      if case .editor(let workspaceId, let path, _)? = navigationPath.last, workspaceId == treeKey {
-        treeModel.reveal(path, isDirectory: false, in: workspaceId)
-      }
+      let link = syncService.laneComputerLink(treeKey)
+      treeModel.show(workspaceId: treeKey, asksMachine: link == .up)
+      guard link == .down else { return }
+      // At launch the dial starts a moment after the first frame.
+      try? await Task.sleep(for: .seconds(1))
+      guard !Task.isCancelled else { return }
+      treeModel.show(workspaceId: treeKey)
     }
     .task(id: filesNavigationRequestKey) {
       guard filesNavigationRequestKey != nil else { return }
@@ -433,15 +502,6 @@ struct FilesRootContent: View, Equatable {
       await loadProofArtifacts()
       guard !Task.isCancelled else { return }
       lastHandledProofArtifactsReloadKey = key
-    }
-    .onChange(of: selectedWorkspaceId) { _, _ in
-      if suppressNextWorkspaceNavigationReset {
-        suppressNextWorkspaceNavigationReset = false
-        return
-      }
-      if !navigationPath.isEmpty {
-        navigationPath = []
-      }
     }
     .sheet(item: $selectedProofArtifact) { artifact in
       FilesProofArtifactSheet(artifact: artifact)
@@ -513,8 +573,11 @@ struct FilesRootContent: View, Equatable {
           navigateToDirectory: { path in
             navigationPath.removeAll()
             openDirectory(path, in: workspace)
-          }
+          },
+          slot: .pane,
+          isActive: isTabActive
         )
+        .id("\(workspace.id)|\(relativePath)")
         .environmentObject(syncService)
       }
       .background(ADEColor.pageBackground.ignoresSafeArea())
@@ -532,7 +595,7 @@ struct FilesRootContent: View, Equatable {
 
   /// The phone layout: the tree, pushing the viewer.
   private var filesPhoneBody: some View {
-    NavigationStack(path: $navigationPath) {
+    StackOpensWithPages(path: $browser.shown.navigationPath) {
       filesTreeList(selectedPath: selectedFileTransitionPath) { path in
         guard let workspace = selectedWorkspace else { return }
         openFile(path, in: workspace, focusLine: nil)
@@ -554,14 +617,16 @@ struct FilesRootContent: View, Equatable {
               transitionNamespace: transitionNamespace,
               navigateToDirectory: { path in
                 openDirectory(path, in: workspace)
-              }
+              },
+              isActive: isTabActive
             )
+            .id("\(workspaceId)|\(relativePath)")
             .environmentObject(syncService)
-          } else {
+          } else if let message = missingWorkspaceMessage(workspaceId) {
             ADEEmptyStateView(
               symbol: "doc.badge.questionmark",
               title: "File unavailable",
-              message: "The workspace for this file is no longer available.",
+              message: message,
               centered: true
             )
             .frame(maxWidth: 520)
@@ -569,54 +634,56 @@ struct FilesRootContent: View, Equatable {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .adeAtmosphericBackground(.subtle)
             .adeNavigationGlass()
+          } else {
+            // It lists in a moment.
+            Color.clear
+              .adeScreenBackground()
           }
         }
       }
     }
   }
 
-  /// The tree's header row (workspace picker, search, ⋯), or nothing while
-  /// no workspace is listed.
-  @ViewBuilder
+  /// The tree's header row (workspace picker, search, ⋯). It is there before
+  /// a workspace is, greyed, so the tree never moves down under it.
   func filesTreeHeaderRow(showsSearch: Bool) -> some View {
-    if !workspaces.isEmpty {
-      HStack(spacing: 8) {
-        FilesWorkspacePickerDropdown(
-          workspaces: workspaces,
-          lanes: lanes,
-          selectedWorkspaceId: selectedWorkspaceBinding,
-          isLive: canUseLiveFileActions
-        )
-        .overlay(ADEKitRim(
-          shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
-          tint: canUseLiveFileActions ? ADEColor.accent : ADEColor.warning
-        ))
-        if showsSearch {
-          Button(action: presentSearch) {
-            Image(systemName: "magnifyingglass")
-              .font(.system(size: 17, weight: .medium))
-              .foregroundStyle(ADEColor.textPrimary)
-              .frame(width: 44, height: 44)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(ADEPressableCardStyle())
-          .disabled(!canUseLiveFileActions)
-          .accessibilityLabel("Search files")
+    HStack(spacing: 8) {
+      FilesWorkspacePickerDropdown(
+        workspaces: workspaces,
+        lanes: lanes,
+        selectedWorkspaceId: selectedWorkspaceBinding,
+        isLive: canUseLiveFileActions
+      )
+      .disabled(workspaces.isEmpty)
+      .overlay(ADEKitRim(
+        shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+        tint: canUseLiveFileActions || workspaces.isEmpty ? ADEColor.accent : ADEColor.warning
+      ))
+      if showsSearch {
+        Button(action: presentSearch) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
-        WorkHeaderOverflowMenu(
-          showsLinear: false,
-          showsCursorCloud: false,
-          actions: WorkRootHeaderActions(
-            onOpenActivity: { syncService.attentionDrawerPresented = true },
-            onOpenSettings: { syncService.settingsPresented = true }
-          )
-        )
+        .buttonStyle(ADEPressableCardStyle())
+        .disabled(!canUseLiveFileActions || workspaces.isEmpty)
+        .accessibilityLabel("Search files")
       }
-      .padding(.horizontal, 16)
-      .padding(.bottom, 8)
-      // Flat, the list's own color, out under the bar and any side rail.
-      .background(ADEColor.pageBackground.ignoresSafeArea(edges: [.top, .horizontal]))
+      WorkHeaderOverflowMenu(
+        showsLinear: false,
+        showsCursorCloud: false,
+        actions: WorkRootHeaderActions(
+          onOpenActivity: { syncService.attentionDrawerPresented = true },
+          onOpenSettings: { syncService.settingsPresented = true }
+        )
+      )
     }
+    .padding(.horizontal, 16)
+    .padding(.bottom, 8)
+    // Flat, the list's own color, out under the bar and any side rail.
+    .background(ADEColor.pageBackground.ignoresSafeArea(edges: [.top, .horizontal]))
   }
 
   func presentSearch() {
