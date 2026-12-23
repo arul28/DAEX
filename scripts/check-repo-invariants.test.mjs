@@ -394,6 +394,7 @@ describe("check-repo-invariants", () => {
         "const f = `\n'${app.getVersion()}'\n`;",
         "const g = `it's` + app.getVersion() + 'b';",
         "const h = x.replace(/`/g, '');\nconst i = app.getVersion();",
+        "const j = /[\"/]/; other(app.getVersion(), \"x\");",
       ];
       bare.forEach((line, index) => write(`preload/bare${index}.ts`, `${line}\n`));
       // A second root: the check reads each folder once per run.

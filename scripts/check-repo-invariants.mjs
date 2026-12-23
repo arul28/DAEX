@@ -785,8 +785,8 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
       for (const match of code.matchAll(APP_GET_VERSION)) {
         if (APP_VERSION_WRAPPER.test(code.slice(Math.max(0, match.index - 200), match.index))) continue;
         const lineStart = code.lastIndexOf("\n", match.index) + 1;
-        // A mention in text is not a read. A backtick in a regex literal can make
-        // the walker take code for text, so a quote must also open on this line.
+        // A mention in text is not a read. The walker can lose its place at a
+        // regex after `)`, so a quote must also open on this line.
         if (withoutText[match.index] === " " && /["'`]/.test(code.slice(lineStart, match.index))) continue;
         const line = code.slice(lineStart).split("\n", 1)[0].trim();
         errors.push(
@@ -813,24 +813,33 @@ const WORKER_PREVENT_DEFAULT_RE = /\.preventDefault\(\s*\)/;
 // The characters `withoutComments` stops a plain-code run at; `lastIndex` is
 // set immediately before each `exec`, so the nested walk never reads it stale.
 const CODE_DELIMITER = /["'`/{}]/g;
+// A `/` starts a regex literal, not a division, after one of these.
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{;+]|=>|\b(?:return|case|typeof))\s*$/;
+const REGEX_LITERAL = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/y;
 
 /**
  * Source with its comments removed, so a commented-out setting never counts
  * as set. String literals are kept whole: a `//` inside one is not a comment.
- * A template's `${…}` is code again, so its comments go too. Regex literals
- * are not recognized (a quote or `//` inside one can misread the rest of its
- * line); the files these checks read have none that matter. Swift files go
- * through it too: a quote nested in a Swift `\(…)` can misread the rest of
- * that line, which no check here depends on. `blankText` writes spaces for the
- * text of string literals and templates; every other position stays the same.
+ * A template's `${…}` is code again, so its comments go too. A regex literal
+ * is kept whole, except after a `)` or `}`, where a `/` counts as a division.
+ * Swift files go through it too: a quote nested in a Swift `\(…)` can misread
+ * the rest of that line, which no check here depends on. `blankText` writes
+ * spaces for the text of string, template and regex literals; every other
+ * position stays the same.
  */
 function withoutComments(text, { blankText = false } = {}) {
   const out = [];
   const literal = (value) => (blankText ? value.replace(/[^\n]/g, " ") : value);
   let i = 0;
+  const regexAt = (start) => {
+    if (!BEFORE_REGEX.test(text.slice(Math.max(0, start - 40), start))) return null;
+    REGEX_LITERAL.lastIndex = start;
+    return REGEX_LITERAL.exec(text)?.[0] ?? null;
+  };
   // Code up to the `}` that closes a template's `${` (or the end).
   const code = (inSubstitution) => {
     let depth = 0;
+    let regex = null;
     while (i < text.length) {
       const c = text[i];
       if (c === "}" && inSubstitution && depth === 0) return;
@@ -848,6 +857,9 @@ function withoutComments(text, { blankText = false } = {}) {
       } else if (c === "/" && text[i + 1] === "*") {
         const end = text.indexOf("*/", i + 2);
         i = end < 0 ? text.length : end + 2;
+      } else if (c === "/" && (regex = regexAt(i))) {
+        out.push(literal(regex));
+        i += regex.length;
       } else {
         if (c === "{") depth += 1;
         else if (c === "}") depth -= 1;
