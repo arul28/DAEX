@@ -132,9 +132,9 @@ export type ReclaimOptions = {
 const START_BEFORE_RECORD_MS = 120_000;
 /**
  * How long after it. A process that got the pid later always started after the
- * record, so this only covers rounding and a small clock correction.
+ * record, so this only covers the rounding of a start time to one second.
  */
-const START_AFTER_RECORD_MS = 5_000;
+const START_AFTER_RECORD_MS = 2_000;
 
 const DEFAULT_TERMINATE_GRACE_MS = 3_000;
 
@@ -244,16 +244,16 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
   // above passes and we SIGTERM, then SIGKILL, an innocent process. Silently.
   //
   // A process that started minutes before our record was written, or after it,
-  // cannot be the process our record describes. If the start time cannot be read at all
+  // cannot be the process our record describes. If either time cannot be read at all
   // we decline to kill: an unverified pid stays alive, because a leaked runtime is
   // recoverable and killing the wrong process is not.
   const startedAt = Date.parse(record.startedAt);
-  const processStart = await readProcessStart(record.pid, options.processStartedAt);
+  const processStart = Number.isFinite(startedAt) ? await readProcessStart(record.pid, options.processStartedAt) : null;
   if (!processStart) {
     return {
       action: "left",
       pid: record.pid,
-      reason: "could not read the process start time to confirm the pid was not recycled",
+      reason: "could not read the recorded start or the process start to confirm the pid was not recycled",
     };
   }
   const startedAfterRecordMs = processStart.getTime() - startedAt;

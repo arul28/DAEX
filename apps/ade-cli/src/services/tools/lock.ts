@@ -94,8 +94,8 @@ function readLockRecord(lockPath: string): LockRecord | null {
  * install failure. Mirrors `isLockContention` in
  * services/credentials/credentialStore.ts.
  *
- * `socketSpawnLock.ts` deliberately narrows its own version of this to EBUSY,
- * because there a genuine ACL denial retried as contention burned its whole
+ * `lib/exclusiveFileLock.ts` counts EPERM and EACCES for only a second, because
+ * there a genuine ACL denial retried as contention burned its whole
  * 10s deadline and hid an actionable error. That trade-off comes out the other
  * way here: this lock is held for *minutes* by a legitimate holder downloading
  * hundreds of megabytes, so the delete-pending window is wide and constantly

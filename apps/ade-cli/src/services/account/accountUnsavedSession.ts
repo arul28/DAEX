@@ -15,16 +15,24 @@ import type { SyncCredentialStore } from "../credentials/credentialStore";
 const UNSAVED_SESSION_KEY = "account.unsaved-session.v1";
 
 export type UnsavedSessionSpare = {
-  /** Keeps `sessionRaw` as what replaces the stored `replacesRaw`. Throws when it cannot be written. */
-  keep: (sessionRaw: string, replacesRaw: string) => void;
-  /** The sign-in that replaces exactly `storedRaw`, or null. Never throws. */
-  read: (storedRaw: string) => string | null;
   /**
-   * Forgets the one that replaces `replacedRaw`, because it was saved. Another
-   * process may keep a newer one here meanwhile, and that one stays. Without
-   * an argument (a new sign-in, or a sign-out) it forgets any. Never throws.
+   * Keeps `sessionRaw`. `replaces` names (`accountTokenGeneration`) the refresh
+   * tokens that were used up to get it. Throws when it cannot be written.
    */
-  drop: (replacedRaw?: string) => void;
+  keep: (sessionRaw: string, replaces: readonly string[]) => void;
+  /**
+   * The sign-in that replaces the one with this refresh token, or null. Never
+   * throws. `storedRaw` is that one's text in the shared file, when it is there:
+   * v1.2.153-beta.5 named the sign-in by the sha256 of that text.
+   */
+  read: (tokenGeneration: string | null, storedRaw?: string | null) => { sessionRaw: string; replaces: string[] } | null;
+  /**
+   * Forgets the sign-in with this refresh token, because it was saved or is no
+   * use. Another process may keep a newer one here meanwhile, and that one
+   * stays. Without an argument (a new sign-in, or a sign-out) it forgets any.
+   * Never throws.
+   */
+  drop: (refreshToken?: string | null) => void;
 };
 
 export function createUnsavedSessionSpare(
@@ -32,31 +40,37 @@ export function createUnsavedSessionSpare(
   /** Told when the spare cannot be read or removed; the caller goes on without it. */
   onError: (op: "read" | "drop", error: unknown) => void = () => {},
 ): UnsavedSessionSpare {
-  // The stored sign-in it belongs to is named by hash, so its token is not in two files.
-  const nameOf = (storedRaw: string): string => createHash("sha256").update(storedRaw, "utf8").digest("hex");
   const parse = (raw: string | null): { replaces?: unknown; session?: unknown } | null =>
     JSON.parse(raw ?? "null") as { replaces?: unknown; session?: unknown } | null;
   return {
-    keep: (sessionRaw, replacesRaw) => {
-      store.setSync(UNSAVED_SESSION_KEY, JSON.stringify({ replaces: nameOf(replacesRaw), session: sessionRaw }));
+    keep: (sessionRaw, replaces) => {
+      store.setSync(UNSAVED_SESSION_KEY, JSON.stringify({ replaces, session: sessionRaw }));
     },
-    read: (storedRaw) => {
+    read: (tokenGeneration, storedRaw) => {
+      if (!tokenGeneration) return null;
       try {
-        const spare = parse(store.getSync(UNSAVED_SESSION_KEY));
+        const { replaces, session } = parse(store.getSync(UNSAVED_SESSION_KEY)) ?? {};
         if (store.getLastReadState?.() === "unreadable") onError("read", store.getLastReadFailureReason?.() ?? "unreadable");
-        return spare?.replaces === nameOf(storedRaw) && typeof spare.session === "string" ? spare.session : null;
+        if (typeof session !== "string") return null;
+        if (storedRaw && replaces === createHash("sha256").update(storedRaw, "utf8").digest("hex")) {
+          return { sessionRaw: session, replaces: [tokenGeneration] };
+        }
+        return Array.isArray(replaces) && replaces.includes(tokenGeneration) ? { sessionRaw: session, replaces } : null;
       } catch (error) {
         onError("read", error);
         return null;
       }
     },
-    drop: (replacedRaw) => {
+    drop: (refreshToken) => {
       try {
         if (store.getSync(UNSAVED_SESSION_KEY) == null) return;
-        updateCredentialKeySync(store, UNSAVED_SESSION_KEY, (current) =>
-          replacedRaw !== undefined && parse(current)?.replaces !== nameOf(replacedRaw) ? undefined : null);
+        updateCredentialKeySync(store, UNSAVED_SESSION_KEY, (current) => {
+          if (refreshToken === undefined) return null;
+          const kept = JSON.parse(String(parse(current)?.session ?? null)) as { refreshToken?: unknown } | null;
+          return kept?.refreshToken === refreshToken ? null : undefined;
+        });
       } catch (error) {
-        // It names the sign-in it replaces, so a later one never takes it by mistake.
+        // It names the tokens it replaces, so a later sign-in never takes it by mistake.
         onError("drop", error);
       }
     },
