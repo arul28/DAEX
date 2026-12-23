@@ -1,3 +1,6 @@
+import { isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
+import { readCloudSettings } from "./settings";
+import { spendStatements, evaluateUnverifiedSpendBackstop, unverifiedLimit } from "./unverifiedBackstop";
 /**
  * The ADE Cloud iPhone: an iOS Simulator on NoMac or on Revyl, one per ADE
  * account.
@@ -47,7 +50,6 @@ import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { captureCloudPhone, type CloudWaitUntil } from "./analytics";
 import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
-import { settleFreePlanGithub } from "./freePlanGithub";
 import { payPromoQuietly } from "./promoCodes";
 import {
   CLOUD_DELETED_ACCOUNT_PREFIX,
@@ -213,6 +215,7 @@ async function phoneWhere(env: Pick<CloudEnv, "DB">, phoneId: string): Promise<P
 /** The columns NoMac's answer fills, in `savePhone`'s and `updatePhone`'s order. */
 function phoneFacts(session: PhoneSession, now: number) {
   const ended = !LIVE_STATES.has(session.state);
+  const micros = Number(session.cost?.accrued_microunits ?? 0);
   return {
     ended,
     device: session.device ?? null,
@@ -220,7 +223,7 @@ function phoneFacts(session: PhoneSession, now: number) {
     readyAt: isoMs(session.ready_at),
     endedAt: ended ? isoMs(session.ended?.at) ?? isoMs(session.shutdown_at) ?? now : null,
     billedSeconds: Math.max(0, Math.floor(Number(session.cost?.billed_seconds ?? 0)) || 0),
-    costMicros: Math.max(0, Math.floor(Number(session.cost?.accrued_microunits ?? 0)) || 0),
+    costMicros: Number.isSafeInteger(micros) && micros > 0 ? micros : 0,
     endReason: ended ? endReasonOf(session) : null,
   };
 }
@@ -319,7 +322,11 @@ async function savePhone(
   // that re-keyed its phones meanwhile never gets a row under the person's id back.
   // `enforceMaxPhones`: also fence live commits against concurrent max_phones reductions without
   // exempting an already-inserted webhook row (#12).
-  const [saved] = await env.DB.batch([
+  // The spend write checks the account in this transaction, including webhook
+  // and reconciliation updates which do not supply the start's free flag.
+  const spend = spendStatements(env, userId, session.provider ?? "nomac", facts.costMicros, now, session.id,
+    { sql: "exists (select 1 from cloud_phones where user_id = ? and phone_id = ?)", binds: [userId, session.id] });
+  const [saved, charge] = await env.DB.batch([
     env.DB.prepare(`
       insert into cloud_phones (phone_id, user_id, device, state, created_at, ready_at, ended_at, billed_seconds, cost_micros, end_reason, free, stop_at, updated_at, provider, provider_ref, credits, rate_milli, slot, max_end_at, provider_seen_at)
       select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?
@@ -337,12 +344,14 @@ async function savePhone(
       onlyLiveAccount ? 1 : 0, userId,
       enforceMaxPhones ? 1 : 0, facts.state, userId, session.id, userId,
     ),
+    ...spend,
     ...phoneCreditStatements(env.DB, session.id, now),
     ...(facts.ended
       ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ? and exists (select 1 from cloud_phones where phone_id = ? and user_id = ?)").bind(userId, session.id, userId)]
       : []),
     ...alongside,
   ]);
+  if (spend.length && charge.meta.changes) await evaluateUnverifiedSpendBackstop(env, now);
   return (saved?.meta.changes ?? 0) > 0;
 }
 
@@ -1303,6 +1312,9 @@ function startRefusal(context: PhoneContext): { code: string; message: string } 
  */
 async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number, { freeCap, waitUntil }: { freeCap: boolean; waitUntil?: CloudWaitUntil }): Promise<{ reason: string; answer: Response } | null> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return { reason: "paused", answer: fail("phone_paused", "New DAEX Cloud iPhones are paused for a moment. Try again soon.", 503) };
+  if (await isUnverifiedFreeAccount(env, context.account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+    return { reason: "github_required", answer: fail("github_required", "Connect GitHub or add a card to start a cloud iPhone.", 403) };
+  }
   if (freeCap && await freeCapRefuses(env, context.account, now, waitUntil)) {
     return { reason: "free_cap", answer: fail("phone_unavailable", "The DAEX Cloud iPhone can't start right now. Try again soon.", 503) };
   }
@@ -1445,7 +1457,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
   }
   const context = await phoneContext(env, userId, now, { account: preloadedAccount, slot });
   if (context instanceof Response) return context;
-  if (starting) return startPhone(body, env, userId, now, context, picked, maxPhones, waitUntil);
+  if (starting) return startPhone(request, body, env, userId, now, context, picked, maxPhones, waitUntil);
   if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
 
   const live = context.live;
@@ -1887,6 +1899,7 @@ async function routeOfStart(
  * starts the account's phone in `slot` (default `"default"`) or answers its live one.
  */
 async function startPhone(
+  request: Request,
   body: Record<string, unknown>,
   env: CloudEnv,
   userId: string,
@@ -1982,7 +1995,12 @@ async function startPhone(
   }
   // The live phone's provider can't build what this start needs (a tester's strict pick stays theirs): swapped for one that
   // can, but only once a start may go there; a refusal leaves the live phone as it is.
-  if (session && body.attach !== true && builds.length && gapped.has(provider) && (!picked || !strict)) {
+  const swapping = session && body.attach !== true && builds.length && gapped.has(provider) && (!picked || !strict);
+  if (!session || swapping) {
+    const network = await unverifiedLimit(env, request, context.account, "cloud_create", now, waitUntil);
+    if (network.refusal) return network.refusal;
+  }
+  if (session && swapping) {
     const refused = (answer: Response, reason: string): Response => {
       logCloud("cloud.phone_start_refused", { userId, code: reason, builds, provider });
       captureCloudPhone(env, waitUntil, userId, { step: "refused", plan, ...(isCompAccount(context.account) ? { comp: true } : {}), reason }, reason, now);
@@ -2567,9 +2585,15 @@ async function unsignedIpaAllowance(
   if (!PHONE_PROVIDERS.revyl.canStart(env)) {
     return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
   }
-  const account = await loadAccount(env, userId, now);
+  let account = await loadAccount(env, userId, now);
   if (await freeCapRefuses(env, account, now, waitUntil)) {
     return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
+  }
+  if (routesAsFree(account)) {
+    if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
+    if (account.free_refused_at != null || account.free_github_hold != null || await isUnverifiedFreeAccount(env, account)) {
+      return { refusal: fail("phone_needs_verification", "Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings.", 403) };
+    }
   }
   const plan = planIdOf(account);
   const limitMicros = routesAsFree(account)

@@ -1045,6 +1045,7 @@ function WorkPrTool({
         branchName={activeLane?.branchRef ?? null}
         sessionTitle={activeSession?.title ?? null}
         sessionId={panelSessionId}
+        hostSessionId={activeSession?.id ?? null}
         runtimePin={runtimePin}
       />
     </div>

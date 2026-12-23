@@ -439,6 +439,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // The phone's "Open on this iPhone" for a running preview with no link yet.
   "apple.sendPreviewToPhone",
   "apple.streamTicket",
+  // Live touch and hinge input on the stream socket. Without it the phone
+  // sends each touch as `apple.input`.
+  "apple.controlGrant",
   "apple.input",
   "apple.invoke",
   "apple.deviceList",
@@ -452,6 +455,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // P1 brain) the viewer shows screenshots in place of the live picture.
   "android.status",
   "android.streamTicket",
+  // Live touch and hinge input on the stream socket. Without it the phone
+  // sends each touch as `android.input`.
+  "android.controlGrant",
   "android.input",
   "android.invoke",
   "android.deviceList",

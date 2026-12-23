@@ -1,3 +1,4 @@
+import { createSurveyService, SURVEY_GLOBAL_COOLDOWN_MS } from "./surveyService";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -610,6 +611,7 @@ describe("productAnalyticsService", () => {
 
     const properties = harness.messages[0]?.properties as Record<string, unknown>;
     for (const [id, , expected] of answers) expect(properties[`$survey_response_${id}`]).toBe(expected);
+    expect(properties.$survey_response).toBe(answers[0][2]);
     expect(properties.$survey_response_secret).not.toContain("ghp_abcdefghijklmnopqrstuvwxyz0123456789");
     expect(JSON.stringify(harness.messages)).not.toMatch(/alice|fileserver|client-repo/);
     fs.rmSync(harness.root, { recursive: true, force: true });
@@ -891,4 +893,43 @@ describe("usage product analytics exporter", () => {
       ).map((row) => row.value)).toEqual(["suppressed:opt_out", "suppressed:daily_budget"]);
     });
   });
+});
+
+it("keeps a remote showing across restarts and reconciles it only with its account", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "survey-"));
+  const stateFilePath = path.join(dir, "state.json");
+  const captureInternal = vi.fn();
+  let now = Date.now();
+  const calls: object[] = [];
+  const launch = (userId: string) => {
+    const service = createSurveyService({
+      stateFilePath, now: () => now, logger: { warn: vi.fn(), debug: vi.fn() },
+      analytics: { getStatus: () => ({ effective: true }), getDistinctId: () => null,
+        getInstalledAtMs: () => now, captureInternal } as never,
+    });
+    service.connectAccount({
+      status: () => ({ signedIn: true, userId }),
+      projectRequest: async (route: string, body: { eventId?: string }) => {
+        if (route.endsWith("/event")) return { accepted: true, eventId: body.eventId };
+        calls.push(body);
+        return { offerId: "test", expiresAt: now + 60_000, survey: { id: "one", questions: [{ id: "q" }] } };
+      },
+    } as never);
+    return service;
+  };
+  try {
+    const first = launch("a");
+    await first.getEligibleSurvey();
+    expect(await first.record({ kind: "shown", surveyId: "one" })).toMatchObject({ accepted: true });
+    expect(captureInternal).not.toHaveBeenCalled();
+    expect(await launch("b").getEligibleSurvey()).toBeNull();
+    expect(calls).toHaveLength(1);
+    now += SURVEY_GLOBAL_COOLDOWN_MS + 1;
+    await launch("b").getEligibleSurvey();
+    expect(calls[1]).not.toHaveProperty("history");
+    await launch("a").getEligibleSurvey();
+    expect(calls[2]).toMatchObject({ history: { shownSurveyIds: ["one"] } });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

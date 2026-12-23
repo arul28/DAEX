@@ -363,7 +363,7 @@ describe("projectIconResolver", () => {
     expect(dataUrl).toBe(`data:image/png;base64,${PNG_DATA.toString("base64")}`);
   });
 
-  it("drops a thumbnail that exceeds the sync payload cap", () => {
+  it("falls back to a smaller PNG when native thumbnails exceed the sync payload cap", () => {
     const root = makeProjectRoot();
     writeFile(root, "icon.png", PNG_DATA);
 
@@ -379,7 +379,8 @@ describe("projectIconResolver", () => {
       },
     });
 
-    expect(dataUrl).toBeNull();
+    expect(dataUrl).toMatch(/^data:image\/png;base64,/);
+    expect(dataUrl!.length).toBeLessThanOrEqual(PROJECT_ICON_THUMBNAIL_MAX_DATA_URL_BYTES);
   });
 
   it("keeps native and headless mobile thumbnail cache entries separate", () => {

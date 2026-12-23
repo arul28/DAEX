@@ -1070,10 +1070,14 @@ extension SyncService {
   /// Nil when the project has no GitHub repository.
   var cloudProjectOrigin: String? {
     if let project = activeAccountProjectForCloud {
-      return "\(project.host)/\(project.owner)/\(project.name)".lowercased()
+      return project.canonicalCloudOrigin
     }
-    if let resting = nonEmptyTrimmed(activeRestingCloudProjectOrigin)?.lowercased() {
-      return resting
+    if let resting = nonEmptyTrimmed(activeRestingCloudProjectOrigin) {
+      if let repo = gitHubRepo(fromOrigin: resting) { return "github.com/\(repo.key)" }
+      let normalized = AccountProject.normalizeCloudOrigin(resting)
+      if !normalized.isEmpty, !normalized.hasPrefix("daex/"), !normalized.hasPrefix("local:") {
+        return normalized
+      }
     }
     guard let owner = nonEmptyTrimmed(activeProject?.repoOwner), let name = nonEmptyTrimmed(activeProject?.repoName) else { return nil }
     return "github.com/\(owner)/\(name)".lowercased()
@@ -1098,9 +1102,31 @@ extension SyncService {
 
   /// The open project's GitHub repository, for direct GitHub reads.
   var cloudProjectRepo: GitHubDirectRepoRef? {
-    if let project = activeAccountProjectForCloud, project.host == "github.com" {
-      return GitHubDirectRepoRef(owner: project.owner, name: project.name)
-    }
+    if let project = activeAccountProjectForCloud { return project.gitHubRepo }
+    guard !restingProjectIsNotOnGitHub else { return nil }
     return GitHubDirectRepoRef(owner: activeProject?.repoOwner, name: activeProject?.repoName)
   }
+
+  /// The tabs show a resting project whose address is not on GitHub.
+  var restingProjectIsNotOnGitHub: Bool {
+    guard activeProjectId == nil, activeRestingCloudProjectSummary != nil,
+          let origin = nonEmptyTrimmed(activeRestingCloudProjectOrigin) else { return false }
+    return gitHubRepo(fromOrigin: origin) == nil
+  }
+}
+
+/// The github.com repository a Git address names. Nil for every other host,
+/// a project DAEX hosts (`git.ade-app.dev/p/<slug>`) included: an owner and a
+/// name from another host must never be sent to GitHub. Pure.
+func gitHubRepo(fromOrigin origin: String?) -> GitHubDirectRepoRef? {
+  guard let value = nonEmptyTrimmed(origin),
+        let host = value.range(
+          of: #"^(?:repo:|(?:https?|ssh|git)://(?:[^/@]*@)?|[^/@:]+@)?(?:www\.)?github\.com(?::[0-9]+(?=/))?[:/]"#,
+          options: [.regularExpression, .caseInsensitive]
+        ) else { return nil }
+  var path = String(value[host.upperBound...])
+  while path.hasSuffix("/") { path.removeLast() }
+  if path.lowercased().hasSuffix(".git") { path.removeLast(4) }
+  let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+  return parts.count == 2 ? GitHubDirectRepoRef(owner: parts[0], name: parts[1]) : nil
 }

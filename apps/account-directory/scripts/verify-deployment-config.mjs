@@ -177,8 +177,10 @@ export function verifyDirectoryDeploymentConfig(args) {
     );
   }
   const optionalSecretWarnings = [];
+  const artifactsRestEnvironments = new Set();
   for (const environment of environments) {
     const secretNames = new Set(args.listSecretNames(environment));
+    if (secretNames.has("CLOUDFLARE_ARTIFACTS_TOKEN")) artifactsRestEnvironments.add(environment);
     const missingSecrets = REQUIRED_SECRETS.filter((name) => !secretNames.has(name));
     if (missingSecrets.length > 0) {
       throw new DeploymentConfigError(
@@ -197,6 +199,22 @@ export function verifyDirectoryDeploymentConfig(args) {
   for (const environment of environments) {
     const section = environmentSection(config, environment);
     const vars = section.vars && typeof section.vars === "object" ? section.vars : {};
+    const production = environment === "production";
+    const gitHost = production ? "git.ade-app.dev" : "git-dev.ade-app.dev";
+    const namespace = production ? "daex-projects" : "daex-projects-dev";
+    const gitRoute = section.routes?.some((route) => route.pattern === gitHost && route.custom_domain === true);
+    const usingArtifacts = section.artifacts != null || gitRoute || artifactsRestEnvironments.has(environment);
+    for (const [key, expected] of Object.entries({ ARTIFACTS_GIT_HOST: gitHost, ARTIFACTS_NAMESPACE: namespace, ARTIFACTS_ACCOUNT_ID: "a608fa81ac144c473ec55c5935937614" })) {
+      if (usingArtifacts && vars[key] !== expected) throw new DeploymentConfigError(`Invalid ${key} for the ${environment} environment`);
+      if (!isConfiguredVar(vars[key])) warnings.push(`${key} is not set for the ${environment} environment.`);
+    }
+    // A native binding takes precedence over the REST fallback in artifacts/binding.ts.
+    const hasStorage = section.artifacts == null
+      ? artifactsRestEnvironments.has(environment)
+      : Array.isArray(section.artifacts) && section.artifacts.some((item) => item.binding === "ARTIFACTS" && item.namespace === namespace);
+    if (usingArtifacts && (!gitRoute || !hasStorage)) {
+      throw new DeploymentConfigError("Invalid Artifacts binding or Git route for " + environment);
+    }
     const missingVars = REQUIRED_VARS.filter((name) => !isConfiguredVar(vars[name]));
     if (missingVars.length > 0) {
       throw new DeploymentConfigError(

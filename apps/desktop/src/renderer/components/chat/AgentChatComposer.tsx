@@ -256,6 +256,7 @@ import {
   type ChatAttachmentAnnotationHandlers,
 } from "./chatAttachmentAnnotationTypes";
 import { ComposerMachineChipPopover } from "./MachineChipCard";
+import { useChatLaunchCopyComputer } from "../../state/chatLaunchStore";
 import { ADE_CLOUD_NAME, CloudMark } from "../remoteTargets/cloudBrand";
 import { AdeCloudMachineChip, useComposerAdeCloudLane, type ComposerAdeCloudLane } from "./AdeCloudComposerParts";
 import { LaneMoveControl } from "../laneMove/LaneMoveControl";
@@ -292,6 +293,7 @@ import {
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { PublishProjectCard } from "./PublishProjectCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
@@ -337,6 +339,7 @@ import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../s
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import type { VoiceSurfaceKind } from "../../../shared/types";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
+import { hasPendingVoiceCall, subscribePendingVoiceCall, takePendingVoiceCall } from "./pendingVoiceCallRequests";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
@@ -4102,6 +4105,39 @@ function AgentChatComposerImpl({
     onError: setVoiceError,
   });
 
+  const voiceBotId = chatPaneScope?.kind === "bot" && chatPaneScope.modelCatalogScopeKey.startsWith("bot:")
+    ? chatPaneScope.modelCatalogScopeKey.slice(4)
+    : null;
+  const codexVoiceStartRef = useRef(codexVoice.start);
+  codexVoiceStartRef.current = codexVoice.start;
+  useEffect(() => {
+    if (!voiceHostEligible) return;
+    const alreadyInCall = codexVoice.phase !== "idle";
+    if (!alreadyInCall && !codexVoice.canStart) return;
+    const handlePending = () => {
+      let consumed = false;
+      if (sessionId && hasPendingVoiceCall({ kind: "session", sessionId }) && takePendingVoiceCall({ kind: "session", sessionId })) {
+        consumed = true;
+      }
+      if (voiceBotId && hasPendingVoiceCall({ kind: "bot", botId: voiceBotId }) && takePendingVoiceCall({ kind: "bot", botId: voiceBotId })) {
+        consumed = true;
+      }
+      if (!consumed) return;
+      // Treat duplicate call links arriving while already connecting/live as fulfilled
+      // so they do not linger and auto-redial immediately after hang-up.
+      if (!alreadyInCall) {
+        codexVoiceStartRef.current();
+      }
+    };
+    handlePending();
+    const unsubs: Array<() => void> = [];
+    if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, handlePending));
+    if (voiceBotId) unsubs.push(subscribePendingVoiceCall({ kind: "bot", botId: voiceBotId }, handlePending));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [codexVoice.canStart, codexVoice.phase, sessionId, voiceBotId, voiceHostEligible]);
+
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {
     // Where `field-sizing: content` works (Electron's Chromium) the textarea
@@ -7306,12 +7342,14 @@ function AgentChatComposerImpl({
      with no remote binding is running on this Mac. */
   // A chat on an ADE Cloud lane says "ADE Cloud", not its computer's name, also once its lane has no computer.
   const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId) && cursorRuntime !== "cloud");
+  const copyComputerName = useChatLaunchCopyComputer(sessionId);
   const composerMachineName = sessionId
     ? cursorRuntime === "cloud"
       ? cloudTargetLabel
       : adeCloudLane
         ? ADE_CLOUD_NAME
-        : composerMachineLabel
+        : copyComputerName
+        ?? composerMachineLabel
         ?? chatPaneScope?.machineName
         ?? (composerMachineBinding?.kind === "remote"
           ? composerMachineBinding.runtimeName
@@ -11367,6 +11405,22 @@ function AgentChatComposerImpl({
               chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
+            />
+          );
+        }
+
+        if (askQuestionRequest && nativeCard?.kind === "project-publish") {
+          return (
+            <PublishProjectCard
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              chatProvider={sessionProvider}
+              onAnswer={(decision, answers, note) =>
+                onApproval(decision, note ?? null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)
+              }
             />
           );
         }

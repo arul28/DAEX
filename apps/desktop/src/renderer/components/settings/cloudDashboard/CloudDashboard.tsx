@@ -511,7 +511,8 @@ function CloudHero({
   // No GitHub yet: the plan's free credits waiting for it (never "0 of 500"), and the one click that turns them on.
   // Bonus credits (invites, promo codes) keep their own line below (they run computers now).
   const waitingForGithub = cloudCreditsWaitingForGithub(account);
-  const noGithub = waitingForGithub.totalMilli > 0;
+  const gateOpen = (account as CloudAccountState & { freeGithubGate?: "on" | "open" }).freeGithubGate === "open";
+  const noGithub = !gateOpen && waitingForGithub.totalMilli > 0;
   const scrollTo = (id: string) => {
     const element = document.getElementById(id);
     element?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });

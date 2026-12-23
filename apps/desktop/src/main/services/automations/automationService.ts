@@ -530,9 +530,13 @@ export type LaneMergedNotification = {
   laneId: string;
   laneName: string;
   branch: string;
-  prNumber: number;
-  prUrl: string;
+  /** Optional for non-GitHub merges (`daex lanes finish`). */
+  prNumber?: number | null;
+  /** Optional for non-GitHub merges (`daex lanes finish`). */
+  prUrl?: string | null;
   prTitle?: string | null;
+  /** Merge commit SHA on `main` (used for dedupe & context on non-GitHub merges). */
+  mergeCommitSha?: string | null;
   targetBranch?: string | null;
   repo?: string | null;
   author?: string | null;
@@ -5921,12 +5925,22 @@ export function createAutomationService({
     const laneId = args.laneId.trim();
     const laneName = args.laneName.trim();
     const branch = args.branch.trim();
-    const prUrl = args.prUrl.trim();
-    if (!laneId || !laneName || !branch || !prUrl || !Number.isFinite(args.prNumber) || args.prNumber <= 0) {
-      throw new Error("notifyLaneMerged requires laneId, laneName, branch, prUrl, and a positive prNumber.");
+    const prUrl = (args.prUrl ?? "").trim();
+    const hasPrNumber = typeof args.prNumber === "number" && Number.isFinite(args.prNumber) && args.prNumber > 0;
+    const mergeCommitSha = (args.mergeCommitSha ?? "").trim();
+    if (!laneId || !laneName || !branch) {
+      throw new Error("notifyLaneMerged requires laneId, laneName, and branch.");
     }
-    const prIdentity = args.repo?.trim() || prUrl;
-    if (!claimOnce(`automations.lane-merged.v1:${projectId}:${encodeURIComponent(prIdentity)}:${Math.floor(args.prNumber)}`)) {
+    if (hasPrNumber && !prUrl) {
+      throw new Error("notifyLaneMerged requires prUrl when prNumber is provided.");
+    }
+    if (!hasPrNumber && !mergeCommitSha) {
+      throw new Error("notifyLaneMerged requires either a positive prNumber with prUrl or a mergeCommitSha.");
+    }
+    const dedupeKey = hasPrNumber
+      ? `automations.lane-merged.v1:${projectId}:${encodeURIComponent(args.repo?.trim() || prUrl)}:${Math.floor(args.prNumber!)}`
+      : `automations.lane-merged.v1:${projectId}:finish:${encodeURIComponent(laneId)}:${encodeURIComponent(mergeCommitSha)}`;
+    if (!claimOnce(dedupeKey)) {
       return false;
     }
     const trigger: TriggerContext = {
@@ -5937,18 +5951,22 @@ export function createAutomationService({
       targetBranch: args.targetBranch?.trim() || undefined,
       repo: args.repo?.trim() || undefined,
       author: args.author?.trim() || undefined,
-      reason: `pr:${Math.floor(args.prNumber)}`,
+      reason: hasPrNumber ? `pr:${Math.floor(args.prNumber!)}` : `lane_finish:${mergeCommitSha.slice(0, 12)}`,
       scheduledAt: nowIso(),
-      pr: {
-        number: Math.floor(args.prNumber),
-        title: args.prTitle?.trim() || laneName,
-        url: prUrl,
-        repo: args.repo?.trim() || undefined,
-        author: args.author?.trim() || undefined,
-        headBranch: branch,
-        baseBranch: args.targetBranch?.trim() || undefined,
-        merged: true,
-      },
+      ...(hasPrNumber
+        ? {
+            pr: {
+              number: Math.floor(args.prNumber!),
+              title: args.prTitle?.trim() || laneName,
+              url: prUrl,
+              repo: args.repo?.trim() || undefined,
+              author: args.author?.trim() || undefined,
+              headBranch: branch,
+              baseBranch: args.targetBranch?.trim() || undefined,
+              merged: true,
+            },
+          }
+        : {}),
     };
     trigger.summary = summarizeTrigger(trigger);
     await dispatchTrigger(trigger);
@@ -6987,7 +7005,7 @@ export function createAutomationService({
         `,
         [projectId, id, limit]
       );
-      return rows.map((row) => toRun(loadRunRow(row.id) ?? row));
+      return rows.map((row) => toRun(row));
     },
 
     listRuns(args: AutomationRunListArgs = {}): AutomationRun[] {

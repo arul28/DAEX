@@ -115,7 +115,7 @@ struct HubHeaderRow<Title: View>: View {
   private func addButton(_ tier: HubHeaderTier) -> some View {
     icon("plus", tier: tier, action: actions.onAdd)
       .accessibilityLabel("Add project")
-      .accessibilityHint("Adds a project from one of your machines.")
+      .accessibilityHint("Adds a project.")
   }
 
   private func icon(_ symbol: String, tier: HubHeaderTier, badge: Int = 0, action: @escaping () -> Void) -> some View {

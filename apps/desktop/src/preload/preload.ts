@@ -1,3 +1,4 @@
+import { copyOperations, hostedCreateInput, projectSyncOptions } from "../shared/projectCopyPlan";
 import { reportSearchFailure } from "../shared/searchDiagnostics";
 import type { ApplePlanPrefDefaults, ApplePlanPrefSlot, ApplePlanWriterKind } from "../shared/applePlan";
 import type {
@@ -49,7 +50,7 @@ import type {
   ComposioWhereScope,
 } from "../shared/composioConnections";
 import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowserLoginCapture";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
 import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
@@ -1274,6 +1275,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -2612,6 +2614,7 @@ async function callRemoteProjectActionIfBound<T>(
 // pin still reaches the lane's computer.
 
 const adeCloudAccountReader = createAdeCloudAccountReader({
+  hosted: (input) => ipcRenderer.invoke(IPC.projectsReadHosted, input),
   cloud: () => ({
     projectOverview: (origin: string) => ipcRenderer.invoke(IPC.adeCloudProjectOverview, { origin }),
     gitSummary: (machineKey: string, laneId: string) => ipcRenderer.invoke(IPC.adeCloudGitSummary, { machineKey, laneId }),
@@ -6419,6 +6422,14 @@ const ptyExitEventFanout = createIpcEventFanout<PtyExitEvent>(IPC.ptyExit);
 // its own callback, so two subscriptions of one function stay two.
 const laneLifecycleEventFanout = createIpcEventFanout<LaneLifecycleEvent>(IPC.lanesLifecycleEvent);
 const cloudStatusChangedFanout = createIpcEventFanout<unknown>(IPC.cloudStatusChanged);
+const githubStatusChangedFanout = createIpcEventFanout<GitHubStatus>(
+  IPC.githubStatusChanged,
+  () => {
+    githubStatusCache.clear();
+    githubRemoteStatusCache.clear();
+    githubAppInstallationStatusCache.clear();
+  },
+);
 const cloudExternalApprovalsFanout = createIpcEventFanout<CloudExternalApprovalRequest[]>(IPC.cloudExternalApprovalsChanged);
 // A sign-in or sign-out, another account, or a computer that rested and saved
 // again: the ADE Cloud reads kept for this window are stale. The one fanout
@@ -7002,6 +7013,12 @@ const adeBridge = {
     restore: bindScopedInvoke<ArchiveActionArgs, ArchiveActionResult>("archive", "restore", IPC.archiveRestore),
     delete: bindScopedInvoke<ArchiveActionArgs, ArchiveActionResult>("archive", "delete", IPC.archiveDelete),
   },
+  projects: {
+    ...copyOperations((method, args, targetId) => ipcRenderer.invoke(IPC.projectsCopyOperation, { method, args, targetId })),
+    createHosted: (args) => ipcRenderer.invoke(IPC.projectsCreateHosted, hostedCreateInput(args)),
+    nameFromPrompt: (args, _pin) => ipcRenderer.invoke(IPC.projectsNameFromPrompt, args),
+  } satisfies import("../shared/projectCopyPlan").ProjectOperations,
+  accountProjects: { list: () => ipcRenderer.invoke(IPC.projectAccountList) },
   project: {
     openRepo: async (args?: { rootPath?: string; trustGitOwnership?: boolean }): Promise<ProjectInfo | null> => {
       // `clearAround` runs its cleanup callback both before AND after the
@@ -7104,8 +7121,14 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.projectAccountList, pin?.kind === "remote" ? { targetId: pin.targetId } : {}),
     // The brain of the tab read a changed account project list. Machine-wide
     // news, so it follows the tab's runtime: no pin.
-    onAccountListChanged: (cb: () => void): (() => void) =>
-      remoteAccountProjectsChangedFanout.subscribe(() => cb()),
+    onAccountListChanged: (cb: () => void): (() => void) => {
+      const changed = () => { projectIconCache.clear(); cb(); };
+      const stop = remoteAccountProjectsChangedFanout.subscribe(changed);
+      ipcRenderer.on(IPC.projectAccountListChanged, changed);
+      return () => { stop(); ipcRenderer.removeListener(IPC.projectAccountListChanged, changed); };
+    },
+    accountMetadata: async (id: string, patch: AccountProjectMetadata): Promise<AccountProjectView> =>
+      ipcRenderer.invoke(IPC.projectAccountMetadata, { id, patch }),
     accountAdd: async (origin: string): Promise<AccountProjectChangeResult> =>
       ipcRenderer.invoke(IPC.projectAccountAdd, { origin }),
     accountRemove: async (projectId: string): Promise<AccountProjectChangeResult> =>
@@ -7196,7 +7219,8 @@ const adeBridge = {
       pinned: boolean,
     ): Promise<RecentProjectSummary[]> =>
       writeRecentProjects(() => ipcRenderer.invoke(IPC.projectSetRecentPinned, { key, pinned })),
-    createLocal: bindInvokeWithArg<CreateProjectInput, CreateProjectResult>(IPC.projectCreateLocal),
+    createLocal: async (input: CreateProjectInput): Promise<CreateProjectResult> =>
+      ipcRenderer.invoke(IPC.projectCreateLocal, { ...input, ...projectSyncOptions(input) }),
     clone: bindInvokeWithArg<CloneProjectInput, CloneProjectResult>(IPC.projectClone),
     getDefaultParentDir: bindInvoke<string>(IPC.projectGetDefaultParentDir),
     getSnapshot: bindScopedInvokeWithoutArgs<AdeProjectSnapshot>("ade_project", "getSnapshot", IPC.projectStateGetSnapshot),
@@ -7408,7 +7432,7 @@ const adeBridge = {
       id: string,
       input: CreateProjectInput,
     ): Promise<RemoteRuntimeProjectRecord> =>
-      ipcRenderer.invoke(IPC.remoteRuntimeCreateProject, { id, input }),
+      ipcRenderer.invoke(IPC.remoteRuntimeCreateProject, { id, input: { ...input, ...projectSyncOptions(input) } }),
     cloneProject: async (
       id: string,
       input: CloneProjectInput,
@@ -8965,6 +8989,16 @@ const adeBridge = {
     onUpdate: subscribeUsageUpdateEvents,
   },
   lanes: {
+    finish: async (args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null) => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../shared/types/lanes").LaneFinishResult>(pin, "lane", "finish", { args });
+      clearGitReadCaches();
+      return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesFinish, args);
+    },
+    undoFinish: async (args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null) => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<import("../shared/types/lanes").LaneUndoFinishResult>(pin, "lane", "undoFinish", { args });
+      clearGitReadCaches();
+      return runtime.handled ? runtime.result : ipcRenderer.invoke(IPC.lanesUndoFinish, args);
+    },
     list: async (
       args: ListLanesArgs = {},
       pin?: OpenProjectBinding | null,
@@ -12082,6 +12116,16 @@ const adeBridge = {
         ipcRenderer.invoke(IPC.iosSimulatorDrag, stamped),
       );
     },
+    /** One phase of a finger that is down now: the device moves under a drag instead of after it. */
+    touch: async (
+      args: IosSimulatorTouchArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ ok: true }> => {
+      const stamped = asUserInput(args);
+      return callIosSimulatorActionOr(pin, "touch", { args: stamped }, () =>
+        ipcRenderer.invoke(IPC.iosSimulatorTouch, stamped),
+      );
+    },
     swipe: async (
       args: IosSimulatorDragArgs,
       pin?: OpenProjectBinding | null,
@@ -15132,20 +15176,11 @@ const adeBridge = {
     onStatusChanged: (cb: (status: GitHubStatus) => void, pin?: OpenProjectBinding | null): (() => void) => {
       const removePinned = subscribePinnedFanoutEvents(pin, remoteGitHubStatusChangedFanout, cb, "github.onStatusChanged");
       if (removePinned) return removePinned;
-      const listener = (
-        _event: Electron.IpcRendererEvent,
-        payload: GitHubStatus,
-      ) => {
-        githubStatusCache.clear();
-        githubRemoteStatusCache.clear();
-        githubAppInstallationStatusCache.clear();
-        cb(payload);
-      };
-      ipcRenderer.on(IPC.githubStatusChanged, listener);
+      const removeLocal = githubStatusChangedFanout((status) => cb(status));
       const removeRemote = subscribeRemoteGitHubStatusChangedEvents(cb);
       return () => {
         removeRemote();
-        ipcRenderer.removeListener(IPC.githubStatusChanged, listener);
+        removeLocal();
       };
     },
   },

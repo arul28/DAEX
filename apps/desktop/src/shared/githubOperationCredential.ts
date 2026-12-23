@@ -40,12 +40,12 @@ export type GithubOperationCredentialSource = GitHubCredentialSource;
 /**
  * `issue-write` is a write the ADE GitHub App may also serve: changing an
  * issue's state, labels, assignees, milestone, title or body, and commenting.
- * This machine's own App sign-in (`app`) serves no other write, so every other
- * write skips it. Either App credential is only used for a write when the
- * installation on the repository owner grants the right (see
- * `githubAppGrant.ts`).
+ * `repo-create` creates a new repository; `account_app` serves it when the
+ * installation on the target owner grants `repository_creation: write` or
+ * `administration: write` (see `githubAppGrant.ts`), while legacy `app`
+ * skips it.
  */
-export type GithubOperationCredentialCapability = GitHubCredentialCapability | "issue-write";
+export type GithubOperationCredentialCapability = GitHubCredentialCapability | "issue-write" | "repo-create";
 
 /**
  * The order ADE tries credentials in, first that works wins.
@@ -71,21 +71,20 @@ export type GithubOperationCredentialCapability = GitHubCredentialCapability | "
  * owner reviewed. The account's credentials exist so a machine with no GitHub
  * access of its own (an ADE Cloud computer) can still work.
  *
- * Neither App credential creates repositories: a GitHub App user token can
- * only do what the installation allows, and the App asks for no
- * Administration right (`APP_REQUIRED_PERMISSIONS` in `githubAppGrant.ts`),
- * so `POST /user/repos` refuses it. Publish (a new repository) therefore needs
- * `environment`, `gh`, `pat` or `account_gh`; an App-only person gets
- * `github_app_cannot_create_repo`, which Publish words plainly
- * (`PublishToGitHubDialog`).
+ * Repository creation (`repo-create`) is served by `environment`, `gh`, `pat`,
+ * `account_app` (when the owner's installation grants `repository_creation: write`
+ * or `administration: write`), or `account_gh`. Legacy `app` is skipped. If an
+ * existing `account_app` installation has not yet approved `repository_creation: write`,
+ * Publish reports `github_app_repo_create_needs_approval` with the installation's
+ * `manageUrl` (or fails over to `gh`/`pat`/`account_gh` if available).
  */
 export const GITHUB_OPERATION_CREDENTIALS = [
-  { source: "environment", capabilities: ["read", "write", "issue-write"] },
+  { source: "environment", capabilities: ["read", "write", "issue-write", "repo-create"] },
   { source: "app", capabilities: ["read", "issue-write"] },
-  { source: "gh", capabilities: ["read", "write", "issue-write"] },
-  { source: "pat", capabilities: ["read", "write", "issue-write"] },
-  { source: "account_app", capabilities: ["read", "write", "issue-write"] },
-  { source: "account_gh", capabilities: ["read", "write", "issue-write"] },
+  { source: "gh", capabilities: ["read", "write", "issue-write", "repo-create"] },
+  { source: "pat", capabilities: ["read", "write", "issue-write", "repo-create"] },
+  { source: "account_app", capabilities: ["read", "write", "issue-write", "repo-create"] },
+  { source: "account_gh", capabilities: ["read", "write", "issue-write", "repo-create"] },
 ] as const satisfies readonly {
   source: GithubOperationCredentialSource;
   capabilities: readonly GithubOperationCredentialCapability[];
@@ -105,7 +104,7 @@ const GITHUB_WRITE_CREDENTIAL_PRECEDENCE:
 export function githubOperationCredentialPrecedence(
   capability: GithubOperationCredentialCapability,
 ): readonly GithubOperationCredentialSource[] {
-  return capability === "write"
+  return capability === "write" || capability === "repo-create"
     ? GITHUB_WRITE_CREDENTIAL_PRECEDENCE
     : GITHUB_OPERATION_CREDENTIAL_PRECEDENCE;
 }

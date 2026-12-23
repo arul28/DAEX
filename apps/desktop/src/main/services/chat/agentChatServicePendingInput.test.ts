@@ -861,7 +861,7 @@ describe("createAgentChatService", () => {
 
     // The busy list decides whether a DAEX Cloud computer may sleep: a working
     // agent counted as waiting is cut off in the middle of its turn.
-    it("counts an agent that works on past its open card as busy, not waiting", async () => {
+    it("counts work past or behind an open card as busy, and a card with nothing running as waiting", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
@@ -884,7 +884,19 @@ describe("createAgentChatService", () => {
         const asked = service.requestChatInput({ chatSessionId: session.id, title: "Secret needed", body: "To run the checks." });
         await waitForEvent(events, (event): event is AgentChatEventEnvelope => event.event.type === "approval_request");
         await agentRuns("same-step", start + 1_000);
-        expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true }]);
+        expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: false }]);
+        expect(service.hasKeepAwakeWorkloads()).toBe(false);
+        // A subagent works on while the main agent waits on its card: the computer must stay up for it.
+        const subagent = (method: string, item: Record<string, unknown>) => mockState.emitCodexPayload({
+          jsonrpc: "2.0",
+          method,
+          params: { turnId: "turn-1", item: { type: "collabAgentToolCall", senderThreadId: "thread-1", receiverThreadIds: ["child-1"], ...item } },
+        });
+        subagent("item/started", { id: "spawn", tool: "spawnAgent", status: "inProgress", prompt: "Look into it", agentsStates: {} });
+        expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: true }]);
+        expect(service.hasKeepAwakeWorkloads()).toBe(true);
+        subagent("item/completed", { id: "wait", tool: "wait", status: "completed", prompt: null, agentsStates: { "child-1": { status: "completed", message: "Done." } } });
+        expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: true, backgroundWork: false }]);
         await agentRuns("next-step", start + 60_000);
         expect(service.listBusyFacts()).toMatchObject([{ waitingOnPerson: false }]);
         service.forceDisposeAll();

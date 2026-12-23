@@ -639,18 +639,32 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       status: "running",
       runtimeState: "running"
     )
+    // No summary is loaded (a launch, or its computer is asleep) and its roster
+    // row carries no mark, so only the known id says this chat is a scout's.
+    // Its terminal goes with it.
+    let scout = makeSession(id: "scout-chat", laneId: "lane-1", title: "Scout")
+    var scoutShell = makeSession(id: "scout-shell", laneId: "lane-1", title: "npm test")
+    scoutShell.toolType = "shell"
+    scoutShell.chatSessionId = "scout-chat"
+    let roster = RemoteRosterProject(
+      projectId: "p1", rootPath: "/tmp/p1", displayName: "P1", iconDataUrl: nil, lastOpenedAt: nil,
+      booted: true, runningCount: 0, attentionCount: 0,
+      lanes: [RemoteRosterLane(id: "lane-1", name: "Primary", color: nil, icon: nil, laneType: "worktree", branchRef: "main")],
+      chats: [RemoteRosterChat(id: "scout-chat", laneId: "lane-1", title: "Scout", provider: "claude", model: nil, toolType: "claude-chat", status: .idle, lastActivityAt: nil)]
+    )
     let input = WorkRootPresentationBuildInput(
-      localSessions: [session],
+      localSessions: [session, scout, scoutShell],
       localLanes: [lane],
       localArchivedLanes: [],
       localChatSummaries: [:],
       syncChatSummaryCache: [:],
-      activeRoster: nil,
+      activeRoster: roster,
       focusedListed: true,
       remoteMachineRepos: [],
       activeLaunches: [],
       sideChatPointerOverrides: [:],
       knownSideChatSessionIds: [],
+      knownIdentitySessionIds: ["scout-chat"],
       deletingLaneIds: [],
       focusedRosterLive: false,
       pullRequests: [],

@@ -7,6 +7,7 @@ import type {
 import type { ArchiveAndReclaimLaneArgs, ArchiveAndReclaimLaneResult } from "../../../shared/types/lanes";
 import { archivedForDays, laneCleanupChecksOn, laneFreeUpStatus } from "../../../shared/laneCleanup";
 import type { LaneAutoArchiveFacts } from "../lanes/laneService";
+import { isLaneFinishUndone } from "../lanes/laneFinishService";
 import { LaneUnsavedWorkError } from "../lanes/laneFolderRemoval";
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
@@ -88,6 +89,8 @@ function formatAge(ms: number): string {
  */
 function finishedBy(facts: LaneAutoArchiveFacts): { done: true; prMerged: boolean } | { done: false; why: string } {
   if (!facts.hasBranch) return { done: false, why: "Kept: it has no branch." };
+  // A lane whose merge to main was undone must not be auto-archived as merged.
+  if (facts.finishUndone) return { done: false, why: "Kept: its merge was undone." };
   // A later PR still in review keeps the lane, whatever an earlier one did.
   if (facts.prOpen) return { done: false, why: "Kept: its PR is still open." };
   // Squash-merged: its commits sit on no remote once GitHub deletes the
@@ -373,7 +376,11 @@ export function createLaneLifecycleScan(options: {
               keep(blocked);
               continue;
             }
-            const facts = await laneService.getAutoArchiveFacts(lane.id);
+            const rawFacts = await laneService.getAutoArchiveFacts(lane.id);
+            const facts: LaneAutoArchiveFacts = {
+              ...rawFacts,
+              finishUndone: rawFacts.finishUndone === true || isLaneFinishUndone(options.projectRoot, lane.id),
+            };
             if (facts.lastCommitAtMs != null && facts.lastCommitAtMs > activityMs) activityMs = facts.lastCommitAtMs;
             if (Date.now() - activityMs < idleMs) {
               keep(`Kept: a commit ${formatAge(Date.now() - activityMs)} ago.`);

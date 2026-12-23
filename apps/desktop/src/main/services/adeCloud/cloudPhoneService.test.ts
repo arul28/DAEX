@@ -873,8 +873,13 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
             result: { content: [{ type: "text", text: "Compiling…\nCall job_status again or job_cancel." }], isError: false },
           });
         }
-        // Second call returns completed with build log mentioning "job_cancel" earlier in the log:
-        // must STILL be recognized as terminal and NEVER polled a third time!
+        if (jobStatusCalls === 2) {
+          return Response.json({
+            result: { content: [{ type: "text", text: "Test ADE is still building and running the tests of ADE on iPhone 17 Pro after 35 s: job job-term-1.\nNext: job_status {job_id: \"job-term-1\"}; it waits up to 40 s for the result." }], isError: false },
+          });
+        }
+        // Third call returns completed with build log mentioning "job_cancel" earlier in the log:
+        // must STILL be recognized as terminal and NEVER polled a fourth time!
         return Response.json({
           state: "completed",
           result: { content: [{ type: "text", text: "note: job_cancel helper\n\n\n\n\n\n\nBuild succeeded and launched." }], isError: false },
@@ -899,7 +904,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const answer = await driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" });
     expect(answer.failed).toBe(false);
     expect(answer.text).toContain("Build succeeded");
-    expect(jobStatusCalls).toBe(2);
+    expect(jobStatusCalls).toBe(3);
 
     // Structured terminal states and error answers are always terminal.
     expect(isNomacJobStillRunning(

@@ -7,16 +7,9 @@ import { useTabCopyPin } from "../../../state/repositoryScope";
 import { useRetainedCrossMachineSlices } from "../../../state/crossMachineLanes";
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import type { AgentChatSessionSummary } from "../../../../shared/types";
-import { refreshCloudMachines } from "../../remoteTargets/useCloudMachines";
 import { cn } from "../../ui/cn";
-import { navigateToAppTarget } from "../../../lib/openExternal";
-import { workChatPath } from "../../../lib/workChatPath";
-import { useNavigate } from "react-router-dom";
-import { extractError } from "../../../lib/format";
-import { showToast } from "../../app/toast/toastStore";
-import { useOptionalWebWorkspace, useWebMachines } from "../../../webclient/workspace/WebWorkspaceContext";
 import type { CloudLaunchRecord } from "../../../../shared/accountCloudLaunches";
-import { BRAND } from "../../../../shared/brand";
+import { useFollowCloudChat } from "./useFollowCloudChat";
 
 function chatStateOfSummary(summary: AgentChatSessionSummary): LaunchChatState {
   if (summary.awaitingInput) return "waiting";
@@ -91,11 +84,6 @@ function useLaunchChatStates(sessionIds: readonly string[]): ReadonlyMap<string,
   return states;
 }
 
-/** How many 5 s reads "Open chat" waits for a new computer to be listed before it gives up. */
-const OPEN_CHAT_READS = 12;
-/** How long "Open chat" waits for a just-connected computer's chat to be listed. */
-const CONNECTED_CHAT_WAIT_MS = 15_000;
-
 /**
  * ADE Web's chats on new ADE Cloud computers for this project, above the Work
  * composer: the same setup card as the project page (computer, clone,
@@ -132,85 +120,10 @@ export function WebCloudSetupCards({ originUrl, className }: { originUrl: string
     [shown],
   );
   const chatStates = useLaunchChatStates(readySessionIds);
-  const workspace = useOptionalWebWorkspace();
-  const navigate = useNavigate();
-  const webMachines = useWebMachines();
-  // "Open chat" on a launch whose computer this tab has not connected: connect it first, then open the chat.
-  const [opening, setOpening] = useState<CloudLaunchRecord | null>(null);
-  const machineOf = (record: CloudLaunchRecord) => {
-    const machineKey = cloudIndex.computers.find((computer) => computer.instanceId === record.instanceId)?.machineKey?.toLowerCase();
-    return machineKey ? webMachines.find((machine) => machine.accountMachine?.machineKey?.toLowerCase() === machineKey) ?? null : null;
-  };
-  const openingMachine = opening ? machineOf(opening) : null;
-  const openingListed = openingMachine != null;
-  const startedRef = useRef<string | null>(null);
-  // The open the person chose last; an older connect that ends later, or one that ends after the cards unmount, opens nothing.
-  const currentOpenRef = useRef<string | null>(null);
-  useEffect(() => () => {
-    currentOpenRef.current = null;
-  }, []);
-  useEffect(() => {
-    if (!opening || !openingMachine || !workspace || startedRef.current === opening.launchId) return;
-    startedRef.current = opening.launchId;
-    const record = opening;
-    void workspace.connectMachineEntry(openingMachine).then(
-      () => {
-        if (record.sessionId && currentOpenRef.current === record.launchId) {
-          setConnectedChat({ launchId: record.launchId, sessionId: record.sessionId, laneId: record.laneId ?? null });
-        }
-      },
-      (error: unknown) => showToast({ tone: "error", title: `Couldn't connect to ${openingMachine.name}`, message: extractError(error) }),
-    ).finally(() => {
-      startedRef.current = null;
-      setOpening((current) => (current?.launchId === record.launchId ? null : current));
-    });
-  }, [opening, openingMachine, workspace]);
-  // The computer is connected; its chats reach the Work list a moment later.
-  // Work drops a chat it does not list from the address, so go there once
-  // the chat is listed (or after a wait, if it never is).
-  const [connectedChat, setConnectedChat] = useState<{ launchId: string; sessionId: string; laneId: string | null } | null>(null);
-  const slices = useRetainedCrossMachineSlices();
-  const connectedChatListed = connectedChat != null
-    && slices.some((slice) => slice.sessions.some((session) => session.id === connectedChat.sessionId));
-  useEffect(() => {
-    if (!connectedChat) return;
-    const go = () => {
-      setConnectedChat(null);
-      if (currentOpenRef.current === connectedChat.launchId) navigate(workChatPath(connectedChat.sessionId, connectedChat.laneId));
-    };
-    if (connectedChatListed) {
-      go();
-      return;
-    }
-    const timer = window.setTimeout(go, CONNECTED_CHAT_WAIT_MS);
-    return () => window.clearTimeout(timer);
-  }, [connectedChat, connectedChatListed, navigate]);
-  // A computer not listed yet: read the account's computers again every few seconds, then stop.
-  useEffect(() => {
-    if (!opening || openingListed) return;
-    refreshCloudMachines();
-    let reads = 0;
-    const timer = window.setInterval(() => {
-      reads += 1;
-      if (reads >= OPEN_CHAT_READS) {
-        window.clearInterval(timer);
-        setOpening(null);
-        showToast({ tone: "error", title: "Couldn't open the chat yet", message: `Its ${BRAND.CLOUD_NAME} computer isn't listed yet. Try again in a moment.` });
-        return;
-      }
-      refreshCloudMachines();
-    }, 5_000);
-    return () => window.clearInterval(timer);
-  }, [opening, openingListed]);
-  const openLaunchChat = (record: CloudLaunchRecord) => {
-    if (!record.sessionId) return;
-    if (!workspace) {
-      navigateToAppTarget({ kind: "chat", sessionId: record.sessionId, laneId: record.laneId ?? null });
-      return;
-    }
-    currentOpenRef.current = record.launchId;
-    setOpening(record);
-  };
+  const { openLaunchChat, openingLaunchId, followingLaunchId, timedOutLaunchId } = useFollowCloudChat({
+    entries: shown,
+    autoFollow: true,
+  });
   if (shown.length === 0) return null;
   return (
     // Above the composer, inside its dock: several cards scroll on their own so none is cut off.
@@ -226,7 +139,9 @@ export function WebCloudSetupCards({ originUrl, className }: { originUrl: string
       <CloudSetupCardList
         entries={shown}
         onOpenChat={openLaunchChat}
-        openingLaunchId={opening?.launchId ?? null}
+        openingLaunchId={openingLaunchId}
+        followingLaunchId={followingLaunchId}
+        timedOutLaunchId={timedOutLaunchId}
         onHide={hideAccountCloudLaunch}
         compact
         chatStateOf={(record) => (record.sessionId ? chatStates.get(record.sessionId) ?? null : null)}

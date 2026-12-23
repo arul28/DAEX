@@ -134,6 +134,8 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
   @Binding var attachments: [WorkChatInputAttachment]
   let placeholder: String
   var acceptsPastedImages = true
+  /// Slots a message that is being sent still holds (`workChatInputPasteImages`).
+  var reservedAttachmentCount = 0
   let sendEnabled: Bool
   let sending: Bool
   var sendAccessibilityLabel = "Send"
@@ -180,7 +182,7 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
           placeholder: placeholder,
           acceptsPastedImages: acceptsPastedImages,
           onPasteImages: { images in
-            workChatInputPasteImages(images, into: $attachments)
+            workChatInputPasteImages(images, into: $attachments, reserved: reservedAttachmentCount)
           }
         )
         // Measured height, clipped to one whole line while folded, so folding

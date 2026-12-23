@@ -466,13 +466,29 @@ export type CloudSafetyStep =
   | "first_chat"
   | "free_cap_50" | "free_cap_80" | "free_cap_100" | "free_cap_refused"
   | "blocked" | "unblocked" | "card_reused" | "blocked_returned"
-  | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network";
+  | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network"
+  | "unverified_backstop_warn" | "unverified_backstop_tripped"
+  | "free_github_gate_admitted" | "unverified_ip_rate_limited";
+
+export type CloudSafetyExtra = {
+  spendMicros?: number;
+  activeAccountCount?: number;
+  operation?: "hosted_create" | "cloud_create" | "free_model_turn";
+};
 
 /** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
 const SERVER_DISTINCT_ID = "ade-cloud-server";
 
 /** One `ade_cloud_safety` per account (or the server), step, `key` (hashed into the uuid, never sent) and hour. */
-export function captureCloudSafety(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string | null, step: CloudSafetyStep, key: string, now: number): void {
+export function captureCloudSafety(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string | null,
+  step: CloudSafetyStep,
+  key: string,
+  now: number,
+  extra?: CloudSafetyExtra,
+): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
   hold(waitUntil, (async () => {
@@ -481,7 +497,15 @@ export function captureCloudSafety(env: AnalyticsEnv, waitUntil: CloudWaitUntil,
       distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
-      properties: { client: "account", step, ...(userId ? {} : { $process_person_profile: false }), $geoip_disable: true },
+      properties: {
+        client: "account",
+        step,
+        ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
+        ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
+        ...(extra?.operation ? { operation: extra.operation } : {}),
+        ...(userId ? {} : { $process_person_profile: false }),
+        $geoip_disable: true,
+      },
     });
   })());
 }
@@ -862,6 +886,72 @@ export function captureDaexVoice(
         ...(event.durationSeconds != null ? { duration_seconds: event.durationSeconds } : {}),
         ...(event.estimatedCostMicros != null ? { estimated_cost_micros: event.estimatedCostMicros } : {}),
         latency_ms: event.latencyMs,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- Hosted Artifacts & Publish Move (`artifacts/*.ts`) ---- */
+
+export type ArtifactsAnalyticsAction =
+  | "repo_created"
+  | "repo_quota_exceeded"
+  | "repo_daily_limit"
+  | "proxy_push_limit"
+  | "proxy_upstream_error"
+  | "storage_approaching_limit"
+  | "storage_cap_hit"
+  | "publish_started"
+  | "publish_frozen"
+  | "publish_switched"
+  | "publish_aborted"
+  | "publish_conflict";
+
+export type ArtifactsAnalyticsEvent = {
+  action: ArtifactsAnalyticsAction;
+  httpStatus?: number;
+  percentUsed?: 80 | 100;
+  storageKind?: "daex" | "local";
+  reason?: string;
+};
+
+/**
+ * One `ade_artifacts` server event per account, action, hashed private key, and
+ * dedupe window (daily for storage thresholds, hourly for rejections/errors,
+ * per minute for repo create & publish transitions). Closed enums and numeric
+ * status/threshold only: never tokens, repo names, owners, slugs, or paths.
+ */
+export function captureArtifactsEvent(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: ArtifactsAnalyticsEvent,
+  key: string,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const isDaily = event.action === "storage_approaching_limit" || event.action === "storage_cap_hit";
+  const isMinute = event.action === "repo_created"
+    || event.action === "publish_started"
+    || event.action === "publish_frozen"
+    || event.action === "publish_switched"
+    || event.action === "publish_aborted";
+  const bucketMs = isDaily ? 24 * HOUR_MS : isMinute ? MINUTE_MS : HOUR_MS;
+  const bucket = Math.floor(now / bucketMs) * bucketMs;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_artifacts",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-artifacts-v1:${userId}:${event.action}:${event.reason ?? ""}:${key}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        action: event.action,
+        ...(event.httpStatus != null ? { http_status: event.httpStatus } : {}),
+        ...(event.percentUsed != null ? { percent_used: event.percentUsed } : {}),
+        ...(event.storageKind ? { storage_kind: event.storageKind } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
         $geoip_disable: true,
       },
     });

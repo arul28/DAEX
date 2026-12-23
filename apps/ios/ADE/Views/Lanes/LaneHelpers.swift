@@ -255,6 +255,23 @@ struct LanePrTag: Equatable {
   var stack: GitHubPrStackMembership? = nil
 }
 
+extension PrNavigationRequest {
+  /// The pull request a lane tag names: its row when the tag or the sender
+  /// (`prId`) knows one, and its GitHub address for a phone without that row.
+  init(tag: LanePrTag, prId: String? = nil, laneId: String?) {
+    guard let row = nonEmptyTrimmed(tag.prId) ?? nonEmptyTrimmed(prId) else {
+      self.init(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
+      return
+    }
+    self.init(
+      prId: row,
+      prNumber: tag.githubPrNumber,
+      laneId: nonEmptyTrimmed(laneId),
+      githubUrl: tag.githubUrl
+    )
+  }
+}
+
 /// Common ordering signal shared by both PR sources so a single comparator ranks
 /// either kind (open/draft first, then most-recently-updated, then highest #).
 protocol LanePrComparable {

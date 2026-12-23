@@ -21,6 +21,7 @@ import { readMcpServerRequestCard, type McpServerRequestCard } from "./mcpServer
 import { readPasswordLoginRequestCard, type PasswordLoginRequestCard } from "./passwordLoginRequest";
 import { readProjectSecretRequestCard, type ProjectSecretRequestCard } from "./projectSecretRequest";
 import { readScoutTextingRequestCard, type ScoutTextingRequestCard } from "./scoutTexting";
+import { readPublishToGithubRequestCard, type PublishToGithubRequestCard } from "./publishToGithubRequest";
 import { readApplePlanCard, type ApplePlanCardMetadata } from "./applePlan";
 import type { PendingInputRequest } from "./types/chat";
 
@@ -34,7 +35,8 @@ export type NativeInputCard =
   | { kind: "composio-connect"; card: ComposioConnectCardMetadata }
   | { kind: "cloud-lane-approval"; card: CloudLaneApprovalCardMetadata }
   | { kind: "apple-plan"; card: ApplePlanCardMetadata }
-  | { kind: "scout-texting"; card: ScoutTextingRequestCard };
+  | { kind: "scout-texting"; card: ScoutTextingRequestCard }
+  | { kind: "project-publish"; card: PublishToGithubRequestCard };
 
 export function readNativeInputCard(
   request: Pick<PendingInputRequest, "providerMetadata"> | null | undefined,
@@ -60,6 +62,8 @@ export function readNativeInputCard(
   if (applePlan) return { kind: "apple-plan", card: applePlan };
   const scoutTexting = readScoutTextingRequestCard(request);
   if (scoutTexting) return { kind: "scout-texting", card: scoutTexting };
+  const projectPublish = readPublishToGithubRequestCard(request);
+  if (projectPublish) return { kind: "project-publish", card: projectPublish };
   return null;
 }
 
@@ -77,5 +81,6 @@ export function cardShowsOwnError(card: NativeInputCard | null): boolean {
     || card?.kind === "composio-connect"
     || card?.kind === "cloud-lane-approval"
     || card?.kind === "apple-plan"
-    || card?.kind === "scout-texting";
+    || card?.kind === "scout-texting"
+    || card?.kind === "project-publish";
 }

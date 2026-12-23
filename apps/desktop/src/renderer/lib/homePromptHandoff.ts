@@ -5,6 +5,7 @@ import type { ModelPickerSelection } from "../components/shared/ModelPicker/Mode
 import type { NativeControlState } from "./draftLaunchJobs";
 import { arePathsEqual } from "./pathUtils";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { accountProjectListUserId } from "../state/accountProjectListClient";
 
 /**
  * Carries a prompt submitted from the Home composer into the destination chat
@@ -34,6 +35,14 @@ export type HomePromptHandoffTarget =
 export type HomePromptLaunch = ModelPickerSelection & {
   pick: QuickPromptProjectPick | null;
   laneMode: "new-lane" | "primary" | null;
+  /** Optional operation id generated per submit so retries never duplicate project/launch creation. */
+  operationId?: string | null;
+  /** Explicit execution destination chosen in Home, independent of storage preference. */
+  executionDestination?: "local" | "cloud" | null;
+  /** Explicit DAEX Cloud size pinned from Home (e.g. "small" on Enter #1). */
+  cloudSizeId?: string | null;
+  /** Explicit DAEX Cloud OS pinned from Home ("linux" or "mac"). */
+  cloudOs?: "linux" | "mac" | null;
   reasoningEffort: string | null;
   fastTier: FastTier | null;
   // Preserve provider-specific modes that cannot round-trip through a generic tier.
@@ -58,7 +67,158 @@ export type HomePromptHandoff = {
   attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
   createdAt: number;
+  /** Fired once the destination pane holds the prompt and has submitted it: Home can clear its box. */
+  onLaunchAccepted?: () => void;
+  /** Fired if the destination pane rejects or cancels automatic submission. */
+  onLaunchRejected?: (reason: string | null) => void;
 };
+
+const PENDING_OP_STORAGE_PREFIX = "ade:home:pending-op:v2:";
+const PENDING_HANDOFF_STORAGE_PREFIX = "ade:home:pending-handoff:v1:";
+const PENDING_OP_TTL_MS = 24 * 60 * 60_000;
+
+function pendingOpKey(accountUserId: string | null | undefined): string {
+  return `${PENDING_OP_STORAGE_PREFIX}${accountUserId?.trim() || "anon"}`;
+}
+
+function pendingHandoffKey(): string {
+  return `${PENDING_HANDOFF_STORAGE_PREFIX}${accountProjectListUserId() || "anon"}`;
+}
+
+function persistPendingHandoff(entry: HomePromptHandoff | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = pendingHandoffKey();
+    if (!entry) {
+      window.sessionStorage.removeItem(key);
+      return;
+    }
+    const { onLaunchAccepted: _a, onLaunchRejected: _r, ...serializable } = entry;
+    window.sessionStorage.setItem(key, JSON.stringify(serializable));
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+
+function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const key = pendingHandoffKey();
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HomePromptHandoff | null;
+    if (!parsed || typeof parsed.id !== "string" || typeof parsed.createdAt !== "number" || !parsed.target) {
+      window.sessionStorage.removeItem(key);
+      return null;
+    }
+    if (Date.now() - parsed.createdAt > HANDOFF_TTL_MS) {
+      window.sessionStorage.removeItem(key);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One send from Home that is not a running chat yet: the ids its tries share,
+ * and the project it already made. A retry takes the project up again instead
+ * of making a second one, also after a reload. It ends when the chat's
+ * computer took the launch, on a cleared draft, or when the person asks for
+ * something else (`projectKey`).
+ */
+export type PendingHomeOperation = {
+  /** The launch's id: another prompt gets another one. */
+  requestId: string;
+  /** The project create's id: it stays while the project asked for is the same. */
+  createRequestId: string;
+  projectKey: string;
+  launchKey: string;
+  createdAt: number;
+  phase: "started" | "creating" | "created" | "opened";
+  /** The name settled for the project: a name made from the prompt can differ on a second ask. */
+  projectName?: string;
+  createdProject?: { id: string; name: string; remoteUrl: string };
+  /** The project's folder on this computer. */
+  rootPath?: string;
+};
+
+function newOperationId(now: number): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `home-op-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** The send this account has open in this browser tab, or null. */
+export function readPendingHomeOperation(accountUserId: string | null | undefined): PendingHomeOperation | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const row = JSON.parse(window.sessionStorage.getItem(pendingOpKey(accountUserId)) ?? "null") as PendingHomeOperation | null;
+    const age = typeof row?.createdAt === "number" ? Date.now() - row.createdAt : Number.POSITIVE_INFINITY;
+    return row && row.requestId && row.createRequestId && row.projectKey && age < PENDING_OP_TTL_MS ? row : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingHomeOperation(accountUserId: string | null | undefined, operation: PendingHomeOperation): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(pendingOpKey(accountUserId), JSON.stringify(operation));
+  } catch {
+    // No session storage: a retry on this page still shares the ids it was given.
+  }
+}
+
+/**
+ * The operation a send belongs to. The same project and prompt take up the
+ * open one. The same project with another prompt keeps the project, with a
+ * new launch id, so the new words are never read as a repeat of the old ones.
+ */
+export function beginPendingHomeOperation(
+  accountUserId: string | null | undefined,
+  keys: { projectKey: string; launchKey: string },
+): PendingHomeOperation {
+  const now = Date.now();
+  const open = readPendingHomeOperation(accountUserId);
+  if (open?.projectKey === keys.projectKey && open.launchKey === keys.launchKey) return open;
+  const requestId = newOperationId(now);
+  const operation: PendingHomeOperation = open?.projectKey === keys.projectKey
+    ? { ...open, requestId, launchKey: keys.launchKey, createdAt: now }
+    : { requestId, createRequestId: requestId, ...keys, createdAt: now, phase: "started" };
+  writePendingHomeOperation(accountUserId, operation);
+  return operation;
+}
+
+/** Records how far the open send came. Another send's progress is left alone. */
+export function notePendingHomeOperation(
+  accountUserId: string | null | undefined,
+  requestId: string | null | undefined,
+  progress: Partial<Pick<PendingHomeOperation, "phase" | "projectName" | "createdProject" | "rootPath" | "createRequestId">>,
+): void {
+  const open = readPendingHomeOperation(accountUserId);
+  if (!requestId || open?.requestId !== requestId) return;
+  writePendingHomeOperation(accountUserId, { ...open, ...progress });
+}
+
+/** Ends the open send: its launch was taken, or the person gave it up. */
+export function clearPendingHomeOperation(accountUserId: string | null | undefined, requestId?: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = pendingOpKey(accountUserId);
+    if (requestId) {
+      const raw = window.sessionStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { requestId?: unknown } | null;
+        if (parsed && parsed.requestId !== requestId) return;
+      }
+    }
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage access errors.
+  }
+}
 
 let pendingHandoff: HomePromptHandoff | null = null;
 let handoffSeq = 0;
@@ -81,12 +241,18 @@ function expirePending(): void {
   const expired = pendingHandoff;
   if (!expired) return;
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
+  expired.onLaunchRejected?.("expired");
   for (const listener of expiredListeners) listener(expired);
 }
 
 function pruneExpired(): void {
+  if (!pendingHandoff) {
+    const restored = restorePendingHandoffFromStorage();
+    if (restored) pendingHandoff = restored;
+  }
   if (pendingHandoff && Date.now() - pendingHandoff.createdAt > HANDOFF_TTL_MS) expirePending();
 }
 
@@ -98,6 +264,8 @@ export function queueHomePromptHandoff(input: {
   action?: HomePromptHandoffAction;
   attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
+  onLaunchAccepted?: () => void;
+  onLaunchRejected?: (reason: string | null) => void;
 }): HomePromptHandoff {
   handoffSeq += 1;
   const entry: HomePromptHandoff = {
@@ -110,8 +278,11 @@ export function queueHomePromptHandoff(input: {
     attachments: input.attachments ? [...input.attachments] : [],
     target: input.target,
     createdAt: Date.now(),
+    ...(input.onLaunchAccepted ? { onLaunchAccepted: input.onLaunchAccepted } : {}),
+    ...(input.onLaunchRejected ? { onLaunchRejected: input.onLaunchRejected } : {}),
   };
   pendingHandoff = entry;
+  persistPendingHandoff(entry);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
   if (!input.action) setHomeSendCover({ handoff: entry, phase: "waiting" });
@@ -182,15 +353,20 @@ export function peekHomePromptHandoff(): HomePromptHandoff | null {
 // A prompt queued under one account never reaches, or restores into, another's.
 registerAccountOwnedCache("homePromptHandoff", () => {
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
   if (sendCover) setHomeSendCover(null);
 });
 
 export function clearHomePromptHandoff(id?: string): void {
-  if (!pendingHandoff) return;
+  if (!pendingHandoff) {
+    if (!id) persistPendingHandoff(null);
+    return;
+  }
   if (id && pendingHandoff.id !== id) return;
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
 }
@@ -227,6 +403,7 @@ export function claimHomePromptHandoff(
   if (!predicate(pendingHandoff)) return null;
   const claimed = pendingHandoff;
   pendingHandoff = null;
+  persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
   return claimed;

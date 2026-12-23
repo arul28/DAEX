@@ -100,6 +100,14 @@ export function parseWebPath(pathAndQuery: string): DeeplinkTarget | null {
     const sessionId = params.get("sessionId");
     if (sessionId) {
       const laneId = params.get("laneId");
+      if (params.get("call") === "1") {
+        return {
+          kind: "call",
+          targetKind: "session",
+          sessionId,
+          ...(laneId ? { laneId } : {}),
+        };
+      }
       const event = parseNonNegativeInt(params.get("event"));
       const offset = parseNonNegativeInt(params.get("offset"));
       return {
@@ -125,7 +133,7 @@ export function parseWebPath(pathAndQuery: string): DeeplinkTarget | null {
     return linkToken ? { kind: "lane-share-link", token: linkToken } : null;
   }
 
-  // One scout (`targetToWebPath`'s `bot`): the id is checked by the deeplink grammar.
+  // One scout (`targetToWebPath`'s `bot` or `call` with `targetKind: "bot"`).
   if (pathname.startsWith(BOT_ROUTE_PREFIX)) {
     let botId: string;
     try {
@@ -133,7 +141,10 @@ export function parseWebPath(pathAndQuery: string): DeeplinkTarget | null {
     } catch {
       return null;
     }
-    return isBotId(botId) ? { kind: "bot", botId } : null;
+    if (!isBotId(botId)) return null;
+    return params.get("call") === "1"
+      ? { kind: "call", targetKind: "bot", botId }
+      : { kind: "bot", botId };
   }
 
   if (pathname === "/prs") {

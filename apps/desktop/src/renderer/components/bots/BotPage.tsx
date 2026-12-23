@@ -27,6 +27,7 @@ import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
+import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
@@ -415,6 +416,14 @@ function BotPageBody({
     return "opened";
   });
   const location = useLocation();
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("call") !== "1") return;
+    requestPendingVoiceCall({ kind: "bot", botId });
+    params.delete("call");
+    const nextSearch = params.toString();
+    navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ""}${location.hash}`, { replace: true });
+  }, [botId, location.hash, location.pathname, location.search, navigate]);
   useEffect(() => {
     if (frame || new URLSearchParams(location.search).get("panel") !== "computer") return;
     showComputer();

@@ -411,7 +411,7 @@ function attachFlags(input: TypedToolInput): { flags: string[] } | { error: stri
 export const MACHINES_TOOL_NAME = "machines_list";
 
 /** How long `projects_clone` lets the clone run: git's own five minutes, plus registering the project. */
-const CLONE_TIMEOUT_MS = 6 * 60_000;
+export const CLONE_TIMEOUT_MS = 6 * 60_000;
 
 export const TYPED_TOOLS: readonly TypedTool[] = [
   // result: { projects: [{ projectId, displayName, rootPath, lastOpenedAt, exists, gitOriginUrl }], hiddenMissing }
@@ -443,12 +443,12 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "projects_clone",
     title: "Clone a repository",
-    description: "Clones a GitHub repository here, with this machine's GitHub sign-in, as a new project.",
+    description: "Clones or reuses a GitHub or DAEX private project here.",
     machineWide: true,
     write: true,
     properties: {
-      repo: { type: "string", description: "GitHub URL or owner/name." },
-      path: { type: "string", description: "Parent folder. Default: beside other projects." },
+      repo: { type: "string", description: "GitHub owner/name, DAEX or GitHub URL, or account project." },
+      path: { type: "string", description: "Parent folder. Defaults to the Projects folder." },
       name: { type: "string", description: "Folder name." },
     },
     required: ["repo"],
@@ -456,7 +456,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const repo = word(input, "repo");
       if ("error" in repo) return repo;
       const argv = ["projects", "clone", repo.value];
-      const folder = nonEmptyString(input.path);
+      if (input.path && input.cloneDir) return { error: "Choose either path or cloneDir." };
+      const folder = nonEmptyString(input.cloneDir) ?? nonEmptyString(input.path);
       if (folder) argv.push(freeText("--path", folder));
       const name = optionalWord(input, "name");
       if ("error" in name) return name;

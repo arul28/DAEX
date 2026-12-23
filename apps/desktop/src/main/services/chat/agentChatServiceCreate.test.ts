@@ -38,6 +38,7 @@ import { readT3Source } from "../onboarding/t3Source";
 import { createSessionService } from "../sessions/sessionService";
 import { createPrChatLinkStore } from "../prs/prChatLinkStore";
 import type { HarnessPreset } from "../../../shared/harnessPresets";
+import { resolveClaudeCliModelAlias } from "../../../shared/claudeCliModels";
 import {
 } from "../../../shared/modelRegistry";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -442,6 +443,22 @@ describe("createAgentChatService", () => {
       expect(service.listThreadComments({ sessionId: session.id })).toHaveLength(1);
       service.forceDisposeAll();
     });
+  });
+
+  // A newer app can ask a computer on an older build for a model that build has no row for. Matched to the nearest
+  // row, an Opus 5.6 chat ran, and billed, as Opus 5 with no word of it.
+  it.each([
+    ["a model newer than this build runs as itself", "anthropic/claude-opus-9-9", "claude-opus-9-9"],
+    ["a dated snapshot of a known model runs as that model", "anthropic/claude-opus-5-20260301", "claude-opus-5"],
+  ])("%s", async (_label, modelId, runs) => {
+    installClaudeResponseFixture({ sdkSessionId: "sdk-newer-model", responseText: "Done." });
+    const { service } = createService();
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "", modelId });
+    await service.runSessionTurn({ sessionId: session.id, text: "Go." });
+    // The harness stubs the launch's last step (`resolveClaudeCliModel`), so the real alias table runs here.
+    const launched = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0] as { model?: string } | undefined;
+    expect(resolveClaudeCliModelAlias(launched?.model, null)).toBe(runs);
+    service.forceDisposeAll();
   });
 
   it("reports a persisted terminal turn through the content-free settlement hook", async () => {

@@ -220,7 +220,7 @@ function AdeCloudCard({ choice, disabled }: { choice: AdeCloudLaneChoice; disabl
       </div>
       {/* The reason it is off is read here, not only in a tooltip. */}
       <div className={cn("mt-1 text-[10px] leading-snug", available ? "truncate text-muted-fg/60" : "whitespace-normal text-amber-300/80")}>
-        {available ? choice.detail : publish ? "Publish to GitHub first" : choice.unavailableReason}
+        {available ? choice.detail : publish ? "Publish to GitHub to use Cloud" : choice.unavailableReason}
       </div>
     </button>
   );

@@ -466,8 +466,11 @@ export class ProjectRegistry {
     if (options?.skipOrigins) return this.read().projects;
     // Each record reads its origin from the project's git config (mtime-cached);
     // a refused project's folder is not read, and keeps its saved origin.
-    return this.read().projects.map((record) =>
-      withCanonicalOrigin(record, { readFolder: !this.folderReadSkip(record.projectId, record.rootPath) }));
+    return this.read().projects.map((record) => this.withCurrentOrigin(record));
+  }
+
+  private withCurrentOrigin(record: ProjectRecord): ProjectRecord {
+    return withCanonicalOrigin(record, { readFolder: !this.folderReadSkip(record.projectId, record.rootPath) });
   }
 
   /**
@@ -504,13 +507,16 @@ export class ProjectRegistry {
     );
   }
 
+  // One record's lookup reads only that project's git config, not every project's.
   get(projectId: ProjectId): ProjectRecord | null {
-    return this.list().find((record) => record.projectId === projectId) ?? null;
+    const record = this.read().projects.find((candidate) => candidate.projectId === projectId);
+    return record ? this.withCurrentOrigin(record) : null;
   }
 
   findByRootPath(rootPath: string): ProjectRecord | null {
     const normalized = normalizeRoot(rootPath);
-    return this.list().find((record) => record.rootPath === normalized) ?? null;
+    const record = this.read().projects.find((candidate) => candidate.rootPath === normalized);
+    return record ? this.withCurrentOrigin(record) : null;
   }
 
   /**
@@ -696,6 +702,12 @@ export class ProjectRegistry {
       return { file, result: next };
     });
     return updated ? withCanonicalOrigin(updated) : null;
+  }
+
+  /** Read the origin of `rootPath` again at the next list: DAEX just changed it. */
+  invalidateOriginCache(rootPath: string): void {
+    fileOriginChecks.delete(rootPath);
+    gitOriginCheckedAt.delete(rootPath);
   }
 
   /**

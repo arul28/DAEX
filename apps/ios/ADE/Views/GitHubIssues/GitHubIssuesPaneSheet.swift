@@ -214,7 +214,7 @@ struct GitHubIssueListRow: View {
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
         HStack(spacing: 6) {
-          Text("#\(issue.number)")
+          Text(verbatim: "#\(issue.number)")
             .font(.caption.monospacedDigit())
             .foregroundStyle(ADEColor.textMuted)
           if let age = githubIssueRelativeAge(issue.updatedAt ?? issue.createdAt) {
@@ -270,6 +270,8 @@ struct GitHubIssueDetailScreen: View {
   let repo: GitHubRepoRefDTO
   /// Read live: the write-access check can finish after this screen opens.
   @ObservedObject var store: GitHubIssuesPaneStore
+  /// The caller read the issue for this screen, so only its comments load.
+  private let initialIsFresh: Bool
 
   @State private var issue: GitHubIssueRow
   @State private var comments: [GitHubIssueCommentDTO] = []
@@ -279,10 +281,17 @@ struct GitHubIssueDetailScreen: View {
   @State private var busy = false
   @State private var errorMessage: String?
 
-  init(repo: GitHubRepoRefDTO, initial: GitHubIssueRow, store: GitHubIssuesPaneStore) {
+  init(repo: GitHubRepoRefDTO, initial: GitHubIssueRow, store: GitHubIssuesPaneStore, initialIsFresh: Bool = false) {
     self.repo = repo
     self.store = store
+    self.initialIsFresh = initialIsFresh
     _issue = State(initialValue: initial)
+  }
+
+  /// What a write-access answer depends on: the phone can move to another computer while this is open.
+  private struct WriteAccessInputs: Equatable {
+    let machineKey: String?
+    let connected: Bool
   }
 
   private var canWrite: Bool? { store.canWrite }
@@ -315,7 +324,7 @@ struct GitHubIssueDetailScreen: View {
     }
     .scrollContentBackground(.hidden)
     .adeAtmosphericBackground(.sheet)
-    .navigationTitle("#\(issue.number)")
+    .navigationTitle(Text(verbatim: "#\(issue.number)"))
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { toolbar }
     .alert("Couldn\u{2019}t save", isPresented: Binding(
@@ -347,7 +356,11 @@ struct GitHubIssueDetailScreen: View {
         Text(errorMessage ?? "")
       }
     }
-    .task(id: issue.number) { await load() }
+    .task(id: issue.number) { await load(readsIssue: !initialIsFresh) }
+    .task(id: WriteAccessInputs(
+      machineKey: syncService.focusedMachineKey,
+      connected: syncService.connectionState == .connected
+    )) { await store.ensureWriteAccess() }
   }
 
   @ToolbarContentBuilder
@@ -504,8 +517,8 @@ struct GitHubIssueDetailScreen: View {
 
   // MARK: Actions
 
-  private func load() async {
-    if let fresh = try? await syncService.fetchGitHubIssue(repo, number: issue.number) {
+  private func load(readsIssue: Bool = true) async {
+    if readsIssue, let fresh = try? await syncService.fetchGitHubIssue(repo, number: issue.number) {
       issue = fresh
       onChange(fresh)
     }
@@ -522,6 +535,7 @@ struct GitHubIssueDetailScreen: View {
     busy = true
     defer { busy = false }
     do {
+      try store.requireWriteAccess()
       let updated = try await syncService.updateGitHubIssue(
         repo,
         number: issue.number,
@@ -541,6 +555,7 @@ struct GitHubIssueDetailScreen: View {
     busy = true
     defer { busy = false }
     do {
+      try store.requireWriteAccess()
       let comment = try await syncService.commentOnGitHubIssue(repo, number: issue.number, body: body)
       comments.append(comment)
       draft = ""

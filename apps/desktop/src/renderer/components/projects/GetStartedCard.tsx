@@ -53,7 +53,7 @@ function openAccountProject(project: { id: string; name: string }): void {
  * `priorWork` is a real chat already sent (the account's chat session count
  * on Desktop), never a saved folder: a new folder is not a chat.
  */
-export function useGetStartedState({ priorWork }: { priorWork: boolean | null }) {
+export function useGetStartedState({ priorWork, localProjectCount = 0 }: { priorWork: boolean | null; localProjectCount?: number }) {
   const github = useGithubAccountApp();
   const list = useAccountProjectList();
   const launches = useAccountCloudLaunches();
@@ -68,12 +68,12 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
   // A `gh` login or token on this computer already reaches GitHub: no "Connect GitHub" step for it.
   const localGithub = useLocalGithubReachable();
   const githubDone = github.connected || localGithub === true;
-  const projectDone = projects.length > 0;
+  const projectDone = projects.length > 0 || localProjectCount > 0;
   const chatDone = priorWork === true || launches.entries.some((entry) => Boolean(entry.record?.sessionId)) || cloudLanes.computers.length > 0
     || savedChats.length > 0;
   const allDone = projectDone && chatDone;
   // Unknown is not "to do": the card waits for the reads before it shows.
-  const known = github.loaded && localGithub != null && list.state === "ready" && launches.known && priorWork != null;
+  const known = list.state === "ready" && launches.known && priorWork != null;
   useEffect(() => {
     // Only once every read is in: a step still loading never counts as done for good.
     if (!allDone || !known || !accountProjectListUserId()) return;
@@ -138,30 +138,12 @@ export function GetStartedCard({
   const firstProject = projects[0] ?? null;
   const steps: SetupStep[] = [
     {
-      id: "github",
-      title: githubDone ? (github.status?.githubLogin ? `GitHub connected as ${github.status.githubLogin}` : "GitHub connected") : "Connect GitHub",
-      hint: !githubDone && github.phase.kind === "failed" ? githubSignInFailureDetail(github.phase) : undefined,
-      state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
-      action: githubDone ? undefined : (
-        <button
-          type="button"
-          className="kit-btn kit-btn-primary"
-          data-size="sm"
-          disabled={connecting}
-          onClick={() => connectGithubForCloud("home_card")}
-        >
-          <GithubLogo size={13} aria-hidden />
-          {connecting ? "Finish on GitHub…" : "Connect GitHub"}
-        </button>
-      ),
-    },
-    {
       id: "project",
-      title: projectDone && firstProject ? `Added ${firstProject.owner}/${firstProject.name}` : "Add a project",
-      hint: projectDone ? undefined : `Paste a public GitHub URL or choose a connected repository.`,
+      title: projectDone && firstProject ? `Added ${firstProject.name}` : projectDone ? "Project added" : "Add a project",
+      hint: projectDone ? undefined : "Start a new project, open a local folder, or choose a GitHub repository.",
       state: projectDone ? "done" : "todo",
       action: projectDone ? undefined : (
-        <button type="button" className={githubDone ? "kit-btn kit-btn-primary" : "kit-btn"} data-size="sm" onClick={onAddProject}>
+        <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={onAddProject}>
           Add a project
         </button>
       ),
@@ -177,7 +159,7 @@ export function GetStartedCard({
               onClick={() => void addRepo(repo)}
             >
               {repo.private ? <Lock size={11} aria-hidden /> : <GithubLogo size={11} aria-hidden />}
-              <span>{addingRepo === repo.fullName ? `Adding ${repo.name}…` : repo.fullName}</span>
+              <span>{addingRepo === repo.fullName ? `Adding ${repo.name}...` : repo.fullName}</span>
             </button>
           ))}
         </div>
@@ -194,6 +176,24 @@ export function GetStartedCard({
         </button>
       ),
     },
+    ...(!githubDone ? [{
+      id: "github",
+      title: "Connect GitHub (optional)",
+      hint: github.phase.kind === "failed" ? githubSignInFailureDetail(github.phase) : "Browse repositories and pull requests.",
+      state: connecting ? "running" as const : github.phase.kind === "failed" ? "failed" as const : "todo" as const,
+      action: (
+        <button
+          type="button"
+          className="kit-btn kit-btn-ghost"
+          data-size="sm"
+          disabled={connecting}
+          onClick={() => connectGithubForCloud("home_card")}
+        >
+          <GithubLogo size={13} aria-hidden />
+          {connecting ? "Finish on GitHub..." : "Connect GitHub"}
+        </button>
+      ),
+    }] : []),
   ];
 
   return (

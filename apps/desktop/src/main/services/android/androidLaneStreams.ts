@@ -480,6 +480,13 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
         hold.adaptiveKbps = bitrateKbps >= machineCapKbps() ? null : Math.round(bitrateKbps);
         await retune(laneId);
       },
+      /** The relay must not step the cap down again before a step can take effect. */
+      capRestartIntervalMs: RECAP_MIN_INTERVAL_MS,
+      /** A stream between two sessions has a keyframe on its way, so it counts as asked. */
+      requestStreamKeyframe: async ({ laneId }) => {
+        const serial = deps.peekLane(laneId)?.streamSerial ?? null;
+        return { applied: serial !== null && streams.requestKeyframe(serial) };
+      },
     } satisfies AppleStreamOwningService,
 
     /** The machine's remote cap, for the relay's ceiling. */

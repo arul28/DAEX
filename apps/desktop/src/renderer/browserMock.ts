@@ -221,6 +221,7 @@ import { MOCK_STREAM_URL, createMockAndroidEmulator } from "./browserMockAndroid
 import { createMockMacScreen } from "./browserMockMacScreen";
 import { MOCK_PROMO_MILLI, applyBrowserMockCloud } from "./browserMockCloud";
 import { applyBrowserMockGithubConnect } from "./browserMockGithubConnect";
+import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
@@ -1455,13 +1456,16 @@ if (BROWSER_MOCK_DEMO && typeof window !== "undefined") {
     }
     // The demo has no clipboard hand-off to explain, and never shows unasked notices or "What's new" modals.
     prefs.launchPromptClipboardNoticeEnabled = false;
+    // `?mockWeb` shows DAEX Web's own first picture, as a new account sees it.
+    const webFirstPicture = browserMockFlag("mockWeb");
+    if (webFirstPicture && prefs.interfacePreferences) delete prefs.interfacePreferences.scene;
     window.localStorage.setItem(key, JSON.stringify(prefs));
     markPrivacyPolicyNoticeSeen();
     markUnaskedShown();
     // One fixed window picture, so every visit (and every captured frame)
     // looks the same, unless the visitor picked one. The preference stores
     // keep their own copy, so the picture is set through them once they exist.
-    if (prefs.interfacePreferences?.scene?.choiceMade !== true) {
+    if (!webFirstPicture && prefs.interfacePreferences?.scene?.choiceMade !== true) {
       const scene = {
         ...DEFAULT_SCENE_PREFERENCES,
         mode: "image" as const,
@@ -2850,9 +2854,10 @@ function browserMockOpenActivityItem(item: { id?: string; laneId?: string | null
 /**
  * `?mockFirstRun&mockGate`: a fresh computer. No project is open and nothing
  * is in recents yet, so setup lands on Home with only what it added.
+ * `?mockNoProjects` is the same computer after setup.
  */
 function browserMockFreshComputer(): boolean {
-  return browserMockFlag("mockFirstRun") && browserMockFlag("mockGate");
+  return browserMockFlag("mockNoProjects") || (browserMockFlag("mockFirstRun") && browserMockFlag("mockGate"));
 }
 
 function readBrowserMockWelcomeVideoState() {
@@ -9630,7 +9635,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       }),
       getWelcomeVideoState: async () => {
         const state = readBrowserMockWelcomeVideoState();
-        if (BROWSER_MOCK_DEMO) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
+        if (BROWSER_MOCK_DEMO && !browserMockFirstRun()) return { ...state, completedAt: state.completedAt ?? new Date().toISOString() };
         // `?mockFirstRun` previews first-run setup on top of the gate.
         if (browserMockFirstRun()) return { ...state, completedAt: null, dismissedAt: null };
         // The gate's previews and the ADE Cloud dashboard preview (`?mockCloud=`) skip the welcome.
@@ -13331,6 +13336,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       longPress: resolved({ ok: true as const, action: "long-press" as const, durationMs: 1000 }),
       typeText: resolved({ ok: true as const }),
       drag: resolved({ ok: true as const }),
+      touch: resolved({ ok: true as const }),
       swipe: resolved({ ok: true as const }),
       selectPoint: resolvedArg({} as any),
       openDevice: resolvedArg({
@@ -15272,6 +15278,114 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       onChange: noop,
     },
     music: createBrowserMockMusic(),
+    projects: (() => {
+      const defaultFolders = new Map<string, string>();
+      const folderKey = (targetId?: string | null) => targetId?.trim() || "__local__";
+      const readFolder = (targetId?: string | null) => defaultFolders.get(folderKey(targetId)) ?? "/Users/mock/Projects";
+      return {
+        createHosted: async (args: { name: string; defaultBranch?: string; initialSeed?: boolean }) => {
+          const stableId = `mock${Date.now().toString(36)}`.padEnd(24, "0").slice(0, 24);
+          const name = (args?.name ?? "project").trim() || "project";
+          const remoteUrl = `https://git.ade-app.dev/p/${stableId}.git`;
+          return {
+            project: {
+              id: `ap_${"0".repeat(32)}`,
+              stableId,
+              storageKind: "daex" as const,
+              host: "git.ade-app.dev",
+              repoId: null,
+              repoKey: `repo:git.ade-app.dev/p/${stableId}`,
+              owner: "p",
+              name,
+              defaultBranch: args?.defaultBranch ?? "main",
+              addedAt: Date.now(),
+              removedAt: null,
+              mergedInto: null,
+              aliases: [`repo:git.ade-app.dev/p/${stableId}`],
+              copies: [],
+            },
+            remoteUrl,
+            cursor: 1,
+          };
+        },
+        nameFromPrompt: async (args: { prompt: string; modelId?: string | null }) => {
+          const words = (args?.prompt ?? "").toLowerCase().replace(/[^a-z0-9\s]+/g, " ").trim().split(/\s+/).filter(Boolean).slice(0, 4);
+          return { name: words.join("-") || "new-project", source: "fallback" as const, modelId: null };
+        },
+        planCopy: async (req: { projectName?: string | null; parentOverride?: string | null; exactDestination?: string | null; targetId?: string | null }) => {
+          const base = req?.parentOverride?.trim() || readFolder(req?.targetId);
+          const leaf = (req?.projectName ?? "project").trim() || "project";
+          const displayPath = req?.exactDestination?.trim() || `${base.replace(/\/+$/, "")}/${leaf}`;
+          return {
+            placement: "clone" as const,
+            planId: `mock-plan-${Date.now()}`,
+            expiresAt: Date.now() + 5 * 60_000,
+            displayPath,
+            foundMatchPath: null,
+            matches: [],
+            reason: null,
+          };
+        },
+        ensureCopy: async (req: { planId: string; chosenMatch?: string | null; targetId?: string | null }) => {
+          const displayPath = req?.chosenMatch?.trim() || `${readFolder(req?.targetId)}/project`;
+          return {
+            jobId: `mock-copy-${Date.now()}`,
+            stage: "ready" as const,
+            sequence: 1,
+            displayPath,
+            result: {
+              rootPath: displayPath,
+              projectId: "mock-project-copy",
+              displayName: displayPath.split("/").filter(Boolean).pop() ?? "project",
+              alreadyExisted: false,
+            } as any,
+          };
+        },
+        copyStatus: async (jobId: string) => ({
+          jobId,
+          stage: "ready" as const,
+          sequence: 1,
+          displayPath: readFolder(null),
+        }),
+        cancelCopy: async (jobId: string) => ({
+          jobId,
+          stage: "cancelled" as const,
+          sequence: 1,
+          displayPath: readFolder(null),
+        }),
+        getDefaultFolder: async (targetId?: string | null) => readFolder(targetId),
+        setDefaultFolder: async (dir: string | null, targetId?: string | null) => {
+          const key = folderKey(targetId);
+          if (!dir || !dir.trim()) {
+            defaultFolders.delete(key);
+            return readFolder(targetId);
+          }
+          const trimmed = dir.trim();
+          defaultFolders.set(key, trimmed);
+          return trimmed;
+        },
+        browseFolders: async (input: { partialPath?: string } = {}, targetId?: string | null) => {
+          const fallback = readFolder(targetId);
+          const raw = (input?.partialPath ?? "").trim();
+          const dir = !raw || raw === "~" ? fallback : raw;
+          const normalized = dir.replace(/\/+$/, "") || "/";
+          const slash = normalized.lastIndexOf("/");
+          const parentPath = slash > 0 ? normalized.slice(0, slash) : normalized === "/" ? null : "/";
+          return {
+            inputPath: raw || fallback,
+            resolvedPath: normalized,
+            directoryPath: normalized,
+            parentPath,
+            exactDirectoryPath: normalized,
+            openableProjectRoot: null,
+            entries: [
+              { name: "app", fullPath: `${normalized}/app`, isGitRepo: true },
+              { name: "sandbox", fullPath: `${normalized}/sandbox`, isGitRepo: false },
+            ],
+          };
+        },
+      };
+    })(),
     // Recovery screen + hard reset scenarios (`?adeRecovery=<state>`; see
     // browserMockRecovery.ts for every recovery and brain-down preview URL).
     ...createBrowserMockRecoveryBridges(),
@@ -15286,6 +15400,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockCloud((window as any).ade); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockGithubConnect((window as any).ade); // `?mockGithubConnect=`: Connect GitHub and its repositories
   applyBrowserMockRestingScoutChat((window as any).ade);
+  // `?mockProjectCopy=`, `?mockAccountProjects`, `?mockPublishCard`: the project flows.
+  applyBrowserMockProjectFlows((window as any).ade, { recents: BROWSER_MOCK_RECENT_PROJECTS, openProject: MOCK_PROJECT, sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });
   applyBrowserMockProjectMove((window as any).ade); // `?mockProjectMove=`: Rename folder… and Move project…
   // `?mockToolsPane=`: the Work tools catalogue across machines.
   applyBrowserMockToolsPane((window as any).ade, { sessions: MOCK_SESSIONS, emitChatEvent: emitBrowserMockChatEvent });

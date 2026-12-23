@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GitHubRemoteStatus } from "../../shared/types";
+import { isDaexHostedRemote } from "../../shared/codeHost";
 import { arePathsEqual } from "./pathUtils";
 import { useActiveRepositoryTab, useTabCopyPin } from "../state/repositoryScope";
 
@@ -8,10 +9,10 @@ export type UseGithubProjectRemoteResult = {
   // True when a GitHub origin is configured (status.repo != null).
   hasGitHubRemote: boolean | null;
   // True when the project has ANY origin remote — including non-GitHub
-  // (GitLab/Bitbucket). Used to hide the Publish CTA when an origin already
-  // exists but we just can't parse it as GitHub; otherwise the publish flow
-  // throws remote_already_exists from the server.
+  // (DAEX-hosted, GitLab, Bitbucket).
   hasOrigin: boolean | null;
+  // True when the project's remote is DAEX-hosted private sync.
+  isDaexHosted: boolean;
   refresh: () => void;
 };
 
@@ -60,6 +61,8 @@ export function useGithubProjectRemote(
   const refresh = useCallback(() => {
     setRefreshKey((value) => value + 1);
   }, []);
+
+  useEffect(() => window.ade.project.onAccountListChanged?.(refresh), [refresh]);
 
   useEffect(() => {
     const readPin = tabPinRef.current;
@@ -113,13 +116,24 @@ export function useGithubProjectRemote(
 
   if (projectRoot && namedRepository) {
     const onGitHub = tab?.kind === "account" && tab.repoKeys.some((key) => key.toLowerCase().startsWith("repo:github.com/"));
-    return { loading: false, hasGitHubRemote: onGitHub, hasOrigin: true, refresh };
+    const onDaex = !onGitHub && tab?.kind === "account" && tab.repoKeys.some((key) => isDaexHostedRemote(key));
+    const isLocalOnly = tab?.kind === "account" && tab.repoKeys.every((key) => key.startsWith("local:"));
+    return {
+      loading: false,
+      hasGitHubRemote: onGitHub,
+      hasOrigin: !isLocalOnly,
+      isDaexHosted: onDaex,
+      refresh,
+    };
   }
   const current = projectRoot && answer?.root === projectRoot ? answer : null;
+  const tabOrigin = tabPin?.kind === "remote" ? tabPin.gitOriginUrl : null;
+  const isDaexHosted = !current?.hasGitHubRemote && isDaexHostedRemote(tabOrigin);
   return {
     loading: Boolean(projectRoot) && pendingRoot === projectRoot,
-    hasGitHubRemote: current?.hasGitHubRemote ?? null,
-    hasOrigin: current?.hasOrigin ?? null,
+    hasGitHubRemote: isDaexHosted ? false : (current?.hasGitHubRemote ?? null),
+    hasOrigin: isDaexHosted ? true : (current?.hasOrigin ?? null),
+    isDaexHosted,
     refresh,
   };
 }

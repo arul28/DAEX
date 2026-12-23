@@ -27,7 +27,7 @@ public final class FrameStreamServer {
     public let path: String
 
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "com.ade.sim-helper.stream")
+    private let queue = DispatchQueue(label: "com.ade.sim-helper.stream", qos: .userInteractive)
     private var clients: [ObjectIdentifier: Client] = [:]
     private var configRecord: Data?
     private var started = false
@@ -57,7 +57,7 @@ public final class FrameStreamServer {
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         // Frames are latency-sensitive and already coalesced into whole access
         // units; Nagle would hold a small P-frame back waiting for company.
-        if let tcp = parameters.defaultProtocolStack.internetProtocol as? NWProtocolTCP.Options {
+        if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
         }
         listener = try NWListener(using: parameters)
@@ -138,12 +138,21 @@ public final class FrameStreamServer {
         }
     }
 
-    /// Broadcast one Annex-B access unit.
-    public func broadcast(accessUnit: Data, keyframe: Bool) {
+    /// Broadcast one Annex-B access unit, optionally stamping per-frame
+    /// rotation and screen id directly into the 12-byte header so clients
+    /// never pair Frame N with Posture N-1.
+    public func broadcast(
+        accessUnit: Data,
+        keyframe: Bool,
+        rotationQuarterTurns: UInt8? = nil,
+        screenID: UInt8? = nil
+    ) {
         let record = VideoRecord.encode(
             type: VideoRecord.typeAccessUnit,
             payload: accessUnit,
-            keyframe: keyframe
+            keyframe: keyframe,
+            rotationQuarterTurns: rotationQuarterTurns,
+            screenID: screenID
         )
         queue.async { [weak self] in
             guard let self else { return }

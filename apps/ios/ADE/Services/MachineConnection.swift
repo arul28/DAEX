@@ -745,10 +745,14 @@ final class MachineConnection {
           "dbVersion": 0,
         ])
       }
+    case "account_projects_changed":
+      Task { await AccountProjectStore.shared.refresh() }
     case "command_ack":
       if let dict = payload as? [String: Any], let accepted = dict["accepted"] as? Bool, !accepted {
         let message = dict["message"] as? String ?? "Remote command rejected."
-        resolve(requestId: pre.requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: [NSLocalizedDescriptionKey: message])))
+        var details = [NSLocalizedDescriptionKey: message]
+        details["ADEErrorCode"] = dict["code"] as? String ?? (dict["error"] as? [String: Any])?["code"] as? String
+        resolve(requestId: pre.requestId, result: .failure(NSError(domain: "ADE", code: 6, userInfo: details)))
       }
     case "command_result", "chat_history", "chat_history_page", "chat_tool_result", "file_response", "relay_reauthorize_result",
          "project_set_icon_result", "roster_chats", "terminal_snapshot", "terminal_history",
@@ -1058,6 +1062,7 @@ final class MachineConnection {
       ])
     }
     requestRosterSnapshot()
+    Task { await AccountProjectStore.shared.refresh(startingNow: true) }
   }
 
   /// Removes a folder's entry from this machine (`project_forget_request`).

@@ -11,6 +11,7 @@ extension WorkNewChatScreen {
   /// the setup steps (with Retry when the start fails), then the chat.
   @MainActor
   func submitOnCloud(
+    submission: WorkPendingSubmissionStore.Submission,
     opener: String,
     displayText: String,
     rawText: String,
@@ -36,8 +37,15 @@ extension WorkNewChatScreen {
       errorMessage = "Add this project to your account to use \(Brand.cloudName)."
       return false
     }
+    // A folder on one computer has no address DAEX Cloud can copy.
+    guard let origin = project.canonicalCloudOrigin else {
+      errorMessage = workNewChatLocalProjectCloudRefusal
+      return false
+    }
     // The first message on a DAEX Free Model asks about its ads first; a no sends it on OpenCode Zen's.
     guard await askCloudFreeModelsIfNeeded() else { return false }
+    // The person signed out meanwhile: nothing starts for the next account.
+    guard pendingSubmission.submission(submission.id) != nil else { return false }
     // A no to the ads moved the model: the Mac's refusal reads the one that sends.
     pick = cloudPick
     guard let entry = cloudProviderEntry, entry.models.contains(where: { $0.id == modelId }) else {
@@ -71,7 +79,7 @@ extension WorkNewChatScreen {
     // they went meanwhile.
     let launchId = await cloudLaunches.start(
       accountProjectId: project.id,
-      origin: "\(project.host)/\(project.owner)/\(project.name)",
+      origin: origin,
       prompt: opener,
       provider: entry.provider,
       modelId: modelId,
@@ -94,6 +102,8 @@ extension WorkNewChatScreen {
       shownFiles: workCloudLaunchShownFiles(attachments),
       using: syncService,
       onCreated: { launchId in
+        // The launch holds the message and its files from here on.
+        pendingSubmission.accept(submission.id)
         busy = false
         ADEHaptics.success()
         Task { @MainActor in await onCloudLaunchStarted(launchId) }
@@ -115,16 +125,19 @@ extension WorkNewChatScreen {
     case machine(repo: WorkRemoteMachineRepo?, wakeLane: LaneSummary?)
   }
 
-  func submit(openingMessage: String, attachments inputAttachments: [WorkChatInputAttachment]) async -> Bool {
-    let files = workChatInputReadyAttachments(inputAttachments)
-    let rawText = openingMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    let opener = workChatOutgoingText(openingMessage, attachmentCount: files.count)
+  func submit(_ submission: WorkPendingSubmissionStore.Submission) async -> Bool {
+    let files = workChatInputReadyAttachments(submission.attachments)
+    let rawText = submission.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let opener = workChatOutgoingText(submission.text, attachmentCount: files.count)
     guard !busy && !shellLaunchBusy && (isAutoCreateLane || !selectedLaneId.isEmpty) else { return false }
     guard !opener.isEmpty && !modelId.isEmpty else { return false }
+    guard startPlaceIsReady else { return false }
     guard await settleStartMode() else { return false }
+    // The person signed out meanwhile: nothing starts for the next account.
+    guard pendingSubmission.submission(submission.id) != nil else { return false }
     let routedRepo: WorkRemoteMachineRepo?
     let wakeLane: LaneSummary?
-    switch await routeCloudPick(opener: opener, rawText: rawText, files: files) {
+    switch await routeCloudPick(submission: submission, opener: opener, rawText: rawText, files: files) {
     case .done(let started): return started
     case .machine(let repo, let lane): routedRepo = repo; wakeLane = lane
     }
@@ -263,14 +276,24 @@ extension WorkNewChatScreen {
   /// DAEX Cloud picked: a new lane, or a cloud lane with no computer, starts
   /// through the account; a cloud lane's computer is a machine like any
   /// other (woken first when it sleeps). Any other pick is its machine.
-  func routeCloudPick(opener: String, rawText: String, files: [WorkChatInputAttachment]) async -> StartRoute {
+  func routeCloudPick(
+    submission: WorkPendingSubmissionStore.Submission,
+    opener: String,
+    rawText: String,
+    files: [WorkChatInputAttachment]
+  ) async -> StartRoute {
     guard isCloudSelected else { return .machine(repo: selectedRemoteRepo, wakeLane: nil) }
+    if let refusal = projectCloudRefusal {
+      ADEHaptics.error()
+      errorMessage = refusal
+      return .done(false)
+    }
     // The account's start sends the issues with the message, in the
     // desktop's shape; one that can't be built stays in the text.
     let issues = launchIssues.compactMap(\.contextAttachment)
     let cloudOpener = workLaunchChatOpener(opener, issues: launchIssues.filter { $0.contextAttachment == nil })
     guard !isAutoCreateLane, let lane = visibleLanes.first(where: { $0.id == selectedLaneId }) else {
-      return .done(await submitOnCloud(opener: cloudOpener, displayText: opener, rawText: rawText, attachments: files, issues: issues))
+      return .done(await submitOnCloud(submission: submission, opener: cloudOpener, displayText: opener, rawText: rawText, attachments: files, issues: issues))
     }
     switch cloudLaneRouteWithoutWake(lane) {
     case nil:
@@ -279,6 +302,7 @@ extension WorkNewChatScreen {
       return .machine(repo: repo, wakeLane: nil)
     case .noComputer:
       return .done(await submitOnCloud(
+        submission: submission,
         opener: cloudOpener,
         displayText: opener,
         rawText: rawText,

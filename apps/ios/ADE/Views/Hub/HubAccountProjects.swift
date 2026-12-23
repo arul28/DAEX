@@ -110,6 +110,7 @@ func hubJoinAccountProjects(
 /// Every github.com `owner/name` (lowercased) a project answers to: its
 /// current owner and name, then each address in `aliases`.
 func accountProjectGitHubIdentities(_ project: AccountProject) -> [String] {
+  guard project.isGitHub else { return [] }
   var identities: [String] = []
   if project.host.lowercased() == "github.com",
      let current = workRepoIdentity(owner: project.owner, name: project.name) {
@@ -225,13 +226,14 @@ func hubAccountResolver(
 // MARK: - Account-only cards
 
 /// The Hub card of a project that no reachable machine shows: the account's
-/// name, and the icon a machine showed last.
+/// name, and the icon a machine showed last. Only a GitHub project names a
+/// repository: the pull request list reads GitHub with this owner and name.
 func hubAccountProjectSummary(_ project: AccountProject, display: AccountProjectDisplay?) -> MobileProjectSummary {
   MobileProjectSummary(
     id: project.id,
     displayName: project.name,
-    repoOwner: project.owner,
-    repoName: project.name,
+    repoOwner: project.isGitHub ? project.owner : nil,
+    repoName: project.isGitHub ? project.name : nil,
     defaultBaseRef: project.defaultBranch,
     iconDataUrl: display?.iconDataUrl,
     laneCount: 0,
@@ -254,19 +256,11 @@ func accountProjectCopyMachines(_ project: AccountProject, machines: [AccountMac
   }
 }
 
-/// The line under an account-only card's name: how many computers hold it, or
-/// why nothing shows it. A Hub card never names a machine; the machine shows
-/// once the project is open, and in the menus where new work starts.
-func hubAccountProjectNote(_ project: AccountProject, machines: [AccountMachine], hasOwnComputer: Bool = true) -> String {
-  let held = accountProjectCopyMachines(project, machines: machines)
-  // With no computer of their own, a chat starts a computer on ADE Cloud.
-  guard !held.isEmpty else { return hasOwnComputer ? "Not on a computer yet" : "Chats run on \(Brand.cloudName)" }
-  let online = held.filter { $0.machine?.online == true }
-  // The computer list did not load (offline): say how many hold a copy, not
-  // that none is online.
-  guard !online.isEmpty || held.allSatisfy({ $0.machine == nil }) else { return "No computer online" }
-  let count = online.isEmpty ? held.count : online.count
-  return count == 1 ? "On 1 computer" : "On \(count) computers"
+/// The quiet status of a card no reachable computer shows. Where the project
+/// is stored is its subtitle; which computers hold it never shows on a card.
+func hubAccountProjectNote(hasOwnComputer: Bool = true) -> String {
+  // With no computer of their own, a chat starts a computer on DAEX Cloud.
+  hasOwnComputer ? "No agents" : "Chats run on \(Brand.cloudName)"
 }
 
 // MARK: - What the Hub says above the projects
@@ -540,13 +534,13 @@ struct HubAccountEmptyCard: View {
         ADEEmptyStateView(
           symbol: "folder.badge.plus",
           title: "No projects yet",
-          message: hasComputer
-            ? "Add a project on one of your computers. It shows here, on every device."
-            : "Add a repository from GitHub. Your first chat starts a computer on \(Brand.cloudName) for it.",
+          message: canAddProject
+            ? "Say what you want to build below, or open a project you have."
+            : "Start a project or open an existing one.",
           centered: true
         ) {
           if canAddProject {
-            Button("Add project", action: onAddProject)
+            Button("New or open project", action: onAddProject)
               .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
           } else if !hasComputer {
             Button("Connect a computer", action: onConnectComputer)
@@ -561,7 +555,8 @@ struct HubAccountEmptyCard: View {
 /// Native first-run start view for zero-project / zero-computer iPhone accounts:
 /// sits directly on the atmospheric canvas (no nested wireframe card), lists
 /// recent GitHub repos in a native grouped list when connected (1 tap straight
-/// into the focused composer), or shows one prominent Connect GitHub action.
+/// into the focused composer). Without GitHub it leads with a new project,
+/// which needs no GitHub, and offers Connect GitHub and a computer below it.
 struct HubGuidedStartCard: View {
   #if DEBUG
   @MainActor static var previewRepos: [GitHubDirectRepository]?
@@ -610,14 +605,14 @@ struct HubGuidedStartCard: View {
             }
         }
         VStack(spacing: 5) {
-          Text(github.state.isConnected ? "Pick a repo to start" : "Start on \(Brand.cloudName)")
+          Text("Start a project")
             .font(.title3.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .multilineTextAlignment(.center)
             .accessibilityAddTraits(.isHeader)
           Text(github.state.isConnected
-            ? "Your first chat spins up a cloud workspace for it."
-            : "Connect a repo to spin up a cloud workspace.")
+            ? "Say what you want to build below, or open a repository."
+            : "Say what you want to build below. You don't need GitHub.")
             .font(.subheadline)
             .foregroundStyle(ADEColor.textSecondary)
             .multilineTextAlignment(.center)
@@ -626,6 +621,9 @@ struct HubGuidedStartCard: View {
       }
       .padding(.horizontal, 8)
 
+      Button("New or open project", action: onSearchAll)
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .accessibilityIdentifier("Hub.StartCard.NewProject")
       if github.state.isConnected {
         if loadingRepos && repos.isEmpty {
           HStack(spacing: 8) {
@@ -724,78 +722,46 @@ struct HubGuidedStartCard: View {
           }
         }
       } else {
-        VStack(spacing: 14) {
-          Button {
-            Task { @MainActor in
-              await github.connect()
-              if github.state.isConnected { await loadRepos() }
-            }
-          } label: {
-            HStack(spacing: 8) {
-              if github.connecting {
-                ProgressView().controlSize(.small).tint(primaryButtonInk)
-              } else {
-                Image("ProviderGitHub")
-                  .renderingMode(.template)
-                  .resizable()
-                  .aspectRatio(contentMode: .fit)
-                  .frame(width: 17, height: 17)
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Already have a project?")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 4)
+
+          VStack(spacing: 0) {
+            if github.state != .unsupported {
+              startRow(
+                title: github.connecting ? "Finish on GitHub..." : "Connect GitHub",
+                detail: "Open one of your repositories",
+                busy: github.connecting,
+                action: { Task { await github.connect() } }
+              ) {
+                ADEProviderMark(assetName: "ProviderGitHub", size: 16)
               }
-              Text(github.connecting ? "Finish on GitHub…" : "Connect GitHub")
+              .accessibilityIdentifier("Hub.StartCard.ConnectGitHub")
+              Divider()
+                .overlay(ADEKit.edge)
+                .padding(.leading, 58)
             }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(primaryButtonInk)
-            .frame(maxWidth: .infinity, minHeight: 50)
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: primaryButtonBrand))
-          .disabled(github.connecting)
-          .accessibilityIdentifier("Hub.StartCard.ConnectGitHub")
-
-          GitHubSignInInsteadButton {
-            await loadRepos()
-          }
-
-          Button(action: onConnectComputer) {
-            HStack(spacing: 12) {
+            startRow(
+              title: "Pair a computer",
+              detail: "Open folders already on your computer",
+              action: onConnectComputer
+            ) {
               Image(systemName: "desktopcomputer")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(ADEColor.textSecondary)
-                .frame(width: 32, height: 32)
-                .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-              VStack(alignment: .leading, spacing: 2) {
-                Text("Pair your Mac or PC")
-                  .font(.subheadline.weight(.semibold))
-                  .foregroundStyle(ADEColor.textPrimary)
-                Text("Work on local projects without GitHub")
-                  .font(.caption)
-                  .foregroundStyle(ADEColor.textSecondary)
-              }
-              Spacer(minLength: 8)
-              Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(ADEColor.textMuted)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-              ADEKit.surface.opacity(scheme == .dark ? 0.62 : 0.92),
-              in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay {
-              RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(ADEKit.edge, lineWidth: 0.75)
-                .allowsHitTesting(false)
-            }
+            .accessibilityIdentifier("Hub.StartCard.ConnectComputer")
           }
-          .buttonStyle(.plain)
-          .accessibilityIdentifier("Hub.StartCard.ConnectComputer")
-
-          Button("Add a public repo URL", action: onSearchAll)
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(minHeight: 34)
-            .buttonStyle(.plain)
+          .background(
+            ADEKit.surface.opacity(scheme == .dark ? 0.62 : 0.92),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+          )
+          .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+              .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+              .allowsHitTesting(false)
+          }
         }
       }
 
@@ -818,7 +784,7 @@ struct HubGuidedStartCard: View {
       }
 
       if github.state.isConnected {
-        Button("Pair a Mac or PC", action: onConnectComputer)
+        Button("Pair a computer", action: onConnectComputer)
           .font(.footnote.weight(.medium))
           .foregroundStyle(ADEColor.textMuted)
           .frame(minHeight: 36)
@@ -840,6 +806,48 @@ struct HubGuidedStartCard: View {
       await github.refreshStatus()
       if github.state.isConnected { await loadRepos() }
     }
+  }
+
+  /// One quiet way to code that already exists, under the New project button.
+  private func startRow(
+    title: String,
+    detail: String,
+    busy: Bool = false,
+    action: @escaping () -> Void,
+    @ViewBuilder icon: () -> some View
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 12) {
+        icon()
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 32, height: 32)
+          .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(detail)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.leading)
+        Spacer(minLength: 8)
+        if busy {
+          ProgressView().controlSize(.small)
+        } else {
+          Image(systemName: "chevron.right")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 11)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(busy)
   }
 
   private func loadRepos() async {

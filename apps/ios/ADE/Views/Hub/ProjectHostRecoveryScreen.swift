@@ -329,7 +329,7 @@ struct ProjectHostRecoveryScreen: View {
       Button {
         syncService.showProjectHub()
       } label: {
-        Label("Machines", systemImage: "chevron.left")
+        Label("Projects", systemImage: "chevron.left")
           .font(.subheadline.weight(.semibold))
           .frame(minHeight: 44)
           .contentShape(Rectangle())

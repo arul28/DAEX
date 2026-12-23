@@ -12,6 +12,7 @@ import "../../desktop/src/shared/envAliasesInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 // Then: bootstrap is loaded only on demand, and this flag must not wait for it.
 import "./lib/packagedRuntimeFlag";
+import type { PublishToGithubRequestInput } from "../../desktop/src/shared/publishToGithubRequest";
 import {
   asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, BUNDLED_VERSION, buildInitializeParams, PLACEHOLDER_VERSION,
   proofCallerRootArgs, PROTOCOL_VERSION, resolveCliPathArg, VERSION,
@@ -190,7 +191,7 @@ import {
   brainBootLayerRuntime,
   resolveLayerRuntime,
 } from "../../desktop/src/main/services/shared/layers";
-import YAML from "yaml";
+import { YAML } from "../../desktop/src/main/services/shared/lazyPackages";
 import {
   CURSOR_CLOUD_HELP,
   CursorCloudUsageError,
@@ -567,6 +568,8 @@ import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "
 import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
+import { createProjectCopyService } from "./services/projects/projectCopyService";
+import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
 import { resolveRepoRoot } from "../../desktop/src/main/services/projects/projectService";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
@@ -608,6 +611,8 @@ import {
 } from "./services/projects/projectRoots";
 import { gitOwnershipMessage, parseGitOwnershipError } from "./services/projects/gitOwnership";
 import { createHeadlessGitHubService } from "./headlessLinearServices";
+import { createAccountProjectMetadata } from "../../desktop/src/main/services/projects/accountProjectMetadata";
+import { isDaexHostedRemote } from "../../desktop/src/shared/codeHost";
 import { createAccountProjectSync, readAccountProjectState, type AccountProjectSync } from "./services/projects/accountProjectSync";
 import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
 import { noteAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
@@ -1097,6 +1102,8 @@ export type GlobalOptions = {
   projectSelector?: string | null;
   /** `--clone`: set the repository up on that machine when it is missing. */
   machineClone?: boolean;
+  cloneDir?: string;
+  cloneDestinations?: Map<string, string>;
   /** `--no-wake`: a sleeping cloud computer stays asleep, and the command fails instead of starting it. */
   machineNoWake?: boolean;
   /**
@@ -2952,8 +2959,9 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex projects add <path|project-id> --account Put this computer's project on your ${BRAND.NAME} account (GitHub origin needed).
                                                     Safe to repeat; a removed project comes back. Needs \`daex login\` on this computer
     $ daex projects clone owner/repo [--path <folder>] [--name <dir>] [--display-name <name>] [--no-account]
-                                                    Clone a GitHub repository with this computer's GitHub sign-in and open it as a project
-                                                    It goes on your ${BRAND.NAME} account too, as Add project does; --no-account skips that
+                                                    Clone a GitHub repository or DAEX private URL with the target computer's sign-in
+                                                    Use --machine <name> with --clone-dir <parent> to choose the remote folder.
+                                                    Local clones also go on your ${BRAND.NAME} account unless you pass --no-account.
                                                     A folder under /tmp, /var/folders or %TEMP% gets a warning: the system can empty it
     $ daex projects prune [--dry-run]               Remove projects whose folder is gone from ${BRAND.NAME} (never deletes a folder)
     $ daex projects remove <project-id>             Remove the project from ${BRAND.NAME} on this machine (the folder stays)
@@ -3370,7 +3378,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex shell clean remote-work-<id> --machine <name>  Delete the code a chat you started left there.
                                                     Unpushed work stays (exit 1) unless --force. The id
                                                     is workCopy.laneId in that chat's --machine answers.
-    $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
+    $ daex shell start --machine <name> --clone --wait -- npm test  Reuse or clone this GitHub or DAEX private repo
+                                                    Add --clone-dir <path> for a parent on that machine (default ~/Projects unless configured).
     $ daex shell start --machine <name> --no-code --wait -- nvidia-smi  No code needed: an empty folder there, removed after
     $ daex shell start --machine <name> --no-code --wait -c "df -h | tail -1"
                                                     -c takes one line with shell syntax; that machine's own shell
@@ -3529,7 +3538,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     Start a child on another machine; it wakes you when done.
                                                     Without --lane it starts in the project's main checkout there.
                                                     --project <name|path|id> picks the project there, --clone
-                                                    sets a missing GitHub repo up, "a,b" starts one per machine.
+                                                    sets up a missing GitHub or DAEX private repo in its default Projects folder.
+                                                    --clone-dir <path> chooses the parent there. "a,b" starts one per machine.
 ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List machine personal-chat actions
     $ daex chat action --personal models --input-json '{"provider":"codex"}'
     $ daex chat list --include-automation --text
@@ -3694,7 +3704,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     DESTINATION; the chat moves from here. Without --model it
                                                     keeps the chat's own model. Add --effort,
                                                     --permissions, --include-changes (bring uncommitted and unpushed
-                                                    work), --clone (set the repo up there), --when-turn-ends (queue
+                                                    work), --clone (set the repo up there), --clone-dir <path> (copy now
+                                                    under that parent before asking to move), --when-turn-ends (queue
                                                     it; a newer user message cancels it). Moving your own chat or a
                                                     descendant you started needs no approval at any permission level;
                                                     another chat always needs the person's approval. The moved chat
@@ -6037,7 +6048,7 @@ ${ASC_HELP}`,
     $ daex cloud lanes git <lane> --text          Its Git summary as the computer saved it
     $ daex cloud chats [read|delete <chat id>]    The account's saved chats (readable with the computer asleep or deleted)
     $ daex cloud sessions [read|delete <id>]      Saved CLI and shell copies
-    $ daex cloud backups [forget <lane id>]       Work not on GitHub that ${BRAND.NAME} saved for each lane
+    $ daex cloud backups [forget <lane id>]       Unpushed work that ${BRAND.NAME} saved for each lane
     $ daex cloud snapshots [delete <id>]          Warm per-repo snapshots saved to your account for free
     $ daex cloud jobs [cancel <id>]               Launches, moves and copies ${BRAND.NAME}'s server runs now
     $ daex cloud project [--origin <origin>]      One project's whole ${BRAND.CLOUD_NAME} view
@@ -6050,7 +6061,7 @@ ${ASC_HELP}`,
                                                     auto's usual order
     $ daex cloud phone-provider <auto|nomac|revyl> Testers only: pick who runs them (the next one starts there).
                                                     Anyone else is refused by ${BRAND.CLOUD_NAME}.
-    $ daex cloud work-state --text                On a cloud computer: which lanes have work not on GitHub yet
+    $ daex cloud work-state --text                On a cloud computer: which lanes have unpushed work
     $ daex cloud invite --text                    Your invite link: friends joined, rewards left, credits earned
                                                     (enter an invite or promo code in Settings › Account)
     $ daex cloud create --kind vm --shape large --name "android vm"
@@ -10048,6 +10059,101 @@ function buildLanePlan(args: string[]): CliPlan {
           }),
         ),
       ],
+    };
+  }
+  if (sub === "finish") {
+    const laneId = requireValue(
+      readLaneId(args) ?? firstPositional(args) ?? (process.env.ADE_LANE_ID?.trim() || null),
+      "laneId",
+    );
+    const commitMessage = readValue(args, ["--commit-message", "--message", "-m"]);
+    const autoCommit = readFlag(args, ["--auto-commit"]);
+    return {
+      kind: "execute",
+      label: "lane finish",
+      steps: [
+        actionStep(
+          "result",
+          "lane",
+          "finish",
+          collectGenericObjectArgs(args, {
+            laneId,
+            ...(commitMessage ? { commitMessage } : {}),
+            ...(autoCommit ? { autoCommit: true } : {}),
+          }),
+        ),
+      ],
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      exitCodeFromResult: (result) => {
+        if (!isRecord(result)) return 1;
+        const status = asString(result.status);
+        if (status === "merged" || status === "already_merged") return 0;
+        if (status === "conflict") return 2;
+        if (status === "uncommitted_changes") return 3;
+        return 1;
+      },
+      formatText: (result) => {
+        if (!isRecord(result)) return JSON.stringify(result);
+        const status = asString(result.status) ?? "unknown";
+        if (status === "merged") {
+          const sha = asString(result.mergeCommitSha)?.slice(0, 12) ?? "";
+          const base = asString(result.targetBranch) ?? "main";
+          const note = asString(result.note);
+          return [`Merged lane into ${base}${sha ? ` (${sha})` : ""}.`, ...(note ? [note] : [])].join("\n");
+        }
+        if (status === "already_merged") {
+          return asString(result.note) ?? "Lane is already merged into the base branch.";
+        }
+        if (status === "conflict") {
+          const files = Array.isArray(result.conflictingFiles) ? result.conflictingFiles.map(String) : [];
+          return [
+            asString(result.message) ?? "Merge conflict detected.",
+            ...(files.length > 0 ? [`Conflicting files:\n${files.map((f) => `  - ${f}`).join("\n")}`] : []),
+          ].join("\n");
+        }
+        return asString(result.message) ?? asString(result.note) ?? JSON.stringify(result);
+      },
+    };
+  }
+  if (sub === "undo-finish" || sub === "undo") {
+    const laneId = requireValue(
+      readLaneId(args) ?? firstPositional(args) ?? (process.env.ADE_LANE_ID?.trim() || null),
+      "laneId",
+    );
+    const mergeCommitSha = readValue(args, ["--merge-commit", "--commit", "--sha"]);
+    return {
+      kind: "execute",
+      label: "lane undo-finish",
+      steps: [
+        actionStep(
+          "result",
+          "lane",
+          "undoFinish",
+          { laneId, ...(mergeCommitSha ? { mergeCommitSha } : {}) },
+        ),
+      ],
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      exitCodeFromResult: (result) => {
+        if (!isRecord(result)) return 1;
+        const status = asString(result.status);
+        if (status === "undone") return 0;
+        if (status === "conflict") return 2;
+        return 1;
+      },
+      formatText: (result) => {
+        if (!isRecord(result)) return JSON.stringify(result);
+        const status = asString(result.status) ?? "unknown";
+        if (status === "undone") {
+          const sha = asString(result.undoCommitSha)?.slice(0, 12) ?? "";
+          const base = asString(result.targetBranch) ?? "main";
+          const note = asString(result.note);
+          return [`Reverted merge commit on ${base}${sha ? ` (${sha})` : ""}.`, ...(note ? [note] : [])].join("\n");
+        }
+        if (status === "conflict" && Array.isArray(result.conflictingFiles)) {
+          return [asString(result.message) ?? "Undo conflict detected.", ...result.conflictingFiles.map(String)].join("\n");
+        }
+        return asString(result.message) ?? JSON.stringify(result);
+      },
     };
   }
   if (sub === "archive" || sub === "unarchive") {
@@ -14694,7 +14800,7 @@ export function limitChatRows(rows: JsonObject[], limit?: number): JsonObject[] 
   return [...rows].sort((a, b) => activity(b) - activity(a)).slice(0, limit);
 }
 
-function buildChatPlan(args: string[]): CliPlan {
+function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (readFlag(args, ["--personal"])) {
     return buildPersonalChatPlan(sub, args);
@@ -16114,11 +16220,39 @@ function buildChatPlan(args: string[]): CliPlan {
       if (readValue(args, ["--through-turn"]) !== null) {
         throw new CliUsageError("--through-turn is for a handoff on this machine; a move to another machine carries the whole chat.");
       }
+      const cloneDir = readValue(args, ["--clone-dir", "--clone-path"]);
+      const clone = readFlag(args, ["--clone"]);
+      if (cloneDir !== null && (!clone || !cloneDir.trim() || cloneDir.startsWith("--"))) {
+        throw new CliUsageError("Choose a parent with --clone --clone-dir <path>.");
+      }
       const target = readHandoffTarget(args, sub, { modelOptional: true });
+      // A handoff runs locally and may be queued. Set up the explicitly chosen
+      // folder first, then let the move find that checkout without a second clone.
+      const setup: InvocationStep[] = cloneDir ? [{
+        key: "copy",
+        method: "machines.call",
+        params: () => ({
+          machine: handoffMachine,
+          scope: { kind: "machine" },
+          request: { method: "projects.clone", params: {
+            url: requireValue(getGitRemote(resolveRoots(options).projectRoot), "project origin"),
+            parentDir: cloneDir,
+          } },
+        }),
+      }] : [];
       return {
         kind: "execute",
         label: "chat handoff to another machine",
+        ...(cloneDir ? {
+          minTimeoutMs: 15 * 60_000,
+          shapeResult: (values: JsonObject) => {
+            const folder = isRecord(values.copy) && isRecord(values.copy.result) ? values.copy.result.rootPath : null;
+            const result = unwrapActionEnvelope(values.result);
+            return { ...(isRecord(result) ? result : { result }), projectFolders: { [handoffMachine]: folder } };
+          },
+        } : {}),
         steps: [
+          ...setup,
           actionStep("result", "chat", "startCrossMachineHandoff", {
             sourceSessionId: requireSession(),
             machine: handoffMachine,
@@ -16127,7 +16261,7 @@ function buildChatPlan(args: string[]): CliPlan {
             ...target.settings,
             ...(continuationPrompt !== null ? { continuationPrompt } : {}),
             ...(readFlag(args, ["--include-changes"]) ? { includeChanges: true } : {}),
-            ...(readFlag(args, ["--clone"]) ? { clone: true } : {}),
+            ...(clone && !cloneDir ? { clone: true } : {}),
             ...(readFlag(args, ["--when-turn-ends"]) ? { whenTurnEnds: true } : {}),
           }),
         ],
@@ -29504,7 +29638,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return buildPersonalChatPlan("list", args.slice(2));
   }
   if (primary === "chat" || primary === "chats" || primary === "work")
-    return buildChatPlan(args);
+    return buildChatPlan(args, options);
   // Drafts (formerly "prompt stash") and their scheduled sends. One noun: there
   // is deliberately no `ade sends`.
   if (primary === "drafts")
@@ -29794,7 +29928,7 @@ function findProjectRoots(startDir: string): {
   return { projectRoot: fallback, workspaceRoot: fallback };
 }
 
-function resolveRoots(options: GlobalOptions): {
+function resolveRoots(options: Pick<GlobalOptions, "projectRoot"> & Partial<Pick<GlobalOptions, "workspaceRoot">>): {
   projectRoot: string;
   workspaceRoot: string;
 } {
@@ -32129,6 +32263,44 @@ function buildProjectsPlan(args: string[], target: { remote: boolean } = { remot
     machineOnly: true,
     machineAutoStart: true,
   };
+  if (sub === "publish-github" || sub === "publish") {
+    const reason = readValue(args, ["--reason", "--why", "--message"]);
+    const suggestedName = readValue(args, ["--name", "--repo-name"]);
+    const owner = readValue(args, ["--owner", "--org"]);
+    const isPrivate = readFlag(args, ["--public"]) ? false : readFlag(args, ["--private"]) ? true : undefined;
+    const timeoutValue = readValue(args, ["--timeout"]);
+    const sessionId = readValue(args, ["--session", "--session-id"]);
+    if (!reason?.trim()) {
+      throw new CliUsageError('projects publish-github needs --reason "...": one line telling the person why you are asking to publish to GitHub.');
+    }
+    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
+    return {
+      kind: "execute",
+      label: "projects publish-github",
+      steps: [actionStep("result", "project_publish", "request", {
+        reason: reason.trim(),
+        ...(suggestedName?.trim() ? { name: suggestedName.trim() } : {}),
+        ...(owner?.trim() ? { owner: owner.trim() } : {}),
+        ...(isPrivate !== undefined ? { isPrivate } : {}),
+        timeoutMs,
+        ...(sessionId ? { chatSessionId: sessionId } : {}),
+      } satisfies PublishToGithubRequestInput)],
+      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      minTimeoutMs: timeoutMs + 30_000,
+      progressNotice: "Asked the user to publish this project to GitHub in the chat. Waiting for their decision...",
+      formatText: (result) => {
+        if (!isRecord(result)) return JSON.stringify(result);
+        if (result.reason === "already_github") return "This project is already on GitHub.";
+        if (result.reason === "declined") return "Publishing declined.";
+        if (result.reason === "timed_out") return "Publish request timed out.";
+        if (result.published === true) {
+          const url = asString(result.htmlUrl) ?? asString(result.fullName) ?? "GitHub";
+          return [asString(result.message) ?? "Published to " + url + ".", asString(result.recoveryNote)].filter(Boolean).join("\n");
+        }
+        return asString(result.message) ?? JSON.stringify(result);
+      },
+    };
+  }
   if ((sub === "list" || sub === "ls") && readFlag(args, ["--account"])) {
     // The account's projects (L30), each with its copies on every computer.
     // The list is the one this machine's brain last read from the account
@@ -32166,18 +32338,18 @@ function buildProjectsPlan(args: string[], target: { remote: boolean } = { remot
     };
   }
   if (sub === "clone") {
-    // Clones with this computer's own GitHub sign-in (the brain's), then
+    // Clones with the target computer's GitHub or DAEX sign-in, then
     // registers the folder as a project. `--path` is the folder to clone
-    // into; without it, beside the other projects. On another machine
+    // into. Without it, use the target's default Projects folder. On another machine
     // (`--machine`) the path is that machine's, sent as typed: it resolves
     // and checks it, in its own OS's format (`C:\work` from a Mac).
-    const parentDir = readValue(args, ["--path", "--parent", "--parent-dir", "--into"]);
+    const parentDir = readValue(args, ["--path", "--parent", "--parent-dir", "--into", "--clone-dir", "--clone-path"]);
     const name = readValue(args, ["--name"]);
     const displayName = readProjectDisplayNameFlag(args);
     // Like the desktop's Add project, the clone goes on the account too
     // (signed out: a note, never a failed clone). `--no-account` skips it.
     const addToAccount = !readFlag(args, ["--no-account"]);
-    const repo = requireValue(readValue(args, ["--repo", "--url"]) ?? firstPositional(args), "repository (GitHub URL or owner/name)");
+    const repo = requireValue(readValue(args, ["--repo", "--url"]) ?? firstPositional(args), "repository (GitHub URL, owner/name, or DAEX private URL)");
     return {
       ...base,
       label: "projects clone",
@@ -35596,7 +35768,15 @@ async function runServe(
   // Each folder holds a copy of the vault and goes when its brain stops, but a
   // killed brain never runs that teardown: clear the copies of dead brains.
   if (devAccountStoresDir) removeDeadDevAccountStores(path.dirname(devAccountStoresDir));
+  const metadata = createAccountProjectMetadata({
+    adeDir: layout.adeDir,
+    userId: () => machineAccountStoresForRecords().accountUserId(),
+    baseUrl: () => brainAccountDirectoryBaseUrl(),
+    token: () => brainAccountAccessToken(),
+    warn: (event) => headlessProjectLogger.warn(event),
+  });
   const projectRecords = createMachineProjectRecords({
+    metadata,
     accountStore: () => (syncEnabled ? machineAccountStoresForRecords().settings : null),
     isSignedIn: () => machineAccountStoresForRecords().accountUserId() !== null,
     logger: headlessProjectLogger,
@@ -35810,7 +35990,9 @@ async function runServe(
       const detected = resolveProjectIconPath(record.rootPath, { iconPathOverride: undefined });
       return detected ? resolveMobileProjectIconDataUrl(record.rootPath, { resolvedSourcePath: detected }) : null;
     }
-    return resolveMobileProjectIconDataUrl(record.rootPath);
+    const url = resolveMobileProjectIconDataUrl(record.rootPath);
+    projectRecords.detect(record, url);
+    return url;
   };
   const toMobileProjectSummary = (
     record: ProjectRecord,
@@ -36071,6 +36253,8 @@ async function runServe(
         logger: headlessProjectLogger,
       })
     : null;
+  // Set below on a cloud computer: reads the account's GitHub sign-in from the vault.
+  let readCloudGithubSignIn: (() => void) | null = null;
   if (cloudGitIdentity) {
     const ensureIdentity = () => {
       if (!brainAccountAuthService.getStatus().signedIn) return;
@@ -36134,6 +36318,7 @@ async function runServe(
             cloudGithubHydrating = null;
           });
       };
+      readCloudGithubSignIn = hydrateCloudGithubCredentials;
       const hydrateTimer = setTimeout(hydrateCloudGithubCredentials, 5_000);
       hydrateTimer.unref?.();
       brainAccountAuthService.onSignedIn(hydrateCloudGithubCredentials);
@@ -36791,12 +36976,16 @@ async function runServe(
           : {}),
       },
     );
+    // A paired controller can copy before the first project runtime boots.
+    const { cliGitTokenClient } = await import("./services/github/cliGitTokenClient");
     const service = createProjectScaffoldService({
       logger: headlessProjectLogger,
       githubService,
+      getDaexGitTokenClient: () => cliGitTokenClient(brainAccountAuthService, headlessProjectLogger, layout.adeDir,
+        () => process.env.ADE_MACHINE_KEY?.trim() || machineCloudRelayStore.getMachineIdentity().machineKey),
     });
     const cloneWithHydration = async (input: Parameters<typeof service.cloneRepository>[0]) => {
-      if (stores && brainAccountAuthService.getStatus().signedIn) {
+      if (!isDaexHostedRemote(input.url) && stores && brainAccountAuthService.getStatus().signedIn) {
         await stores.vault.sync({ maxAgeMs: 30_000 }).catch((error: unknown) => {
           headlessProjectLogger.warn("cloud.clone_vault_sync_failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -36818,11 +37007,10 @@ async function runServe(
         holdCloudWork("first_clone", 30 * 60_000, () => cloneWithHydration(input)),
     };
   };
-  const getHeadlessDefaultParentDir = (): string => {
-    const firstProjectRoot = projectRegistry.list()[0]?.rootPath;
-    if (firstProjectRoot) return path.dirname(firstProjectRoot);
-    return path.join(os.homedir(), "Projects");
-  };
+  const copies = createProjectCopyService({
+    registry: projectRegistry, user: brainAccountUserId, analytics: brainProductAnalytics,
+    clone: async (input) => (await createHeadlessProjectScaffoldService()).cloneRepository(input),
+  });
   const resolveHeadlessMobileProjectRoot = async (
     rootPath: string | null | undefined,
   ): Promise<string> => {
@@ -36882,7 +37070,7 @@ async function runServe(
     input: CloneProjectInput,
   ): Promise<SyncMobileProjectSummary> => {
     const result =
-      await (await createHeadlessProjectScaffoldService()).cloneRepository(input);
+      await copies.legacy(input);
     return await registerHeadlessMobileProject(result.rootPath);
   };
   const resolveHeadlessMobileProjectRequest = (
@@ -37000,7 +37188,9 @@ async function runServe(
         rootPath: record.rootPath,
       };
     }
-    if (projectRecords.isShared(record)) {
+    if (metadata.linked(record)) {
+      await projectRecords.saveIcon(record, resolveMobileProjectIconDataUrl(record.rootPath));
+    } else if (projectRecords.isShared(record)) {
       // The shared copy for every machine of the account; the phone's icon
       // stays set here even when that copy cannot be made.
       const overridePath = resolveProjectIconOverridePath(record.rootPath);
@@ -37013,7 +37203,8 @@ async function runServe(
       iconDataUrl: mobileProjectIconDataUrl(record),
     };
   };
-  const machineProjectCatalogProvider: SyncProjectCatalogProvider = {
+  const machineProjectCatalogProvider: SyncProjectCatalogProvider & { copyCommand: typeof copies.command } = {
+    copyCommand: copies.command,
     listProjects: async () => {
       const activeHostProjectId = scopeRegistry.getActiveSyncHostProjectId();
       const catalogHostProjectId = activeHostProjectId ?? preferredSyncProjectId;
@@ -37160,7 +37351,7 @@ async function runServe(
     },
     browseDirectories: async (input: ProjectBrowseInput) =>
       browseProjectDirectories(input),
-    getDefaultParentDir: async () => getHeadlessDefaultParentDir(),
+    getDefaultParentDir: () => getDefaultFolder(layout.adeDir),
     openProject: openHeadlessMobileProject,
     createProject: createHeadlessMobileProject,
     cloneProject: cloneHeadlessMobileProject,
@@ -38195,7 +38386,9 @@ async function runServe(
         accountProjects: () => accountProjectsOnThisComputer(brainAccountUserId()),
         // An account project id also matches a folder there by its origin.
         resolveAccountProjectId: (id) => {
-          const resolved = resolveAccountProject({ kind: "id", id }, readAccountProjectState(path.dirname(projectRegistry.path)).projects);
+          const state = readAccountProjectState(path.dirname(projectRegistry.path));
+          if (!state.userId || state.userId !== brainAccountUserId()) return null;
+          const resolved = resolveAccountProject({ kind: "id", id }, state.projects);
           return resolved.kind === "found" ? resolved : null;
         },
         // A call that does work on a sleeping cloud box wakes it with the account's key.
@@ -40557,6 +40750,7 @@ async function runServe(
     let accountProjectGithubRequest: GithubApiRequest | null = null;
     const getAccountProjectSync = (): AccountProjectSync => {
       accountProjectSync ??= createAccountProjectSync({
+        watchChanges: true,
         adeDir: layout.adeDir,
         registry: projectRegistry,
         getAccountUserId: () => {
@@ -40576,6 +40770,7 @@ async function runServe(
         isDevTestMachine: () => isDevTestMachineProcess() || isDevTestMachineHome(layout.adeDir),
         logger: headlessProjectLogger,
         onListChanged: () => noteAccountProjectListChanged(),
+        onOriginMigrated: () => readCloudGithubSignIn?.(),
       });
       activeAccountProjectSync = accountProjectSync;
       return accountProjectSync;
@@ -49732,7 +49927,7 @@ function createLinkOwnershipResolver(
       const linked = await connectForLink(options);
       connection = linked.connection;
       // The brain names this project only for what is this project's.
-      const subject: JsonObject = target.kind === "session"
+      const subject: JsonObject = (target.kind === "session" || target.kind === "call")
         ? { sessionId: target.sessionId, ...(target.laneId ? { laneId: target.laneId } : {}) }
         : target.kind === "lane"
           ? { laneId: target.laneId }
@@ -49762,7 +49957,9 @@ function createLinkOwnershipResolver(
     // A chat this folder's project does not hold (another project here, or
     // another machine): its machine and project from where it lives, so the
     // link opens it in the app instead of as a web page.
-    const sessionId = target.kind === "session" || target.kind === "automation-run" ? target.sessionId?.trim() : null;
+    const sessionId = (target.kind === "session" || target.kind === "automation-run" || target.kind === "call")
+      ? target.sessionId?.trim()
+      : null;
     if (!sessionId) return null;
     return await chatLinkOwnershipFromAccount(options, sessionId).catch(() => null);
   };
@@ -51954,6 +52151,10 @@ async function runParsedCli(
         exitCode,
       };
     }
+    if (parsed.options.json && parsed.options.cloneDestinations?.size) {
+      const projectFolders = Object.fromEntries(parsed.options.cloneDestinations);
+      result = isRecord(result) ? { ...result, projectFolders } : { result, projectFolders };
+    }
     const formatter = inferFormatter(plan);
     const flagEffects = applySyncWebPairingFlags(plan, parsed.options, result);
     // A plan that carries a readable rendering (`ade drafts`) shows it when the
@@ -52105,37 +52306,48 @@ async function main(): Promise<void> {
     // or unreadable sign-in is one line on stderr, which git shows.
     if (process.argv[2] === "git" && process.argv[3] === "credential") {
       const [
-        { formatGitCredentialMissingMessage, runGitCredentialHelper },
+        { createBrainGitTokens, formatGitCredentialMissingMessage, readHostedCredential, runGitCredentialHelper },
         { getSignedInAccountAccessToken },
+        { cliGitTokenClient },
       ] = await Promise.all([
         import("./services/github/gitCredentialHelper"),
         import("./services/account/accountAuthService"),
+        import("./services/github/cliGitTokenClient"),
       ]);
       const quiet: Logger = { debug() {}, info() {}, warn() {}, error() {} };
       if (configureOutboundProxyFromEnv(process.env, quiet)) {
         await trustSystemCertificates(quiet);
       }
       const accountAuth = getSharedAccountAuthService({ logger: quiet });
+      const getAccountDirectoryBaseUrlSafe = (): string | null => {
+        try {
+          return getSharedAccountDirectoryBaseUrl() || null;
+        } catch {
+          return null;
+        }
+      };
       const githubService = createHeadlessGitHubService(process.cwd(), quiet, {
         getAccountAccessToken: (options) => getSignedInAccountAccessToken(accountAuth, options),
         getAccountUserId: () => {
           const status = accountAuth.getStatus();
           return status.signedIn ? status.userId?.trim() || null : null;
         },
-        getAccountDirectoryBaseUrl: () => {
-          try {
-            return getSharedAccountDirectoryBaseUrl() || null;
-          } catch {
-            return null;
-          }
-        },
+        getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
       });
+      const daexTokenClient = cliGitTokenClient(accountAuth, quiet);
+      const brainTokens = createBrainGitTokens({ env: process.env, sockDir: resolveMachineAdeLayout().sockDir, logger: quiet });
       let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {
         readToken: async ({ owner }) => {
           resolvedOwner = owner ?? (await githubService.detectRepo())?.owner ?? null;
           return await githubService.getGitTransportTokenOrThrowAsync({ owner: resolvedOwner });
         },
+        readDaexToken: ({ slug }) => readHostedCredential(async (scope) => {
+          const brokerToken = await brainTokens.read(slug, scope);
+          if (brokerToken || brainTokens.required) return brokerToken;
+          return (await daexTokenClient.getTokenForSlug(slug, scope))?.token ?? null;
+        }),
+        forgetDaexToken: ({ slug, token }) => brainTokens.forget(slug, token),
         describeFailure: ({ owner, error }) => {
           // Only attach cached App state when lookup genuinely found no credential;
           // vault, store, or network errors keep their own failure code.

@@ -2,7 +2,7 @@
 // page at the bottom left) opens the PR where PRs live: its project's PRs tab,
 // with that PR selected. A scout chat has no PR tool beside it, and the Scouts
 // tab is not a project tab, so the Work page's "beside the chat" routes
-// (`chipActions.openPullRequest`) have nowhere to show it; the in-app browser
+// (`chatPullRequestOpen.openPullRequest`) have nowhere to show it; the in-app browser
 // they fall back to is not on screen there either, so the click did nothing.
 //
 // The project is found by repository, not by the scout's machine: the tab in
@@ -72,7 +72,8 @@ function slugOfBinding(binding: OpenProjectBinding | null | undefined): GithubRe
   return slugOfOrigin(originUrlForBinding(binding));
 }
 
-function sameRepo(candidate: GithubRepoSlug | null, target: GithubRepoSlug): boolean {
+/** One repository, also when one of the two names is from before a rename on GitHub. */
+export function sameRepo(candidate: GithubRepoSlug | null, target: GithubRepoSlug): boolean {
   if (!candidate) return false;
   if (githubRepoSlugsEqual(candidate, target)) return true;
   return sameRepositoryNow(repoKeyOf(candidate), repoKeyOf(target));
@@ -135,6 +136,19 @@ async function knownCopyPlace(target: GithubRepoSlug): Promise<Place | null> {
       : { kind: "local", rootPath: match.rootPath, slug };
   }
   return null;
+}
+
+/**
+ * PR `number` on the PRs tab of the project in front, when `repo` is that
+ * project's repository. False, with nothing done, for any other repository.
+ */
+export function openPrInFrontProject(repo: GithubRepoSlug, number: number): boolean {
+  // The tab in front, on purpose: its PRs tab is the one that shows.
+  const state = useAppStore.getState();
+  const front = slugOfBinding(state.projectBinding);
+  if (!front || !sameRepo(front, repo)) return false;
+  navigateToAppTarget({ kind: "pr", prNumber: number, repoOwner: front.owner, repoName: front.repo });
+  return true;
 }
 
 let openSeq = 0;

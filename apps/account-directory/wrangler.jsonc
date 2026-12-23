@@ -2,7 +2,9 @@
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "ade-account-directory",
   "main": "src/index.ts",
-  "compatibility_date": "2026-06-30",
+  "durable_objects": { "bindings": [{ "name": "PROJECT_CHANGES", "class_name": "ProjectChanges" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectChanges"] }],
+  "compatibility_date": "2026-12-16",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
@@ -249,7 +251,12 @@
   // kept; without the application id kept grants wait in the queue. Rotating
   // the seal key makes the kept grants unreadable (each is reported once and
   // no longer retried).
+  "routes": [{ "pattern": "git-dev.ade-app.dev", "custom_domain": true }],
+  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "daex-projects-dev" }],
   "vars": {
+    "ARTIFACTS_GIT_HOST": "git-dev.ade-app.dev",
+    "ARTIFACTS_NAMESPACE": "daex-projects-dev",
+    "ARTIFACTS_ACCOUNT_ID": "a608fa81ac144c473ec55c5935937614",
     // Which ADE Cloud server this is. Every computer it makes is tagged
     // `ade_env` with it, and it adopts only computers tagged as its own, so
     // this Worker never takes production's computers even if it ever holds
@@ -409,13 +416,18 @@
   "env": {
     "production": {
       "name": "ade-account-directory-production",
+      "durable_objects": { "bindings": [{ "name": "PROJECT_CHANGES", "class_name": "ProjectChanges" }] },
       // Billing pages (Checkout/portal return) live on a clean ADE address.
       // ade-app.dev is a Cloudflare zone, so the deploy makes the DNS record
       // and certificate. The workers.dev URL keeps working.
-      "routes": [{ "pattern": "account.ade-app.dev", "custom_domain": true }],
+      "routes": [{ "pattern": "account.ade-app.dev", "custom_domain": true }, { "pattern": "git.ade-app.dev", "custom_domain": true }],
       // DIRECTORY_AUTH_SECRET is required here too and is set as a secret:
       //   wrangler secret put DIRECTORY_AUTH_SECRET --env production
+      "artifacts": [{ "binding": "ARTIFACTS", "namespace": "daex-projects" }],
       "vars": {
+        "ARTIFACTS_GIT_HOST": "git.ade-app.dev",
+        "ARTIFACTS_NAMESPACE": "daex-projects",
+        "ARTIFACTS_ACCOUNT_ID": "a608fa81ac144c473ec55c5935937614",
         // The page a person opens to confirm a sign-in. `ade-app.dev/device`
         // opens the ADE phone app as a universal link, and redirects a browser
         // to this worker's `/device`. Production only: that page redirects to

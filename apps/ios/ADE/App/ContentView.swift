@@ -182,6 +182,13 @@ private struct RootContentView: View, Equatable {
 
   @EnvironmentObject private var accountService: AccountService
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
+  @ObservedObject private var projectDirectory = AccountProjectStore.shared
+  private var showsPullRequests: Bool {
+    if let project = syncService.activeAccountProjectForCloud {
+      return (projectDirectory.liveProjects.first { $0.id == project.id } ?? project).isGitHub
+    }
+    return syncService.projectSupportsPullRequests
+  }
   @State private var selectedTab: RootTab = {
     let saved = UserDefaults.standard.string(forKey: "ade.navigation.lastRootTab")
     return saved.flatMap(RootTab.init(rawValue:)) ?? .work
@@ -274,6 +281,7 @@ private struct RootContentView: View, Equatable {
       }
       .task(id: syncService.requestedPrNavigation?.id) {
         guard let request = syncService.requestedPrNavigation else { return }
+        guard showsPullRequests else { landDeepLink(on: .work); return }
         // A PR link from a resting DAEX Cloud computer opens directly via
         // GitHub Direct without waking or prompting for the sleeping machine.
         if let key = request.accountMachineKey,
@@ -526,12 +534,17 @@ private struct RootContentView: View, Equatable {
     // The same five tabs on every display: the bottom bar as always on a phone;
     // on the Duo's inner display each tab hides the bar and the edge bar carries
     // the tabs instead (see Views/Duo/DuoShell.swift).
-    DuoAdaptableTabShell(selection: $selectedTab, values: RootTab.allCases) {
+    DuoAdaptableTabShell(selection: Binding(get: {
+      selectedTab == .prs && !showsPullRequests ? .work : selectedTab
+    }, set: { selectedTab = $0 }), values: RootTab.allCases.filter { $0 != .prs || showsPullRequests }) {
       workTab
       lanesTab
-      prsTab
+      if showsPullRequests { prsTab }
       filesTab
       ctoTab
+    }
+    .onChange(of: showsPullRequests, initial: true) { _, visible in
+      if !visible && selectedTab == .prs { selectedTab = .work }
     }
     .safeAreaInset(edge: .top, spacing: 0) {
       if syncService.projectHostContentMayBeStale {
@@ -836,7 +849,7 @@ private struct DuoAppNavigationSync: ViewModifier {
   private var items: [DuoAppTabItem] {
     let hasProject = syncService.activeProjectId != nil
     var items = [DuoAppTabItem(id: "home", title: "Home", systemImage: "house", role: .home)]
-    for tab in RootTab.allCases {
+    for tab in RootTab.allCases where tab != .prs || syncService.projectSupportsPullRequests {
       var item = DuoAppTabItem(
         id: tab.rawValue,
         title: tab.title,

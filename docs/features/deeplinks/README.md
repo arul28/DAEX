@@ -33,11 +33,15 @@ daex://repo/<owner>/<repo>/branch/<branch>[?pr=<n>]
 daex://pr/<owner>/<repo>/<number>
 daex://linear-issue/<ADE-123>[?branch=<branch>]
 daex://automation-run/<rule-id>/<run-id>[?session=<chat-id>]
+daex://call/bot/<scout-id>
+daex://call/session/<id>[?lane=<lane-uuid>]
 
 https://ade-app.dev/open?type=lane&id=<uuid>
 https://ade-app.dev/open?type=session&id=<id>[&lane=…&event=…&offset=…]
 https://ade-app.dev/open?type=pr&repo=<owner>/<repo>&number=<n>
-(… the same shapes with type=file|commit|artifact|branch|linear-issue|automation-run|settings|lane-share)
+https://ade-app.dev/open?type=call&bot=<scout-id>
+https://ade-app.dev/open?type=call&session=<id>[&lane=…]
+(… the same shapes with type=file|commit|artifact|branch|linear-issue|automation-run|settings|lane-share|call)
 ```
 
 Lane, session, commit and artifact links also carry a portable **envelope**
@@ -125,6 +129,8 @@ Lane, session, commit and artifact links also carry a portable **envelope**
 | `automation-run/<rule>/<run>` | `automation-run` | `/automations?rule=&run=`; phones and the web open the run's chat. Takes ownership. |
 | `settings/<entry-id>` | `settings` | One card by its `shared/settingsManifest.ts` id; `machine` picks a Computer page. |
 | `lane-share/<grant-id>` | `lane-share` | Invite to a shared lane (`ls_` + 32 hex); routes to `/shared?grant=<id>` ([lane sharing](../lanes/lane-sharing.md)). |
+| `call/bot/<scout-id>` | `call` | Opens the Scout and starts a live DAEX Voice call (`?type=call&bot=<id>`). |
+| `call/session/<id>` | `call` | Opens the chat and starts a live DAEX Voice call (`?type=call&session=<id>`); takes ownership like `session`. |
 | `open/<place>` | `open` | A page from `shared/openPlaces.ts`; chip click only, refused by the protocol handler. |
 
 ## Ownership

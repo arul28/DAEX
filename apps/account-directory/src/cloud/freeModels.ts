@@ -1,3 +1,4 @@
+import { unverifiedLimit } from "./unverifiedBackstop";
 import {
   ADE_FREE_MODELS,
   ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
@@ -48,7 +49,7 @@ import { utcDay } from "./plans";
 import { readCloudSettings, type CloudSettings } from "./settings";
 import { gpcOptsOut, sponsoredRequester, type SponsoredRequester } from "./sponsoredConsent";
 import { inferenceReaches, inferenceSwitch, isTester, type InferenceSwitch } from "./sponsoredSwitch";
-import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModelsLockFields } from "./freePlanGithub";
+import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, isUnverifiedFreeAccount } from "./freePlanGithub";
 import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { barEmpty, chargeGravityCall, readFreeModelsBar, usageOfBar } from "./freeModelsBar";
 import {
@@ -65,7 +66,7 @@ import {
 } from "./freeModelsFallback";
 import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { isCompAccount, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai) and a
@@ -472,14 +473,18 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const settings = await readCloudSettings(env);
   const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return refuse("free_models_off");
-  // The stored hold (settled at the account read and each `/seen`): no GitHub call here. No row yet: nothing settled.
-  const lockFields = await env.DB.prepare("select plan, stripe_status, paid_plan, comp_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id = ?")
-    .bind(userId).first<FreeModelsLockFields & Pick<AccountRow, "paid_plan">>();
-  if (lockFields) {
-    plan = planIdOf(lockFields);
-    comp = isCompAccount(lockFields);
+  // Honor an opening immediately, including a chat already on the sign-in screen.
+  const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+  if (!account) return refuse("free_models_locked");
+  plan = planIdOf(account);
+  comp = isCompAccount(account);
+  if (account.free_github_hold === "no_github" && settings.free_github_gate === "open") {
+    await settleForFreeModels(env, account, { now, waitUntil });
   }
-  if (!lockFields || freeModelsHoldOf(lockFields)) return refuse("free_models_locked");
+  if (freeModelsHoldOf(account) || (await isUnverifiedFreeAccount(env, account) &&
+      (account.free_refused_at != null || (isProduction(env) && settings.free_github_gate !== "open" && account.unverified_admitted_at == null)))) {
+    return refuse("free_models_locked");
+  }
   const consent = await readFreeConsent(env, userId);
   if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");
   const chatId = shortString(request.headers.get(CLOUD_FREE_MODELS_CHAT_HEADER), 160);
@@ -499,6 +504,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     viewer = await readViewer();
   }
   if (!viewer?.ip || !watched(viewer, chat, now)) return refuse("free_models_not_watched");
+  // The inference caller may share a VM egress IP with unrelated accounts.
+  // Only the trusted viewer record identifies the network that opened the chat.
+  const viewerRequest = new Request(request.url, { headers: { "cf-connecting-ip": viewer.ip } });
+  const network = await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil);
+  if (network.refusal) return network.refusal;
   // The person's country, from their device: the chat's machine may be anywhere.
   // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (UK, AU)
   // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.

@@ -344,6 +344,22 @@ func prGitHubCoordinates(fromRouteId routeId: String) -> (repoOwner: String, rep
 /// request URL (`https://github.com/<owner>/<repo>/pull/<number>`), using the
 /// same strict segment validation as `prGitHubCoordinates(fromRouteId:)`.
 func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  gitHubNumberCoordinates(fromUrl: urlString, section: "pull")
+}
+
+func prGitHubUrl(repoOwner: String, repoName: String, githubPrNumber: Int) -> URL? {
+  URL(string: "https://github.com/\(repoOwner)/\(repoName)/pull/\(githubPrNumber)")
+}
+
+/// The issue twin: `https://github.com/<owner>/<repo>/issues/<number>`.
+func gitHubIssueCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoName: String, number: Int)? {
+  gitHubNumberCoordinates(fromUrl: urlString, section: "issues").map { ($0.repoOwner, $0.repoName, $0.githubPrNumber) }
+}
+
+private func gitHubNumberCoordinates(
+  fromUrl urlString: String,
+  section: String
+) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
   guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
         let scheme = url.scheme?.lowercased(),
         scheme == "https" || scheme == "http",
@@ -351,7 +367,7 @@ func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoN
         host == "github.com" || host == "www.github.com"
   else { return nil }
   let parts = url.pathComponents.filter { $0 != "/" }
-  guard parts.count >= 4, parts[2] == "pull" else { return nil }
+  guard parts.count >= 4, parts[2] == section else { return nil }
   return prValidatedGitHubCoordinates(owner: parts[0], repo: parts[1], numberText: Substring(parts[3]))
 }
 
@@ -873,6 +889,32 @@ func prNavigationTarget(
   }
 
   return .unresolved
+}
+
+/// Whether a resolved request names a pull request this phone has. A `prId`
+/// alone proves nothing: it can be a row on another computer.
+func prNavigationRowIsLoaded(_ target: PrNavigationTarget, pullRequests: [PullRequestListItem]) -> Bool {
+  switch target {
+  case .detail(let prId, _, _): return pullRequests.contains { $0.id == prId }
+  case .github: return true
+  case .unresolved: return false
+  }
+}
+
+/// Where a request opens when this phone has no row for its pull request: the
+/// pull request's GitHub address. The detail page loads by it, so a pull
+/// request that never reached this phone's lists still opens. `projectRepo`
+/// completes a request that carries a number only. It never completes a `prId`:
+/// that row can belong to another project, and its number then names another
+/// pull request here.
+func prNavigationGitHubRoute(
+  for request: PrNavigationRequest,
+  projectRepo: PrDetailRouteScope?
+) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  if let route = request.githubUrl.flatMap({ prGitHubCoordinates(fromUrl: $0) }) { return route }
+  guard case .githubNumber(let number, let owner, let name) = request.target,
+        let repo = PrDetailRouteScope(repoOwner: owner, repoName: name) ?? projectRepo else { return nil }
+  return prValidatedGitHubCoordinates(owner: repo.repoOwner, repo: repo.repoName, numberText: Substring(String(number)))
 }
 
 private func syntheticPrNumber(from prId: String) -> Int? {

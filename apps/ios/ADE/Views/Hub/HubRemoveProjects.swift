@@ -192,24 +192,12 @@ struct HubCardComputer: Equatable {
   let project: MobileProjectSummary
 }
 
-/// "Only on <computer>": the folders that are not account projects, of one
-/// reachable computer or of the same few computers.
-struct HubLocalSectionModel: Identifiable, Equatable {
-  /// The computers' keys, joined with "+".
-  let computerKey: String
-  /// "Mac Studio", or "Mac Studio and MacBook Air".
-  let computerName: String
-  let presentations: [HubProjectPresentation]
-  var id: String { computerKey }
-}
-
 /// Something the user hid on this phone that the Hub would otherwise show.
 struct HubHiddenEntry: Identifiable, Equatable {
   /// The stored key (`hubHiddenAccountKey` / `hubHiddenFolderKey`).
   let key: String
   let name: String
-  /// Nil for a row of the main list; else the computer of an "Only on"
-  /// folder.
+  /// The computer that holds it, for a folder that is no account project.
   let computerKey: String?
   /// Every stored key that hides this row; showing it clears them all.
   var keys: Set<String> = []
@@ -751,11 +739,9 @@ func hubRemovalNames(_ names: [String], shown: Int = 3) -> String {
 /// phone hides, and Select.
 struct HubProjectsHeader: View {
   let title: String
-  /// The account's count when the account governs the list: hiding a row on
-  /// this phone never lowers it.
+  /// Every project, the ones hidden on this phone included.
   let count: Int
-  /// Rows this phone hides, main list and "Only on" folders. Empty hides
-  /// the menu.
+  /// The projects this phone hides. Empty hides the menu.
   var hidden: [HubHiddenEntry] = []
   let selecting: Bool
   let canSelect: Bool
@@ -876,115 +862,7 @@ struct HubSelectionMark: View {
   }
 }
 
-// MARK: - Only on a computer
-
-/// Folders a reachable computer shows that are not account projects, under
-/// "Only on <computer>": smaller rows than the project tiles.
-struct HubLocalFolderSection: View {
-  let computerName: String
-  /// A search is typed: the matching folders show, unfolded.
-  var searching = false
-  let presentations: [HubProjectPresentation]
-  /// Card id -> its GitHub `owner/name`, for the line under its name
-  /// (`hubLocalFolderSubtitle`).
-  let gitHubIdentities: [String: String]
-  /// Nil while the list is not selecting.
-  let selectedIds: Set<String>?
-  let onOpen: (HubProjectPresentation) -> Void
-  let onToggle: (HubProjectPresentation) -> Void
-  let onHide: (HubProjectPresentation) -> Void
-  let onRemove: (HubProjectPresentation) -> Void
-
-  /// The folders start folded into one line ("12 folders only on windows"):
-  /// they are often a test's or an agent's leftovers. Selecting opens them.
-  @State private var expanded = false
-
-  private var showsFolders: Bool { expanded || searching || selectedIds != nil }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Button {
-        withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
-      } label: {
-        HStack(spacing: 6) {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 11, weight: .semibold))
-            .rotationEffect(.degrees(showsFolders ? 90 : 0))
-          Text(hubLocalFolderCountLabel(count: presentations.count, computerName: computerName))
-            .font(.system(size: 13, weight: .semibold))
-            .lineLimit(1)
-          Spacer(minLength: 0)
-        }
-        .foregroundStyle(ADEColor.textSecondary)
-        .padding(.horizontal, 2)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .disabled(selectedIds != nil || searching)
-      .accessibilityValue(showsFolders ? "Shown" : "Hidden")
-      .accessibilityHint(showsFolders ? "Hides these folders" : "Shows these folders")
-      if showsFolders {
-        ADESettingsRows {
-          ForEach(presentations) { presentation in
-            row(presentation)
-          }
-        }
-      }
-    }
-  }
-
-  private func row(_ presentation: HubProjectPresentation) -> some View {
-    let project = presentation.project
-    let selected = selectedIds?.contains(project.id)
-    return Button {
-      if selected != nil { onToggle(presentation) } else { onOpen(presentation) }
-    } label: {
-      HStack(spacing: 12) {
-        if let selected { HubSelectionMark(selected: selected) }
-        HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: presentation.isActive, size: 26)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(project.displayName)
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          Text(hubLocalFolderSubtitle(gitHubIdentity: gitHubIdentities[project.id]))
-            .font(.system(size: 12))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-        }
-        .layoutPriority(1)
-        Spacer(minLength: 6)
-        let counts = presentation.stateCounts
-        if !counts.isEmpty {
-          HubStateSummary(counts: counts, fitsWidth: true)
-        }
-        if presentation.isSwitching {
-          ProgressView().controlSize(.small)
-        } else if selected == nil {
-          ADESettingsChevron()
-        }
-      }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 10)
-      .frame(minHeight: 52)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(ADEKitRowButtonStyle())
-    .accessibilityAddTraits(selected == true ? .isSelected : [])
-    .adeContextMenu {
-      if selected == nil {
-        Button { onOpen(presentation) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
-        if let path = project.rootPath, !path.isEmpty {
-          Button { UIPasteboard.general.string = path } label: { Label("Copy path", systemImage: "doc.on.doc") }
-        }
-        Divider()
-        Button { onHide(presentation) } label: { Label("Hide on this iPhone", systemImage: "eye.slash") }
-        Button(role: .destructive) { onRemove(presentation) } label: { Label("Remove…", systemImage: "trash") }
-      }
-    }
-  }
-}
+// MARK: - Search
 
 /// The Hub's project search: every word of the query is in the name or the
 /// `owner/name`, ignoring case and accents. Paths are never searched (the
@@ -994,11 +872,6 @@ func hubProjectMatchesSearch(_ query: String, name: String, address: String?) ->
   guard !words.isEmpty else { return true }
   let text = [name, address ?? ""].joined(separator: "\n")
   return words.allSatisfy { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
-}
-
-/// "1 folder only on Mac Studio", "12 folders only on windows".
-func hubLocalFolderCountLabel(count: Int, computerName: String) -> String {
-  "\(count) \(count == 1 ? "folder" : "folders") only on \(computerName)"
 }
 
 /// A folder inside a system temp location, by the path's own shape, so a
@@ -1019,12 +892,4 @@ func hubIsSystemTempPath(_ path: String?) -> Bool {
   }
   return ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"]
     .contains { value == $0 || value.hasPrefix($0 + "/") }
-}
-
-/// A folder that is not an account project: its GitHub address
-/// (`owner/name`) when it has one the account does not list, else that it
-/// has none. Never its path.
-func hubLocalFolderSubtitle(gitHubIdentity: String?) -> String {
-  guard let gitHubIdentity, !gitHubIdentity.isEmpty else { return "No GitHub repository" }
-  return "\(gitHubIdentity), not on your account"
 }

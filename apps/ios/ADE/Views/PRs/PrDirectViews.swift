@@ -630,6 +630,8 @@ struct PrDirectDetailScreen: View {
   let number: Int
   let initialPull: GitHubDirectPull?
   let computerName: String?
+  /// The part the person asked for. This page is one scroll, so it opens there.
+  var initialTab: PrDetailTab = .overview
 
   @Environment(\.openURL) private var openURL
   @ObservedObject private var connection = GitHubAccountConnection.shared
@@ -643,9 +645,36 @@ struct PrDirectDetailScreen: View {
   @State private var loading = false
   /// A checks, reviews, comments or files read failed: that section is empty, not current.
   @State private var partial = false
+  @State private var shownInitialTab = false
   @State private var toast: ADEToastMessage?
 
+  /// Nil while the part has nothing to show.
+  private var initialSection: String? {
+    switch initialTab {
+    case .overview: return nil
+    case .files: return files.isEmpty ? nil : "files"
+    case .checks: return shownChecks == nil ? nil : "checks"
+    case .activity: return !reviews.isEmpty ? "reviews" : comments.isEmpty ? nil : "comments"
+    }
+  }
+
+  private var shownChecks: GitHubDirectChecks? {
+    checks.flatMap { $0.runs.isEmpty && $0.statuses.isEmpty ? nil : $0 }
+  }
+
   var body: some View {
+    ScrollViewReader { proxy in
+      page
+        .onChange(of: loading) {
+          guard !loading, detail != nil, !shownInitialTab else { return }
+          // A part that failed to load can still show after a refresh.
+          shownInitialTab = initialSection != nil || !partial
+          if let initialSection { proxy.scrollTo(initialSection, anchor: .top) }
+        }
+    }
+  }
+
+  private var page: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
         if let current = detail?.pull ?? initialPull { header(current) }
@@ -661,6 +690,11 @@ struct PrDirectDetailScreen: View {
               .font(.system(size: 12))
               .foregroundStyle(ADEColor.warning)
               .fixedSize(horizontal: false, vertical: true)
+          }
+          // The header has this button, and there is no header without a pull request.
+          if detail == nil, initialPull == nil,
+             let url = prGitHubUrl(repoOwner: repo.owner, repoName: repo.name, githubPrNumber: number) {
+            openOnGitHub(url)
           }
         }
         if let detail {
@@ -718,9 +752,11 @@ struct PrDirectDetailScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
           }
+          .id("files")
         }
-        if let checks, !(checks.runs.isEmpty && checks.statuses.isEmpty) {
-          section("Checks") { checksList(checks) }
+        if let shownChecks {
+          section("Checks") { checksList(shownChecks) }
+            .id("checks")
         }
         if !reviews.isEmpty {
           section("Reviews") {
@@ -728,6 +764,7 @@ struct PrDirectDetailScreen: View {
               entry(author: review.author, meta: prDirectReviewState(review.state), text: review.body, when: review.submittedAt)
             }
           }
+          .id("reviews")
         }
         if !comments.isEmpty {
           section("Comments") {
@@ -740,6 +777,7 @@ struct PrDirectDetailScreen: View {
               )
             }
           }
+          .id("comments")
         }
         if partial {
           Text("Some parts of this PR did not load. Pull down to try again.")
@@ -805,15 +843,18 @@ struct PrDirectDetailScreen: View {
         }
       }
       if let url = current.htmlUrl.flatMap(URL.init(string:)) {
-        Button {
-          openURL(url)
-        } label: {
-          Label("Open on GitHub", systemImage: "arrow.up.right.square")
-        }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .padding(.top, 4)
+        openOnGitHub(url).padding(.top, 4)
       }
     }
+  }
+
+  private func openOnGitHub(_ url: URL) -> some View {
+    Button {
+      openURL(url)
+    } label: {
+      Label("Open on GitHub", systemImage: "arrow.up.right.square")
+    }
+    .buttonStyle(ADEKitButtonStyle(prominent: true))
   }
 
   private var footer: some View {

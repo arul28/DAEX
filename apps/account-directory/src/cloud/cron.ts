@@ -1,3 +1,5 @@
+import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
+import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import { syncAdPricesInTick, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
@@ -57,6 +59,7 @@ import {
   restartStretchStatements,
   rollPeriodIfDue,
   statusChangeStatements,
+  statusGuard,
   writeSetting,
   type AccountRow,
   type CloudEnv,
@@ -128,6 +131,7 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     await runComputerTick(env, now, options, waitUntil);
   } finally {
     await macTick;
+    await evaluateUnverifiedSpendBackstop(env, now, waitUntil);
   }
 }
 
@@ -405,6 +409,12 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       // A roll restarted the open stretches at this instant (see startFreshPeriod).
       if (account !== row) {
         for (const computer of owned) if (computer.awake_since != null && computer.awake_since <= now) computer.awake_since = now;
+      }
+      if (await isUnverifiedFreeAccount(env, account)) {
+        const charges = owned.flatMap((c) => c.awake_since == null || c.awake_since >= now ? [] :
+          spendStatements(env, account.user_id, "compute", computeCostMicrosFor(now - c.awake_since,
+            { type: c.type, cpu: c.cpu, memoryGb: c.memory_gb }), now, c.instance_id + ":" + c.awake_since, statusGuard(c)));
+        if (charges.length) await env.DB.batch(charges);
       }
       let phoneMilli = account === row ? phones.get(account.user_id) ?? 0 : 0;
       let used = liveUsedMilli(account, owned, now) + phoneMilli;

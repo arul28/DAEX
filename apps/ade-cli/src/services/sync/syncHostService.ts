@@ -2,6 +2,7 @@ import { isParentVisibleTranscriptEnvelope } from "../../../../desktop/src/share
 import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
+import { COPY_ACTIONS } from "../../../../desktop/src/shared/projectCopyPlan";
 import { cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 import { REMOTE_PROJECT_ICON_UPLOAD_MAX_BYTES } from "../../../../desktop/src/shared/projectIcons";
 import { readRecentHostStall } from "../runtime/hostStallRecord";
@@ -1281,7 +1282,19 @@ function addMobileCommandWaiter(record: CachedMobileCommand, peer: PeerState, re
   record.waiters.push({ peer, requestId });
 }
 
+export function canManageSyncHost(peer: Pick<PeerState, "authKind" | "pairingRecord">): boolean {
+  return isRecordBackedSyncAuthKind(peer.authKind)
+    && (isRuntimeHostPairingRecord(peer.pairingRecord) || isSyncHostRecoveryPairingRecord(peer.pairingRecord));
+}
+
+export function copyCommandDescriptors() {
+  return COPY_ACTIONS.map((action) => ({
+    action, scope: "runtime" as const, policy: { viewerAllowed: false, controllerAllowed: true, queueable: false },
+  }));
+}
+
 export type SyncProjectCatalogProvider = {
+  copyCommand?: (action: string, args: Record<string, unknown>) => Promise<unknown>;
   listProjects: () => Promise<SyncProjectCatalogPayload>;
   prepareProjectConnection: (args: SyncProjectSwitchRequestPayload) => Promise<SyncProjectSwitchResultPayload>;
   completeProjectConnection?: (
@@ -4580,7 +4593,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       projectSwitchInPlaceEnabled: Boolean(sharedListener) && !guestsOnly && isReplicaSyncPeer(input.peer),
       remoteCommandSupportedActions: remoteCommandService.getSupportedActions(),
       remoteCommandDescriptors: remoteCommandService.getDescriptors(),
-      localCommandDescriptors: localPresenceCommandDescriptors,
+      localCommandDescriptors: args.projectCatalogProvider?.copyCommand && canManageSyncHost(peer)
+        ? [...localPresenceCommandDescriptors, ...copyCommandDescriptors()]
+        : localPresenceCommandDescriptors,
       compressionThresholdBytes,
       maxProjectCatalogEnvelopeBytes,
       cloudRelayWssUrl: args.getCloudRelayWssUrl?.() ?? null,
@@ -8018,6 +8033,15 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       mobileCommandResultCache.set(commandCacheKey, record);
       return record;
     };
+    const copyAction = COPY_ACTIONS.some((name) => name === payload.action);
+    const copyCommand = copyAction ? args.projectCatalogProvider?.copyCommand : undefined;
+    // A fresh connection must still have the grant before replaying a cached result.
+    if (copyAction && !canManageSyncHost(peer)) {
+      const message = "Connect as the owner of this computer.";
+      sendRequired(peer, "command_ack", { commandId, accepted: false, status: "rejected", message }, requestId);
+      sendRequired(peer, "command_result", { commandId, ok: false, error: { code: "forbidden_command", message } }, requestId);
+      return;
+    }
     const existingCommand = commandCacheKey ? mobileCommandResultCache.get(commandCacheKey) : null;
     if (existingCommand) {
       if (existingCommand.action !== payload.action || existingCommand.argsFingerprint !== commandArgsFingerprint) {
@@ -8072,7 +8096,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       Boolean(args.remoteCommandExecutor)
       && Boolean(requestedProjectId)
       && !matchesHostProject;
-    if (requestedProjectId && hostProjectId && !matchesHostProject && !shouldRouteToProject) {
+    if (!copyAction && requestedProjectId && hostProjectId && !matchesHostProject && !shouldRouteToProject) {
       reject(`This ${BRAND.NAME} machine is hosting a different project. Select the project again and retry.`, "project_not_open");
       return;
     }
@@ -8117,7 +8141,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       });
       return;
     }
-    const policyRejection = evaluateRemoteCommandPolicy({
+    if (copyAction) {
+      if (!copyCommand) return reject("Unsupported remote command.");
+      if (payload.action === "projects.ensureCopy" || payload.action === "projects.executeCopy") {
+        const frozen = cloudFreezeRefusal();
+        if (frozen) return reject(frozen.message, frozen.code ?? "computer_deleting");
+      }
+    }
+    const policyRejection = copyCommand ? null : evaluateRemoteCommandPolicy({
       action: payload.action,
       descriptor,
       peer,
@@ -8158,6 +8189,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         const rawCommandArgs = payload.args && typeof payload.args === "object" && !Array.isArray(payload.args)
           ? payload.args as Record<string, unknown>
           : {};
+        if (copyCommand) {
+          answer({ commandId, ok: true, result: await copyCommand(payload.action, rawCommandArgs) });
+          return;
+        }
         const canonicalProjectId = matchesHostProject
           ? hostProjectId
           : requestedProjectId;

@@ -499,11 +499,14 @@ export function IntegrationBanners({
     const githubSuppressed = currentProjectRoot != null && outage != null;
 
     const hasWorkingLocalWrite = Boolean(githubStatus?.connected && githubStatusHasWriteCredential(githubStatus));
+    // Never show "GitHub isn't connected" on local-only or non-GitHub projects (unless local credential store is unreadable).
+    const projectHasGithubOrigin = Boolean(githubStatus?.repo);
     const willShowGithubCli =
       (!githubSuppressed || githubStatus?.credentialStoreUnreadable === true)
       && Boolean(currentProjectRoot)
       && githubStatus != null
       && !hasWorkingLocalWrite
+      && (projectHasGithubOrigin || githubStatus.credentialStoreUnreadable === true)
       // Offline: "could not reach GitHub" is the offline banner's to say. An
       // unreadable credential store is a local repair, so it still shows.
       && !(offline && githubStatus.authFailure?.kind === "network" && githubStatus.credentialStoreUnreadable !== true);
@@ -616,7 +619,7 @@ export function IntegrationBanners({
         : described;
       list.push({
         id: "github-cli",
-        tone: "warning",
+        tone: described.subState === "no-token" ? "info" : "warning",
         icon: GITHUB_ICON,
         title: cli.title,
         detail: cli.detail,

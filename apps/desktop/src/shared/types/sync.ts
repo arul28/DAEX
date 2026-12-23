@@ -4136,6 +4136,9 @@ export type SyncRemoteCommandAction =
   | "automations.saveDraft"
   | "automations.deleteRule"
   | "apple.streamTicket"
+  // Lets the caller's own stream socket send live touch and hinge input for
+  // 30 s. Controller-only, with the checks of `apple.input`.
+  | "apple.controlGrant"
   | "apple.input"
   | "apple.invoke"
   | "apple.setPlanPreference"
@@ -4153,6 +4156,8 @@ export type SyncRemoteCommandAction =
   // recording are controller-only.
   | "android.status"
   | "android.streamTicket"
+  // `apple.controlGrant` for the lane's emulator, with the policy of `android.input`.
+  | "android.controlGrant"
   | "android.input"
   | "android.invoke"
   | "android.deviceList"
@@ -4161,6 +4166,48 @@ export type SyncRemoteCommandAction =
   | "android.recordStop"
   | "android.inspectSnapshot"
   | "deeplinks.open";
+
+/**
+ * What `apple.streamTicket` and `android.streamTicket` answer. A viewer may ask
+ * for one, so nothing in it allows input: `viewerId` names the stream socket the
+ * ticket opens, and only a controller's `apple.controlGrant` (or
+ * `android.controlGrant`) for that id lets the socket send input.
+ */
+export type SyncAppleStreamTicketResult = {
+  url: string | null;
+  path: string;
+  token: string;
+  ticket: string;
+  codec: string | null;
+  width: number | null;
+  height: number | null;
+  pointWidth: number | null;
+  pointHeight: number | null;
+  expiresAt: string;
+  /** The viewer may send a live finger as `apple.input` kind `touch`. */
+  liveTouch?: boolean;
+  multiTouch?: boolean;
+  /** Absent on hosts that predate live input on the stream socket. */
+  viewerId?: string;
+  /** The stream socket takes `{t:"touch"}` and `{t:"hinge"}` after a grant. */
+  liveInput?: boolean;
+};
+
+export type SyncAppleControlGrantArgs = {
+  laneId: string;
+  viewerId: string;
+  chatSessionId?: string | null;
+  /** When given, it must be the lane's own device. An emulator's is its AVD name. */
+  deviceUdid?: string | null;
+  /** End the grant now, and lift a finger the viewer holds. */
+  revoke?: boolean;
+};
+
+export type SyncAppleControlGrantResult = {
+  ok: true;
+  /** Renew before this runs out. 0 after a revoke. */
+  expiresInMs: number;
+};
 
 export type SyncRemoteCommandPolicy = {
   viewerAllowed: boolean;

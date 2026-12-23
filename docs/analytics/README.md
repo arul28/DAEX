@@ -21,12 +21,12 @@ brain event is declared but never captured, or a dashboard in
 | Source | Events | Declared in |
 |---|---|---|
 | Desktop, brain, CLI, hosted web client | `ade_*` | `PRODUCT_ANALYTICS_EVENTS`, `apps/desktop/src/shared/types/productAnalytics.ts`; properties allowlisted in `productAnalyticsPolicy.ts` |
-| Hosted web client before a computer connects | `ade_app_opened` (`source: web_client_boot`), `ade_feature_used` (`feature: onboarding`, `action: web_gate_viewed` / `web_signed_in` / `web_no_machine` / `web_machine_picked` / `web_cloud_started`, `source: web_pre_connect`) | `apps/desktop/src/renderer/webclient/preConnectAnalytics.ts` (its own closed list), sent from the browser through `app.ade-app.dev/_t/batch/` (`webclient/public/_worker.js`) |
-| In-app surveys (desktop) | `survey shown`, `survey dismissed`, `survey sent` | the same list; sent only by `main/services/analytics/surveyService.ts` |
+| Hosted web client before a computer connects | `ade_app_opened` (`source: web_client_boot`), `ade_feature_used` (`feature: onboarding`, `action: web_gate_viewed` / `web_signed_in` / `web_no_machine` / `web_machine_picked` / `web_cloud_started`, plus zero-machine fallback for Focus Home, Tour, and Publish funnel steps, `source: web_pre_connect`) | `apps/desktop/src/renderer/webclient/preConnectAnalytics.ts` (its own closed list), sent from the browser through `app.ade-app.dev/_t/batch/` (`webclient/public/_worker.js`) |
+| In-app surveys (desktop and web) | `survey shown`, `survey dismissed`, `survey sent` | the same list; sent by `main/services/analytics/surveyService.ts` on desktop and `apps/account-directory/src/surveys/analytics.ts` (via `webclient/adapter/surveys.ts`) on hosted web |
 | iOS | `ade_mobile_*` | `ADEAnalyticsEventName`, `apps/ios/ADE/Services/ProductAnalytics.swift` |
 | Marketing site | `ade_marketing_*` | `MARKETING_ANALYTICS_EVENTS`, `apps/web/src/lib/marketingAnalytics.ts` |
 | Account directory (server) | `ade_signed_up`, `ade_account_deleted` | `apps/account-directory/src/signupAnalytics.ts` (Clerk webhook) |
-| DAEX Cloud (account server) | `ade_cloud_*` | `apps/account-directory/src/cloud/analytics.ts` |
+| DAEX Cloud & Artifacts (account server) | `ade_cloud_*`, `ade_artifacts`, `ade_free_models_*`, `ade_jev_bonus`, `ade_daex_voice`, `ade_update_control` | `apps/account-directory/src/cloud/analytics.ts` |
 | Texting a scout (account server) | `ade_scout_texts` | `apps/account-directory/src/cloud/analytics.ts` |
 | PostHog identify | `$identify` | desktop `productAnalyticsService.ts`, iOS `ProductAnalytics.swift`, hosted web `preConnectAnalytics.ts`, account directory `signupAnalytics.ts` |
 
@@ -149,9 +149,11 @@ product analytics and never goes to PostHog. The pieces:
   `app_version`, `release_channel`, ...) are added by each surface's analytics
   client, never by a call site.
 - The one free-text exception is a survey answer the person types and chooses to
-  send. It is scrubbed for secrets, email addresses and absolute paths, then cut
-  at 2,000 characters, before it leaves the machine. Always scrub before a cut:
-  a secret that a cut splits no longer matches its pattern.
+  send (on desktop or hosted web). It is scrubbed for secrets, email addresses
+  and absolute paths, then cut at 2,000 characters, before it is sent to
+  PostHog; DAEX's account server checks it (and, on desktop, whether it earns
+  the reward) and does not store the text. Always scrub before a cut: a secret
+  that a cut splits no longer matches its pattern.
 
 ## How to add an event
 
@@ -179,17 +181,18 @@ PostHog survey of type **API**, launched, and named with a DAEX key prefix:
 | `[ade:returning]` | Opened DAEX after 10 or more days away |
 | `[ade:early]` | 3 to 10 days after first open, used on at most 2 days |
 
-At most one survey per install every 21 days, never in the first session or
+At most one survey per install (or per account across desktop and web via `apps/account-directory/src/surveys/`) every 21 days, never in the first session or
 during onboarding, never the same survey twice, and nothing (not even the
 fetch) while analytics is off. A survey appears only after ten minutes of use
-in that launch (time with the window focused), and never for DAEX's own team:
+in that launch (time with the window focused) and after a fresh completed turn, and never for DAEX's own team:
 before it offers one, DAEX asks PostHog for the feature flag
 `surveys-real-users` with the install's distinct id, and anything but a clear
 yes means no survey. `survey dismissed` and `survey sent` carry
-`shown_for_ms`, how long the card was on screen. Supported questions: open text, rating (1–5,
-1–7 or 0–10), single choice, multiple choice (with an optional "Other"), and
+`shown_for_ms`, how long the card was on screen, plus `surface` (`desktop` or `web`). Supported questions: open text, rating (1-5,
+1-7 or 0-10), single choice, multiple choice (with an optional "Other"), and
 link. Put the question you want to read at a glance first: dashboards show the
-first question's answer as `$survey_response`. Do not use PostHog targeting,
+first question's answer as `$survey_response`, and each question's scrubbed
+answer goes under `$survey_response_<question id>`. Do not use PostHog targeting,
 URL or event conditions; DAEX's rules above decide who sees a survey.
 
 ## Weekly review

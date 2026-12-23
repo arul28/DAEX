@@ -24,6 +24,14 @@ enum LiveStageArrangement: String, CaseIterable, Identifiable {
 
   var id: String { rawValue }
 
+  var shortTitle: String {
+    switch self {
+    case .beside: return "Beside"
+    case .above: return "Above"
+    case .fullScreen: return "Full"
+    }
+  }
+
   var title: String {
     switch self {
     case .beside: return "Beside the chat"
@@ -64,9 +72,10 @@ enum LiveStageContext: String {
     switch layout.fold {
     case .stacked where layout.bend > 0:
       self = .laptop
-    // Bent past a hand's wobble (about 165°): a Duo held "flat" rarely
-    // reads exactly 180°, and the wide picture must not hop off the top.
-    case .sideBySide where layout.bend >= 0.15:
+    // Only enter `.book` when intentionally folded past ~153° (`bend >= 0.30`);
+    // holding a flat Duo comfortably in two hands easily bends 10–15° and
+    // must keep all three placement choices (Beside · Above · Full).
+    case .sideBySide where layout.bend >= 0.30:
       self = .book
     case .sideBySide:
       self = .landscape
@@ -113,33 +122,43 @@ final class LiveStagePlacements: ObservableObject {
 
   init() {
     var picks: [String: LiveStageArrangement] = [:]
+    var legacyWide: [String: LiveStageArrangement] = [:]
     if let stored = UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: String] {
       for (key, arrangement) in stored {
-        let context = LiveStageContext(rawValue: String(key.split(separator: ".").first ?? ""))
+        let base = String(key.split(separator: ".").first ?? "")
+        let context = LiveStageContext(rawValue: base)
         if let context, let arrangement = LiveStageArrangement(rawValue: arrangement),
            context.choices.contains(arrangement) {
-          picks[key] = arrangement
+          if key == "\(base).wide" {
+            legacyWide[base] = arrangement
+          } else {
+            picks[key] = arrangement
+          }
         }
       }
+    }
+    for (base, arrangement) in legacyWide where picks[base] == nil {
+      picks[base] = arrangement
     }
     self.picks = picks
   }
 
-  /// The picture on stage runs wider than tall. Unknown (no frame yet) is
-  /// tall, the simulator's usual shape.
-  private var wide: Bool { (LiveStagePicture.shared.aspect ?? 0) > 1.05 }
-
-  private func key(_ context: LiveStageContext) -> String {
-    wide ? "\(context.rawValue).wide" : context.rawValue
+  /// True only for desktop / app-window streams whose natural aspect is wide.
+  /// Mobile simulators (including foldable iPhone Duo) keep one stable bucket
+  /// across tall cover and wide inner panels so folding never hops placement.
+  private var usesWideDefault: Bool {
+    guard let kind = LiveStage.shared.session?.kind else { return false }
+    guard kind == .macDesktop || kind == .appControl else { return false }
+    return (LiveStagePicture.shared.aspect ?? 0) > 1.05
   }
 
   private func defaultArrangement(for context: LiveStageContext) -> LiveStageArrangement {
-    if wide, context == .landscape { return .above }
+    if usesWideDefault, context == .landscape { return .above }
     return context.defaultArrangement
   }
 
   func arrangement(for context: LiveStageContext) -> LiveStageArrangement {
-    picks[key(context)] ?? defaultArrangement(for: context)
+    picks[context.rawValue] ?? defaultArrangement(for: context)
   }
 
   /// The Work split stacks its halves: always on a laptop fold, and with a
@@ -148,14 +167,14 @@ final class LiveStagePlacements: ObservableObject {
     family == .tall || live && arrangement(for: LiveStageContext(layout: layout)) == .above
   }
 
-  /// Remembers a pick for this context and shape. Picking the default
-  /// forgets it, so a changed default reaches people who never moved it.
+  /// Remembers the person's explicit pick for this context (never keyed by
+  /// picture aspect, so rotating or unfolding a Duo never jumps placement).
   func setArrangement(_ arrangement: LiveStageArrangement, for context: LiveStageContext) {
     guard context.choices.contains(arrangement) else { return }
-    let key = key(context)
-    let next: LiveStageArrangement? = arrangement == defaultArrangement(for: context) ? nil : arrangement
-    guard picks[key] != next else { return }
-    picks[key] = next
+    let key = context.rawValue
+    guard picks[key] != arrangement else { return }
+    picks[key] = arrangement
+    picks.removeValue(forKey: "\(key).wide")
     UserDefaults.standard.set(
       Dictionary(uniqueKeysWithValues: picks.map { ($0.key, $0.value.rawValue) }),
       forKey: Self.defaultsKey
@@ -319,42 +338,6 @@ final class LiveStage: ObservableObject {
   @Published private(set) var session: Session?
   /// The tools pane's frame in window coordinates while it holds the stream.
   @Published private(set) var anchor: CGRect?
-  /// True while the anchored pane sits beside chat with `DuoChatRail`'s
-  /// dedicated device controls opener button active.
-  @Published private(set) var hasExternalPaneControlsOpener = false
-  /// True when the active pane phone viewer's controls popover is open
-  /// (toggled by the Duo chat rail button or tapping the phone while watching).
-  @Published private(set) var paneControlsOpen = false
-  /// True while the active phone viewer has touch control engaged (tints the
-  /// Duo chat rail button amber).
-  @Published private(set) var activeDeviceControlling = false
-  /// True while the active phone viewer is recording or has an unseen error.
-  @Published private(set) var activeDeviceNeedsAttention = false
-
-  /// True when the active live stream is a phone viewer whose pane controls
-  /// popover can be toggled from the Duo chat rail.
-  var supportsPaneControls: Bool {
-    guard let kind = session?.kind else { return false }
-    return kind == .simulator || kind == .android
-  }
-
-  /// Toggles the active pane phone viewer's controls popover (called by the
-  /// Duo chat rail button).
-  func togglePaneControls() {
-    guard supportsPaneControls else { return }
-    paneControlsOpen.toggle()
-  }
-
-  func setPaneControlsOpen(_ open: Bool) {
-    let next = supportsPaneControls && open
-    if paneControlsOpen != next { paneControlsOpen = next }
-  }
-
-  func reportActiveDeviceState(session id: UUID, controlling: Bool, needsAttention: Bool) {
-    guard session?.id == id else { return }
-    if activeDeviceControlling != controlling { activeDeviceControlling = controlling }
-    if activeDeviceNeedsAttention != needsAttention { activeDeviceNeedsAttention = needsAttention }
-  }
 
   /// How the opener puts its own surface away (the pane's Close).
   private var closeOpener: (() -> Void)?
@@ -406,8 +389,6 @@ final class LiveStage: ObservableObject {
       sourceContext: sourceContext
     )
     anchor = nil
-    if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
-    resetPaneControlsState()
     session = next
   }
 
@@ -442,7 +423,6 @@ final class LiveStage: ObservableObject {
       preview: preview,
       sourceContext: current?.sourceContext
     )
-    resetPaneControlsState()
     session = next
   }
 
@@ -537,30 +517,19 @@ final class LiveStage: ObservableObject {
     anchorGrace = nil
     closeOpener = nil
     anchorSlot = nil
-    resetPaneControlsState()
     if let id = session?.id { LiveStagePicture.shared.clear(session: id) }
     if anchor != nil { anchor = nil }
-    if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
     if session != nil { session = nil }
-  }
-
-  private func resetPaneControlsState() {
-    if paneControlsOpen { paneControlsOpen = false }
-    if activeDeviceControlling { activeDeviceControlling = false }
-    if activeDeviceNeedsAttention { activeDeviceNeedsAttention = false }
   }
 
   // MARK: The pane
 
-  func setAnchor(_ rect: CGRect, slot: UUID, session id: UUID, hasExternalControlsOpener: Bool = false) {
+  func setAnchor(_ rect: CGRect, slot: UUID, session id: UUID) {
     guard session?.id == id, rect.width > 0, rect.height > 0 else { return }
     anchorGrace?.cancel()
     anchorGrace = nil
     anchorSlot = slot
     if anchor != rect { anchor = rect }
-    if hasExternalPaneControlsOpener != hasExternalControlsOpener {
-      hasExternalPaneControlsOpener = hasExternalControlsOpener
-    }
   }
 
   /// The pane holding the stream went away. On a large display that is a
@@ -572,7 +541,6 @@ final class LiveStage: ObservableObject {
     anchorSlot = nil
     guard hostIsWide else {
       anchor = nil
-      if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
       return
     }
     // Keep drawing in the last valid rect until the replacement slot reports.
@@ -583,10 +551,7 @@ final class LiveStage: ObservableObject {
       guard let self, !Task.isCancelled, self.session?.id == id, self.anchorSlot == nil else { return }
       self.anchorGrace = nil
       if self.hostIsWide { self.end() }
-      else {
-        self.anchor = nil
-        if self.hasExternalPaneControlsOpener { self.hasExternalPaneControlsOpener = false }
-      }
+      else { self.anchor = nil }
     }
   }
 
@@ -599,7 +564,6 @@ final class LiveStage: ObservableObject {
       anchorGrace = nil
       anchorSlot = nil
       if anchor != nil { anchor = nil }
-      if hasExternalPaneControlsOpener { hasExternalPaneControlsOpener = false }
     }
   }
 }
@@ -806,8 +770,7 @@ private struct LiveStageHost: ViewModifier {
                 insets: presentation.isPane
                   ? paneInsets(frame: frame, size: proxy.size, window: safe.safeAreaInsets)
                   : safe.safeAreaInsets,
-                window: window, safeArea: safe.safeAreaInsets,
-                hasExternalPaneControlsOpener: stage.hasExternalPaneControlsOpener
+                window: window, safeArea: safe.safeAreaInsets
               )
                 .id(session.id)
                 .environment(\.liveStageContext, LiveStageContext(layout: duo))
@@ -894,10 +857,6 @@ extension EnvironmentValues {
   @Entry var liveComparing = false
   @Entry var livePaneFocused = true
   @Entry var liveSecondary = false
-  @Entry var liveStageSessionId: UUID? = nil
-  /// True when an external rail button (`DuoChatRail`) owns the pane controls
-  /// popover toggle so phone viewers omit their local floating handle.
-  @Entry var liveStageHasExternalPaneControlsOpener = false
 }
 
 /// A screen opened directly from Machines lives inside its own modal. It
@@ -928,7 +887,6 @@ private struct LiveStageCanvas: View {
   let insets: EdgeInsets
   let window: CGRect
   let safeArea: EdgeInsets
-  var hasExternalPaneControlsOpener: Bool = false
   var onDismiss: (() -> Void)? = nil
   @Environment(\.duoLayout) private var duo
   @State private var companion: LiveStage.Session?
@@ -1047,8 +1005,6 @@ private struct LiveStageCanvas: View {
         .environment(\.liveComparing, split)
         .environment(\.liveSecondary, second)
         .environment(\.livePaneFocused, focused)
-        .environment(\.liveStageSessionId, target.id)
-        .environment(\.liveStageHasExternalPaneControlsOpener, !second && placement == .pane(.beside) && hasExternalPaneControlsOpener)
         .environment(\.liveStageReportAspect, { aspect in
           guard !second, LiveStage.shared.session?.id == target.id else { return }
           LiveStagePicture.shared.report(aspect, session: target.id)
@@ -1214,18 +1170,12 @@ struct LiveStagePaneSlot: View {
   /// Source switching & ask-agent callbacks for the chat.
   var sourceContext: LiveStageSourceContext? = nil
 
-  @Environment(\.duoWorkFamily) private var duoWorkFamily
-  @Environment(\.duoRailRetired) private var duoRailRetired
   @State private var slot = UUID()
   /// The exact `LiveStage.Session.id` this slot opened/owns. Prevents a stale
   /// or unrelated slot from hijacking or clearing another chat's stream.
   @State private var ownedSessionId: UUID?
   /// The last frames read, rounded to whole points to avoid sub-pixel anchor loops.
   @State private var geometry = LiveStagePaneGeometry()
-
-  private var hasRailControlsOpener: Bool {
-    duoWorkFamily == .wide && !duoRailRetired
-  }
 
   private var bindingKey: String {
     "\(seed.kind.rawValue)|\(laneId)|\(chatSessionId ?? "")"
@@ -1254,9 +1204,6 @@ struct LiveStagePaneSlot: View {
       }
       .onChange(of: bindingKey) { _, _ in
         openOrBind()
-      }
-      .onChange(of: hasRailControlsOpener) { _, _ in
-        report()
       }
       .onReceive(LiveStage.shared.$session) { incoming in
         // `@Published` emits in `willSet`, so inspect `incoming` directly
@@ -1313,8 +1260,7 @@ struct LiveStagePaneSlot: View {
     LiveStage.shared.setAnchor(
       frame,
       slot: slot,
-      session: id,
-      hasExternalControlsOpener: hasRailControlsOpener
+      session: id
     )
   }
 }

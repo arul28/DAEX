@@ -1,6 +1,6 @@
 /*
  * The sign-in card wears the provider's Settings banner. The connect card's
- * styles (`integrationConnectCard.css`, `ade-icc-*`) do the layout; these are
+ * styles (`integrationConnectCard.css`, `ade-icc-*`) are the base; these are
  * the places a provider's card differs from an integration's.
  */
 
@@ -18,40 +18,170 @@
 }
 
 /*
- * The reason on the left, the action on the right, on one line. A code field
- * needs the width, so it takes its own line; so does a narrow pane, by wrapping.
+ * The sign-in card itself (`data-provider`; the Claude pass and the
+ * account-switch cards share the frame and set none). Its body follows the
+ * app's theme, as the prompt box under it does: the surface is the box's own
+ * panel with a trace of the brand, and the ink is the page's.
  */
-.ade-psc-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 14px;
-  min-width: 0;
-}
-.ade-psc-main .ade-icc-reason {
-  flex: 1 1 220px;
-  min-width: 0;
-}
-.ade-psc-main .ade-icc-row {
-  flex: 0 1 auto;
-  margin-left: auto;
-  max-width: 100%;
-}
-.ade-psc-main[data-wide] .ade-icc-reason,
-.ade-psc-main[data-wide] .ade-icc-row {
-  flex: 1 1 100%;
-  margin-left: 0;
-}
-.ade-psc-main:not([data-wide]) .ade-icc-primary {
-  height: 28px;
-  padding: 0 11px;
-  font-size: 12px;
+.ade-icc[data-sign-in-card][data-provider] {
+  --color-fg: inherit;
+  --color-card-fg: inherit;
+  --color-muted-fg: inherit;
+  --color-secondary-fg: inherit;
+  background: color-mix(in srgb, var(--ig-accent) 4%, var(--chat-panel-bg-strong, var(--color-card)));
 }
 
-/* A square logo keeps its tile, the logo's own shape. */
-.ade-psc-tile {
-  display: inline-grid;
-  place-items: center;
-  border-radius: 8px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 0 rgba(0, 0, 0, 0.35);
+/* -- The banner: logo, title with one quiet line under it, close. -- */
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-banner {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  align-content: center;
+  align-items: center;
+  gap: 3px 12px;
+  min-height: 68px;
+  padding: 12px 12px 12px 16px;
+}
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-banner-shade {
+  background: linear-gradient(90deg, color-mix(in srgb, black 38%, transparent), color-mix(in srgb, black 20%, transparent) 38%, transparent 66%);
+}
+.ade-icc[data-sign-in-card][data-provider][data-light="true"] .ade-icc-banner-shade {
+  background: linear-gradient(90deg, color-mix(in srgb, white 76%, transparent), color-mix(in srgb, white 56%, transparent) 40%, transparent 75%);
+}
+.ade-icc[data-sign-in-card][data-provider] .ade-psc-banner-art { right: 56px; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-logo {
+  grid-area: 1 / 1 / 3 / 2;
+  width: auto;
+  height: auto;
+}
+/* The mark fits its box, so it centers on the two lines beside it. */
+.ade-icc[data-sign-in-card][data-provider] .ade-pv-mark3d { width: 100%; height: 100%; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-heading { grid-area: 1 / 2; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-heading-text { font-size: 15px; }
+/* The frame's tools box steps aside: the quiet line goes under the title. */
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-banner-tools { display: contents; }
+.ade-psc-place {
+  grid-area: 2 / 2;
+  position: relative;
+  z-index: 1;
+  display: flex;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  opacity: 0.92;
+}
+/* White words only: keeps them sharp where the art is pale. */
+.ade-icc[data-sign-in-card][data-provider]:not([data-light="true"]) :is(.ade-icc-title, .ade-psc-place) { text-shadow: 0 1px 3px color-mix(in srgb, black 55%, transparent); }
+.ade-psc-place > span { overflow: hidden; text-overflow: ellipsis; }
+/* The computer is what matters here: a long address gives way first. */
+.ade-psc-place > span:first-child { flex: none; max-width: 100%; }
+.ade-psc-place > span + span { min-width: 0; }
+.ade-psc-place > span + span::before { content: "\00b7"; margin: 0 6px; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-close {
+  grid-area: 1 / 3 / 3 / 4;
+  align-self: start;
+  position: relative;
+  z-index: 1;
+  width: 26px;
+  height: 26px;
+}
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-close:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+
+/* -- The body: words flush with the logo's edge, then the footer. -- */
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-body {
+  gap: 12px;
+  padding: 14px 16px;
+}
+/* Above the prompt box the card's last 7px slide under the box. */
+[data-composer-above-slot] .ade-icc[data-sign-in-card][data-provider] .ade-icc-body { padding-bottom: 21px; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-reason {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-fg);
+  text-wrap: pretty;
+}
+.ade-psc-tabs { align-self: flex-start; }
+.ade-icc[data-sign-in-card][data-provider] .ade-icc-tab[aria-selected="true"] {
+  color: var(--color-fg);
+  background: color-mix(in srgb, var(--ig-accent) 18%, transparent);
+}
+
+/*
+ * The steps' rhythm: the lines above and below them (the account note, "Waiting
+ * for ...") center their icon on the step marks and start their words where the
+ * steps start theirs. Hints read in the page's muted ink.
+ */
+.ade-icc[data-sign-in-card][data-provider] .ade-sis { --sis-text-3: var(--color-muted-fg); }
+.ade-icc[data-sign-in-card][data-provider] [role="note"]:has(+ .ade-sis-steps) { gap: 15px; padding-left: 4px; }
+.ade-icc[data-sign-in-card][data-provider] .ade-sis-footer-status { gap: 15px; padding-left: 5px; font-size: 12px; }
+.ade-icc[data-sign-in-card][data-provider] .ade-sis-paste-row .ade-sis-button { height: auto; }
+
+/* The signed-in line is a line in the card, not a box in a box. */
+.ade-icc[data-sign-in-card][data-provider] .ade-sis-end {
+  gap: 13px;
+  padding: 0 0 0 2px;
+  background: none;
+  box-shadow: none;
+}
+
+/* -- The footer: the quiet action at one end, the main button at the other. -- */
+.ade-psc-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 2px;
+}
+.ade-psc-footer > :last-child { margin-left: auto; }
+.ade-psc-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-muted-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+/* Its words, not its padding, line up with the body's edge. */
+.ade-psc-ghost[data-edge="start"] { margin-left: -10px; }
+.ade-psc-ghost[data-edge="end"] { margin-right: -10px; }
+.ade-psc-ghost:hover {
+  color: var(--color-fg);
+  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+}
+.ade-psc-ghost:focus-visible { outline: 2px solid var(--ig-accent); outline-offset: -2px; }
+.ade-icc-primary.ade-psc-primary {
+  max-width: 100%;
+  min-width: 0;
+  height: 34px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--ig-accent) 80%, black);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, white 16%, transparent);
+}
+/* A light-banner brand's accent is pale (Droid): darker, so white words read. */
+[data-light="true"] .ade-icc-primary.ade-psc-primary { background: color-mix(in srgb, var(--ig-accent) 70%, black); }
+/* A black-and-white brand takes the page's ink, so its button never greys out. */
+.ade-icc-primary.ade-psc-primary[data-neutral="true"] {
+  color: var(--color-bg);
+  background: var(--color-fg);
+  box-shadow: none;
+}
+.ade-psc-primary-label { overflow: hidden; text-overflow: ellipsis; }
+
+/* A narrow pane has no room for the words and the art's piece side by side. */
+@container (max-width: 480px) {
+  .ade-icc[data-sign-in-card][data-provider] .ade-psc-banner-art { display: none; }
 }

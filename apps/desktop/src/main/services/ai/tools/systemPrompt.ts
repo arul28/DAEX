@@ -1,6 +1,23 @@
 import { buildAdeCliAgentGuidance } from "../../../../shared/adeCliGuidance";
+import { codeHostKindFromOrigin, type CodeHostKind } from "../../../../shared/codeHost";
 import { describeAdeCloudComputer, laneWriteScopeSentence } from "../../adeCloud/cloudComputerRules";
+import { readGitOriginUrl } from "../../projects/recentProjectSummary";
+import { resolveGitMetadataDirectory } from "../../projects/worktreeParent";
 import { adePromptAgentSkillRoots } from "../../skills/agentSkillRuntimeService";
+
+/**
+ * Resolve the active project's code host kind from `.git/config` when `cwd` is a
+ * real Git checkout on disk; returns undefined for non-git or synthetic test paths.
+ */
+export function resolveCodeHostKindForCwd(cwd: string | null | undefined): CodeHostKind | undefined {
+  if (!cwd) return undefined;
+  try {
+    if (!resolveGitMetadataDirectory(cwd)) return undefined;
+    return codeHostKindFromOrigin(readGitOriginUrl(cwd));
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The opening of every coding-agent system prompt ADE builds. Session import
@@ -187,6 +204,8 @@ export function buildCodingAgentSystemPrompt(args: {
   nativeSkillListing?: boolean;
   /** The caller appends the computer-use directive to this same prompt. */
   computerUseDirectiveIncluded?: boolean;
+  /** Project code host kind (when omitted, inferred from `.git/config` when `cwd` is a real repo). */
+  codeHostKind?: CodeHostKind;
 }): string {
   const mode = args.mode ?? "coding";
   const permissionMode = args.permissionMode ?? "edit";
@@ -290,6 +309,7 @@ export function buildCodingAgentSystemPrompt(args: {
       // The runtime block already names the subagent route.
       subagentRouteStated: Boolean(runtime),
       computerUseDirectiveIncluded: args.computerUseDirectiveIncluded === true,
+      codeHostKind: args.codeHostKind ?? resolveCodeHostKindForCwd(args.cwd),
     }),
     // The activity line belongs with the Work row line that ends the block above.
     ...(args.sessionActivityGuidance ? [args.sessionActivityGuidance] : []),

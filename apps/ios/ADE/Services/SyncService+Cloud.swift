@@ -616,6 +616,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
   let catalog: Catalog?
   let earnedHours: EarnedHours?
   let freePlan: FreePlan?
+  let freeGithubGate: String?
   let planCleanup: PlanCleanup?
   let planCleanupDone: PlanCleanupDone?
   let timedWakesCancelled: TimedWakesCancelled?
@@ -647,7 +648,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey {
     case plan, rules, planId, hours, extraHours, disk, computers, recentUse, billing, catalog
-    case earnedHours, freePlan, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
+    case earnedHours, freePlan, freeGithubGate, planCleanup, planCleanupDone, timedWakesCancelled, dueForDeletion, referral, phone, credits, sponsored, freeModels, pricing, sponsoredCards
   }
 
   init(from decoder: Decoder) throws {
@@ -664,6 +665,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
     catalog = c.lenient(Catalog.self, forKey: .catalog)
     earnedHours = c.lenient(EarnedHours.self, forKey: .earnedHours)
     freePlan = c.lenient(FreePlan.self, forKey: .freePlan)
+    freeGithubGate = c.lenient(String.self, forKey: .freeGithubGate)
     planCleanup = c.lenient(PlanCleanup.self, forKey: .planCleanup)
     planCleanupDone = c.lenient(PlanCleanupDone.self, forKey: .planCleanupDone)
     timedWakesCancelled = c.lenient(TimedWakesCancelled.self, forKey: .timedWakesCancelled)
@@ -1354,7 +1356,9 @@ extension SyncService {
         await CloudAtRestStore.shared.refreshOverview(origin: origin, client: client)
       }
     }()
-    let (instances, chats, _, _) = await (instancesTask, chatsTask, overviewTask, accountState)
+    // Which saved chats are a scout's (`knownIdentitySessionIds`).
+    async let scoutsTask: Void = BotsStore.shared.loadOnce()
+    let (instances, chats, _, _, _) = await (instancesTask, chatsTask, overviewTask, accountState, scoutsTask)
     if !Task.isCancelled,
        AccountService.shared.isPairingCommitAuthorized(owner),
        let currentOrigin = cloudProjectOrigin,
@@ -1415,6 +1419,7 @@ extension SyncService {
     }
     if let chats {
       cloudSavedChats = chats.filter { row in
+        guard !row.isNativeSubagentCopy else { return false }
         guard let tick = deletedTick(of: row) else { return true }
         return tick <= startTick
       }
@@ -2122,7 +2127,9 @@ extension SyncService {
         repoOriginUrl: origin
       )
     }
-    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+    // A saved chat does not say it is the CTO's or a scout's.
+    let scoutChatIds = knownIdentitySessionIds
+    for row in rows.sorted(by: { $0.updatedAt > $1.updatedAt }) where !scoutChatIds.contains(row.chatId) {
       guard let origin = row.projectKey.flatMap({ nonEmptyTrimmed($0) })?.lowercased() else { continue }
       var entry = project(for: origin, projectId: nonEmptyTrimmed(row.projectId), root: nonEmptyTrimmed(row.projectRoot))
       let laneId = nonEmptyTrimmed(row.laneId) ?? "saved-chats"

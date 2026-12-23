@@ -5,16 +5,18 @@ import { isMachineScopePin } from "../../../shared/machineScope";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { useWorkspacePathOpener, type ChatWorkspacePathOpener } from "../chat/chatWorkspacePaths";
-import type { TerminalPathLinkContext } from "./terminalPathLinks";
+import { useTerminalLinkOpener } from "../chat/useChatLinkOpener";
+import type { TerminalPathLinkContext, TerminalWebLinkOpener } from "./terminalPathLinks";
 import { requireChatPin } from "../chat/chatMachinePin";
 
 export type TerminalPathLinkHandle = {
   openWorkspacePath: ChatWorkspacePathOpener;
   ensureLaneId: () => Promise<string | null>;
+  openWebLink: TerminalWebLinkOpener;
 };
 
 /**
- * Connects a terminal's link provider to the same opener a chat path uses. The
+ * Connects a terminal's link providers to the openers a chat uses. The
  * runtime outlives this component, so the provider reads the opener through its
  * context object. The lane is asked for on the first hover, not on mount.
  */
@@ -77,14 +79,16 @@ export function TerminalPathLinkBridge({
     navigate,
     runtimePin,
   });
-  handleRef.current = { openWorkspacePath, ensureLaneId };
+  const openWebLink = useTerminalLinkOpener({ sessionId, runtimePin, readLaneId: ensureLaneId });
+  handleRef.current = { openWorkspacePath, ensureLaneId, openWebLink };
 
   useEffect(() => {
     const runtime = runtimeRef.current;
     if (!runtime) return;
     runtime.pathLinks.openWorkspacePath = openWorkspacePath;
     runtime.pathLinks.ensureLaneId = ensureLaneId;
-  }, [ensureLaneId, openWorkspacePath, runtimeRef]);
+    runtime.pathLinks.openWebLink = openWebLink;
+  }, [ensureLaneId, openWebLink, openWorkspacePath, runtimeRef]);
 
   return null;
 }

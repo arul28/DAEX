@@ -1,13 +1,12 @@
 import type {
   AgentChatCrossMachineHandoffRecord,
-  AgentChatIdentityKey,
   AgentChatSessionSummary,
   ListSessionsArgs,
   SessionActiveGoal,
   TerminalSessionDetail,
   TerminalSessionSummary,
 } from "../../../shared/types";
-import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
+import { hiddenChatMarker, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { chatGoalFromSnapshot } from "../../../shared/chatGoals";
 import { sanitizeResumeTargetId } from "../../utils/terminalSessionSignals";
@@ -25,6 +24,7 @@ type ChatProjectionServices = {
     list(args?: ListSessionsArgs): TerminalSessionSummary[];
     get(sessionId: string): TerminalSessionSummary | null;
     listMissingSpawnLineageSessionIds?(options?: { includeArchived?: boolean }): string[];
+    listHiddenChatIds?(): string[];
     upsertSpawnLineage?(entries: ReadonlyArray<{
       sessionId: string;
       orchestrationParentSessionId?: string | null;
@@ -43,9 +43,8 @@ type ChatProjectionServices = {
       options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeSideChats?: boolean; sessionIds?: readonly string[]; openOnly?: boolean },
     ): Promise<AgentChatSessionSummary[]>;
     getSessionSummary(sessionId: string): Promise<AgentChatSessionSummary | null>;
-    getSessionIdentityKey(sessionId: string): Promise<AgentChatIdentityKey | null>;
-    getSessionSideChatParentId(sessionId: string): Promise<string | null>;
-    isSessionHiddenFromList?(sessionId: string): Promise<boolean>;
+    /** Whose chat this is when it is never a Work row; null for a Work chat. */
+    getHiddenChatMarker(sessionId: string): Promise<HiddenChatMarker | null>;
     listArchivedWorkingChats?(laneId: string): TerminalSessionSummary[];
     /** Each tracked agent CLI row's latest move to another machine (a chat's rides its summary). */
     getCliCrossMachineMoves?(sessionIds: readonly string[]): Map<string, AgentChatCrossMachineHandoffRecord>;
@@ -172,6 +171,37 @@ export function projectActiveGoal(chat: AgentChatSessionSummary): SessionActiveG
 }
 
 /**
+ * The marker of a chat read by id alone, for when its summary could not be
+ * read. When this fails too the row carries no marker, which is logged: the
+ * reader then takes it for a Work chat.
+ */
+export async function readHiddenChatMarker(
+  agentChatService: Pick<NonNullable<ChatProjectionServices["agentChatService"]>, "getHiddenChatMarker"> | null | undefined,
+  sessionId: string,
+  logger: ChatProjectionServices["logger"],
+): Promise<HiddenChatMarker | null> {
+  try {
+    return await agentChatService?.getHiddenChatMarker(sessionId) ?? null;
+  } catch (error) {
+    logger.warn("sessions.chat_visibility_check_failed", { sessionId, uncheckedRows: 1, error: getErrorMessage(error) });
+    return null;
+  }
+}
+
+/**
+ * The marker of the hidden chat that opened this terminal, so a list built from
+ * by-id reads leaves the terminal out with its chat. Null for any other one.
+ */
+export async function hiddenOwnerMarker(
+  agentChatService: ChatProjectionServices["agentChatService"],
+  terminal: Pick<TerminalSessionSummary, "chatSessionId">,
+  logger: ChatProjectionServices["logger"],
+): Promise<HiddenChatMarker | null> {
+  const ownerId = terminal.chatSessionId?.trim();
+  return ownerId ? readHiddenChatMarker(agentChatService, ownerId, logger) : null;
+}
+
+/**
  * Project chat runtime state and spawn lineage onto its terminal row.
  * All desktop surfaces use this mapping so list, detail, and lane summaries do
  * not disagree about whether an agent is running or waiting.
@@ -244,7 +274,10 @@ export function projectChatOntoSession(
     ...(chat.orchestrationParentSessionId && (parentIdentityKey ?? chat.parentIdentityKey)
       ? { parentIdentityKey: parentIdentityKey ?? chat.parentIdentityKey }
       : {}),
-    ...(chat.orchestrationParentSessionId && parentBotId ? { parentBotId } : {}),
+    ...(chat.orchestrationParentSessionId && (parentBotId ?? chat.parentBotId)
+      ? { parentBotId: parentBotId ?? chat.parentBotId }
+      : {}),
+    ...hiddenChatMarker(chat),
     ...(chat.spawnKind ? { spawnKind: chat.spawnKind } : {}),
     ...(chat.sideChatSessionId ? { sideChatSessionId: chat.sideChatSessionId } : {}),
     ...(chat.sideChatSessionId && chat.sideChatTurnsBehind ? { sideChatTurnsBehind: chat.sideChatTurnsBehind } : {}),
@@ -316,10 +349,7 @@ export function projectChatSummariesOntoSessions(
  * listed, as it did before, and the failures are logged once.
  */
 export async function chatRowsHiddenAfterFailedRead(
-  agentChatService: Pick<
-    NonNullable<ChatProjectionServices["agentChatService"]>,
-    "getSessionIdentityKey" | "getSessionSideChatParentId"
-  >,
+  agentChatService: Pick<NonNullable<ChatProjectionServices["agentChatService"]>, "getHiddenChatMarker">,
   sessions: readonly TerminalSessionSummary[],
   logger: ChatProjectionServices["logger"],
 ): Promise<Set<string>> {
@@ -329,10 +359,7 @@ export async function chatRowsHiddenAfterFailedRead(
   for (const session of sessions) {
     if (!isChatToolType(session.toolType)) continue;
     try {
-      if (
-        await agentChatService.getSessionIdentityKey(session.id)
-        || await agentChatService.getSessionSideChatParentId(session.id)
-      ) hidden.add(session.id);
+      if (await agentChatService.getHiddenChatMarker(session.id)) hidden.add(session.id);
     } catch (error) {
       unchecked += 1;
       firstError ??= getErrorMessage(error);
@@ -344,16 +371,6 @@ export async function chatRowsHiddenAfterFailedRead(
 
 const MAX_SUBAGENT_PARENT_RESCUE_DEPTH = 8;
 const MAX_SUBAGENT_PARENT_RESCUE_COUNT = 64;
-
-async function isChatSessionHidden(
-  agentChatService: NonNullable<ChatProjectionServices["agentChatService"]>,
-  sessionId: string,
-): Promise<boolean> {
-  return agentChatService.isSessionHiddenFromList
-    ? await agentChatService.isSessionHiddenFromList(sessionId)
-    : Boolean(await agentChatService.getSessionIdentityKey(sessionId))
-      || Boolean(await agentChatService.getSessionSideChatParentId(sessionId));
-}
 
 /**
  * Keep a paged roster self-consistent for same-lane subagent nesting.
@@ -453,7 +470,7 @@ export async function rescueTruncatedSubagentParents(
       if (persisted.archivedAt) continue;
       if (allowedToolTypes && (!persisted.toolType || !allowedToolTypes.has(persisted.toolType))) continue;
       if (persisted.settledAt && maxSettledRescues !== null && rescuedSettledCount >= maxSettledRescues) continue;
-      if (await isChatSessionHidden(agentChatService, parentId)) continue;
+      if (await agentChatService.getHiddenChatMarker(parentId)) continue;
       rawCandidates.push(persisted);
       if (persisted.settledAt) rescuedSettledCount += 1;
     }
@@ -616,6 +633,24 @@ export function ensureSpawnLineageIndexed(
   }
 }
 
+/**
+ * A lane's rows without the chats that have a place of their own
+ * (`isHiddenFromWork`) and the terminals those chats opened: none of it is the
+ * lane's work. Read from the index, so it holds for a chat older than the
+ * newest-500 chat list and when that list cannot be read.
+ */
+export function withoutHiddenChats<T extends Pick<TerminalSessionSummary, "id" | "chatSessionId">>(
+  services: Parameters<typeof ensureSpawnLineageIndexed>[0] & {
+    sessionService: Pick<ChatProjectionServices["sessionService"], "listHiddenChatIds">;
+  },
+  rows: T[],
+): T[] {
+  ensureSpawnLineageIndexed(services);
+  const hidden = new Set(services.sessionService.listHiddenChatIds?.() ?? []);
+  if (!hidden.size) return rows;
+  return rows.filter((row) => !hidden.has(row.id) && !hidden.has(row.chatSessionId ?? ""));
+}
+
 export async function listSessionsWithChatProjection(
   services: ChatProjectionServices,
   args: ListSessionsArgs = {},
@@ -686,7 +721,7 @@ export async function listSessionsWithChatProjection(
           if (parentId && !summarized.has(parentId)) readIds.add(parentId);
         }
         for (const id of readIds) {
-          if (!(await isChatSessionHidden(services.agentChatService, id))) continue;
+          if (!(await services.agentChatService.getHiddenChatMarker(id))) continue;
           const chat = await services.agentChatService.getSessionSummary(id);
           if (chat) allChats.push(chat);
         }
@@ -759,6 +794,12 @@ function withCliCrossMachineMoves(
   });
 }
 
+/**
+ * One row by id. It answers for a CTO's, a scout's or a side chat too, and for
+ * a terminal one of them opened, which no Work list returns: such a row carries
+ * its marker (`isHiddenFromWork`), and a caller that builds a list from by-id
+ * reads must leave it out.
+ */
 export async function getSessionWithChatProjection(
   services: ChatProjectionServices,
   sessionId: string,
@@ -779,10 +820,19 @@ export async function getSessionWithChatProjection(
   }
   const session = services.ptyService?.enrichSessions([persisted])[0] ?? persisted;
   const one = (row: TerminalSessionDetail): TerminalSessionDetail => withSessionToolUse(services, [row])[0] ?? row;
-  if (!isChatToolType(session.toolType)) return one(withCliCrossMachineMoves(services, [session])[0] ?? session);
+  if (!isChatToolType(session.toolType)) {
+    return one({
+      ...(withCliCrossMachineMoves(services, [session])[0] ?? session),
+      ...await hiddenOwnerMarker(services.agentChatService, session, services.logger),
+    });
+  }
+  const unprojected = async (): Promise<TerminalSessionDetail> => one({
+    ...fallbackUnprojectedChatSession(session),
+    ...await readHiddenChatMarker(services.agentChatService, sessionId, services.logger),
+  });
   try {
     const chat = await services.agentChatService?.getSessionSummary(sessionId);
-    if (!chat) return one(fallbackUnprojectedChatSession(session));
+    if (!chat) return await unprojected();
     // Same fact, same source, one row at a time: the detail path has no roster
     // to index, so it asks the host for the parent directly rather than letting
     // the caller supply an answer the list path derived.
@@ -798,6 +848,6 @@ export async function getSessionWithChatProjection(
       sessionId,
       error: getErrorMessage(error),
     });
-    return one(fallbackUnprojectedChatSession(session));
+    return await unprojected();
   }
 }

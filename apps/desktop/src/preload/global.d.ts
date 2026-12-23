@@ -11,7 +11,7 @@ import type { RendererMemorySnapshot } from "../shared/types/rendererMemory";
 import type { ClientUpdateGateState } from "../shared/clientUpdateGate";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../shared/providerMachineSettings";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
-import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
+import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
@@ -674,6 +674,7 @@ import type {
   AdeCliInstallResult,
   AdeCliStatus,
   OpenCodeRuntimeSnapshot,
+  SyncAppleControlGrantArgs,
   SyncCloudRelayStatus,
   SyncDesktopConnectionDraft,
   SyncDeviceRecord,
@@ -956,6 +957,8 @@ import type {
   ListMyGitHubReposResult,
   PublishProjectInput,
   PublishProjectResult,
+  WebCreateGithubRepoInput,
+  WebCreateGithubRepoResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
   PtyCreateArgs,
@@ -1086,6 +1089,7 @@ import type {
   ComputerUseOwnerSnapshotArgs,
   IosSimulatorDevice,
   IosSimulatorDragArgs,
+  IosSimulatorTouchArgs,
   IosSimulatorLongPressArgs,
   IosSimulatorEventPayload,
   IosSimulatorListPreviewsArgs,
@@ -1684,6 +1688,9 @@ declare global {
         restore: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
         delete: (args: ArchiveActionArgs, pin: OpenProjectBinding) => Promise<ArchiveActionResult>;
       };
+      /** Hosted creation accepts an optional requestId for retries on this account. */
+      projects: import("../shared/projectCopyPlan").ProjectOperations;
+      accountProjects: { list(): Promise<import("../shared/accountProject").AccountProjectListResult> };
       project: {
         openRepo: (args?: { rootPath?: string; trustGitOwnership?: boolean }) => Promise<ProjectInfo | null>;
         chooseDirectory: (args?: {
@@ -1719,6 +1726,7 @@ declare global {
         /** A brain this window hears read a changed account project list: read `accountList` again. */
         onAccountListChanged?: (cb: () => void) => () => void;
         /** Adds a GitHub repository (URL or origin) to the account's project list, with no copy anywhere (S13). Desktop only. */
+        accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
         accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
@@ -1750,6 +1758,7 @@ declare global {
           key: string,
           pinned: boolean,
         ) => Promise<RecentProjectSummary[]>;
+        /** A daexRemoteUrl requires a verified initial push before this resolves. */
         createLocal: (
           input: CreateProjectInput,
         ) => Promise<CreateProjectResult>;
@@ -2807,6 +2816,8 @@ declare global {
         onUpdate: (cb: (snapshot: UsageSnapshot) => void, pin?: OpenProjectBinding | null) => () => void;
       };
       lanes: {
+        finish(args: { laneId: string; commitMessage?: string; autoCommit?: boolean }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneFinishResult>;
+        undoFinish(args: { laneId: string; mergeCommitSha?: string }, pin?: OpenProjectBinding | null): Promise<import("../shared/types/lanes").LaneUndoFinishResult>;
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,
@@ -4164,6 +4175,16 @@ declare global {
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
         ) => Promise<{ ok: true }>;
+        /** One phase of a finger that is down now. The host lifts one it stops hearing about. */
+        touch: (
+          args: IosSimulatorTouchArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true }>;
+        /** The web client only: lets this viewer's stream socket carry live input for `expiresInMs`. */
+        controlGrant?: (
+          args: SyncAppleControlGrantArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<{ ok: true; expiresInMs: number }>;
         swipe: (
           args: IosSimulatorDragArgs,
           pin: OpenProjectBinding,
@@ -5538,6 +5559,8 @@ declare global {
           options?: GithubDirectRequestOptions,
         ) => Promise<GithubDirectResult<GithubDirectData[O]>>;
         getState: () => Promise<GithubDirectClientState>;
+        /** The web client only: the browser makes the repository with the account's GitHub App. */
+        createProjectRepository?: (input: WebCreateGithubRepoInput) => Promise<WebCreateGithubRepoResult>;
       };
       github: {
         getStatus: (opts?: { forceRefresh?: boolean }, pin?: OpenProjectBinding | null) => Promise<GitHubStatus>;
