@@ -864,7 +864,7 @@ export async function claimEvery(env: CloudDb, key: string, everyMs: number, now
 /* ---- Computers ---- */
 
 /** SQL: when the computer `c` was found signed out (`computerSignIn.ts`); null once it checked in after that. */
-export const SIGNED_OUT_AT_SQL = `(
+const SIGNED_OUT_AT_SQL = `(
   select s.signed_out_at from cloud_computer_sign_ins s
   where s.instance_id = c.instance_id and not exists (
     select 1 from machines m where m.user_id = c.user_id and m.machine_key = c.machine_key and m.last_seen_at > s.signed_out_at
@@ -872,8 +872,9 @@ export const SIGNED_OUT_AT_SQL = `(
 )`;
 
 /**
- * Puts each computer's bot link (`cloud_bot_computers`, migration 0096, `botComputers.ts`) on its row as
- * `bot_id` / `bot_project_origin`, in one read. Never as columns of a whole-row read: `cloud_computers` is
+ * Puts what side tables keep about each computer on its row: its bot (`cloud_bot_computers`, `botComputers.ts`),
+ * the chat it is a runner of (`cloud_chat_runners`), and a lost sign-in (`cloud_computer_sign_ins`,
+ * `computerSignIn.ts`). One read each. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<

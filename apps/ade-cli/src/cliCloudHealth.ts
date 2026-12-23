@@ -212,6 +212,7 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   const computerOf = (value: Record<string, unknown> | null): Record<string, unknown> | null =>
     isRecord(value?.computer) ? value.computer : null;
   const awakeSinceOf = (value: Record<string, unknown> | null): number | null => finite(computerOf(value)?.awakeSince);
+  const isSignedOut = (value: Record<string, unknown> | null): boolean => value?.signedOut === true;
 
   const stateBefore = stateOf(cloud);
   // Read before the wake when it already runs: the same brain after it means its memory was kept.
@@ -237,6 +238,10 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   });
 
   if (plan.source === "cloud-wake") {
+    // A wake uses credits and doesn't bring its sign-in back.
+    if (stateBefore !== "running" && isSignedOut(cloud)) {
+      return report({ phase: "signed_out", route: { ready: false, error: null }, current: null });
+    }
     if (stateBefore === "running") previous = (await probe(PROBE_TIMEOUT_MS)).identity;
     say(`${label}: ${stateBefore === "running" ? "already awake, checking" : "asking for the wake"}…`);
     if (stateBefore !== "running") wakeAskedAt = now();

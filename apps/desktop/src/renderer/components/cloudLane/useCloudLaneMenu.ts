@@ -1,5 +1,5 @@
 import { Package, SignIn, SunHorizon, Trash } from "@phosphor-icons/react";
-import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_COMPUTER_SIGNED_OUT_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
+import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
@@ -136,7 +136,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
   }
   return {
     rest: atRest ? "asleep" : null,
-    label: signedOut && power === "asleep" ? CLOUD_COMPUTER_SIGNED_OUT_LABEL : restLabel(power, mac),
+    label: signedOut && power === "asleep" ? `${mac ? "Mac" : "Computer"} is signed out` : restLabel(power, mac),
     canManage: computer != null,
     wake: atRest && startable && computer && signedOut
       ? action("cloud-sign-in", CLOUD_COMPUTER_SIGN_IN_LABEL, SignIn, () => {

@@ -87,6 +87,7 @@ import {
   CLOUD_RUNNER_METADATA,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
+  CLOUD_COMPUTER_SIGNED_OUT_REFUSAL,
   CLOUD_PLAN_PAST_DUE_SENTENCE,
   CLOUD_COMPUTER_UNAVAILABLE_SENTENCE,
   CLOUD_MAC_START_FAILED_SENTENCES,
@@ -135,6 +136,7 @@ import {
   cloudSizeFor,
   isMeteredStatus,
   isPaidPlanId,
+  isRestingStatus,
   nextPlanOffer,
   setupStartDiskGb,
   snapshotStartDiskGb,
@@ -767,6 +769,7 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
 async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
   if (!provider) return "failed";
+  if (wakesForNothing(computer)) return "refused:computer_unavailable";
   if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return `refused:${blocked.refusal}`;
@@ -854,6 +857,7 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
     }
+    if (wakesForNothing(computer)) return "refused:computer_unavailable";
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
     if (blocked) return `refused:${blocked.refusal}`;
@@ -2082,12 +2086,22 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
 }
 
 /**
+ * A wake never brings a lost sign-in back, so it would only use credits:
+ * refused for a resting computer that lost it (`computerSignIn.ts`). "Sign in
+ * again" is what wakes one.
+ */
+const wakesForNothing = (computer: ComputerRow): boolean => computer.signed_out_at != null && isRestingStatus(computer.status);
+
+/**
  * "Sign in again" on a computer that lost its DAEX sign-in (`computerSignIn.ts`),
  * one step for each request: the client asks again until `done`. A resting
- * computer wakes first, by the rules of a person's start.
+ * computer wakes first, by the rules of a person's start. Only the first
+ * request wakes it: `started` marks the ones after it, so a computer that
+ * went back to rest meanwhile (the person's own Sleep) stays there.
  */
 async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
-  if (!isMeteredStatus(computer.status)) {
+  if (isRestingStatus(computer.status)) {
+    if ((await readJson(request.clone() as Request))?.started === true) return fail("computer_asleep", "It stopped before it signed in. Try again.", 409);
     const started = await handleStart(request, env, computer, provider, ctx);
     return started.ok ? json({ state: "waking" } satisfies CloudComputerSignInAnswer) : started;
   }
@@ -2101,7 +2115,7 @@ async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerR
   }
   if (computer.status !== "running") return json({ state: "waking" } satisfies CloudComputerSignInAnswer);
   const answer = await signInComputer(env, provider, computer, ctx.now);
-  return answer.state === "failed" ? fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503) : json(answer satisfies CloudComputerSignInAnswer);
+  return answer ? json(answer) : fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503);
 }
 
 async function handleStop(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<Response> {
@@ -2678,7 +2692,8 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     else await rewake;
     return slept;
   },
-  "POST start": handleStart,
+  "POST start": async (request, env, computer, provider, ctx) =>
+    wakesForNothing(computer) ? fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409) : await handleStart(request, env, computer, provider, ctx),
   "POST sign-in": handleSignIn,
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
@@ -3264,6 +3279,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
+      // Kept, and sent when its brain starts after "Sign in again".
+      if (wakesForNothing(computer)) return;
       if (isWakeBootUpdateInFlight(computer)) {
         // Already waking via an image update: if left asleep after the provider
         // swapped the image, finish booting it; if already running, ask it to

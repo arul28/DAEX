@@ -2274,7 +2274,8 @@ into the report, and exits 1 if the computer is still unavailable at the deadlin
 `--wait` it is the plain `cloud.wake`.
 
 A computer that lost its DAEX sign-in reads as `signed_out` in both reports. It
-cannot answer, so `--wait` stops at once and names the next command.
+cannot answer, so `--wait` stops at once, before it wakes one at rest, and names
+the next command.
 `daex cloud sign-in <machine>` signs in a cloud computer that `daex cloud status`
 shows as "signed out"
 ([A computer that lost its sign-in](#a-computer-that-lost-its-sign-in)). It
@@ -2687,30 +2688,47 @@ refuses everything it sends: its check-ins and its boot report. Without a
 special case it reads as "offline", and its update as one that did not start.
 
 - **How the server knows** (`computerSignIn.ts`). It runs `daex auth status
-  --json` on the computer through the provider and reads `sessionState`
+  --json` on the computer through the provider and reads `signedIn`
   (`computerCommands.ts`). Only a running brain answers, so no answer says
-  nothing about the sign-in. The command wakes a computer at rest, so the server
+  nothing about the sign-in; a `sessionState` of `unreadable` counts as no
+  answer too. The command wakes a computer at rest, so the server
   asks an awake one only, and only where a missing report has a cost: before an
-  update is rolled back (`updates.ts`) and before a computer with no check-in is
-  put to sleep (`cron.ts`).
-- **What it does with the answer.** A signed-out computer keeps its new version
-  and is not rolled back. The fact is `signed_out_at` in the side table
+  update is rolled back (`updates.ts`), before a computer with no check-in is
+  put to sleep (`cron.ts`), and when the person chooses "Sign in again".
+- **What it does with the answer.** An update of a signed-out computer is put
+  off (`deferred`), not rolled back: the sign-in restarts the brain, and that
+  boot report settles the update or, when the database does not open, rolls it
+  back. The fact is `signed_out_at` in the side table
   `cloud_computer_sign_ins` (migration `0146_cloud_computer_sign_ins.sql`), and
   clients read it as `signedOut` on the instance. The next accepted check-in or
-  boot report clears it.
+  a finished "Sign in again" clears it.
 - **What the person sees.** "Signed out" in place of "offline", with **Sign in
-  again**: the lane header menu, the resting lane, the chat's wake banner, the
-  computer list in Settings, the phone's lane and computer screens, and `daex
-  cloud status`. An agent uses `daex cloud sign-in <machine>`
-  (`cloud.computer_sign_in`), which asks for the same approval as a wake.
+  again**: the lane header menu, the resting lane, the chat's banner, the tool
+  panes, a scout's page and its settings, the CTO page, the computer list in
+  Settings, the phone's lane and computer screens, and `daex cloud status`. An
+  agent uses `daex cloud sign-in <machine>` (`cloud.computer_sign_in`). For a
+  computer at rest it asks as a wake does. For one that runs, only the person
+  can say yes, each time, because the sign-in stops the work there.
+- **A wake of a signed-out computer.** A wake alone never brings the sign-in
+  back, and it uses credits. So the server refuses a wake that only brings DAEX
+  up on a computer at rest that is signed out (`wakesForNothing` in
+  `routes.ts`): a person's start, a timer, a webhook, an agent.
+  `POST /cloud/instances/:id/start` answers `computer_unavailable` with a
+  sentence that names **Sign in again**, which an older app shows as it is. A
+  chat message to it stays queued and goes out when its brain starts after the
+  sign-in. What works without the sign-in still wakes it: a resize, an update, a
+  command, Free computer. The apps stop a connect early with the same reason
+  (`machineConnect.ts`, `wakeCloudMachineThroughServer` on the phone).
 - **Sign in again** is `POST /cloud/instances/:id/sign-in`. It wakes a resting
   computer first. Then it hands the computer a one-time code through the
   provider, as a copy gets its first sign-in, and restarts its brain, which ends
   the work that runs there. The brain joins with that code
   (`POST /cloud/launches/:id/join`). The answer is `waking`, `signing_in`,
   `needs_approval` (with an approval link) or `done`; a client asks again every
-  4 s for at most 8 minutes. The code is never logged or stored, only its hash.
-  It is never a `cloud_launches` row, because a launch that does not join
+  4 s for at most 8 minutes. Only the first request wakes the computer. The
+  later ones carry `started`, so one that the person put to sleep meanwhile
+  stays asleep and the request answers `computer_asleep`. The code is never
+  logged or stored, only its hash. It is never a `cloud_launches` row, because a launch that does not join
   deletes its computer.
 
 ### The status menu

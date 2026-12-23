@@ -91,8 +91,8 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
   if sync.machineFleet?.isLive(fleetKey) == true || (fleetKey == sync.focusedMachineKey && sync.connectionState == .connected) {
     return .awake
   }
-  if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut, box.unavailable == nil, !box.macDriveLost {
-    return .signedOut(signingIn: CloudComputerActions.shared.isRunning(box.id))
+  if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut, box.unavailable == nil {
+    return .signedOut(signingIn: CloudComputerActions.shared.isSigningIn(box.id))
   }
   if let failure = sync.cloudWakeFailure(fleetKey: fleetKey) { return .wakeFailed(failure) }
   if sync.wakingCloudMachineKeys.contains(fleetKey) { return .waking }
@@ -118,7 +118,7 @@ func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
   sync.clearCloudWakeFailure(fleetKey: fleetKey)
   if let box = sync.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
     Task { @MainActor in
-      await signInCloudComputerAgain(instanceId: box.id, name: box.laneName ?? box.name ?? "The computer", sync: sync)
+      await signInCloudComputerAgain(box, sync: sync)
     }
     return
   }
@@ -503,10 +503,10 @@ struct CloudLaneStateLinesContent: View {
       }
       .frame(width: 18)
       VStack(alignment: .leading, spacing: 1) {
-        Text(signingIn ? "Signing in the computer…" : "Computer signed out")
+        Text(CloudMacWords.signedOutTitle(signingIn: signingIn))
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
-        Text(signingIn ? "This takes a few minutes. Keep \(Brand.name) open." : CloudMacWords.signedOutSentence)
+        Text(CloudMacWords.signedOutDetail(signingIn: signingIn))
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -947,8 +947,8 @@ struct CloudComputerSignedOutEmptyState: View {
   var body: some View {
     ADEEmptyStateView(
       symbol: "exclamationmark.icloud",
-      title: signingIn ? "Signing in the computer…" : "Computer signed out",
-      message: signingIn ? "This takes a few minutes. Keep \(Brand.name) open." : CloudMacWords.signedOutSentence
+      title: CloudMacWords.signedOutTitle(signingIn: signingIn),
+      message: CloudMacWords.signedOutDetail(signingIn: signingIn)
     ) {
       if signingIn {
         ProgressView().controlSize(.regular).padding(.top, 4)

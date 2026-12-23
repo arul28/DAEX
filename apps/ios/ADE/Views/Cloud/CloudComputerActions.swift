@@ -12,9 +12,22 @@ final class CloudComputerActions: ObservableObject {
 
   /// The computers with an action running now, by instance id, from any screen.
   @Published private(set) var inFlight: Set<String> = []
+  /// Of those, the ones that sign in to DAEX again.
+  @Published private(set) var signingIn: Set<String> = []
 
   func isRunning(_ instanceId: String?) -> Bool {
     instanceId.map { inFlight.contains($0) } ?? false
+  }
+
+  func isSigningIn(_ instanceId: String?) -> Bool {
+    instanceId.map { signingIn.contains($0) } ?? false
+  }
+
+  func signIn(instanceId: String, using sync: SyncService) async -> CloudComputerOutcome? {
+    guard !isRunning(instanceId) else { return nil }
+    signingIn.insert(instanceId)
+    defer { signingIn.remove(instanceId) }
+    return await run(instanceId: instanceId, using: sync) { try await $0.signInComputer(instanceId: instanceId) }
   }
 
   /// Marks an action running on a computer; false when one already runs there.
@@ -57,13 +70,14 @@ final class CloudComputerActions: ObservableObject {
 
 /// "Sign in again" on a computer that lost its DAEX sign-in, from any screen:
 /// it wakes if it rests, takes a new sign-in, and its DAEX restarts. Takes up
-/// to a few minutes; a toast says how it went. `name` is the lane's or the
-/// computer's.
+/// to a few minutes; a toast says how it went. `name` is the computer in a
+/// sentence ("web's computer"). True once it is signed in.
+@discardableResult
 @MainActor
-func signInCloudComputerAgain(instanceId: String, name: String, sync: SyncService) async {
-  guard !CloudComputerActions.shared.isRunning(instanceId) else { return }
+func signInCloudComputerAgain(instanceId: String, name: String, sync: SyncService) async -> Bool {
+  guard !CloudComputerActions.shared.isRunning(instanceId) else { return false }
   await cloudNotePersonStart(instanceId: instanceId)
-  guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { try await $0.signInComputer(instanceId: instanceId) }) else { return }
+  guard let outcome = await CloudComputerActions.shared.signIn(instanceId: instanceId, using: sync) else { return false }
   if outcome.ok { ADEHaptics.success() } else { ADEHaptics.error() }
   if let url = outcome.approvalUrl { _ = await UIApplication.shared.open(url) }
   CloudLaneActions.shared.toast = ADEToastMessage(
@@ -72,6 +86,14 @@ func signInCloudComputerAgain(instanceId: String, name: String, sync: SyncServic
     detail: cloudPhoneWords(outcome.message)
   )
   await sync.refreshCloudServerInstances()
+  return outcome.ok && outcome.approvalUrl == nil
+}
+
+@discardableResult
+@MainActor
+func signInCloudComputerAgain(_ box: CloudServerInstance, sync: SyncService) async -> Bool {
+  let name = box.laneName.map { "\($0)'s \(box.isMac ? "Mac" : "computer")" } ?? box.name ?? "The computer"
+  return await signInCloudComputerAgain(instanceId: box.id, name: name, sync: sync)
 }
 
 /// What the Clear caches and Free computer confirms say, on every screen.

@@ -843,6 +843,8 @@ struct WorkSessionDestinationContent: View {
   @ObservedObject private var pushNotificationService = PushNotificationService.shared
   // The send gate reads the account's access and kept lanes (`cloudNewComputerBlockedReason`).
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  // "Sign in again" on the chat's computer, from any screen (`cloudLaneState`).
+  @ObservedObject private var computerActions = CloudComputerActions.shared
   @Environment(\.dismiss) var dismiss
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.duoLayout) private var duoLayout

@@ -23,14 +23,15 @@ export type CloudMachineLifecycleOps = {
   backup(instanceId: string): Promise<unknown>;
   update(instanceId: string): Promise<unknown>;
   /** One step of "Sign in again" (`POST .../sign-in`). */
-  signIn(instanceId: string): Promise<CloudComputerSignInAnswer>;
-  /** Waits between two steps; a real timer when unset. */
-  wait?(ms: number): Promise<void>;
+  signIn(instanceId: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer>;
 };
+
+/** `started`: not the first ask, so it never wakes the computer. `origin: "mcp"` as for `wake`. */
+export type CloudSignInAsk = { started?: true; origin?: "mcp" };
 
 /** How often "Sign in again" asks how far the computer is, and when it stops asking: a slow wake with an update takes a few minutes. */
 const SIGN_IN_ASK_EVERY_MS = 4_000;
-const SIGN_IN_ASKS = 120;
+const SIGN_IN_WAIT_MS = 8 * 60_000;
 /** Asks in a row that may get no answer before it gives up: the computer signs in without them. */
 const SIGN_IN_LOST_ASKS = 5;
 
@@ -41,22 +42,22 @@ function isLostAnswer(error: unknown): boolean {
 }
 
 /** "Sign in again", step by step: the server wakes the computer, hands it a sign-in, and says when it is in. */
-async function signInCloudComputer(ops: CloudMachineLifecycleOps, instanceId: string): Promise<CloudMachineActionResult> {
-  const wait = ops.wait ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+async function signInCloudComputer(ops: CloudMachineLifecycleOps, instanceId: string, origin?: "mcp"): Promise<CloudMachineActionResult> {
   let lost = 0;
-  for (let ask = 0; ask < SIGN_IN_ASKS; ask += 1) {
-    if (ask > 0) await wait(SIGN_IN_ASK_EVERY_MS);
+  const endsAt = Date.now() + SIGN_IN_WAIT_MS;
+  for (let ask = 0; Date.now() < endsAt; ask += 1) {
+    if (ask > 0) await new Promise<void>((resolve) => { setTimeout(resolve, SIGN_IN_ASK_EVERY_MS); });
     let answer: CloudComputerSignInAnswer;
     try {
-      answer = await ops.signIn(instanceId);
+      answer = await ops.signIn(instanceId, ask > 0 ? { started: true } : origin ? { origin } : {});
       lost = 0;
     } catch (error) {
       lost += 1;
       if (ask === 0 || lost > SIGN_IN_LOST_ASKS || !isLostAnswer(error)) throw error;
       continue;
     }
-    if (answer.state === "done") return { ok: true, blocker: null, message: `Signed in to ${BRAND.NAME} again. ${BRAND.NAME} on it restarted.` };
-    if (answer.state === "needs_approval" && answer.approvalUrl) {
+    if (answer.state === "done") return { ok: true, blocker: null, message: `Signed in to ${BRAND.NAME} again.` };
+    if (answer.state === "needs_approval") {
       return { ok: true, blocker: null, message: "Approve its sign-in on the page, and it signs in on its own.", approvalUrl: answer.approvalUrl };
     }
   }
@@ -139,7 +140,7 @@ export async function runCloudMachineLifecycleAction(
       await ops.update(instanceId);
       return { ok: true, blocker: null, message: "Updating. It restarts and is back in a few minutes." };
     case "sign-in":
-      return await signInCloudComputer(ops, instanceId);
+      return await signInCloudComputer(ops, instanceId, args.origin === "mcp" ? "mcp" : undefined);
     case "resize": {
       const origin = args.origin === "mcp" ? "mcp" : undefined;
       const shape = args.shape === undefined ? null : cloudShape(args.shape);

@@ -4436,36 +4436,34 @@ describe("ADE Cloud server launcher", () => {
 
   it("a signed-out computer signs in again with a code only it can use, and is never deleted for not joining", async () => {
     seedComputer(harness, { machine_key: "mk-signed-out" });
-    provide(harness);
-    seedDeviceSignIn();
+    provide(harness), seedDeviceSignIn();
     const handed: Array<{ launchId: string; join: string }> = [];
     harness.net.hooks.exec = (_id, command) => {
       if (command.includes("auth status")) return { exit_code: 0, stdout: JSON.stringify({ signedIn: false, sessionState: "expired" }) };
       handed.push(JSON.parse(atob(/printf %s '([^']+)'/.exec(command)![1]!)) as (typeof handed)[number]);
       return { exit_code: 0, stdout: "handed" };
     };
-    const signIn = async () => (await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/sign-in`, {})).json();
+    const ask = async (path: string, body = {}) => (await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/${path}`, body)).json();
     const signedOut = async () => ((await (await harness.send(OWNER, "GET", "/cloud/instances")).json()) as { data: Array<{ signedOut?: true }> }).data[0]?.signedOut;
     const joinAs = (nonce: string, instanceId: string) => handleCloudRequest(new Request(`https://directory.test/cloud/launches/${handed[0]!.launchId}/join`, {
       method: "POST", headers: { "content-type": "application/json", "x-ade-instance": instanceId }, body: JSON.stringify({ nonce, userCode: USER_CODE }),
     }), harness.env);
-
     expect((await harness.send(OTHER, "POST", `/cloud/instances/${INSTANCE}/sign-in`, {})).status).toBe(404);
     // Asked again while the computer signs in: one code, no second restart.
-    expect([await signIn(), await signIn(), handed.length, await signedOut()]).toEqual([{ state: "signing_in" }, { state: "signing_in" }, 1, true]);
+    expect([await ask("sign-in"), await ask("sign-in"), handed.length, await signedOut()]).toEqual([{ state: "signing_in" }, { state: "signing_in" }, 1, true]);
     expect([(await joinAs("x".repeat(43), INSTANCE)).status, (await joinAs(handed[0]!.join, "otherbox1234")).status]).toEqual([403, 403]);
     expect(providerCalls(harness, /sign_in_tokens/)).toHaveLength(0);
     expect(((await (await joinAs(handed[0]!.join, INSTANCE)).json()) as { url: string }).url).toContain(`ticket=t_${OWNER}`);
-
-    // Its window ends with no word: a launch's computer goes then, this one stays.
-    clock = NOW + 2 * HOUR;
+    clock = NOW + 2 * HOUR; // Its window ended with no word: a launch's computer goes then, this one stays.
     await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
     expect(computer(harness).deleted_at).toBeNull();
-
-    // Signed in, it reads its sign-in as a launch that is done, and nobody else can.
     expect((await harness.send(OTHER, "GET", `/cloud/launches/${handed[0]!.launchId}`)).status).toBe(404);
     expect(await (await harness.send(OWNER, "GET", `/cloud/launches/${handed[0]!.launchId}`)).json()).toMatchObject({ kind: "machine", state: "done", request: null });
-    expect([await signIn(), await signedOut()]).toEqual([{ state: "done" }, undefined]);
+    expect([await ask("sign-in"), await signedOut()]).toEqual([{ state: "done" }, undefined]);
+    // Asleep and signed out: only the first ask of "Sign in again" wakes it, never a later one or a plain wake.
+    harness.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", INSTANCE);
+    harness.exec("update cloud_computer_sign_ins set signed_out_at = ? where instance_id = ?", clock, INSTANCE);
+    expect([await ask("sign-in", { started: true }), await ask("start")]).toMatchObject([{ error: { code: "computer_asleep" } }, { error: { code: "computer_unavailable" } }]);
   });
 
   it("Clerk's new-device email: a cloud computer's own sign-in after its join sends nothing, once; ADE sends every other one with its own next steps and the time in UTC", async () => {
@@ -5433,6 +5431,8 @@ describe("ADE Cloud server launcher", () => {
       before();
       await startWaiting();
       if (during) await during();
+      // While it waits, it says it is free only when the end then charges nothing.
+      expect((await read()).signIn).toEqual(note == null ? null : expect.objectContaining({ charge: expect.objectContaining({ free: note === "Nothing was charged for the wait." }) }));
       await end();
       const record = await read() as Awaited<ReturnType<typeof read>> & { state: string; stages: Array<{ id: string; status: string }> };
       expect([record.state === "failed" || record.state === "cancelled", record.endNote]).toEqual([true, note]);

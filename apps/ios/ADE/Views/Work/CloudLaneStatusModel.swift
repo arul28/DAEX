@@ -326,7 +326,8 @@ func cloudLaneStatusModel(
 
   // The price now. Pricing v3: the server's price for this computer and its reason. Before it: the size's rate.
   var price: CloudLaneStatusPrice?
-  if power == .awake {
+  // A computer that runs signed out still uses credits.
+  if power == .awake || (signedOut && instance?.isAwake == true) {
     if let adWords, let listed = adWords.pricing.computer(instance?.id) {
       let now = CloudShownPrice(computer: listed, mac: isMac)
       let other = adWords.otherPrice(now)

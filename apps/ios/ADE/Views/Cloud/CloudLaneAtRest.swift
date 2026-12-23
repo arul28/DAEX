@@ -459,7 +459,7 @@ struct CloudLaneAtRestScreen: View {
     waking = true
     wakeError = nil
     if let box = laneInstance, box.signedOut {
-      await signInCloudComputerAgain(instanceId: box.id, name: subject.laneName, sync: syncService)
+      await signInCloudComputerAgain(box, sync: syncService)
       waking = false
       return
     }

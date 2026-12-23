@@ -189,7 +189,7 @@ export const ADE_CLOUD_APPROVAL_METADATA_KEY = "adeCloudApproval" as const;
  * always-allow rules / agent limits) inside the cloud domain itself.
  */
 export const CLOUD_SELF_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
-  "resize", "update", "delete", "set_limits", "wake",
+  "resize", "update", "delete", "set_limits", "wake", "computer_sign_in",
   "lane_launch", "lane_start", "lane_delete", "lane_free",
   "runner_ensure", "runner_stop",
   "clear_caches", "saved_chat_delete", "session_delete", "backup_forget", "snapshot_delete", "job_cancel",

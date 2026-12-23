@@ -26367,7 +26367,8 @@ ${change}`;
 
 function formatCloudResult(value: unknown): string {
   const job = unwrapActionEnvelope(value);
-  if (isRecord(job) && typeof job.approvalUrl === "string" && job.stage === "approve_elsewhere") {
+  // A lane's job, or a computer's sign-in (it has no stage), that waits for the person on a page.
+  if (isRecord(job) && typeof job.approvalUrl === "string" && (job.stage === undefined || job.stage === "approve_elsewhere")) {
     return `${job.message}\n${job.approvalUrl}`;
   }
   const raw = isRecord(job) && isRecord(job.result) ? job.result : job;

@@ -1,6 +1,7 @@
+import { randomBase64Url } from "../githubApp/seal";
 import { sha256Hex } from "../sinkUtils";
 import { handCopyJoinCommand, isSignedOutAnswer, SIGN_IN_STATUS_COMMAND } from "./computerCommands";
-import { CLOUD_LAUNCH_JOIN_TTL_MS, type CloudComputerSignInState, type CloudLaunchRecord } from "./contract";
+import { CLOUD_LAUNCH_JOIN_TTL_MS, type CloudComputerSignInAnswer, type CloudLaunchRecord } from "./contract";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
 
@@ -9,9 +10,9 @@ import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type Compute
  *
  * Nothing it sends is accepted then: no check-in, no boot report. So it read
  * as offline, and its update as one that didn't start. The server can still
- * run a command on it, and asks it (`isSignedOut`) only where a missing
- * report is about to cost it something: before an update is rolled back
- * (`updates.ts`), and before it is put to sleep (`cron.ts`).
+ * run a command on it. It asks it by itself (`recordIfSignedOut`) only where a
+ * missing report is about to cost it something: before an update is rolled
+ * back (`updates.ts`), and before it is put to sleep (`cron.ts`).
  *
  * "Sign in again" (`signInComputer`) hands it a one-time code through that
  * same command, as a copy gets its first sign-in (`copies.ts`). It then joins
@@ -31,6 +32,8 @@ export type ComputerSignInRow = {
   join_rejoins: number;
   join_user_code: string | null;
   approval_url: string | null;
+  /** Null once it signed in or checked in; set again when it is found signed out later. */
+  signed_out_at: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -39,6 +42,8 @@ export type ComputerSignInRow = {
 const EXEC_MS = 25_000;
 /** A computer that said nothing this long after it got its code (or last joined) gets a new one. */
 const SILENT_MS = 4 * 60_000;
+/** A computer that waits for its approval joins again every 10 minutes: past this it stopped waiting, and its page is dead. */
+const APPROVAL_SILENT_MS = 12 * 60_000;
 /** A sign-in that just ended answers `done` without another command on the computer. */
 const JUST_DONE_MS = 2 * 60_000;
 
@@ -51,18 +56,18 @@ async function markSignedOut(env: CloudDb, computer: Pick<ComputerRow, "instance
 }
 
 /**
- * Asks an awake computer whether it is signed in, and records it when it
- * isn't. Only a running brain answers, so `no_answer` says nothing about the
- * sign-in: the brain is down or still starting. The command wakes a computer
- * at rest, so never ask one.
+ * Asks an awake computer whether it is signed in: when it was found signed
+ * out, or what it said instead. Only a running brain answers, so `no_answer`
+ * says nothing about the sign-in: the brain is down or still starting. The
+ * command wakes a computer at rest, so never ask one.
  */
 async function askSignIn(
-  env: CloudEnv,
   provider: Partial<Pick<CloudProvider, "exec">>,
   computer: ComputerRow,
   now: number,
-): Promise<"signed_in" | "signed_out" | "no_answer"> {
+): Promise<"signed_in" | "no_answer" | { signedOutAt: number }> {
   if (!provider.exec) return "no_answer";
+  const askedAt = Date.now();
   let signedOut: boolean | null = null;
   try {
     signedOut = isSignedOutAnswer((await provider.exec(computer.instance_id, SIGN_IN_STATUS_COMMAND, EXEC_MS)).stdout);
@@ -71,24 +76,28 @@ async function askSignIn(
   }
   if (signedOut == null) return "no_answer";
   if (!signedOut) return "signed_in";
-  await markSignedOut(env, computer, now);
   logCloud("cloud.computer_signed_out", { instanceId: computer.instance_id });
-  return "signed_out";
+  // The answer can take a while: a check-in from before it must not read as one after it.
+  return { signedOutAt: now + (Date.now() - askedAt) };
 }
 
-/** Whether an awake computer's brain runs and says it is signed out. False when it can't be asked. */
-export async function isSignedOut(
+/**
+ * Asks an awake computer whether it is signed in, and records a lost sign-in
+ * for its person to see. True when its brain runs and says it is signed out,
+ * also when that can't be written; false when it can't be asked.
+ */
+export async function recordIfSignedOut(
   env: CloudEnv,
   provider: Partial<Pick<CloudProvider, "exec">>,
   computer: ComputerRow,
   now: number,
 ): Promise<boolean> {
-  try {
-    return await askSignIn(env, provider, computer, now) === "signed_out";
-  } catch (error) {
+  const answer = await askSignIn(provider, computer, now);
+  if (typeof answer === "string") return false;
+  await markSignedOut(env, computer, answer.signedOutAt).catch((error: unknown) => {
     reportCloudFailure("cloud.signed_out_write_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    return false;
-  }
+  });
+  return true;
 }
 
 /** The sign-in a join or its computer names by id. */
@@ -109,30 +118,29 @@ export async function computersSigningIn(env: CloudDb, now: number, doneSince: n
   return rows.map((row) => row.instance_id);
 }
 
-export type ComputerSignInAnswer = { state: CloudComputerSignInState; approvalUrl?: string } | { state: "failed" };
-
 /**
  * One step of "Sign in again" on an awake computer: the caller asks again
  * until `done`. Asking twice hands one code (the write below claims it).
- * `failed`: the computer didn't take its code.
+ * Null: the computer didn't take its code.
  */
-export async function signInComputer(env: CloudEnv, provider: Pick<CloudProvider, "exec">, computer: ComputerRow, now: number): Promise<ComputerSignInAnswer> {
+export async function signInComputer(env: CloudEnv, provider: Pick<CloudProvider, "exec">, computer: ComputerRow, now: number): Promise<CloudComputerSignInAnswer | null> {
   const row = await env.DB.prepare("select * from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id)
     .first<Omit<ComputerSignInRow, "state"> & { state: ComputerSignInRow["state"] | null }>();
-  if (row?.state === "done" && now - row.updated_at < JUST_DONE_MS) return { state: "done" };
+  if (row?.state === "done" && row.signed_out_at == null && now - row.updated_at < JUST_DONE_MS) return { state: "done" };
   if (row?.join_expires_at != null && row.join_expires_at > now) {
-    if (row.state === "needs_approval" && row.approval_url) return { state: "needs_approval", approvalUrl: row.approval_url };
+    if (row.state === "needs_approval" && row.approval_url && now - row.updated_at < APPROVAL_SILENT_MS) return { state: "needs_approval", approvalUrl: row.approval_url };
     if (row.state === "joining" && now - row.updated_at < SILENT_MS) return { state: "signing_in" };
   }
-  const answer = await askSignIn(env, provider, computer, now);
+  const answer = await askSignIn(provider, computer, now);
   if (answer === "no_answer") return { state: "waking" };
   if (answer === "signed_in") {
     await env.DB.prepare("update cloud_computer_sign_ins set state = 'done', signed_out_at = null, join_hash = null, updated_at = ? where instance_id = ?")
       .bind(now, computer.instance_id).run();
     return { state: "done" };
   }
+  await markSignedOut(env, computer, answer.signedOutAt);
   const signInId = crypto.randomUUID();
-  const code = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const code = randomBase64Url(32);
   const claimed = await env.DB.prepare(`
     update cloud_computer_sign_ins set sign_in_id = ?, state = 'joining', join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0,
       join_user_code = null, approval_url = null, created_at = ?, updated_at = ?
@@ -148,7 +156,7 @@ export async function signInComputer(env: CloudEnv, provider: Pick<CloudProvider
   }
   if (!handed) {
     await env.DB.prepare("update cloud_computer_sign_ins set state = null, join_hash = null where sign_in_id = ? and join_used_at is null").bind(signInId).run();
-    return { state: "failed" };
+    return null;
   }
   logCloud("cloud.sign_in_handed", { instanceId: computer.instance_id });
   return { state: "signing_in" };

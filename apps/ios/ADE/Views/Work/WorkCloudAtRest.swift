@@ -340,7 +340,7 @@ struct CloudSessionCopyScreen: View {
     waking = true
     wakeError = nil
     if let box = syncService.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
-      await signInCloudComputerAgain(instanceId: box.id, name: box.laneName ?? "The computer", sync: syncService)
+      await signInCloudComputerAgain(box, sync: syncService)
       waking = false
       return
     }

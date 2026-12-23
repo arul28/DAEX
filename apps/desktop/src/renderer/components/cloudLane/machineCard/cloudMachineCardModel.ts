@@ -307,7 +307,7 @@ export const countdownText = (ms: number): string => formatDurationMs(Math.max(1
 export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; updating?: boolean; unavailable?: boolean; signedOut?: boolean; deleting?: boolean }): string {
   if (input.deleting) return "Deleting…";
   if (input.unavailable && input.power === "trouble") return CLOUD_COMPUTER_UNAVAILABLE_LABEL;
-  if (input.signedOut && input.power !== "stopping") return input.power === "waking" ? "Signing in…" : CLOUD_COMPUTER_SIGNED_OUT_LABEL;
+  if (input.signedOut && input.power !== "stopping" && !(input.updating && input.power === "waking")) return input.power === "waking" ? "Signing in…" : CLOUD_COMPUTER_SIGNED_OUT_LABEL;
   // A Mac's words need a phase; one the list hasn't read yet still reads as a Mac.
   const phase = input.os === "mac" ? input.macPhase ?? "stopped" : null;
   const word = cloudLanePowerText(input.power, phase, input.updating);

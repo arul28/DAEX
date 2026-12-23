@@ -10,6 +10,7 @@ import { pickMachineProject, type MachineProjectRef } from "../../shared/project
 import {
   MachineConnectError,
   projectPinOn,
+  sameMachineKey,
   type MachineAddress,
   type MachineConnectOptions,
 } from "../../shared/machineAddress";
@@ -26,8 +27,8 @@ export async function connectMachine(machineKey: string, options?: MachineConnec
   for (let round = 1; ; round += 1) {
     const result = await window.ade.machines.connect(machineKey, options);
     if (result.ok) return result.address;
-    // A cloud computer that lost its sign-in never answers, awake or not: the reason, not "offline" or "still starting".
-    if (adeCloudCloudComputersNow().some((computer) => computer.machineKey === machineKey && computer.signedOut)) {
+    // A cloud computer that lost its sign-in never answers: the reason, not "offline" or "still starting".
+    if (adeCloudCloudComputersNow().some((computer) => computer.signedOut && sameMachineKey(computer.machineKey, machineKey))) {
       throw new MachineConnectError({ ...result, message: CLOUD_COMPUTER_SIGNED_OUT_CONNECT });
     }
     // Still coming up: waited for again, not a failure yet.

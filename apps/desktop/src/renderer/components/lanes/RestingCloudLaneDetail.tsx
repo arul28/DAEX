@@ -121,14 +121,14 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
   const listWaking = useCloudMachineWakeInFlight(restingCloudMachineKey(machine));
   // From the press to the wake's start: the person's proof goes first (at most 1.5 s).
   const [pressed, setPressed] = useState(false);
-  const signedOut = lane?.signedOut === true;
-  const signingIn = useCloudLanePendingPower(signedOut ? lane.instanceId : null) === "waking";
+  const signedOutId = lane?.signedOut ? lane.instanceId : null;
+  const signingIn = useCloudLanePendingPower(signedOutId) === "waking";
   const waking = pressed || laneWake.state === "waking" || listWaking || signingIn;
   const read = useRestingLaneRead(machine);
   // The person's own Wake to run (Start to run): Pricing v3 counts it as use.
   const wake = async () => {
-    if (lane && signedOut) {
-      await signInCloudComputerAgain(lane.instanceId, `your ${noun}`);
+    if (signedOutId) {
+      await signInCloudComputerAgain(signedOutId, `your ${noun}`);
       return;
     }
     setPressed(true);
@@ -158,7 +158,7 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
               ? `Signing in your ${noun}. This takes a few minutes.`
               : waking
               ? `${mac ? "Starting" : "Waking"} your ${noun}. The lane opens when it is connected.`
-              : signedOut
+              : signedOutId
                 ? `Your ${noun} is signed out of ${BRAND.NAME}. This is the lane as it was last saved.`
                 : `Your ${noun} is ${mac ? "stopped" : "asleep"}. This is the lane as it was last saved.`}
           </div>
@@ -183,7 +183,7 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
             data-testid="lane-detail-cloud-wake"
           >
             {waking ? <CircleNotch size={12} className="animate-spin" /> : <Lightning size={12} />}
-            {signingIn ? "Signing in…" : waking ? (mac ? "Starting…" : "Waking…") : signedOut ? CLOUD_COMPUTER_SIGN_IN_LABEL : mac ? "Start to run" : "Wake to run"}
+            {signingIn ? "Signing in…" : waking ? (mac ? "Starting…" : "Waking…") : signedOutId ? CLOUD_COMPUTER_SIGN_IN_LABEL : mac ? "Start to run" : "Wake to run"}
           </button>
         </div>
       </div>

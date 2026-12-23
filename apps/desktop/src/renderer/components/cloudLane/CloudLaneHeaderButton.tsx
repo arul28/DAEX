@@ -220,6 +220,7 @@ function CloudComputerHeaderPill({
           cardHeading={cardHeading}
           targetPhrase={targetPhrase}
           power={power}
+          signedOut={signedOut}
           idle={idle}
           turnRunning={turnRunning}
           runningKind={runningKind}
@@ -283,6 +284,7 @@ function CloudLaneStatusMenu({
   cardHeading,
   targetPhrase,
   power,
+  signedOut,
   idle,
   turnRunning,
   runningKind,
@@ -297,6 +299,7 @@ function CloudLaneStatusMenu({
   cardHeading: string;
   targetPhrase: string;
   power: CloudLanePower;
+  signedOut: boolean;
   idle: CloudIdleCleanupEntry | null;
   turnRunning: boolean;
   runningKind: CloudSleepRunning;
@@ -324,11 +327,10 @@ function CloudLaneStatusMenu({
   const setup = useLaneSetupStatusLine(laneId);
   const mac = computer.os === "mac" || box?.os === "mac";
   const macPhase = box?.os === "mac" ? cloudMacPhaseOf(box.mac, box.status) : computer.macPhase ?? null;
-  const model = cloudLaneStatusModel({ power, os: mac ? "mac" : "linux", box, status: read.status, account, now, job, setup, timeText: priceTimeText, inChat: runningKind === "chats" });
+  const model = cloudLaneStatusModel({ power, os: mac ? "mac" : "linux", box, status: read.status, account, now, signedOut, job, setup, timeText: priceTimeText, inChat: runningKind === "chats" });
   const life = cloudLaneChangesAvailable();
   const held = heldIdleEntry(idle);
   const allows = (action: CloudComputerAction) => cloudMachineAllows(box ?? computer, action);
-  const signedOut = model.alerts.some((line) => line.key === "signed-out");
   const startable = !deletingRunner && !signedOut && (mac
     ? (power === "asleep" || (macPhase === "start_failed" && power === "trouble")) && !box?.unavailable && !computer.unavailable
     : power === "asleep");

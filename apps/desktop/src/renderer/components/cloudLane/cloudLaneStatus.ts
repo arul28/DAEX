@@ -191,6 +191,8 @@ export function cloudLaneStatusModel(input: {
   status: CloudComputerStatus | null;
   account: CloudAccountState | null;
   now: number;
+  /** The computer lost its DAEX sign-in, as the header's pill says it: a chat online there is newer than the list read. */
+  signedOut?: boolean;
   /** The lane's newest size change or move (`cloudLaneJobFor`), or null. */
   job?: CloudLaneJobSnapshot | null;
   /** The lane's setup line while its launch still runs (`useLaneSetupStatusLine`). */
@@ -223,7 +225,7 @@ export function cloudLaneStatusModel(input: {
   const alerts: CloudLaneStatusLine[] = [];
   // The server's sentence for a computer it can't wake now; nothing here can start it.
   if (box?.unavailable) alerts.push({ key: "unavailable", text: box.unavailable, tone: "warn" });
-  else if (box?.signedOut) alerts.push({ key: "signed-out", text: `Signed out of ${BRAND.NAME}`, tone: "warn", hint: CLOUD_COMPUTER_SIGNED_OUT_SENTENCE });
+  else if (input.signedOut) alerts.push({ key: "signed-out", text: `Signed out of ${BRAND.NAME}`, tone: "warn", hint: CLOUD_COMPUTER_SIGNED_OUT_SENTENCE });
   if (mac && macPhase && macPhase !== "running" && macPhase !== "stopped") {
     // Where the Mac is (waiting, starting, saving its drive), or why its start failed: the server's sentence.
     const sentence = cloudMacSentence(mac.mac);
@@ -279,7 +281,7 @@ export function cloudLaneStatusModel(input: {
         tone: null,
       },
       // A signed-out computer takes no message: its alert says what to do.
-      ...(box?.signedOut ? [] : [{
+      ...(input.signedOut ? [] : [{
         key: "start",
         text: isMac ? `Your next message starts it ${CLOUD_MAC_START_WORDS}.` : "Your next message wakes it.",
         detail: rateWhenOn ? whenOnText(rateWhenOn) : null,

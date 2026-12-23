@@ -7,7 +7,7 @@ import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpda
 export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
 import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus } from "./plans";
-import { isSignedOut } from "./computerSignIn";
+import { recordIfSignedOut } from "./computerSignIn";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -108,7 +108,7 @@ const ROLLED_BACK = "It didn't start on the new version, so DAEX put it back on 
 const ROLLBACK_FAILED = "It didn't start on the new version, and going back to the version before didn't work either.";
 /**
  * `update_state` of a computer that went to rest on a new image before it could
- * report. `template_version` stays the image it has, and `previous_template`
+ * report, or runs on it with its sign-in lost. `template_version` stays the image it has, and `previous_template`
  * the last one that reported. Its next boot report settles it; its next update
  * check updates it again, watched. Clients see no update state (`updateStateOf`).
  */
@@ -490,11 +490,12 @@ function updateStateOf(computer: Pick<ComputerRow, "update_state">): CloudUpdate
 /** ADE's own update facts on a provider answer, and a lost sign-in, for the client. */
 export function withUpdateFacts(
   instance: CloudInstance,
-  computer: Pick<ComputerRow, "channel" | "template_version" | "update_state" | "updated_at" | "update_error" | "provider" | "signed_out_at"> | null | undefined,
+  computer: Pick<ComputerRow, "channel" | "template_version" | "update_state" | "updated_at" | "update_error" | "provider" | "signed_out_at" | "mac_start_failed"> | null | undefined,
   targets: CloudUpdateTargets,
 ): CloudInstance {
   if (!computer) return instance;
-  if (computer.signed_out_at != null) instance = { ...instance, signedOut: true };
+  // A Mac whose drive is gone can't start, so it can't sign in either.
+  if (computer.signed_out_at != null && computer.mac_start_failed !== "drive_lost") instance = { ...instance, signedOut: true };
   const channel = channelOfComputer(computer);
   // A Mac has no image to update: no version, nothing to update to.
   if (hasNoImage(computer)) return { ...instance, channel, templateVersion: null, targetTemplate: null, autoUpdate: false, updateState: null, updatedAt: null, updateError: null };
@@ -945,26 +946,6 @@ function closeAutomaticFreeWindowStatement(
   `).bind(now, now, instanceId, now, startedAt + UPDATE_FREE_WINDOW_MS);
 }
 
-/** An update or a rollback in flight whose computer did start: settled, and an automatic one's free window ends. */
-function settledStatements(env: CloudEnv, computer: ComputerRow, now: number): D1PreparedStatement[] {
-  const statements: D1PreparedStatement[] = [
-    computer.update_state === "updating"
-      ? env.DB.prepare(`
-          update cloud_computers set update_state = null, update_started_at = null, update_error = null,
-            update_failed_template = null, updated_at = ?
-          where instance_id = ? and update_state = 'updating' and update_started_at = ?
-        `).bind(now, computer.instance_id, computer.update_started_at)
-      : env.DB.prepare("update cloud_computers set update_started_at = null where instance_id = ? and update_started_at = ?")
-        .bind(computer.instance_id, computer.update_started_at),
-  ];
-  if (computer.update_started_at != null && computer.update_reason != null && AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason)) {
-    // The meter starts now. Only the window this update (or rollback) set,
-    // which ends exactly `UPDATE_FREE_WINDOW_MS` after its start.
-    statements.push(closeAutomaticFreeWindowStatement(env, computer.instance_id, computer.update_started_at, now));
-  }
-  return statements;
-}
-
 /**
  * The computer's brain started (every brain start reports). It verifies
  * database open health when reported (`health.dbHealthy`), records the disk's
@@ -1085,7 +1066,22 @@ export async function recordBootReport(
   if (!updating && !rollingBack) {
     return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: true, rollbackOutcome: "none" };
   }
-  await env.DB.batch(settledStatements(env, computer, now));
+  const statements: D1PreparedStatement[] = [
+    updating
+      ? env.DB.prepare(`
+          update cloud_computers set update_state = null, update_started_at = null, update_error = null,
+            update_failed_template = null, updated_at = ?
+          where instance_id = ? and update_state = 'updating' and update_started_at = ?
+        `).bind(now, computer.instance_id, computer.update_started_at)
+      : env.DB.prepare("update cloud_computers set update_started_at = null where instance_id = ? and update_started_at = ?")
+        .bind(computer.instance_id, computer.update_started_at),
+  ];
+  if (automatic && computer.update_started_at != null) {
+    // The meter starts now. Only the window this update (or rollback) set,
+    // which ends exactly `UPDATE_FREE_WINDOW_MS` after its start.
+    statements.push(closeAutomaticFreeWindowStatement(env, computer.instance_id, computer.update_started_at, now));
+  }
+  await env.DB.batch(statements);
   if (updating) {
     computer.update_state = null;
     computer.update_started_at = null;
@@ -1156,8 +1152,8 @@ async function restedAfterFailedBoot(env: CloudEnv, computer: ComputerRow): Prom
   return UNASKED_REST_REASONS.has(rest.reason) && (wake != null || awakeMs >= IN_FLIGHT_UPDATE_LEASE_MS);
 }
 
-/** Puts off an update whose computer went to rest before it could report (`DEFERRED`). */
-async function deferRestingUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
+/** Puts off an update whose computer could not report: it went to rest first, or lost its sign-in (`DEFERRED`). */
+export async function deferUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> {
   const deferred = await env.DB.prepare(`
     update cloud_computers set update_state = ?, update_started_at = null
     where instance_id = ? and update_state = 'updating' and update_started_at = ? and status = ?
@@ -1165,7 +1161,7 @@ async function deferRestingUpdate(env: CloudEnv, computer: ComputerRow): Promise
   if (deferred.meta.changes !== 1) return;
   computer.update_state = DEFERRED;
   computer.update_started_at = null;
-  logCloud("cloud.update_deferred_while_resting", { instanceId: computer.instance_id, template: computer.template_version, status: computer.status });
+  logCloud(isMeteredStatus(computer.status) ? "cloud.update_deferred_signed_out" : "cloud.update_deferred_while_resting", { instanceId: computer.instance_id, template: computer.template_version, status: computer.status });
 }
 
 /**
@@ -1175,14 +1171,10 @@ async function deferRestingUpdate(env: CloudEnv, computer: ComputerRow): Promise
  * computers update to (one older than boot reports) can't report, so a timeout
  * only settles it unless `forceRollbackAttempt` is set by an explicit failed
  * boot health report.
- *
- * A computer that runs but lost its sign-in can't report either. It did start
- * on the new version, and the one before would be signed out too: it is
- * settled, and marked signed out (`computerSignIn.ts`).
  */
 async function failUpdate(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "exec">>,
+  provider: Pick<CloudProvider, "updateInstance">,
   computer: ComputerRow,
   targets: CloudUpdateTargets,
   now: number,
@@ -1198,14 +1190,9 @@ async function failUpdate(
     return "settled_unreported";
   }
   const resting = !isMeteredStatus(computer.status) && options?.forceRollbackAttempt !== true;
-  if (resting && (computer.signed_out_at != null || !await restedAfterFailedBoot(env, computer))) {
-    await deferRestingUpdate(env, computer);
+  if (resting && ((computer.signed_out_at ?? 0) >= startedAt || !await restedAfterFailedBoot(env, computer))) {
+    await deferUpdate(env, computer);
     return "none";
-  }
-  if (!resting && options?.forceRollbackAttempt !== true && await isSignedOut(env, provider, computer, now)) {
-    await env.DB.batch(settledStatements(env, computer, now));
-    logCloud("cloud.update_settled_signed_out", { instanceId: computer.instance_id, template: failed });
-    return "settled_unreported";
   }
   const previous = computer.previous_template;
   if (!previous || previous === failed) {
@@ -1587,12 +1574,21 @@ export async function runCloudAutoUpdates(
   for (const computer of timedOut.slice(0, budget)) {
     budget -= 1;
     try {
-      if (computer.update_state === "updating") {
+      // A computer that runs but lost its sign-in can't report. It did start on
+      // this version, and any other would be signed out too: nothing is rolled
+      // back. An update is put off: "Sign in again" restarts DAEX there, and that
+      // boot report settles it, or rolls it back when its database won't open. A
+      // rollback ends here: there is no version to try after it. One already found
+      // signed out on this version is not asked again: it may restart to sign in now.
+      const startedAt = computer.update_started_at!;
+      if (isMeteredStatus(computer.status)
+        && ((computer.signed_out_at ?? 0) >= startedAt || await recordIfSignedOut(env, provider, computer, now))) {
+        if (computer.update_state === "updating") await deferUpdate(env, computer);
+        else await env.DB.prepare("update cloud_computers set update_started_at = null where instance_id = ? and update_started_at = ?").bind(computer.instance_id, startedAt).run();
+        // It runs from now on like any computer: the free window of an automatic update ends.
+        if (AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason)) await closeAutomaticFreeWindowStatement(env, computer.instance_id, startedAt, now).run();
+      } else if (computer.update_state === "updating") {
         await failUpdate(env, provider, computer, targets, now);
-      } else if (isMeteredStatus(computer.status) && await isSignedOut(env, provider, computer, now)) {
-        // The version before runs, and only its sign-in is lost: the rollback worked.
-        await env.DB.batch(settledStatements(env, computer, now));
-        logCloud("cloud.update_settled_signed_out", { instanceId: computer.instance_id, template: computer.template_version });
       } else if (isRollbackReason(computer.update_reason)) {
         // If a wake-rollback never reported `/booted` before timing out (for
         // example, the provider never replaced the failed image or the Worker

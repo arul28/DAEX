@@ -59,6 +59,9 @@ import {
 } from "./ctoSessionViewState";
 import { useCtoCloudHome } from "./useCtoCloudHome";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
+import { signInCloudComputerAgain } from "../cloudLane/cloudSignInAgain";
+import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_COMPUTER_SIGN_IN_LABEL } from "../../../shared/cloudMac";
 import { showToast } from "../app/toast/toastStore";
 import type { CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { CtoGreeting } from "./CtoGreeting";
@@ -185,13 +188,15 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   const awayCloudGone = awayCloudInstanceId != null
     && cloudMachines.result?.state === "ok"
     && (!awayCloudMachine || awayCloudMachine.state === "deleting");
+  const awayCloudSignedOutId = awayCloudMachine?.signedOut ? awayCloudInstanceId : null;
+  const awayCloudSigningIn = useCloudLanePendingPower(awayCloudSignedOutId) === "waking";
   const [waking, setWaking] = useState(false);
-  const wakeCloudHome = useCallback(async () => {
+  const wakeCloudHome = useCallback(async (justSignedIn = false) => {
     if (!awayCloudInstanceId) return;
     setWaking(true);
     try {
       // The person's own Wake: Pricing v3 counts it as use (at most 1.5 s, never fails the wake).
-      await noteCloudPersonStart(awayCloudInstanceId);
+      if (!justSignedIn) await noteCloudPersonStart(awayCloudInstanceId);
       // A paired computer wakes by connecting; one this app has no
       // connection to yet is woken through ADE Cloud.
       const target = ctoHome.home && !ctoHome.home.isThisMachine ? ctoHome.home.machineId : null;
@@ -1095,6 +1100,26 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           />
         );
       case "cloudAsleep":
+        if (awayCloudSignedOutId) {
+          return (
+            <CtoStateCard
+              look={drawnLook}
+              name={ctoDisplayName}
+              avatar="asleep"
+              status={awayCloudSigningIn ? "Signing in its computer…" : `Its computer is signed out of ${BRAND.NAME}`}
+              statusHint={awayCloudSigningIn ? "This takes a few minutes. You can leave this page." : CLOUD_COMPUTER_SIGNED_OUT_SENTENCE}
+              action={{
+                label: awayCloudSigningIn ? "Signing in…" : CLOUD_COMPUTER_SIGN_IN_LABEL,
+                onClick: () => void signInCloudComputerAgain(awayCloudSignedOutId, `${ctoDisplayName}'s computer`).then((signedIn) => {
+                  if (signedIn) void wakeCloudHome(true);
+                }),
+                disabled: awayCloudSigningIn,
+              }}
+              secondaryAction={{ label: "Move to…", onClick: () => setChooserOpen(true) }}
+              below={accountCopy}
+            />
+          );
+        }
         return (
           <CtoStateCard
             look={drawnLook}

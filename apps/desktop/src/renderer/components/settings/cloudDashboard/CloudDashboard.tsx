@@ -805,8 +805,8 @@ function LaneTable({
             {lane.unavailable && !status ? <div className="adecd-row-note" data-tone="warn" role="presentation">{lane.unavailable}</div> : null}
             {lane.instanceId && lane.machine?.signedOut && !lane.unavailable && !status ? (
               <div className="adecd-row-note" data-tone="warn" role="presentation">
-                {CLOUD_COMPUTER_SIGNED_OUT_SENTENCE}{" "}
-                <button type="button" className="kit-btn" data-size="sm" onClick={() => onSignIn(lane)}><SignIn size={12} />{CLOUD_COMPUTER_SIGN_IN_LABEL}</button>
+                {CLOUD_COMPUTER_SIGNED_OUT_SENTENCE}
+                <button type="button" className="kit-btn" data-size="sm" style={{ marginLeft: 8 }} onClick={() => onSignIn(lane)}><SignIn size={12} />{CLOUD_COMPUTER_SIGN_IN_LABEL}</button>
               </div>
             ) : null}
             {lane.mac && !status ? <CloudMacRowNote mac={lane.mac} now={now} /> : null}

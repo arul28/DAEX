@@ -1671,6 +1671,8 @@ extension SyncService {
       guard let box = kept.first(where: { $0.machineKey == machineKey }) else {
         return .failed("\(name) is no longer on this account's \(Brand.cloudName).")
       }
+      // A wake never brings back a lost DAEX sign-in: the person signs it in again.
+      if box.signedOut { return .failed(CloudMacWords.signedOutConnect) }
       if box.isAwake || box.isComingUp { return .started }
       // The server refuses a suspended computer itself.
       if box.pastDue { return .failed("\(name) can't wake: the \(Brand.cloudName) bill is past due.") }
@@ -1869,6 +1871,10 @@ extension SyncService {
     let name = machineFleet?.machine(for: fleetKey)?.name ?? "The cloud computer"
     let waking = wake && !shares ? await beginCloudWakeIfAsleep(fleetKey: fleetKey, reason: wakeReason) : false
     defer { if waking { endCloudWake(fleetKey: fleetKey) } }
+    // Signed out of DAEX: no dial can reach it.
+    if wake, !waking, cloudServerInstance(fleetKey: fleetKey)?.signedOut == true, let refusal = cloudWakeFailure(fleetKey: fleetKey) {
+      return finishLaunchGate(.pairingFailed(refusal), fleetKey: fleetKey, chatId: chatId)
+    }
     if focused, !shares {
       await dialFocusedLinkForPerson()
     } else if !shares, let machine = machineFleet?.machine(for: fleetKey) {

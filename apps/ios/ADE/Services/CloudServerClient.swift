@@ -1664,35 +1664,40 @@ extension CloudServerClient {
     }
   }
 
-  /// How often "Sign in again" asks how far the computer is, and when it stops
-  /// asking (`signInCloudComputer`, `shared/cloudMachineActions.ts`).
+  /// How often "Sign in again" asks how far the computer is, and how long
+  /// (`signInCloudComputer`, `shared/cloudMachineActions.ts`).
   static let signInAskEvery: Duration = .seconds(4)
-  static let signInAsks = 120
+  static let signInWait: TimeInterval = 8 * 60
   /// Asks in a row that may get no answer before it gives up: the computer signs in without them.
   static let signInLostAsks = 5
 
   /// "Sign in again" (`POST /cloud/instances/:id/sign-in`): the same request,
   /// asked again until it is in, wakes the computer, hands it a new sign-in
-  /// and says how far it is. DAEX on it restarts.
+  /// and says how far it is. DAEX on it restarts. Only the first ask wakes it
+  /// (`started` on the others), so one that is put to sleep meanwhile stays so.
   func signInComputer(instanceId: String) async throws -> CloudComputerOutcome {
     struct Answer: Decodable {
       let state: String
       let approvalUrl: String?
     }
     var lost = 0
-    for ask in 0..<Self.signInAsks {
-      if ask > 0 { try await Task.sleep(for: Self.signInAskEvery) }
+    let deadline = Date().addingTimeInterval(Self.signInWait)
+    var started = false
+    while Date() < deadline {
+      if started { try await Task.sleep(for: Self.signInAskEvery) }
+      let ask = Data((started ? "{\"started\":true}" : "{}").utf8)
       let data: Data
       do {
-        data = try await send("POST", "cloud/instances/\(segment(instanceId))/sign-in", body: Data("{}".utf8), timeout: 180)
+        data = try await send("POST", "cloud/instances/\(segment(instanceId))/sign-in", body: ask, timeout: 180)
         lost = 0
-      } catch let failure as Failure where ask > 0 && lost < Self.signInLostAsks && failure.isLostAnswer {
+        started = true
+      } catch let failure as Failure where started && lost < Self.signInLostAsks && failure.isLostAnswer {
         lost += 1
         continue
       }
       guard let answer = try? JSONDecoder().decode(Answer.self, from: data) else { throw Failure.unreadable }
       if answer.state == "done" {
-        return CloudComputerOutcome(ok: true, message: "Signed in to \(Brand.name) again. \(Brand.name) on it restarted.")
+        return CloudComputerOutcome(ok: true, message: "Signed in to \(Brand.name) again.")
       }
       if answer.state == "needs_approval", let url = answer.approvalUrl.flatMap(URL.init(string:)) {
         return CloudComputerOutcome(ok: true, message: "Approve its sign-in on the page, and it signs in on its own.", approvalUrl: url)

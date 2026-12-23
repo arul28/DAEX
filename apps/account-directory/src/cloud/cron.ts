@@ -30,8 +30,8 @@ import { runPlanLimitChecks } from "./planCleanup";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
 import { computersInJobs } from "./jobs";
-import { isSignedOut } from "./computerSignIn";
-import { runCloudAutoUpdates, updateBootStatements } from "./updates";
+import { computersSigningIn, recordIfSignedOut } from "./computerSignIn";
+import { deferUpdate, runCloudAutoUpdates, updateBootStatements } from "./updates";
 import {
   withBotLinks,
   PENDING_TIMEOUT_MS,
@@ -584,7 +584,12 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
   await runWithConcurrency(unseen.filter(sleeps), 4, async (computer) => {
     try {
       // It may run and only be signed out: asked while it is awake, so its person reads that and not "offline".
-      await isSignedOut(env, provider, computer, now);
+      if (await recordIfSignedOut(env, provider, computer, now)) {
+        // The answer can take a while: a sign-in asked for meanwhile keeps it awake.
+        if ((await computersSigningIn(env, now, now)).includes(computer.instance_id)) return;
+        // A manual update still waits for its report, and none comes from a computer at rest.
+        if (computer.update_state === "updating") await deferUpdate(env, computer);
+      }
       const status = await provider.sleepInstance(computer.instance_id, "no_check_in");
       const statements = statusChangeStatements(env, computer, status, now, "no_check_in");
       if (statements.length) await env.DB.batch(statements);

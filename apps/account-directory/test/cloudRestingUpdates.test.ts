@@ -113,7 +113,7 @@ describe("a wake update whose computer went to rest", () => {
   });
 
   it.each([
-    ["signed out: it started, so nothing is rolled back", { signedIn: false, sessionState: "signed_out" }, { template: "ade@70", state: null, signedOut: true }],
+    ["signed out: it started, so nothing is rolled back yet", { signedIn: false, sessionState: "signed_out" }, { template: "ade@70", state: "deferred", signedOut: true }],
     ["unable to read its sign-in: the version before may read it", { signedIn: false, sessionState: "unreadable" }, { template: "ade@60", state: "failed", signedOut: false }],
     ["silent", null, { template: "ade@60", state: "failed", signedOut: false }],
   ])("an updated computer that can't report is asked why, and is %s", async (_label, answer, expected) => {

@@ -1063,15 +1063,14 @@ export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollbac
 
 /**
  * `POST /cloud/instances/:id/sign-in`: one step of signing a computer in
- * again. Ask again every few seconds until `done`: the same request wakes the
- * computer, hands it its sign-in once, and reads how far it is.
+ * again. Ask again every few seconds until `done`: the first request wakes a
+ * resting computer, the ones after it (`{ started: true }`) never do. It gets
+ * its sign-in once, and each answer says how far it is.
  */
-export type CloudComputerSignInState = "waking" | "signing_in" | "needs_approval" | "done";
-export type CloudComputerSignInAnswer = {
-  state: CloudComputerSignInState;
-  /** With `needs_approval`: the page where the person approves the sign-in. */
-  approvalUrl?: string;
-};
+export type CloudComputerSignInAnswer =
+  | { state: "waking" | "signing_in" | "done" }
+  /** `approvalUrl`: the page where the person approves the sign-in. */
+  | { state: "needs_approval"; approvalUrl: string };
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {
@@ -2497,6 +2496,9 @@ export const isCloudRefusalCode = (code: unknown): code is CloudRefusalCode =>
  * \`stopped\`). Names no kind of computer.
  */
 export const CLOUD_COMPUTER_UNAVAILABLE_SENTENCE = "This lane's computer isn't available right now, so DAEX can't wake it or send it messages. The lane, its work and its chats are kept.";
+
+/** `computer_unavailable` too: a wake of a computer that lost its DAEX sign-in. Only "Sign in again" wakes it (`computerSignIn.ts`). */
+export const CLOUD_COMPUTER_SIGNED_OUT_REFUSAL = "This computer is signed out of DAEX, so a wake doesn't help. Choose Sign in again on it in DAEX Cloud. If you don't see that, update DAEX first.";
 
 /** `plan_past_due`: a paid plan whose last payment failed; its computers are suspended until the card works. */
 export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";

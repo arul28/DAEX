@@ -1037,11 +1037,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
    * The approval of a wake. Waking an asleep computer uses credits like
    * starting a lane, so an agent's approval, limits and saved always-allow
    * rules come first. A computer already running or starting skips the card
-   * (plan mode is still declined).
+   * (plan mode is still declined). `then`: what the wake is for, on its card.
    */
   const approveWake = async (
     approval: ReturnType<typeof readApproval>,
     { box, all }: Awaited<ReturnType<typeof resolveMachine>>,
+    then = "",
   ): Promise<void> => {
     await outsideAgentCheck(approval, all.account);
     const name = box.name ?? box.instanceId;
@@ -1080,8 +1081,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const boxLane = (box as CloudLaneMachine).lane ?? null;
       await approve(approval, {
         action: "spend",
-        title: isMac ? `Wake "${name}" (${CLOUD_MAC_NAME})` : `Wake "${name}" on ${BRAND.CLOUD_NAME}`,
-        question: `Wake "${name}"?`,
+        title: `${isMac ? `Wake "${name}" (${CLOUD_MAC_NAME})` : `Wake "${name}" on ${BRAND.CLOUD_NAME}`}${then}`,
+        question: `Wake "${name}"${then}?`,
         body: isMac
           ? `${BRAND.NAME} wakes "${name}" (${CLOUD_MAC_NAME}). It uses ${macRate} while it runs.`
           : `${BRAND.NAME} wakes "${name}" (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`,
@@ -1270,9 +1271,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
     /**
      * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in
-     * gets a new one. It wakes a computer at rest first (the same approval as
-     * a wake) and restarts DAEX there, so it is refused for a computer that
-     * DAEX Cloud did not find signed out.
+     * gets a new one. DAEX restarts there, so it is refused for a computer
+     * that DAEX Cloud did not find signed out. A computer at rest wakes first
+     * (a wake's approval); on one that runs, only the person says yes, because
+     * the restart stops the work there.
      */
     async computer_sign_in(rawArgs?: unknown) {
       const args = record(rawArgs);
@@ -1281,12 +1283,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new AdeExpectedError(`${BRAND.CLOUD_NAME} didn't find "${box.name ?? box.instanceId}" signed out, so there is nothing to sign in again. It checks a running computer that doesn't answer about every 10 minutes.`, "user");
       }
       const approval = readApproval(args);
-      await approveWake(approval, { box, all });
-      // An outside agent wakes it through the wake itself, which the server refuses on the free plan.
-      if (approval.by === "agent" && approval.viaAdeMcp && box.state !== "running" && box.state !== "starting") {
-        await runAction(box, { instanceId: box.instanceId, action: "wake", origin: "mcp" });
+      if (box.state === "running" || box.state === "starting") {
+        await outsideAgentCheck(approval, all.account);
+        await approve(approval, {
+          action: "person_only",
+          title: `Sign in "${box.name ?? box.instanceId}" again`,
+          body: `${BRAND.NAME} on it restarts. Files and repos stay; running chats, terminals and processes stop.`,
+          confirm: "Sign it in",
+          personPlace: `Choose Sign in again on it in Settings › ${BRAND.CLOUD_NAME}.`,
+        });
+      } else {
+        await approveWake(approval, { box, all }, " and sign it in again");
       }
-      return await runAction(box, { instanceId: box.instanceId, action: "sign-in" });
+      // An outside agent's says so, and the server refuses to wake for it on the free plan.
+      const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      return await runAction(box, { instanceId: box.instanceId, action: "sign-in", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
     },
 
     async resize(rawArgs?: unknown) {

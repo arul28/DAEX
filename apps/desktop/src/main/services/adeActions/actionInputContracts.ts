@@ -422,7 +422,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud wake \"android vm\"",
     },
     computer_sign_in: {
-      description: "Sign a DAEX Cloud machine that lost its DAEX sign-in in again (status shows it as signedOut: true). It wakes first when it is asleep. DAEX on it restarts, so the work that runs there stops. Refused for a machine that is not signed out. Takes up to a few minutes; asks the person like a wake.",
+      description: "Give a DAEX Cloud machine a new DAEX sign-in when it lost its own (status shows signedOut: true). An asleep machine wakes first. DAEX on it restarts, so running work there stops. Asks the person first. Refused for a machine that is not signed out. Takes up to a few minutes.",
       input: "object { machine: string }",
       example: "daex cloud sign-in \"android vm\"",
     },

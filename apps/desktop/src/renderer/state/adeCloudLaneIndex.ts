@@ -41,7 +41,7 @@ const LEGACY_CLOUD_COMPUTERS_STORAGE_KEY = "ade.cloudComputerIds.v1";
  * An ADE Cloud computer as the account names it: its id on the provider and
  * its account key. `hasLane`: its metadata names a lane, also while the lane
  * index puts that lane on another computer (a move's new computer, the
- * computer of an older launch).
+ * computer of an older launch). `signedOut`: it lost its DAEX sign-in.
  */
 export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true };
 
@@ -378,6 +378,8 @@ export type AdeCloudLaneOfBinding = {
   os?: "mac";
   /** What the server refuses on the computer (`LaneComputer.unsupported`). */
   unsupported?: LaneComputer["unsupported"];
+  /** The computer lost its DAEX sign-in (`LaneComputer.signedOut`). */
+  signedOut?: true;
 };
 
 /**
@@ -398,6 +400,7 @@ export function adeCloudLaneForBinding(
       instanceId: computer.instanceId,
       ...(computer.os ? { os: computer.os } : {}),
       ...(computer.unsupported?.length ? { unsupported: computer.unsupported } : {}),
+      ...(computer.signedOut ? { signedOut: true as const } : {}),
     };
   }
   for (const entry of Object.values(chatLaunchStore.getState().entries)) {
