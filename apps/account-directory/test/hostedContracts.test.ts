@@ -42,8 +42,11 @@ async function setup() {
   } satisfies CloudEnv & { WEB_CLIENT_ORIGIN: string };
   const authorization = "Bearer " + await mintToken({ sub: user });
   const call = (path: string, body?: object, web = false) => {
+    const key = (body as { machineKey?: string } | undefined)?.machineKey;
     const request = new Request("https://directory.test/account/" + path, {
-      method: body ? "POST" : "GET", headers: { authorization, ...(web ? { origin: site } : {}) }, body: JSON.stringify(body),
+      method: body ? "POST" : "GET", body: JSON.stringify(body),
+      // As the app does, a call names its computer in the header too.
+      headers: { authorization, ...(web ? { origin: site } : {}), ...(key ? { "x-ade-machine-key": key } : {}) },
     });
     return path.startsWith("projects") ? handleAccountProjectRequest(request, env) : handleSurveyRequest(request, env);
   };
@@ -171,8 +174,10 @@ it("gives a new computer its first Git token when it asks just before its regist
   const { project } = await (await call("projects/hosted", { name: "New" })).json() as HostedCreateResponse;
   const mint = () => call("projects/" + project.id + "/git-token", { machineKey, scope: "read" });
   let waits = 0;
-  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void) => {
+  let waitedMs = 0;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms = 0) => {
     waits += 1;
+    waitedMs += ms;
     if (waits === 8) exec("insert into machines(user_id,machine_key,name,created_at,last_seen_at) values(?,?,?,0,0)", user, machineKey, "Cloud");
     queueMicrotask(run);
     return 0;
@@ -182,6 +187,8 @@ it("gives a new computer its first Git token when it asks just before its regist
   expect(refused.status).toBe(403);
   expect(await refused.json()).toMatchObject({ error: { code: "unknown_machine" } });
   expect(waits).toBe(5);
+  // Released versions of the app stop listening after 20 s.
+  expect(waitedMs).toBeLessThan(10_000);
   expect((await mint()).status).toBe(200);
 });
 
