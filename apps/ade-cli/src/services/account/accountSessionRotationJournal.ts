@@ -136,13 +136,13 @@ export type RotationJournal = {
     userId: string | null;
   }) => RotationJournalBeginResult;
   /**
-   * `expectedTokenGeneration` scopes the clear to OUR entry. A peer may have
-   * started its own rotation against a newer generation while ours was in
-   * flight; erasing that entry would strip the crash protection from an
-   * exchange still running elsewhere. Callers that replace the whole session
-   * (sign-in, sign-out) omit it — every journal is moot at that point.
+   * `tokenGenerations` scopes the clear to OUR entry for one of them. A peer may
+   * have started its own rotation while ours was in flight, or taken an old
+   * entry of ours over; erasing that entry would strip the crash protection
+   * from an exchange still running elsewhere. Callers that replace the whole
+   * session (sign-in, sign-out) omit it — every journal is moot at that point.
    */
-  clear: (reason: string, expectedTokenGeneration?: string | null) => void;
+  clear: (reason: string, tokenGenerations?: readonly string[]) => void;
 };
 
 type BeginDecision =
@@ -304,15 +304,15 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
     }
   };
 
-  const clear = (reason: string, expectedTokenGeneration?: string | null): void => {
+  const clear = (reason: string, tokenGenerations?: readonly string[]): void => {
     try {
       const existing = parseRotationJournal(
         args.credentialStore.getSync(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY),
       );
       if (!existing) return;
       if (
-        expectedTokenGeneration != null
-        && existing.oldRefreshTokenHash !== expectedTokenGeneration
+        tokenGenerations
+        && (existing.pid !== args.pid || !tokenGenerations.includes(existing.oldRefreshTokenHash))
       ) {
         return;
       }
