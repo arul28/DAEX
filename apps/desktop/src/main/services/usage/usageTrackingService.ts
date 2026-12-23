@@ -2899,15 +2899,13 @@ function addTokenBreakdownEntry(breakdown: TokenBreakdown, entry: TokenEntry, co
   if (requests > 0) row.calls = toNonNegativeInt(row.calls) + requests;
 }
 
-function addDailyTokenEntry(breakdown: DailyTokenBreakdown, entry: TokenEntry): void {
-  const date = localDayKey(entry.timestamp);
+function addDailyTokenEntry(breakdown: DailyTokenBreakdown, entry: TokenEntry, date: string): void {
   if (!date) return;
   const tokens = entry.inputTokens + entry.outputTokens + entry.cachedTokens + toNonNegativeInt(entry.cacheWriteTokens);
   breakdown[date] = (breakdown[date] ?? 0) + tokens;
 }
 
-function addDailyModelTokenEntry(breakdown: DailyModelTokenBreakdown, entry: TokenEntry, cost: EntryCost): void {
-  const date = localDayKey(entry.timestamp);
+function addDailyModelTokenEntry(breakdown: DailyModelTokenBreakdown, entry: TokenEntry, cost: EntryCost, date: string): void {
   if (!date) return;
   if (!breakdown[date]) breakdown[date] = {};
   addTokenBreakdownEntry(breakdown[date]!, entry, cost);
@@ -3002,28 +3000,33 @@ function aggregateCosts(
     adeOriginatedDailyTokens: DailyTokenBreakdown;
   }>;
 
+  const entryEstimations = new Set<AdeUsageEstimationKind>();
+  const rawModels = new Set<string>();
   for (const rawEntry of entries) {
+    if (rawEntry.estimation) entryEstimations.add(rawEntry.estimation);
+    rawModels.add(rawEntry.model);
     // "Map to": a mapped model's usage is bucketed and priced as its target.
     const mappedModel = applyUsageModelAlias(rawEntry.model);
     const entry = mappedModel === rawEntry.model ? rawEntry : { ...rawEntry, model: mappedModel };
     const cost = calculateTokenEntryCost(entry);
+    const dayKey = localDayKey(entry.timestamp);
+    const adeOriginated = Boolean(entry.adeOriginated || entry.originator?.trim().toLowerCase().startsWith("ade"));
+    const adeOriginatedTokens = entry.inputTokens
+      + entry.outputTokens
+      + entry.cachedTokens
+      + toNonNegativeInt(entry.cacheWriteTokens);
     for (const preset of ADE_USAGE_RANGE_PRESETS) {
       const startMs = starts[preset];
       if (startMs != null && entry.timestamp < startMs) continue;
       const accumulator = accumulators[preset];
       accumulator.costUsd += cost.costUsd;
       addTokenBreakdownEntry(accumulator.tokenBreakdown, entry, cost);
-      addDailyTokenEntry(accumulator.dailyTokens, entry);
-      addDailyModelTokenEntry(accumulator.dailyModelTokens, entry, cost);
-      if (entry.adeOriginated || entry.originator?.trim().toLowerCase().startsWith("ade")) {
-        const adeOriginatedTokens = entry.inputTokens
-          + entry.outputTokens
-          + entry.cachedTokens
-          + toNonNegativeInt(entry.cacheWriteTokens);
+      addDailyTokenEntry(accumulator.dailyTokens, entry, dayKey);
+      addDailyModelTokenEntry(accumulator.dailyModelTokens, entry, cost, dayKey);
+      if (adeOriginated) {
         accumulator.adeOriginatedTokens += adeOriginatedTokens;
-        const date = localDayKey(entry.timestamp);
-        if (date) {
-          accumulator.adeOriginatedDailyTokens[date] = (accumulator.adeOriginatedDailyTokens[date] ?? 0)
+        if (dayKey) {
+          accumulator.adeOriginatedDailyTokens[dayKey] = (accumulator.adeOriginatedDailyTokens[dayKey] ?? 0)
             + adeOriginatedTokens;
         }
       }
@@ -3032,18 +3035,13 @@ function aggregateCosts(
 
   const roundedCost = (preset: AdeUsageRangePreset) => Math.round(accumulators[preset].costUsd * 100) / 100;
 
-  const entryEstimations = new Set<AdeUsageEstimationKind>(
-    entries.flatMap((entry) => entry.estimation ? [entry.estimation] : []),
-  );
   const estimation = options.estimation
     ?? (entryEstimations.size === 1 ? [...entryEstimations][0] : entryEstimations.size > 1 ? "mixed" : undefined);
 
   // Which rate card actually priced these tokens. Computed over the distinct
   // models rather than per entry: the answer only varies by model, and there
   // are a handful of models behind millions of entries.
-  const pricingSources = new Set(
-    [...new Set(entries.map((entry) => entry.model))].map((model) => tokenPriceSource(model)),
-  );
+  const pricingSources = new Set([...rawModels].map((model) => tokenPriceSource(model)));
   const pricingSource: AdeUsagePricingSource | undefined = pricingSources.size === 1
     ? [...pricingSources][0]
     : pricingSources.size > 1 ? "mixed" : undefined;

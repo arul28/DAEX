@@ -2042,6 +2042,9 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
     for (const term of terms) {
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? "";
+        // Both ways `swiftUiTermReason` can match need a quoted literal on the
+        // line, so a quote-free line cannot produce one.
+        if (!line.includes("\"")) continue;
         const trimmed = line.trim();
         const match = swiftUiTermReason(trimmed, term);
         if (!match) continue;
@@ -2051,7 +2054,7 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
           sourceLine: index + 1,
           confidence: match.confidence,
           reason: match.reason,
-          snippet: readSourceSnippet(root, relativeFile, index + 1),
+          snippet: null,
         });
       }
     }
@@ -2071,9 +2074,11 @@ function findSourceMatchesForElement(projectRoot: string | null | undefined, ele
     const key = `${match.sourceFile}:${match.sourceLine}:${match.reason}`;
     if (!deduped.has(key)) deduped.set(key, match);
   }
+  // Snippets re-read the file, so only the matches we return get one.
   return Array.from(deduped.values())
     .sort((a, b) => score(b) - score(a) || a.sourceFile.localeCompare(b.sourceFile) || a.sourceLine - b.sourceLine)
-    .slice(0, 5);
+    .slice(0, 5)
+    .map((match) => ({ ...match, snippet: readSourceSnippet(root, match.sourceFile, match.sourceLine) }));
 }
 
 function rounded(value: number): number {

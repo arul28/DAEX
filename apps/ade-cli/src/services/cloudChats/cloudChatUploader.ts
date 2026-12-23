@@ -23,6 +23,7 @@ import {
   type CloudSavedChatList,
   type CloudSavedChatRowInput,
 } from "../../../../desktop/src/shared/cloudSavedChats";
+import { CLOUD_NATIVE_SUBAGENT_SPAWN_KIND } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 
 /** Under the server's 8 MiB limit, with room for redaction to grow a part. */
@@ -989,7 +990,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         status: "idle",
         lastActivityAt: copy.lastActivityAt ?? parentRow.lastActivityAt,
         parentChatId: parentSessionId,
-        spawnKind: "native_subagent",
+        spawnKind: CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
       };
       try {
         const response = await fetcher(cloudSavedChatPartUrl(base, machineKey, copy.chatId, 1), {

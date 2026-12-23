@@ -26,6 +26,7 @@ import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import type { AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isNativeSubagentCopy } from "../../../../desktop/src/shared/cloudSavedChats";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -410,7 +411,8 @@ export async function restoreLaneChats(
   for (let page = 0; page < LANE_CHATS_MAX_PAGES; page += 1) {
     const listed = await api.savedChats({ projectKey: args.projectKey, limit: 500, cursor });
     for (const row of listed.chats) {
-      if (row.laneId !== args.laneId) continue;
+      // A subagent's saved transcript belongs to its parent chat: restored, it would be a chat nobody started.
+      if (row.laneId !== args.laneId || isNativeSubagentCopy(row)) continue;
       const current = newest.get(row.chatId);
       if (!current || row.updatedAt > current.updatedAt) newest.set(row.chatId, row);
     }

@@ -67,7 +67,6 @@ import {
   __resetLaneGitListCacheForTests,
   EMPTY_CHANGES,
   invalidateLaneGitCaches,
-  isSameListResult,
   laneGitListEpoch,
   laneGitListScope,
   patchLaneGitActionsCachedState,
@@ -78,6 +77,7 @@ import {
 } from "./laneGitListCache";
 import { LaneDiffPane } from "./LaneDiffPane";
 import { useGatedReadEffect } from "../app/pageReadGate";
+import { reuseStructurallyEqualValue } from "../../lib/stableIdentity";
 import { LaneGitStashSection } from "./LaneGitStashSection";
 import { PushDivergenceDialog } from "./PushDivergenceDialog";
 import {
@@ -640,7 +640,7 @@ function LaneGitActionsPaneOnMachine({
         patchLaneGitActionsCachedState(projectStateKey, targetLaneId, { changes: next });
       }
       if (isViewingLane(targetLaneId)) {
-        setChanges((prev) => (isSameListResult(prev, next) ? prev : next));
+        setChanges((prev) => reuseStructurallyEqualValue(next, prev));
       }
     } finally {
       // A failed read still ends the wait: the committed list reads on its own
@@ -800,7 +800,7 @@ function LaneGitActionsPaneOnMachine({
         }
         writeLaneGitListCache(scope, epochAtStart, branchRef, { branchChanges: result });
         branchFromCacheRef.current = false;
-        setBranchChanges((prev) => (isSameListResult(prev, result) ? prev : result));
+        setBranchChanges((prev) => reuseStructurallyEqualValue(result, prev));
         setBranchError(null);
         setBranchFreshForActivation(true);
       })

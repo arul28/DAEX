@@ -42,7 +42,7 @@ import {
 } from "../../../shared/accountMachineSnapshot";
 import type { AdeAccountMachine, AdeAccountMachinesResult } from "../../../shared/types/account";
 import type { AttentionSnapshot } from "../../../shared/types/attention";
-import type { CloudSavedChatRow } from "../../../shared/cloudSavedChats";
+import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import {
   buildModelMentionDetail,
   parseModelMentions,
@@ -475,7 +475,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     }
     for (const saved of savedCloudChats ?? []) {
       const sessionId = saved.chatId?.trim();
-      if (!sessionId || seen.has(sessionId)) continue;
+      if (!sessionId || seen.has(sessionId) || isNativeSubagentCopy(saved)) continue;
       if (localKey && saved.machineKey?.trim() === localKey) continue;
       seen.add(sessionId);
       const subtitle = [

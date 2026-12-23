@@ -80,6 +80,8 @@ const INLINE_AFTER_REAL_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?\([^)
  * and per-test `vi.useFakeTimers()` / `vi.useRealTimers()` transitions.
  */
 function countWallClockSleeps(source) {
+  // Every counted wait contains this literal, so the scan would return 0 anyway.
+  if (!source.includes("setTimeout")) return 0;
   let depth = 0;
   const blockStack = [];
   const suiteFakeTimerDepths = new Set();

@@ -100,6 +100,37 @@ export const CLAUDE_CLI_MODEL_ALIAS_MAP: Readonly<Record<string, ClaudeCliModelA
   "anthropic/claude-haiku-4-5-api": "claude-haiku-5-5",
 };
 
+/** A versioned Claude name: `anthropic/claude-opus-5-6-api`, `claude-opus-6`, `opus-5.6`, dated, `-1m` or `[1m]`. */
+const VERSIONED_CLAUDE_MODEL = /^(?:anthropic\/)?(?:claude-)?(fable|opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2}))?(-\d{8})?(?:-api)?(-1m|\[1m\])?$/;
+
+/** The model a longer name holds, as Bedrock and Vertex spell it: `us.anthropic.claude-opus-6-v1:0`, `claude-opus-6@20270101`. */
+const NAMED_CLAUDE_MODEL = /(fable|opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)/;
+
+/** The newest generation of each family this build has a row for, as major * 100 + minor. */
+const NEWEST_KNOWN_CLAUDE_GENERATION: ReadonlyMap<string, number> = Object.values(CLAUDE_CLI_MODEL_ALIAS_MAP)
+  .reduce((newest, model) => {
+    const [, family = "", major, minor] = VERSIONED_CLAUDE_MODEL.exec(model) ?? [];
+    return newest.set(family, Math.max(newest.get(family) ?? 0, Number(major) * 100 + Number(minor ?? 0)));
+  }, new Map<string, number>());
+
+/**
+ * The wire id of a Claude model released after this build (another vendor's
+ * spelling of one stays as written), or null for any other name. A newer app
+ * can ask a computer on an older build for such a model; it runs under its own
+ * id, and Claude refuses it out loud if it can't. Matching it to the nearest
+ * known row would answer on an older model without a word.
+ */
+function newerClaudeCliModelId(model: string | null | undefined): string | null {
+  const raw = String(model ?? "").trim();
+  const versioned = VERSIONED_CLAUDE_MODEL.exec(raw.toLowerCase());
+  const match = versioned ?? NAMED_CLAUDE_MODEL.exec(raw.toLowerCase());
+  if (!match) return null;
+  const [, family = "", major, minor, date = "", context = ""] = match;
+  if (Number(major) * 100 + Number(minor ?? 0) <= (NEWEST_KNOWN_CLAUDE_GENERATION.get(family) ?? 0)) return null;
+  if (!versioned) return raw;
+  return `claude-${family}-${major}${minor ? `-${minor}` : ""}${date}${context ? "[1m]" : ""}`;
+}
+
 export function resolveClaudeCliModelAlias(
   model: string | null | undefined,
   emptyFallback: string | null,
@@ -116,6 +147,9 @@ export function resolveClaudeCliModelAlias(
   // snapped to the nearest family below.
   const known = getModelById(raw);
   if (known?.providerRoute === "claude-cli") return known.providerModelId;
+
+  const newer = newerClaudeCliModelId(raw);
+  if (newer) return newer;
 
   if (/fable[\s._-]*5[._-]2/.test(normalized)) return "claude-fable-5-2";
   if (normalized.includes("fable")) return "claude-fable-5-1";

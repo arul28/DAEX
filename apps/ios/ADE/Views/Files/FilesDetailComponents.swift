@@ -516,18 +516,16 @@ struct FilesProofArtifactSheet: View {
   let artifact: ComputerUseArtifactSummary
 
   @State private var blob: SyncFileBlob?
+  /// Decoded once per load: this body runs on every sync publish, several a second on a busy machine.
+  @State private var previewImage: UIImage?
   @State private var errorMessage: String?
 
   private var artifactURL: URL? {
     URL(string: artifact.uri)
   }
 
-  private var decodedData: Data? {
-    guard let blob else { return nil }
-    if blob.encoding.lowercased() == "base64" {
-      return Data(base64Encoded: blob.content)
-    }
-    return Data(blob.content.utf8)
+  private var isVideo: Bool {
+    artifact.artifactKind == "video_recording" || artifact.mimeType?.contains("video") == true
   }
 
   var body: some View {
@@ -606,14 +604,14 @@ struct FilesProofArtifactSheet: View {
         actionTitle: "Retry",
         onAction: { Task { await loadArtifact() } }
       )
-    } else if artifact.artifactKind == "video_recording" || artifact.mimeType?.contains("video") == true {
+    } else if isVideo {
       FilesContentFallback(
         symbol: "video.fill",
         title: "Video proof",
         message: "The artifact is available from its reference. Open the URL or copy the reference to inspect it."
       )
-    } else if let decodedData, let image = UIImage(data: decodedData) {
-      Image(uiImage: image)
+    } else if let previewImage {
+      Image(uiImage: previewImage)
         .resizable()
         .scaledToFit()
         .frame(maxWidth: .infinity)
@@ -640,9 +638,15 @@ struct FilesProofArtifactSheet: View {
   private func loadArtifact() async {
     errorMessage = nil
     do {
-      blob = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
+      let loaded = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
+      blob = loaded
+      // A video shows its fallback, never a picture: its megabytes are not decoded.
+      guard !isVideo else { return }
+      let bytes = loaded.encoding.lowercased() == "base64" ? Data(base64Encoded: loaded.content) : Data(loaded.content.utf8)
+      previewImage = bytes.flatMap { UIImage(data: $0) }
     } catch {
       blob = nil
+      previewImage = nil
       errorMessage = error.localizedDescription
     }
   }

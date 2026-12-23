@@ -23,6 +23,8 @@ export const SOURCE_EXTENSIONS = new Set([
 
 /** Each NUL in `buffer` as a 1-based line and column. */
 export function findNulBytes(buffer) {
+  // Native memchr first: the line/column walk only matters once a NUL exists.
+  if (buffer.indexOf(0) === -1) return [];
   const hits = [];
   let line = 1;
   let lineStart = 0;
