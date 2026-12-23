@@ -163,7 +163,35 @@
   border-top: 0;
   padding-top: 0;
   min-height: 0;
-  flex: none;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+/* When a full-width tile also carries secondary window pills (e.g. Antigravity's
+   5h + second weekly), hero + pills + status footer cannot share one row
+   without crushing the pills. Keep hero + pills on the top row (wrapping cleanly
+   on narrow popovers) and give the footer its own full-width row. */
+.usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) {
+  flex-wrap: wrap;
+  column-gap: 12px;
+  row-gap: 6px;
+  padding: 2px 10px 8px;
+}
+
+.usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) > .usage-bento-hero {
+  flex: 1 1 170px;
+}
+
+.usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) > .usage-bento-windows {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.usage-bento-tile[data-wide="true"] .usage-bento-hit:has(> .usage-bento-windows) > .usage-bento-foot {
+  flex: 1 0 100%;
+  min-height: 21px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent);
 }
 
 .usage-bento-tile:hover {
@@ -312,16 +340,15 @@
   text-overflow: ellipsis;
 }
 
-/* The windows the hero does not show, as compact pills on one fixed-height row:
-   a clock/calendar, the family's own mark, and its headroom. Always reserved
-   on two-column tiles so every tile in a row shares the same rhythm and footer
+/* The windows the hero does not show, as compact pills: a clock/calendar, the
+   family's own mark, and its headroom. Always reserved at least 20px tall on
+   two-column tiles so every tile in a row shares the same rhythm and footer
    baseline, and the 5-hour allowance is never hidden behind a dropdown. */
 .usage-bento-windows {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  height: 20px;
   min-height: 20px;
   min-width: 0;
 }
@@ -329,8 +356,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3.5px;
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: none;
   height: 20px;
   padding: 0 6px;
   border-radius: 999px;
