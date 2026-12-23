@@ -847,4 +847,169 @@ describe("desktop auto-approval for needs_approval cloud launches", () => {
       fs.rmSync(recordsDir, { recursive: true, force: true });
     }
   });
+
+  it("refuses cross-account approval if the signed-in account changes and probes GET /device/approve instead of blind-retrying lost tickets", async () => {
+    const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-approve-guard-"));
+    try {
+      const makeJwt = (sub: string) =>
+        `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub })).toString("base64url")}.sig`;
+      const launchId = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+      const laneId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+      const instanceId = "macguard1234";
+      let accountId = "user_A";
+      let codeIndex = 0;
+      const codes = ["CODE-AC1", "CODE-PR2"];
+      let postApproveCount = 0;
+      let postCountAtCode1Fallback = -1;
+      let getProbeCount = 0;
+      let windowCount = 0;
+      let finishLaunch = false;
+      let switchedAfterStart = false;
+      const seenCode2Details: string[] = [];
+      const seenCode2ApprovalUrls: string[] = [];
+      let resolveProbeSeen!: () => void;
+      const probeSeen = new Promise<void>((resolve) => { resolveProbeSeen = resolve; });
+
+      const fetch = vi.fn(async (input: string, init?: { method?: string }) => {
+        const url = new URL(input);
+        if (url.pathname === "/device/approve" && init?.method === "POST") {
+          postApproveCount += 1;
+          throw new Error("connection reset");
+        }
+        if (url.pathname === "/device/approve" && (!init?.method || init.method === "GET")) {
+          getProbeCount += 1;
+          return new Response(JSON.stringify({ status: "started", machine_name: null }), { status: 200 });
+        }
+        if (finishLaunch) {
+          return new Response(JSON.stringify({
+            launchId,
+            state: "cancelled",
+            kind: "lane",
+            os: "mac",
+            sizeId: "small",
+            projectOrigin: "github.com/acme/app",
+            laneId,
+            laneName: "Guard Test",
+            instanceId,
+            request: null,
+            approval: null,
+            sessionId: null,
+            error: null,
+            endNote: "done",
+            createdAt: 1,
+            updatedAt: 99,
+            expiresAt: 0,
+            stages: [{ id: "computer", status: "done" }],
+          }), { status: 200 });
+        }
+        // Simulate the user switching from user_A to user_B right after startLaunch authenticated as user_A.
+        if (!switchedAfterStart && init?.method === "POST" && url.pathname === "/cloud/launches") {
+          switchedAfterStart = true;
+          accountId = "user_B";
+        }
+        const userCode = codes[codeIndex]!;
+        return new Response(JSON.stringify({
+          launchId,
+          state: "needs_approval",
+          kind: "lane",
+          os: "mac",
+          sizeId: "small",
+          projectOrigin: "github.com/acme/app",
+          laneId,
+          laneName: "Guard Test",
+          instanceId,
+          request: null,
+          approval: { url: `https://ade-app.dev/device?user_code=${userCode}`, userCode },
+          sessionId: null,
+          error: null,
+          createdAt: 1,
+          updatedAt: codeIndex + 1,
+          expiresAt: 0,
+          stages: [{ id: "computer", status: "done" }],
+        }), { status: 200 });
+      });
+
+      let resolveCancelled!: () => void;
+      const cancelled = new Promise<void>((resolve) => { resolveCancelled = resolve; });
+      const service = createCloudLaneLaunchService({
+        recordsDir,
+        logger: quiet,
+        emit: (event: { type: string; launch?: { phase?: string; stages?: Array<{ id: string; detail?: string | null }>; cloud?: { approvalUrl?: string | null } } }) => {
+          if (event.type !== "launch-updated" || !event.launch) return;
+          const joinDetail = event.launch.stages?.find((stage) => stage.id === "join")?.detail;
+          if (event.launch.cloud?.approvalUrl?.includes("CODE-AC1") && codeIndex === 0) {
+            postCountAtCode1Fallback = postApproveCount;
+            // Switch back to owning account and advance to second code to verify transport probe path.
+            accountId = "user_A";
+            codeIndex = 1;
+          }
+          if (event.launch.cloud?.approvalUrl?.includes("CODE-PR2")) {
+            seenCode2ApprovalUrls.push(event.launch.cloud.approvalUrl);
+          }
+          if (codeIndex === 1 && getProbeCount === 1 && joinDetail) {
+            seenCode2Details.push(joinDetail);
+            finishLaunch = true;
+            resolveProbeSeen();
+          }
+          if (event.launch.phase === "cancelled") resolveCancelled();
+        },
+        creator: {
+          client: async () => ({
+            getAccount: async () => ({ plan: { id: "max" }, catalog: { sizes: [] } }),
+            getInstance: async () => ({ id: instanceId, name: "Guard Test", status: "running", metadata: {} }),
+            listInstances: async () => [],
+            deleteInstance: async () => undefined,
+          }),
+          listAccountMachines: async () => ({ machines: [] }),
+          renameMachine: async () => undefined,
+          approveInWindow: async () => {
+            windowCount += 1;
+            return "signed_in" as const;
+          },
+          sleep: async () => undefined,
+          directoryBaseUrl: () => "https://account.test",
+          getAccountUserId: () => accountId,
+          getAccountToken: async () => makeJwt(accountId),
+          fetch,
+        },
+        removeAccountMachine: async () => undefined,
+        forgetMachineConnections: () => undefined,
+        pairMachine: async (mk: string) => ({ targetId: mk }),
+        connect: async () => true,
+        listProjects: async () => [],
+        resolveBinding: async () => { throw new Error("not used"); },
+        callChatAction: async () => { throw new Error("not used"); },
+        subscribeChatLaunchEvents: async () => () => undefined,
+        sleep: async () => undefined,
+        resumeDelayMs: 0,
+      } as unknown as CloudLaneLaunchDeps);
+      services.push(service);
+
+      await service.start({
+        originUrl: "https://github.com/acme/app.git",
+        args: {
+          launchId,
+          laneId,
+          kind: "lane",
+          mode: "background",
+          prompt: "",
+          cloud: { sizeId: "small", os: "mac" },
+        },
+      } as never);
+
+      await probeSeen;
+      await cancelled;
+
+      // Code 1 (account switch) refused auto-approval without posting /device/approve;
+      // Code 2 posted once, probed GET once (started), never blind-retried POST, and never exposed a dead approvalUrl.
+      expect(postCountAtCode1Fallback).toBe(0);
+      expect(postApproveCount).toBe(1);
+      expect(getProbeCount).toBe(1);
+      expect(windowCount).toBe(0);
+      expect(seenCode2ApprovalUrls).toEqual([]);
+      expect(seenCode2Details.length).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(recordsDir, { recursive: true, force: true });
+    }
+  });
 });

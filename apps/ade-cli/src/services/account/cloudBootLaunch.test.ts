@@ -624,6 +624,56 @@ describe("runCloudBootLaunch: a join that needs a person's approval", () => {
     expect(approvalCalls).toBe(2);
     expect(joinCalls).toEqual([{ nonce: "join-code-1234567890abcdef", userCode: "CODE-1" }, { nonce: "join-code-1234567890abcdef", userCode: "CODE-2" }]);
   });
+
+  it("collects a late-approved session when rejoin is refused with 409 join_used", async () => {
+    const minted: string[] = [];
+    let pollCount = 0;
+    let signedIn = false;
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const api = {
+      joinLaunch: async (_launchId: string, _instanceId: string, join: { userCode?: string }) => {
+        if (join.userCode === "CODE-1") {
+          return { url: "https://accounts.example/sign-in?__clerk_ticket=t-1", joinExpiresAt: Date.now() + 30 * 60_000 };
+        }
+        throw new CloudApiError(409, "join_used", "This computer's join code was already used.");
+      },
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "machine", state: "joined", request: null, stages: [] }),
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: "join-code-1234567890abcdef",
+      instanceId: "maclate1234",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => signedIn,
+        startDeviceLogin: async () => {
+          const userCode = `CODE-${minted.length + 1}`;
+          minted.push(userCode);
+          return { sessionId: userCode, userCode, intervalSec: 2, expiresAt };
+        },
+        pollDeviceLogin: async (sessionId: string) => {
+          pollCount += 1;
+          // Immediate poll after dropped callback still sees pending; second poll after 409 join_used sees signed_in.
+          if (sessionId === "CODE-1" && pollCount >= 2) {
+            signedIn = true;
+            return { status: "signed_in" };
+          }
+          return { status: "pending" };
+        },
+      },
+      approveHeadless: async () => "timed_out",
+      setUpProject: async () => { throw new Error("a machine launch has no project"); },
+      launches: async () => { throw new Error("a machine launch starts no chat"); },
+      sleep: async () => {},
+    } as unknown as CloudBootLaunchDeps);
+
+    expect(signedIn).toBe(true);
+    expect(pollCount).toBe(2);
+  });
 });
 
 /**
