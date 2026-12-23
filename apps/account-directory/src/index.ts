@@ -231,9 +231,17 @@ export default Sentry.withSentry(sentryOptions, {
       const pathname = new URL(request.url).pathname;
       logCloudflareTransient("ade-account-directory", transient, scrubString(pathname), error);
       const base = transientUnavailableResponse();
-      const corsOrigin = matchTrustedWebClientOrigin(request.headers.get("origin"), env);
+      const url = new URL(request.url);
+      const project = isAccountProjectRequest(url);
+      // Not every route: the web app gives a cloud launch 6 minutes after a
+      // network error, and 45 s after a 503 that it can read.
+      const corsOrigin = project || isUpdatesRequest(url) || isLatestReleasesRequest(url)
+        ? matchTrustedWebClientOrigin(request.headers.get("origin"), env)
+        : null;
+      // The web app shows a project error's own words.
+      const body = project ? JSON.stringify({ error: { code: "unavailable", message: "DAEX couldn't reach your account. Try again." } }) : base.body;
       const response = voice ? voiceResponse(request, env, base) : corsOrigin
-        ? new Response(base.body, {
+        ? new Response(body, {
           status: base.status,
           headers: {
             ...Object.fromEntries(base.headers.entries()),
