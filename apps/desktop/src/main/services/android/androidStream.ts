@@ -1035,11 +1035,14 @@ export function createAndroidStreamHub() {
       const video = device?.builder.currentConfig();
       const control = device?.session?.control;
       if (!device || device.stopped || !video || !control?.isOpen()) return false;
-      if (fingers.some(({ action, slot }) => action !== "down" && !device.liveFingers.has(slot))) return false;
+      // In order: one write can put a finger down and move it.
+      const down = new Map(device.liveFingers);
       for (const { action, slot, x, y } of fingers) {
-        if (action === "up") device.liveFingers.delete(slot);
-        else device.liveFingers.set(slot, { x, y });
+        if (action !== "down" && !down.has(slot)) return false;
+        if (action === "up") down.delete(slot);
+        else down.set(slot, { x, y });
       }
+      device.liveFingers = down;
       if (fingers.some((finger) => finger.action !== "move")) markStreamInput(device);
       void sendFingers(control, video, fingers).catch(() => undefined);
       return true;
