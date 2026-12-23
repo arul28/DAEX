@@ -765,8 +765,6 @@ const APP_GET_VERSION = /\bapp\s*(?:\?\.|\.)\s*getVersion\b/g;
 // What may stand directly before a read: the wrapper's open paren, then
 // optionally a `typeof app?.getVersion === "function"` guard.
 const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\s*\(\s*(?:typeof\s+(?:app\??\.getVersion\s*===\s*["']function["']\s*\?\s*)?)?$/;
-// Text between quotes or backticks on one line.
-const QUOTED_TEXT = /`(?:\\.|[^`\\\n])*`|(["'])(?:\\.|(?!\1)[^\\\n])*\1/g;
 
 /**
  * `app.getVersion()` is the version of the `.app` / `ADE.exe` on disk. A fast
@@ -782,13 +780,15 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
       if (text.search(APP_GET_VERSION) < 0) continue;
       const rel = path.relative(root, file).replaceAll(path.sep, "/");
       if (BARE_APP_VERSION_ALLOWED.has(rel)) continue;
-      // A mention in plain text is not a read. Text with a brace stays: a
-      // template's `${...}` is code, and a quote pair can sit inside a template.
-      const code = withoutComments(text).replace(QUOTED_TEXT, (quoted) =>
-        quoted.includes("getVersion") && !/[{}]/.test(quoted) ? '""' : quoted);
+      const code = withoutComments(text);
+      const withoutText = withoutComments(text, { blankText: true });
       for (const match of code.matchAll(APP_GET_VERSION)) {
         if (APP_VERSION_WRAPPER.test(code.slice(Math.max(0, match.index - 200), match.index))) continue;
-        const line = code.slice(code.lastIndexOf("\n", match.index) + 1).split("\n", 1)[0].trim();
+        const lineStart = code.lastIndexOf("\n", match.index) + 1;
+        // A mention in text is not a read. A backtick in a regex literal can make
+        // the walker take code for text, so a quote must also open on this line.
+        if (withoutText[match.index] === " " && /["'`]/.test(code.slice(lineStart, match.index))) continue;
+        const line = code.slice(lineStart).split("\n", 1)[0].trim();
         errors.push(
           `${rel}: \`${line}\` reads a bare app.getVersion(). Use effectiveAppVersion(app.getVersion()) for the version that runs, ` +
             "or shellAppVersion(app.getVersion()) for the installed shell binary.",
@@ -821,10 +821,12 @@ const CODE_DELIMITER = /["'`/{}]/g;
  * are not recognized (a quote or `//` inside one can misread the rest of its
  * line); the files these checks read have none that matter. Swift files go
  * through it too: a quote nested in a Swift `\(…)` can misread the rest of
- * that line, which no check here depends on.
+ * that line, which no check here depends on. `blankText` writes spaces for the
+ * text of string literals and templates; every other position stays the same.
  */
-function withoutComments(text) {
+function withoutComments(text, { blankText = false } = {}) {
   const out = [];
+  const literal = (value) => (blankText ? value.replace(/[^\n]/g, " ") : value);
   let i = 0;
   // Code up to the `}` that closes a template's `${` (or the end).
   const code = (inSubstitution) => {
@@ -836,7 +838,7 @@ function withoutComments(text) {
         let j = i + 1;
         // A quote string ends at its line.
         while (j < text.length && text[j] !== c && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
-        out.push(text.slice(i, j + 1));
+        out.push(literal(text.slice(i, j + 1)));
         i = j + 1;
       } else if (c === "`") {
         template();
@@ -861,7 +863,7 @@ function withoutComments(text) {
     i += 1;
     while (i < text.length && text[i] !== "`") {
       if (text[i] === "\\") {
-        out.push(text.slice(i, i + 2));
+        out.push(literal(text.slice(i, i + 2)));
         i += 2;
       } else if (text[i] === "$" && text[i + 1] === "{") {
         out.push("${");
@@ -872,7 +874,7 @@ function withoutComments(text) {
           i += 1;
         }
       } else {
-        out.push(text[i]);
+        out.push(literal(text[i]));
         i += 1;
       }
     }

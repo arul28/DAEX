@@ -376,6 +376,7 @@ describe("check-repo-invariants", () => {
           "// app.getVersion() in a comment",
           'const note = "app.getVersion() in a string";',
           "const hint = `app.getVersion() in a template's text`;",
+          'const code = "${app.getVersion()}";',
           "const a = effectiveAppVersion(app.getVersion());",
           "const b = shellAppVersion (\n  app.getVersion(),\n);",
           'const c = effectiveAppVersion(app.getVersion?.() ?? "0.0.0");',
@@ -389,8 +390,10 @@ describe("check-repo-invariants", () => {
         "const b = app.getVersion?.() ?? null;",
         "const c = `Couldn't read ${app.getVersion()}, it isn't there`;",
         "const d = other(effectiveAppVersion(x), app.getVersion());",
-        "const e = `a ${x ? `b` : app.getVersion()} c`;",
+        "const e = `a ${`b` + app.getVersion() + `c`} d`;",
         "const f = `\n'${app.getVersion()}'\n`;",
+        "const g = `it's` + app.getVersion() + 'b';",
+        "const h = x.replace(/`/g, '');\nconst i = app.getVersion();",
       ];
       bare.forEach((line, index) => write(`preload/bare${index}.ts`, `${line}\n`));
       // A second root: the check reads each folder once per run.
