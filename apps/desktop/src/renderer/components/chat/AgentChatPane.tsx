@@ -15802,9 +15802,17 @@ function AgentChatPaneContent({
     else toastForOtherChat(sessionId, titleElsewhere, notice.message);
   }, [toastForOtherChat]);
 
-  /** Whether a queued message came off its queue. When that failed, it stays and the agent still gets it: that is said. */
-  const cameOffQueue = useCallback((sessionId: string, removal: Promise<unknown>): Promise<boolean> => (
-    removal.then((removed) => removed !== false, (error: unknown) => {
+  /**
+   * Whether a queued message came off its queue. When that failed, it stays and the agent still gets it: that is
+   * said. One of the account's queue (`accountSendId`) counts as delivered while that queue shows it; off it, its
+   * words may go back in the box.
+   */
+  const cameOffQueue = useCallback((sessionId: string, removal: Promise<unknown>, accountSendId?: string): Promise<boolean> => (
+    removal.then((removed) => {
+      if (removed === false) return false;
+      if (accountSendId) forgetDeliveredSend(accountSendId);
+      return true;
+    }, (error: unknown) => {
       noteForChat(sessionId, {
         message: `Couldn't remove the queued message: ${plainErrorText(error, CHAT_NO_ANSWER)}`,
         kind: "failure",
@@ -20959,7 +20967,7 @@ function AgentChatPaneContent({
     const takenBackBy = () => outgoingMessagesOf(chat.chatId).find((message) => message.clientSendId === messageId)?.takenBackBy ?? null;
     // Taken back while the call was out, by its X or by Stop: it leaves the queue.
     const staysInQueue = async () => !takenBackBy()
-      || !await cameOffQueue(chat.chatId, cancelAdeCloudQueuedMessage(chat.machineKey, chat.chatId, messageId));
+      || !await cameOffQueue(chat.chatId, cancelAdeCloudQueuedMessage(chat.machineKey, chat.chatId, messageId), messageId);
     let inQueue = false;
     try {
       const answer = await send({ ...chat, messageId, text, provider, modelId: modelId || null, ...(settings ? { settings } : {}), ...(sizeId ? { sizeId } : {}) });
@@ -22792,7 +22800,7 @@ function AgentChatPaneContent({
         const { steerId, queued } = steerResult ?? { steerId: null, queued: false };
         if (heldElsewhere) {
           // In the account's queue. A draft a shared lane keeps for its owner stays there.
-          if (await cameOffQueue(sessionId, takeBackAdeCloudQueuedMessage(sendId))) {
+          if (await cameOffQueue(sessionId, takeBackAdeCloudQueuedMessage(sendId), sendId)) {
             putBackInDraft();
             return null;
           }
