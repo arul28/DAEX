@@ -1183,6 +1183,10 @@ describe("sync host account authentication", () => {
         const socket = new WebSocket(`ws://127.0.0.1:${port}`, {
           headers: { [SYNC_RELAY_BRIDGE_PROOF_HEADER]: listener.getRelayBridgeProof() },
         });
+        // The relay's own frames; this socket goes straight to the host.
+        socket.once("open", () => {
+          for (const t of ["accepted", "ready"]) socket.emit("message", Buffer.from(JSON.stringify({ t, v: 2 })), false);
+        });
         sockets.push(socket);
         return socket;
       };

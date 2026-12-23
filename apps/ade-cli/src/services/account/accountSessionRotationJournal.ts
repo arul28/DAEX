@@ -136,13 +136,13 @@ export type RotationJournal = {
     userId: string | null;
   }) => RotationJournalBeginResult;
   /**
-   * `expectedTokenGeneration` scopes the clear to OUR entry. A peer may have
-   * started its own rotation against a newer generation while ours was in
-   * flight; erasing that entry would strip the crash protection from an
-   * exchange still running elsewhere. Callers that replace the whole session
-   * (sign-in, sign-out) omit it — every journal is moot at that point.
+   * `tokenGenerations` scopes the clear to OUR entry for one of them. A peer may
+   * have started its own rotation while ours was in flight, or taken an old
+   * entry of ours over; erasing that entry would strip the crash protection
+   * from an exchange still running elsewhere. Callers that replace the whole
+   * session (sign-in, sign-out) omit it — every journal is moot at that point.
    */
-  clear: (reason: string, expectedTokenGeneration?: string | null) => void;
+  clear: (reason: string, tokenGenerations?: readonly string[]) => void;
 };
 
 type BeginDecision =
@@ -189,9 +189,8 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
       return { kind: "already_ours" };
     }
     const peerAgeMs = args.now() - Date.parse(existing.startedAt);
-    const peerFresh = Number.isFinite(peerAgeMs)
-      && peerAgeMs >= 0
-      && peerAgeMs < ROTATION_JOURNAL_PEER_MAX_AGE_MS;
+    // Negative after the clock was set back: the peer can still be at work.
+    const peerFresh = Math.abs(peerAgeMs) < ROTATION_JOURNAL_PEER_MAX_AGE_MS;
     if (existing.pid !== args.pid && peerFresh && ownerRuns(existing)) {
       return { kind: "peer_in_flight", entry: existing };
     }
@@ -304,23 +303,25 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
     }
   };
 
-  const clear = (reason: string, expectedTokenGeneration?: string | null): void => {
+  const clear = (reason: string, tokenGenerations?: readonly string[]): void => {
+    const isNamed = (entry: RotationJournalEntry | null): entry is RotationJournalEntry =>
+      entry !== null
+      && (!tokenGenerations || (entry.pid === args.pid && tokenGenerations.includes(entry.oldRefreshTokenHash)));
     try {
-      const existing = parseRotationJournal(
-        args.credentialStore.getSync(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY),
-      );
-      if (!existing) return;
-      if (
-        expectedTokenGeneration != null
-        && existing.oldRefreshTokenHash !== expectedTokenGeneration
-      ) {
-        return;
-      }
-      args.credentialStore.deleteSync(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY);
+      // Often there is nothing to clear, and a read takes no lock.
+      if (!isNamed(read())) return;
+      let cleared: RotationJournalEntry | undefined;
+      updateCredentialKeySync(args.credentialStore, ACCOUNT_SESSION_ROTATION_JOURNAL_KEY, (current) => {
+        const entry = parseRotationJournal(current);
+        if (!isNamed(entry)) return undefined;
+        cleared = entry;
+        return null;
+      });
+      if (!cleared) return;
       args.log({
         action: "rotation_journal_clear",
         reason,
-        tokenGeneration: existing.oldRefreshTokenHash,
+        tokenGeneration: cleared.oldRefreshTokenHash,
       });
     } catch {
       // A stale journal only costs one extra rotation-wait cycle later.

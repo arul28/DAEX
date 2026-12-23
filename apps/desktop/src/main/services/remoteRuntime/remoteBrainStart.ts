@@ -161,25 +161,15 @@ export async function openRuntimeStartingBrain<T>(args: {
   }
 }
 
-/** Not-running errors from a dial that did not start the brain but a person's connect would have. */
-const brainStartableByUserErrors = new WeakSet<object>();
-
-/** Whether dialing again as `"user"` would start the brain this error says is not running. */
-export function isBrainStartableByUserError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && brainStartableByUserErrors.has(error);
-}
-
 /**
  * The connect error for a machine whose brain is not running, with what a
- * start did. `startableByUser`: this machine's layout lets a person's connect
- * start the brain (and none was tried here).
+ * start did.
  */
 export function remoteBrainNotRunningConnectError(
   display: string,
   detail: string,
   cause: unknown,
   start: RemoteBrainStartOutcome | null,
-  startableByUser: boolean,
 ): RemoteRuntimeConnectError {
   const message = start?.started
     ? `${BRAND.NAME} started its background service (the ${BRAND.NAME} brain) on this machine, but the brain did not accept `
@@ -189,11 +179,9 @@ export function remoteBrainNotRunningConnectError(
         + `${start.output ? `: ${start.output}` : "."} Start it there with \`${display}\`, then press Try again.`
       : `${BRAND.NAME} is installed on this machine, but its background service (the ${BRAND.NAME} brain) is not running. `
         + `Start it there with \`${display}\` (or open the ${BRAND.NAME} app on that machine), then press Try again.`;
-  const error = markExpected(new RemoteRuntimeConnectError({
+  return markExpected(new RemoteRuntimeConnectError({
     kind: "generic",
     message,
     detail: start?.output ? `${detail}\nbrain start: ${start.output}` : detail,
   }, cause), "environment");
-  if (startableByUser && !start) brainStartableByUserErrors.add(error);
-  return error;
 }

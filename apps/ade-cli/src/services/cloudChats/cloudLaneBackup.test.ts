@@ -489,6 +489,35 @@ describe("lane backups", () => {
     expect(await round(beside)).toMatchObject({ state: "failed", failed: 1 });
   }, TEST_TIMEOUT_MS);
 
+  it("a main folder with no commit: nothing in it is clean, a file in it comes back on a new computer, and a commit beside it is never called clean", async () => {
+    const origin = path.join(root, "empty.git");
+    git(root, "init", "-q", "--bare", "-b", "main", origin);
+    const [source, target] = ["mine", "new"].map((name) => {
+      const cwd = path.join(root, name);
+      git(root, "clone", "-q", origin, cwd);
+      return cwd;
+    }) as [string, string];
+    const server = fakeServer();
+    const saveMain = () => runLaneBackups({
+      api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
+      lanes: async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: null }] }),
+    });
+    expect(await saveMain()).toMatchObject({ state: "current", clean: 1 });
+
+    write(source, "notes.txt", "never committed\n");
+    expect(await saveMain()).toMatchObject({ state: "current", saved: 1 });
+    expect(git(source, "status", "--porcelain", "--branch")).toBe("## No commits yet on main...origin/main [gone]\n?? notes.txt");
+    expect(await restoreLaneBackupIfNeeded({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger })).toBe("applied");
+    expect(git(target, "status", "--porcelain")).toBe("?? notes.txt");
+    expect(fs.readFileSync(path.join(target, "notes.txt"), "utf8")).toBe("never committed\n");
+    expect(git(origin, "for-each-ref")).toBe("");
+
+    git(source, "add", "-A");
+    git(source, "commit", "-q", "-m", "work");
+    git(source, "switch", "-q", "--orphan", "other");
+    expect(await saveMain()).toMatchObject({ state: "failed", clean: 0 });
+  }, TEST_TIMEOUT_MS);
+
   it("work put in a lean main folder, where git doesn't look, is saved", async () => {
     const { source, origin } = seedOrigin();
     write(source, "src/page.txt", "v1\n");

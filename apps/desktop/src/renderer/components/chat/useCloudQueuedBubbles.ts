@@ -11,6 +11,7 @@
 
 import { useCallback, useMemo, useRef } from "react";
 import type { CloudChatQueuedMessage, CloudWakeOutcome } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_COMPUTER_CHANGE_LABEL, type CloudComputerChangeKind } from "../../../shared/cloudComputerChange";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { cloudQueuedMessageEnvelope } from "./CloudQueuedMessages";
 import { QUEUE_WAKE_FRESH_MS } from "../../state/adeCloudChatQueue";
@@ -96,13 +97,17 @@ function heldBySignIn(open: readonly CloudChatQueuedMessage[], index: number): b
  */
 export function cloudWakeWaitLabel(state: {
   connected: boolean;
+  /** The planned change the computer goes through (`useCloudComputerChange`). */
+  change?: CloudComputerChangeKind | null;
   computerUpdating?: boolean;
   computerAwake?: boolean;
   isMac?: boolean;
   agentLabel: string;
 }): string | null {
+  // First: a computer about to restart for a change can still be connected.
+  if (state.change) return CLOUD_COMPUTER_CHANGE_LABEL[state.change];
   if (state.connected) return `Starting ${state.agentLabel}…`;
-  if (state.computerUpdating) return "Updating and waking the computer…";
+  if (state.computerUpdating) return CLOUD_COMPUTER_CHANGE_LABEL.update;
   if (state.computerAwake) return "Computer is awake · connecting…";
   if (state.isMac) return "Starting the Mac…";
   return null;
@@ -154,6 +159,8 @@ export function cloudQueueWaitLine(
   state: {
     /** The lane's running move or size change, if any. */
     laneChange: "move" | "resize" | null;
+    /** The planned change the computer goes through (`useCloudComputerChange`). */
+    change?: CloudComputerChangeKind | null;
     wake: CloudWakeOutcome["state"] | null | undefined;
     /** The computer wakes for a queued message (`useAdeCloudChatQueue().waking`). */
     waking: boolean;
@@ -190,13 +197,14 @@ export function cloudQueueWaitLine(
     ? state.wakeRequestedAtMs
     : oldestCreatedAt;
   let label: string | null;
-  if (state.laneChange === "move" || state.wake === "moving") label = "Moving to the new computer…";
-  else if (state.laneChange === "resize") label = "Changing the computer's size…";
+  if (state.laneChange === "move" || state.wake === "moving") label = CLOUD_COMPUTER_CHANGE_LABEL.move;
+  else if (state.laneChange === "resize") label = CLOUD_COMPUTER_CHANGE_LABEL[state.change === "grow" ? "grow" : "size"];
   else if (state.wake === "launching" || open.some((message) => message.launchId)) label = "Starting a new computer…";
-  else if (isDelivering) label = `Starting ${state.agentLabel}…`;
-  else if (state.computerUpdating || state.computerAwake || state.waking) {
+  else if (isDelivering && !state.change) label = `Starting ${state.agentLabel}…`;
+  else if (state.change || state.computerUpdating || state.computerAwake || state.waking) {
     label = cloudWakeWaitLabel({
       connected: false,
+      change: state.change,
       computerUpdating: state.computerUpdating,
       computerAwake: state.computerAwake,
       isMac: state.isMac,

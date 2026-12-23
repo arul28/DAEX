@@ -124,7 +124,7 @@ import { runtimeActionReplyError } from "../../../shared/runtimeActionReplyError
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import { isPeerVersionGapMessage } from "../../../shared/sentry/expectedFailure";
 import type { RemoteEventSetupPhase } from "./remoteEventSetup";
-import { isBrainStartableByUserError, type RemoteConnectInitiator, type RemoteConnectIntent } from "./remoteBrainStart";
+import type { RemoteConnectInitiator, RemoteConnectIntent } from "./remoteBrainStart";
 import { BRAND } from "../../../shared/brand";
 import { appControlFrameDemandParams } from "../../../shared/appControlFrameDemand";
 
@@ -985,13 +985,15 @@ export class RemoteConnectionPool {
       if (options.initiatedBy !== "user" || this.entryInitiators.get(existing) !== "background") {
         return await existing;
       }
-      // A person's connect that joined a background dial: that dial could not
-      // start the brain. If that is why it failed, dial once more as theirs.
+      // A person's connect that joined a background dial: that dial went out
+      // before the click, maybe on a network that is gone, and could not start
+      // the brain. When it fails, dial once more as theirs. A refused key or
+      // host key only gets refused again.
       const joinedAbandoned = this.dialAbandonedCheck(target.id);
       try {
         return await existing;
       } catch (error) {
-        if (joinedAbandoned() || !isBrainStartableByUserError(error)) throw error;
+        if (joinedAbandoned() || isUserActionConnectFailure(target, error)) throw error;
         // Another person's connect may already have started that dial: join it.
         return await this.connectEntry(this.registry.get(target.id) ?? target, {
           ...options,

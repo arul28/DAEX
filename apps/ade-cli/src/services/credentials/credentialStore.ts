@@ -6,10 +6,10 @@ import {
   CREDENTIAL_FILE_LOCK_TIMEOUT_MS,
   subscribeCredentialFileChanges,
   type CredentialFileChangeSubscription,
+  createFileDurable,
   CredentialFileLockTimeoutError,
   defaultLockPath,
   ensureDirMode700,
-  ensureMode600,
   finishFileAtomicAsync,
   type CredentialFileStatSnapshot,
   isEnoent,
@@ -434,14 +434,14 @@ function readMachineKeyIfExists(machineKeyPath: string): Buffer | null {
 }
 
 function readOrCreateMachineKey(machineKeyPath: string): Buffer {
-  const existing = readMachineKeyIfExists(machineKeyPath);
-  if (existing) return existing;
+  return readMachineKeyIfExists(machineKeyPath) ?? createMachineKey(machineKeyPath);
+}
 
+/** The first process to make the key wins; a later one takes that key. */
+function createMachineKey(machineKeyPath: string): Buffer {
   const key = crypto.randomBytes(32);
-  ensureDirMode700(path.dirname(machineKeyPath));
   try {
-    fs.writeFileSync(machineKeyPath, `${key.toString("base64")}\n`, { flag: "wx", mode: 0o600 });
-    ensureMode600(machineKeyPath);
+    createFileDurable(machineKeyPath, `${key.toString("base64")}\n`);
     return key;
   } catch (error: unknown) {
     if (!isEexist(error)) throw error;
@@ -464,23 +464,8 @@ async function readMachineKeyIfExistsAsync(machineKeyPath: string): Promise<Buff
 }
 
 async function readOrCreateMachineKeyAsync(machineKeyPath: string): Promise<Buffer> {
-  const existing = await readMachineKeyIfExistsAsync(machineKeyPath);
-  if (existing) return existing;
-
-  const key = crypto.randomBytes(32);
-  await fs.promises.mkdir(path.dirname(machineKeyPath), { recursive: true, mode: 0o700 });
-  try {
-    await fs.promises.writeFile(machineKeyPath, `${key.toString("base64")}\n`, { flag: "wx", mode: 0o600 });
-    if (process.platform !== "win32") {
-      await fs.promises.chmod(machineKeyPath, 0o600).catch(() => undefined);
-    }
-    return key;
-  } catch (error: unknown) {
-    if (!isEexist(error)) throw error;
-    const winner = await readMachineKeyIfExistsAsync(machineKeyPath);
-    if (winner) return winner;
-    throw new Error(`${BRAND.NAME} credential machine key is invalid.`);
-  }
+  // A computer makes its key once, so that one short write may block.
+  return await readMachineKeyIfExistsAsync(machineKeyPath) ?? createMachineKey(machineKeyPath);
 }
 
 function deriveOsBoundCredentialKey(machineKey: Buffer, osMaterial: Buffer | null): Buffer {
@@ -2005,7 +1990,6 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
   private readonly safeStorage: SafeStorageLike;
   private readonly credentialsPath: string;
   private readonly legacyCredentialsPath: string;
-  private readonly legacyMachineKeyPath: string;
   private readonly lockPath: string;
   private readonly legacyLockPath: string;
   private readonly legacyStore: CredentialStoreMigrationSource | null;
@@ -2046,13 +2030,13 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     const secretsDir = args.secretsDir ?? resolveMachineAdeLayout().secretsDir;
     this.credentialsPath = args.credentialsPath ?? path.join(secretsDir, DEFAULT_SAFE_STORAGE_CREDENTIALS_FILE);
     this.legacyCredentialsPath = args.legacyCredentialsPath ?? path.join(secretsDir, DEFAULT_CREDENTIALS_FILE);
-    this.legacyMachineKeyPath = args.legacyMachineKeyPath ?? path.join(secretsDir, DEFAULT_MACHINE_KEY_FILE);
+    const legacyMachineKeyPath = args.legacyMachineKeyPath ?? path.join(secretsDir, DEFAULT_MACHINE_KEY_FILE);
     this.lockPath = args.lockPath ?? defaultLockPath(this.credentialsPath);
     this.legacyLockPath = args.legacyLockPath ?? defaultLockPath(this.legacyCredentialsPath);
     this.legacyStore = args.legacyStore === undefined
       ? new EncryptedFileCredentialStore({
         credentialsPath: this.legacyCredentialsPath,
-        machineKeyPath: this.legacyMachineKeyPath,
+        machineKeyPath: legacyMachineKeyPath,
         lockPath: this.legacyLockPath,
         keyMaterial: args.keyMaterial,
       })
@@ -2226,12 +2210,15 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     if (!this.safeStorage.isEncryptionAvailable()) {
       throw new Error("Electron safeStorage is unavailable.");
     }
+    // Another process can migrate, and save more, while this one waits for the lock.
+    const readAgainUnderLock = () => this.withLock(() => this.readAll({ ...args, safeLockHeld: true }));
     let payload: { encrypted: Buffer; hasMagic: boolean };
     try {
       payload = readSafeStoragePayload(this.credentialsPath);
     } catch (error: unknown) {
       if (isEnoent(error)) {
-        const legacyValues = this.migrateLegacyStore(args.safeLockHeld === true);
+        if (!args.safeLockHeld) return readAgainUnderLock();
+        const legacyValues = this.migrateLegacyStore();
         if (legacyValues) return this.recordRead(legacyValues, "available");
         // No safeStorage file AND no migratable legacy values. That is "missing"
         // UNLESS the legacy store told us it could not decrypt what is there —
@@ -2256,7 +2243,8 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     } catch (error: unknown) {
       const isLegacyFileStore = !payload.hasMagic && isStoredCredentialEnvelopeBuffer(payload.encrypted);
       if (isLegacyFileStore) {
-        const legacyValues = this.migrateLegacyStore(args.safeLockHeld === true);
+        if (!args.safeLockHeld) return readAgainUnderLock();
+        const legacyValues = this.migrateLegacyStore();
         if (legacyValues) return this.recordRead(legacyValues, "available");
       }
       this.recordRead({}, "unreadable", "decrypt_failure");
@@ -2320,15 +2308,16 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     // `readAllForMigration()` is a non-rewriting read, and that read returns
     // `{}` instead of throwing when no available key decrypts the ciphertext.
     // Migrating that empty view would write an empty safeStorage file and then
-    // delete credentials.json.enc AND .machine-key — destroying every
-    // credential on the machine. Abort instead: nothing written, nothing
-    // deleted, and the ciphertext stays recoverable.
+    // delete credentials.json.enc, and with it every credential on the machine.
+    // Abort instead: nothing written, nothing deleted, and the ciphertext stays
+    // recoverable.
     if (legacy.getLastReadState() === "unreadable") return null;
     return values;
   }
 
-  private migrateLegacyStore(safeLockHeld: boolean): Record<string, string> | null {
-    const migrate = () => withOptionalCredentialFileLock(this.legacyLockPath, this.lockPath, () => {
+  /** Runs with this store's lock held. */
+  private migrateLegacyStore(): Record<string, string> | null {
+    return withOptionalCredentialFileLock(this.legacyLockPath, this.lockPath, () => {
       const legacySafeStorageValues = this.readLegacySafeStorageFile();
       const legacyValues = legacySafeStorageValues ?? this.readLegacyEncryptedFileStore();
       if (!legacyValues) return null;
@@ -2343,7 +2332,7 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
       // The account session (and the sync bootstrap token) are read by the brain
       // and the CLI straight from the file store. They must not be moved into
       // the Electron-only safeStorage file, and while any of them are still
-      // there the file store (and its machine key) must survive.
+      // there the file store must survive.
       const migrated: Record<string, string> = {};
       const retained: Record<string, string> = {};
       for (const [key, value] of Object.entries(legacyValues)) {
@@ -2364,8 +2353,6 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
       if (Object.keys(migrated).length > 0) this.pruneLegacyFileStore(retained);
       return migrated;
     });
-    if (safeLockHeld) return migrate();
-    return withCredentialFileLock(this.lockPath, migrate);
   }
 
   private writeAll(
@@ -2406,8 +2393,8 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     }
   }
 
+  /** The machine key stays: a process that has it in hand may still write the file again. */
   private removeLegacyFileStore(): void {
-    unlinkIfExists(this.legacyMachineKeyPath);
     if (!isSamePath(this.legacyCredentialsPath, this.credentialsPath)) {
       unlinkIfExists(this.legacyCredentialsPath);
     }

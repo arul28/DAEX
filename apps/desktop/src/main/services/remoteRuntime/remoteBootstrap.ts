@@ -2710,7 +2710,6 @@ async function bootstrapWindowsRemoteRuntime(args: {
       runtimeErrorMessage(error),
       error,
       null,
-      false,
     );
   }
   const projects = coerceProjects(await opened.client.call("projects.list", {}, { timeoutMs: SSH_RUNTIME_HANDSHAKE_TIMEOUT_MS }));
@@ -3195,7 +3194,6 @@ export async function bootstrapRemoteRuntime(rawArgs: {
             detail,
             error,
             brainStart,
-            !runtimeLayoutFallbackReason && !serviceInstallDisabled,
           );
         }
         throw new RemoteRuntimeConnectError({

@@ -190,6 +190,7 @@ import {
   createRuntimeEventSubscriptionRegistry,
   type RuntimeEventWindowSubscription,
 } from "./runtimeEventSubscriptionRegistry";
+import { createRuntimeEventSubscribeRetry, RUNTIME_EVENT_STREAM_MIN_AGE_MS } from "./runtimeEventSubscribeRetry";
 import { validateAttachmentSourcePath } from "./attachmentSourcePathGuard";
 import { BRAND } from "../../../shared/brand";
 import { MACHINE_UPDATE_DOWNLOAD_GRACE_MS, MACHINE_UPDATE_INSTALL_GRACE_MS } from "../../../shared/machineUpdating";
@@ -594,6 +595,13 @@ function resolveAuthorizedLocalRuntimeRootPath(
 /** The binding's kind for a log line; the key itself can hold a local path. */
 function runtimeEventBindingKind(bindingKey: string): "local" | "remote" {
   return bindingKey.startsWith("remote:") ? "remote" : "local";
+}
+
+/** Which copy a stream reads, for its log lines: the kind, and a remote one's computer. */
+function runtimeEventBindingLogMeta(bindingKey: string): { kind: "local" | "remote"; targetId?: string } {
+  const kind = runtimeEventBindingKind(bindingKey);
+  const targetId = kind === "remote" ? bindingKey.split(":")[1] : undefined;
+  return { kind, ...(targetId ? { targetId } : {}) };
 }
 
 function localRuntimeEventBindingKey(
@@ -1008,6 +1016,7 @@ export function registerRuntimeBridge({
     });
     return response.result;
   };
+  const subscribeRetry = createRuntimeEventSubscribeRetry();
   const {
     addRuntimeEventSubscription,
     attachRuntimeEventSubscriptionCleanup,
@@ -1016,7 +1025,7 @@ export function registerRuntimeBridge({
     getRuntimeEventSubscription,
     refreshRuntimeEventSubscription,
     removeRuntimeEventSubscription,
-  } = createRuntimeEventSubscriptionRegistry();
+  } = createRuntimeEventSubscriptionRegistry({ onSenderGone: (senderId) => subscribeRetry.forget(senderId) });
   const remoteOpenProjectGenerations = new Map<string, number>();
   let remoteOpenProjectGeneration = 0;
   let lastDiscoveredMachines: RemoteRuntimeDiscoveryResult["machines"] = [];
@@ -1561,17 +1570,12 @@ export function registerRuntimeBridge({
    * Tell the window that a stream ended by itself (the runtime's connection
    * closed), so its pump re-subscribes now. A local pump polls only as a
    * keep-alive (its events come by push), so without this it would wait up to
-   * its slow keep-alive interval. A stream that ends less than 2 s after it
-   * started is not told: a runtime that keeps closing streams must not turn
-   * this into a subscribe loop, and the pump's own schedule re-subscribes.
+   * its slow keep-alive interval.
    */
-  const RUNTIME_EVENT_STREAM_ENDED_MIN_AGE_MS = 2_000;
   const noticeRuntimeEventStreamEnded = (
     sender: WebContents,
     bindingKey: string,
-    subscribedAtMs: number,
   ): void => {
-    if (Date.now() - subscribedAtMs < RUNTIME_EVENT_STREAM_ENDED_MIN_AGE_MS) return;
     if (sender.isDestroyed()) return;
     flushPendingRuntimeEventBatch(sender.id);
     try {
@@ -1579,6 +1583,17 @@ export function registerRuntimeBridge({
     } catch {
       // The renderer went away between the check and the send.
     }
+  };
+
+  /** Tells the window later that it has no stream (`runtimeEventSubscribeRetry.ts`). */
+  const noticeRuntimeEventStreamMissing = (sender: WebContents, bindingKey: string, requestKey: string): void => {
+    // A closed window has no id to read.
+    if (sender.isDestroyed()) return;
+    const senderId = sender.id;
+    subscribeRetry.schedule(senderId, requestKey, () => {
+      if (sender.isDestroyed()) subscribeRetry.forget(senderId);
+      else noticeRuntimeEventStreamEnded(sender, bindingKey);
+    });
   };
 
   const ensureRuntimeEventSubscription = async (
@@ -1596,27 +1611,56 @@ export function registerRuntimeBridge({
     // current epoch, so a pump that did not subscribe still sees a restarted
     // runtime and rewinds; without it, it drops every event of the new runtime.
     const existing = refreshRuntimeEventSubscription(sender.id, requestKey);
-    if (existing) return existing.eventEpoch ? { eventEpoch: existing.eventEpoch } : null;
+    if (existing) {
+      // Still opening: its answer is this pump's too. Called healthy at once,
+      // a stream that then failed to open left this pump quiet for 45 s.
+      if (!existing.cleanup) await existing.opening;
+      return existing.eventEpoch ? { eventEpoch: existing.eventEpoch } : null;
+    }
     const subscription = addRuntimeEventSubscription({
       sender,
       bindingKey,
       requestKey,
       cleanup: null,
     });
-    const subscribedAtMs = Date.now();
-    // Rare (a pump's first poll, or one after a release or a stream end), so
-    // the log shows when a window's push stream started and stopped.
-    getMachineMainLogger().info("runtime_events.subscribed", {
-      webContentsId: sender.id,
-      kind: runtimeEventBindingKind(bindingKey),
+    const opening = openRuntimeEventSubscription(subscription, subscribe, fileWatchRuntimeKey);
+    subscription.opening = opening;
+    try {
+      return await opening;
+    } finally {
+      subscription.opening = null;
+    }
+  };
+
+  const openRuntimeEventSubscription = async (
+    subscription: RuntimeEventWindowSubscription,
+    subscribe: RuntimeEventSubscribe,
+    fileWatchRuntimeKey: string,
+  ): Promise<Partial<RuntimeEventSubscriptionInit> | null> => {
+    const { sender, bindingKey, requestKey } = subscription;
+    const senderId = sender.id;
+    const askedAtMs = Date.now();
+    let openedAtMs: number | null = null;
+    const logMeta = {
+      webContentsId: senderId,
+      ...runtimeEventBindingLogMeta(bindingKey),
       request: requestKey.slice(bindingKey.length + 1),
-    });
+    };
     const onEnded = () => {
       // False when the window already released it or it was replaced: then
       // no pump waits on this stream.
-      const endedByItself = removeRuntimeEventSubscription(sender.id, requestKey, subscription);
-      notePageRuntimeDisconnected(sender.id, fileWatchRuntimeKey);
-      if (endedByItself) noticeRuntimeEventStreamEnded(sender, bindingKey, subscribedAtMs);
+      const endedByItself = removeRuntimeEventSubscription(senderId, requestKey, subscription);
+      notePageRuntimeDisconnected(senderId, fileWatchRuntimeKey);
+      if (!endedByItself) return;
+      const livedMs = openedAtMs == null ? 0 : Date.now() - openedAtMs;
+      getMachineMainLogger().info("runtime_events.ended", { ...logMeta, livedMs });
+      if (livedMs >= RUNTIME_EVENT_STREAM_MIN_AGE_MS) {
+        noticeRuntimeEventStreamEnded(sender, bindingKey);
+        return;
+      }
+      // One that ended while it was opening counts below, when its open fails.
+      if (openedAtMs != null) subscribeRetry.noteFailed(senderId, requestKey);
+      noticeRuntimeEventStreamMissing(sender, bindingKey, requestKey);
     };
     let subscriptionInit: Partial<RuntimeEventSubscriptionInit> | null = null;
     try {
@@ -1630,7 +1674,7 @@ export function registerRuntimeBridge({
       );
       if (
         !attachRuntimeEventSubscriptionCleanup(
-          sender.id,
+          senderId,
           requestKey,
           subscription,
           cleanup,
@@ -1639,11 +1683,24 @@ export function registerRuntimeBridge({
         cleanup();
         return subscriptionInit;
       }
-      restorePageFileWatches(sender.id, fileWatchRuntimeKey);
+      openedAtMs = Date.now();
+      subscribeRetry.noteOpened(senderId, requestKey);
+      // Rare (a pump's first poll, or one after a release or a stream end), so
+      // the log shows when a window's push stream started and stopped.
+      getMachineMainLogger().info("runtime_events.subscribed", { ...logMeta, waitMs: openedAtMs - askedAtMs });
+      restorePageFileWatches(senderId, fileWatchRuntimeKey);
       return subscriptionInit;
     } catch (error) {
       if (!subscription.cleanup) {
-        removeRuntimeEventSubscription(sender.id, requestKey, subscription);
+        removeRuntimeEventSubscription(senderId, requestKey, subscription);
+      }
+      // The first of a row only: a pump asks again for as long as it fails.
+      if (subscribeRetry.noteFailed(senderId, requestKey) === 1) {
+        getMachineMainLogger().info("runtime_events.subscribe_failed", {
+          ...logMeta,
+          waitMs: Date.now() - askedAtMs,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       console.warn("Runtime event subscription failed", error);
       throw error;
@@ -2982,7 +3039,10 @@ export function registerRuntimeBridge({
         requestKey,
         makeSubscribe(subscribeCursor),
         remoteFileWatchRuntimeKey(target.id, projectId),
-      ).catch(() => {});
+      ).catch(() => {
+        // This poll already answered, so its pump does not know it has no stream.
+        noticeRuntimeEventStreamMissing(event.sender, bindingKey, requestKey);
+      });
       return result;
     },
   );
@@ -3038,10 +3098,11 @@ export function registerRuntimeBridge({
         event.sender.id,
         (subscription) => subscription.requestKey.startsWith(prefix),
       );
+      subscribeRetry.forget(event.sender.id, prefix);
       if (released > 0) {
         getMachineMainLogger().info("runtime_events.released", {
           webContentsId: event.sender.id,
-          kind: runtimeEventBindingKind(bindingKey),
+          ...runtimeEventBindingLogMeta(bindingKey),
           category: prefix.slice(bindingKey.length + 1, -1),
           released,
         });

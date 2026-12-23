@@ -1401,7 +1401,7 @@ export class AdeSyncClient {
     this.setHostGoingAway(goingAway);
     if (goingAway && (goingAway.reason === "sleep" || goingAway.reason === "cloud_rest")) {
       const summary = describeHostGoingAway(this.hostIdentity?.deviceName || "This computer", goingAway.reason);
-      this.connection.dropForHostGoingAway(summary);
+      this.connection.dropForHostGoingAway(summary, { reconnect: goingAway.reason !== "cloud_rest" });
       this.invalidateGeneration(connectionLost(summary, "disconnected", { goingAway }));
       this.emitStatus();
     }

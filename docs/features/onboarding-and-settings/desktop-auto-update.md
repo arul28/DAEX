@@ -883,7 +883,17 @@ next launch runs it again.
   an update…". The window expires after `LOCAL_RUNTIME_UPDATE_WINDOW_MAX_MS`
   (2 minutes).
 - **That launch waits for the transaction** (up to 30 s) before opening
-  projects, since the pool refuses them meanwhile.
+  projects, since the pool refuses them meanwhile. The splash ends after 20 s;
+  what is not open by then belongs to the windows. Each opens its own front tab
+  (a folder the launch was asked for goes in front of the saved tabs), shows
+  "Finishing the update" while the pool refuses it, and opens it when the
+  service answers. No other project stands in for the front tab, Home or a
+  remote project, and quitting meanwhile keeps the front tab saved. A file,
+  folder or project link that arrives meanwhile waits until the transaction is
+  done or the pool stops refusing (2 minutes from the last restart attempt). A
+  New Tab opened during the wait stays in front, and a tab closed during it
+  stays closed. Such a refused open is logged as
+  `project.open.refused_during_update`, not as a failure.
 - **A service that is starting gets time.** When the reinstall leaves the
   service `starting`, the restart step re-checks for up to 30 s while nothing
   answers, before it restarts anything.

@@ -2778,7 +2778,9 @@ describe("AccountAuthService refresh and sign-out", () => {
     });
   });
 
-  it("does not delete a peer replacement that lands during invalid_grant compare-delete", async () => {
+  it.each([
+    { moment: "the journal entry, so the used token is not sent", requests: 0 }, { moment: "the invalid_grant compare-delete", requests: 1 },
+  ])("keeps a peer replacement that is saved during $moment", async ({ requests }) => {
     const nowMs = Date.parse("2026-07-14T12:00:00.000Z");
     const replacementAccessToken = jwt({
       sub: "user_old",
@@ -2791,7 +2793,7 @@ describe("AccountAuthService refresh and sign-out", () => {
       obtainedAt: "2026-07-14T12:00:00.001Z",
     });
     class CompareDeleteRaceStore extends MemoryCredentialStore {
-      replacementPending = true;
+      replacementPending = requests === 0;
 
       override updateSync(updater: (values: Record<string, string>) => boolean | void): void {
         if (this.replacementPending) {
@@ -2805,18 +2807,16 @@ describe("AccountAuthService refresh and sign-out", () => {
     store.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify(storedSession({
       accessToken: jwt({ sub: "user_old", exp: Math.floor((nowMs - 60_000) / 1000) }),
     })));
-    const fetchImpl = vi.fn(async () => jsonResponse({ error: "invalid_grant" }, 400));
-    const service = createAccountAuthService({
-      credentialStore: store,
-      getOAuthConfig: () => ({ issuer: "https://clerk.example.test", clientId: "client-public" }),
-      fetchImpl,
-      refreshRotationWaitMs: 0,
-      now: () => nowMs,
+    const fetchImpl = vi.fn(async () => {
+      store.replacementPending = true;
+      return jsonResponse({ error: "invalid_grant" }, 400);
     });
+    const getOAuthConfig = () => ({ issuer: "https://clerk.example.test", clientId: "client-public" });
+    const service = createAccountAuthService({ credentialStore: store, getOAuthConfig, fetchImpl, refreshRotationWaitMs: 0, now: () => nowMs });
     activeServices.push(service);
 
     await expect(service.getAccessToken()).resolves.toBe(replacementAccessToken);
-    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledTimes(requests);
     expect(JSON.parse(store.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY)!)).toEqual(replacement);
   });
 
