@@ -305,22 +305,24 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
   };
 
   const clear = (reason: string, tokenGenerations?: readonly string[]): void => {
+    const isNamed = (entry: RotationJournalEntry | null): entry is RotationJournalEntry =>
+      entry !== null
+      && (!tokenGenerations || (entry.pid === args.pid && tokenGenerations.includes(entry.oldRefreshTokenHash)));
     try {
-      const existing = parseRotationJournal(
-        args.credentialStore.getSync(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY),
-      );
-      if (!existing) return;
-      if (
-        tokenGenerations
-        && (existing.pid !== args.pid || !tokenGenerations.includes(existing.oldRefreshTokenHash))
-      ) {
-        return;
-      }
-      args.credentialStore.deleteSync(ACCOUNT_SESSION_ROTATION_JOURNAL_KEY);
+      // Often there is nothing to clear, and a read takes no lock.
+      if (!isNamed(read())) return;
+      let cleared: RotationJournalEntry | undefined;
+      updateCredentialKeySync(args.credentialStore, ACCOUNT_SESSION_ROTATION_JOURNAL_KEY, (current) => {
+        const entry = parseRotationJournal(current);
+        if (!isNamed(entry)) return undefined;
+        cleared = entry;
+        return null;
+      });
+      if (!cleared) return;
       args.log({
         action: "rotation_journal_clear",
         reason,
-        tokenGeneration: existing.oldRefreshTokenHash,
+        tokenGeneration: cleared.oldRefreshTokenHash,
       });
     } catch {
       // A stale journal only costs one extra rotation-wait cycle later.

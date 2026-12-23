@@ -8,7 +8,6 @@
  * process that needs the sign-in takes it from here.
  */
 
-import { createHash } from "node:crypto";
 import { updateCredentialKeySync } from "../../../../desktop/src/shared/updateCredentialKey";
 import type { SyncCredentialStore } from "../credentials/credentialStore";
 
@@ -21,7 +20,7 @@ export type UnsavedSessionSpare = {
    */
   keep: (sessionRaw: string, replaces: readonly string[]) => void;
   /** The sign-in that replaces the one with this refresh token, or null. Never throws. */
-  read: (tokenGeneration: string, storedRaw: string) => { sessionRaw: string; replaces: string[] } | null;
+  read: (tokenGeneration: string | null) => { sessionRaw: string; replaces: string[] } | null;
   /**
    * Forgets the sign-in with this refresh token, because it was saved or is no
    * use. Another process may keep a newer one here meanwhile, and that one
@@ -42,15 +41,13 @@ export function createUnsavedSessionSpare(
     keep: (sessionRaw, replaces) => {
       store.setSync(UNSAVED_SESSION_KEY, JSON.stringify({ replaces, session: sessionRaw }));
     },
-    read: (tokenGeneration, storedRaw) => {
+    read: (tokenGeneration) => {
+      if (!tokenGeneration) return null;
       try {
         const { replaces, session } = parse(store.getSync(UNSAVED_SESSION_KEY)) ?? {};
         if (store.getLastReadState?.() === "unreadable") onError("read", store.getLastReadFailureReason?.() ?? "unreadable");
-        if (typeof session !== "string") return null;
-        if (Array.isArray(replaces)) return replaces.includes(tokenGeneration) ? { sessionRaw: session, replaces } : null;
-        // The first build with this file named the bytes of the stored record, not its token.
-        const isForStored = replaces === createHash("sha256").update(storedRaw, "utf8").digest("hex");
-        return isForStored ? { sessionRaw: session, replaces: [] } : null;
+        if (typeof session !== "string" || !Array.isArray(replaces) || !replaces.includes(tokenGeneration)) return null;
+        return { sessionRaw: session, replaces };
       } catch (error) {
         onError("read", error);
         return null;

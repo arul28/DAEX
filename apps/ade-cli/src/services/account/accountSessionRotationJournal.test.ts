@@ -172,6 +172,17 @@ describe("account session rotation journal", () => {
       journal.clear("rotation_persisted", ["gen-older", "gen-old"]);
       expect(readEntry(store)).toMatchObject(kept);
     }
+    // A peer takes our old entry over right after it was read.
+    const { getSync } = store;
+    writeEntry(store, { pid: OUR_PID });
+    store.getSync = (key) => {
+      const read = getSync(key);
+      store.getSync = getSync;
+      writeEntry(store, { pid: PEER_PID });
+      return read;
+    };
+    journal.clear("rotation_persisted", ["gen-older", "gen-old"]);
+    expect(readEntry(store)).toMatchObject({ pid: PEER_PID });
     expect(actions()).toEqual([]);
 
     writeEntry(store, { pid: OUR_PID });

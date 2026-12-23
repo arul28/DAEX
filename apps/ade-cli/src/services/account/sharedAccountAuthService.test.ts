@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 import { ACCOUNT_SESSION_CREDENTIAL_KEY, createAccountAuthService, type AccountAuthService } from "./accountAuthService";
@@ -175,21 +174,15 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
     }
   });
 
-  it("keeps a newer unsaved sign-in when an older one is dropped, and reads one from the build before", () => {
-    const store = new EncryptedFileCredentialStore({ secretsDir: uniqueSecretsDir() });
-    const spare = createUnsavedSessionSpare(store);
+  it("keeps a newer unsaved sign-in when an older one is dropped", () => {
+    const spare = createUnsavedSessionSpare(new EncryptedFileCredentialStore({ secretsDir: uniqueSecretsDir() }));
     const sessionRaw = JSON.stringify({ refreshToken: "refresh-2" });
     spare.keep(sessionRaw, ["stored", "refresh-1"]);
     spare.drop("refresh-1");
-    expect(spare.read("refresh-1", "")).toEqual({ sessionRaw, replaces: ["stored", "refresh-1"] });
-    expect(spare.read("refresh-2", "")).toBeNull();
+    expect(spare.read("refresh-1")).toEqual({ sessionRaw, replaces: ["stored", "refresh-1"] });
+    expect(spare.read("refresh-2")).toBeNull();
     spare.drop("refresh-2");
-    expect(spare.read("refresh-1", "")).toBeNull();
-
-    // That build named the stored record's bytes.
-    store.setSync("account.unsaved-session.v1", JSON.stringify({ replaces: createHash("sha256").update("stored record").digest("hex"), session: sessionRaw }));
-    expect(spare.read("stored", "stored record")).toEqual({ sessionRaw, replaces: [] });
-    expect(spare.read("stored", "another record")).toBeNull();
+    expect(spare.read("refresh-1")).toBeNull();
   });
 
   // Two processes on one computer, each with its own access to the shared file. Only the newest refresh token works.
@@ -204,13 +197,14 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
     }));
     const clock = { nowMs: Date.parse("2026-07-14T12:00:00.000Z") };
     const sent: (string | null)[] = [];
-    const during: { exchange?: (token: string | null) => Promise<void>; userinfo?: () => Promise<Record<string, unknown>> } = {};
+    const during: { keepsToken?: boolean; exchange?: (token: string | null) => Promise<void>; userinfo?: () => Promise<Record<string, unknown>> } = {};
     const fetchImpl = async (input: string, init?: RequestInit) => {
       if (input.endsWith("/oauth/userinfo")) return Response.json(await during.userinfo?.() ?? {});
       const token = new URLSearchParams(String(init?.body)).get("refresh_token");
-      const refresh_token = `refresh-${sent.push(token)}`;
+      const jti = `refresh-${sent.push(token)}`;
+      const refresh_token = during.keepsToken ? token : jti;
       await during.exchange?.(token);
-      const access_token = jwt({ sub: "user", exp: Math.floor(clock.nowMs / 1000) + 3_600, jti: refresh_token });
+      const access_token = jwt({ sub: "user", exp: Math.floor(clock.nowMs / 1000) + 3_600, jti });
       return Response.json({ access_token, refresh_token, expires_in: 3_600 });
     };
     const start = (pid: number, refusing: { on: boolean }) => {
@@ -235,7 +229,9 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
     };
     const stored = (key = ACCOUNT_SESSION_CREDENTIAL_KEY) => JSON.parse(openFile().getSync(key) ?? "null") as Record<string, unknown> | null;
     const unsaved = () => openSpare().getSync("account.unsaved-session.v1");
-    return { clock, sent, during, start, stored, unsaved };
+    const setStored = (patch: Record<string, unknown>) =>
+      openFile().setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify({ ...stored(), ...patch }));
+    return { clock, sent, during, start, stored, setStored, unsaved };
   };
 
   it.each([
@@ -277,6 +273,26 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
         profileIsWritten();
         await refreshed;
         return { imageUrl: "https://img.example.test/new.png" };
+      },
+    },
+    {
+      name: "the clock went back and the provider keeps the refresh token",
+      run: async ({ clock, during, start }: ReturnType<typeof twoProcesses>) => {
+        await start(101, { on: false }).getAccessToken();
+        clock.nowMs -= 7_200_000;
+        during.keepsToken = true;
+        await start(102, { on: false }).getAccessToken({ forceRefresh: true });
+        return { refreshToken: "refresh-1", obtainedAt: new Date(clock.nowMs).toISOString() };
+      },
+    },
+    {
+      name: "one had the used-up token refused while the other could not save",
+      run: async ({ clock, start, setStored }: ReturnType<typeof twoProcesses>) => {
+        await start(101, { on: true }).getAccessToken();
+        setStored({ rejectedAt: new Date(clock.nowMs).toISOString() });
+        clock.nowMs += 3_600_000;
+        await start(102, { on: false }).getAccessToken();
+        return {};
       },
     },
   ])("keeps the newest sign-in of two processes when $name", async ({ run }) => {

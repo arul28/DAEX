@@ -948,12 +948,14 @@ type RefreshedSession = { record: AccountSessionRecord; replaces: readonly strin
  * Whether `next` goes over `stored`: the stored refresh token was used up to get
  * it, so what is stored no longer works, whatever else changed in that record.
  * A stored session with the SAME token as `next` (the provider kept the token,
- * or only the profile is new) stays when it is newer or was rejected.
+ * or only the profile is new) stays only when it was rejected. Which of the two
+ * is newer does not count: the clock can go back, and an older access token
+ * only costs one more refresh.
  */
 function replacesSession(next: RefreshedSession, stored: AccountSessionRecord): boolean {
-  if (!next.replaces.includes(accountTokenGeneration(stored.refreshToken) ?? "")) return false;
-  return stored.refreshToken !== next.record.refreshToken
-    || (!stored.rejectedAt && stored.obtainedAt <= next.record.obtainedAt);
+  const storedToken = accountTokenGeneration(stored.refreshToken);
+  if (!storedToken || !next.replaces.includes(storedToken)) return false;
+  return stored.refreshToken !== next.record.refreshToken || !stored.rejectedAt;
 }
 
 /** `record` with the profile of the session it replaces, which can be newer than the one its refresh began with. */
@@ -1641,7 +1643,7 @@ export function createAccountAuthService(args: {
   /** The refresh tokens that a refresh of `session` uses up: its own, and those an unsaved one still has to replace. */
   const tokensUsedUpWith = (session: AccountSessionRecord): string[] => [
     ...(unsavedRotation?.record.refreshToken === session.refreshToken ? unsavedRotation.replaces : []),
-    accountTokenGeneration(session.refreshToken) ?? "",
+    ...[accountTokenGeneration(session.refreshToken)].filter((token) => token !== null),
   ];
 
   /** Saves the session, or throws; a sign-in is only "done" after this returns. */
@@ -1750,6 +1752,8 @@ export function createAccountAuthService(args: {
         const stored = args.credentialStore.getSync(ACCOUNT_SESSION_CREDENTIAL_KEY);
         const locallyRejected = locallyRejectedSessionRaw != null && stored === locallyRejectedSessionRaw;
         const storedRecord = locallyRejected ? null : parseStoredSession(stored);
+        // The process that used this token up could not save its new sign-in, and another one had the token refused.
+        if (storedRecord?.rejectedAt && !unsavedRotation) recoverUnsavedRotation(storedRecord);
         const parsed = storedRecord && unsavedRotation && replacesSession(unsavedRotation, storedRecord)
           ? unsavedRotation.record
           : storedRecord;
@@ -2858,12 +2862,13 @@ export function createAccountAuthService(args: {
    * not save, or has not saved yet. The refresh token in hand is spent, so this
    * one must be used instead.
    */
-  const recoverUnsavedRotation = (inHand: { raw: string; session: AccountSessionRecord }): AccountSessionRecord | null => {
-    const spare = args.unsavedSessionSpare?.read(accountTokenGeneration(inHand.session.refreshToken) ?? "", inHand.raw);
+  const recoverUnsavedRotation = (inHand: AccountSessionRecord): AccountSessionRecord | null => {
+    const spare = args.unsavedSessionSpare?.read(accountTokenGeneration(inHand.refreshToken));
     const record = parseStoredSession(spare?.sessionRaw);
-    if (!spare || !record || record.rejectedAt || record.accessToken === inHand.session.accessToken) return null;
-    const recovered = { record, replaces: [...new Set([...tokensUsedUpWith(inHand.session), ...spare.replaces])] };
-    if (!replacesSession(recovered, inHand.session)) return null;
+    if (!spare || !record || record.rejectedAt) return null;
+    if (record.accessToken === inHand.accessToken && record.refreshToken === inHand.refreshToken) return null;
+    const recovered = { record, replaces: [...new Set([...tokensUsedUpWith(inHand), ...spare.replaces])] };
+    if (!replacesSession(recovered, inHand)) return null;
     unsavedRotation = { ...recovered, nextSaveAtMs: 0 };
     logSessionMutation({
       action: "rotate",
@@ -2873,10 +2878,10 @@ export function createAccountAuthService(args: {
     return record;
   };
 
-  /** For a caller that gives the refresh token to someone else: never the spent one. */
+  /** For a caller that gives the sign-in to someone else: never the spent one. */
   const readSessionToHandOn = (): AccountSessionRecord | null => {
-    const { raw, session } = readSessionSnapshot();
-    return raw && session ? recoverUnsavedRotation({ raw, session }) ?? session : session;
+    const session = readSession();
+    return session && (recoverUnsavedRotation(session) ?? session);
   };
 
   const getAccessTokenWithSignal = async (
@@ -3132,7 +3137,7 @@ export function createAccountAuthService(args: {
           );
           return Number.isFinite(expiresAtMs) && expiresAtMs > now() + ACCESS_TOKEN_REFRESH_SKEW_MS;
         };
-        const recovered = recoverUnsavedRotation(refreshSnapshot);
+        const recovered = recoverUnsavedRotation(refreshSnapshot.session);
         if (recovered) {
           if (!options.forceRefresh && accessTokenStillFresh(recovered)) return recovered;
           refreshSnapshot = { raw: refreshSnapshot.raw, session: recovered };
@@ -3146,7 +3151,7 @@ export function createAccountAuthService(args: {
           // The exchange spends the only stored token, so it does not start
           // while another process holds the file its replacement goes into.
           if (!(await waitUntilSessionWritable())) return serveWhileStoreBusy(refreshRecord);
-          if (authEpoch !== epochAtJoin) return null;
+          if (authEpoch !== epochAtJoin || readSessionSnapshot().raw !== refreshSnapshot.raw) return null;
           const tokenGeneration = storedTokenGeneration(refreshSnapshot.raw) ?? "";
           // Compare-and-swap the journal before talking to Clerk. A live peer
           // already exchanging this grant must be waited out: Clerk refresh
@@ -3168,11 +3173,13 @@ export function createAccountAuthService(args: {
           }
           if (begin.kind === "store_busy") return serveWhileStoreBusy(refreshRecord);
           // Until this entry was ours, another process could use this token up
-          // and save its new sign-in, or keep it in the spare file.
-          if (readSessionSnapshot().raw !== refreshSnapshot.raw || recoverUnsavedRotation(refreshSnapshot)) {
+          // and save its new sign-in, or keep it in the spare file. In the
+          // second case the store still has the used-up token, so the entry stays.
+          if (readSessionSnapshot().raw !== refreshSnapshot.raw) {
             rotationJournal.clear("rotation_superseded", [tokenGeneration]);
             return null;
           }
+          if (recoverUnsavedRotation(refreshSnapshot.session)) return null;
           replaces = tokensUsedUpWith(refreshRecord);
           const interruptedRotation = begin.takeover;
           try {
@@ -3578,7 +3585,7 @@ export function createAccountAuthService(args: {
   const signOut = (options: AccountSignOutOptions = {}): AccountAuthStatus => {
     const reason = options.reason ?? null;
     // Read before it is cleared: the server call below needs this bearer.
-    const endedSession = readSession();
+    const endedSession = readSessionToHandOn();
     authEpoch += 1;
     try {
       args.credentialStore.setSync(ACCOUNT_SIGNED_OUT_BY_USER_KEY, "1");
