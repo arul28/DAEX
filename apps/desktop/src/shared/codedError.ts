@@ -32,6 +32,9 @@ export const PROJECT_FOLDER_TOO_SLOW_CODE = "project_folder_too_slow";
 /** A DAEX project's copy that did not start: this computer got no Git sign-in for it. The message says why. */
 export const DAEX_CREDENTIAL_REFUSED_CODE = "daex_credential_refused";
 
+/** {@link DAEX_CREDENTIAL_REFUSED_CODE}, because this computer is not on the account yet: a new one registers a moment after its sign-in. */
+export const DAEX_COMPUTER_NOT_REGISTERED_CODE = "daex_computer_not_registered";
+
 export function codedError<TCode extends string>(message: string, code: TCode): Error & { code: TCode } {
   return Object.assign(new Error(message), { code });
 }
@@ -39,6 +42,11 @@ export function codedError<TCode extends string>(message: string, code: TCode): 
 /** Whether `error` carries `code`, as a `codedError` with that code does. */
 export function isCodedError(error: unknown, code: string): boolean {
   return (error as { code?: unknown })?.code === code;
+}
+
+/** A DAEX project's copy with no Git sign-in, whatever the reason: its message is one sentence for the person. */
+export function isDaexCredentialRefusal(error: unknown): error is Error {
+  return isCodedError(error, DAEX_CREDENTIAL_REFUSED_CODE) || isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE);
 }
 
 /**

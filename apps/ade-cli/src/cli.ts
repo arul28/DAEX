@@ -52544,8 +52544,7 @@ async function main(): Promise<void> {
         },
         getAccountDirectoryBaseUrl: getAccountDirectoryBaseUrlSafe,
       });
-      // This process answers one Git command; the brain is the one that waits for a new computer's registration.
-      const daexTokenClient = cliGitTokenClient(accountAuth, quiet, undefined, undefined, 0);
+      const daexTokenClient = cliGitTokenClient(accountAuth, quiet);
       const brainTokens = createBrainGitTokens({ env: process.env, sockDir: resolveMachineAdeLayout().sockDir, logger: quiet });
       let resolvedOwner: string | null = null;
       process.exitCode = await runGitCredentialHelper(process.argv[4], {

@@ -69,7 +69,7 @@ import {
 } from "../../../../desktop/src/shared/cloudLaneLaunch";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
-import { DAEX_CREDENTIAL_REFUSED_CODE, isCodedError } from "../../../../desktop/src/shared/codedError";
+import { DAEX_COMPUTER_NOT_REGISTERED_CODE, isCodedError, isDaexCredentialRefusal } from "../../../../desktop/src/shared/codedError";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import type {
   ChatLaunchArgs,
@@ -294,6 +294,10 @@ type PendingContinue = {
 /** The last stage report (`done` or `failed`) is sent this many times before a later boot is left to send it. */
 const TERMINAL_REPORT_ATTEMPTS = 4;
 const TERMINAL_REPORT_FIRST_DELAY_MS = 2_000;
+
+/** How often the first copy asks for its Git sign-in. The server holds each ask for up to 7 s, so this is about a minute. */
+const REGISTRATION_TRIES = 8;
+const REGISTRATION_RETRY_MS = 1_500;
 const TERMINAL: ReadonlySet<ChatLaunchPhase> = new Set(["completed", "failed", "cancelled"]);
 /** What the server records for the brain's own phase; every other phase is `running`. */
 const REPORTED_STATE: Partial<Record<ChatLaunchPhase, NonNullable<CloudLaunchStagesUpdate["state"]>>> = {
@@ -631,6 +635,19 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     return;
   }
   const hold = deps.hold ?? (<T>(run: () => Promise<T>) => run());
+  // The copy starts right after the sign-in, beside this computer's own registration. DAEX's
+  // server gives no Git sign-in for a project it keeps before that lands, so the copy asks again.
+  const setUpProject: CloudBootLaunchDeps["setUpProject"] = async (originUrl, options) => {
+    for (let tries = 1; ; tries += 1) {
+      try {
+        return await deps.setUpProject(originUrl, options);
+      } catch (error) {
+        if (tries >= REGISTRATION_TRIES || !isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE)) throw error;
+        logger.info("cloud_boot_launch.clone_waits_for_registration", { launchId, tries });
+        await sleep(REGISTRATION_RETRY_MS);
+      }
+    }
+  };
   const report = stageReporter(deps);
 
   if (known?.phase === "handed_off" && known.projectId) {
@@ -682,7 +699,7 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
         const repoLabel = runnerOrigin.replace(/^github\.com\//, "");
         await report({ state: "joined", stages: [...stages, { id: "clone", status: "running", detail: repoLabel }] });
         try {
-          const cloned = await deps.setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
+          const cloned = await setUpProject(`https://${runnerOrigin}.git`, { partialClone: true });
           if (cloned.rootPath) deps.fillCloneHistory?.(cloned.rootPath);
           stages.push({ id: "clone", status: "done", detail: repoLabel });
         } catch (error) {
@@ -723,13 +740,13 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const primary = cloudCheckoutModeOf(request) === "primary";
     const cloneStartedAt = Date.now();
     try {
-      project = await deps.setUpProject(`https://${request.project.origin}.git`, { partialClone: !primary });
+      project = await setUpProject(`https://${request.project.origin}.git`, { partialClone: !primary });
     } catch (error) {
       const raw = errorText(error);
       const kind = expectedErrorKind(error);
       const sentence = github && /repository not found|authentication failed|could not read username|permission denied|access denied|returned error: 40[34]/i.test(raw)
         ? `The new computer can't read this repository. Check that ${BRAND.CLOUD_NAME} can sign in to GitHub for it, then start again.`
-        : isCodedError(error, DAEX_CREDENTIAL_REFUSED_CODE)
+        : isDaexCredentialRefusal(error)
           ? `The new computer couldn't copy this project. ${raw}`
           : kind === "network"
             ? `The new computer couldn't copy the repository, because the connection failed or was too slow. Start again.`

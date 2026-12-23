@@ -21,7 +21,7 @@ import type {
 } from "../../../shared/types/core";
 import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { checkProjectFolderName } from "../../../shared/projectFolderName";
-import { codedError, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../shared/codedError";
+import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../shared/codedError";
 import { daexGitHostFromRef, parseCodeHostRemote, type CodeHostRef } from "../../../shared/codeHost";
 import { codeHostCredentialGitEnv } from "../codeHosts/codeHostRegistry";
 import { createDaexCodeHostDriver } from "../codeHosts/daexCodeHostDriver";
@@ -74,7 +74,8 @@ export function projectCloneFailureKind(error: unknown): ProjectCloneFailureKind
 
 function daexCredentialError(refusal: { code: string; message: string }): Error {
   const network = refusal.code === "unreachable";
-  const error = markExpected(codedError(refusal.message, DAEX_CREDENTIAL_REFUSED_CODE), network ? "network" : "user");
+  const code = refusal.code === "unknown_machine" ? DAEX_COMPUTER_NOT_REGISTERED_CODE : DAEX_CREDENTIAL_REFUSED_CODE;
+  const error = markExpected(codedError(refusal.message, code), network ? "network" : "user");
   cloneFailureKinds.set(error, network ? "network" : "auth");
   return error;
 }
@@ -424,7 +425,8 @@ export function createProjectScaffoldService({
             pushExitCode: push.exitCode,
             pushTimedOut: push.timedOut === true,
             credential: credential ? "sent" : reason?.code ?? "none",
-            error: redactGitOutput((push.stderr || remote.stderr).trim()).slice(-240),
+            // Without the project's private address.
+            error: redactGitOutput((push.exitCode === 0 ? remote : push).stderr.trim()).replace(/\/p\/[a-z0-9]{24}/g, "/p/…").slice(-240),
           });
           throw codedError(push.exitCode === 0 ? "Checkout preserved. Open the folder and retry private sync to verify the initial push."
             : `Checkout preserved. ${reason?.message ?? "Check your sign-in."} Then open the folder and retry private sync.`, "initial_push_failed");

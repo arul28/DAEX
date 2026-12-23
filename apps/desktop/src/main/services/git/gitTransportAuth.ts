@@ -419,7 +419,8 @@ function withTokenEnv(opts: GitRunOptions, token: string): GitRunOptions {
 
 /** Git says only that it could not sign in; DAEX knows why it had no credential to give. */
 function withRefusalReason(result: GitRunResult, refusal: { message: string } | undefined): GitRunResult {
-  if (!refusal || result.exitCode === 0 || !isGitAuthFailure(resultOutput(result))) return result;
+  const output = resultOutput(result);
+  if (!refusal || result.exitCode === 0 || !(isGitAuthFailure(output) || isGitAccessDenied(output))) return result;
   return { ...result, stderr: `${result.stderr.trimEnd()}\n${refusal.message}\n` };
 }
 

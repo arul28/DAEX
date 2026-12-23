@@ -12,6 +12,7 @@ import { runGit } from "./git";
 import * as credentialHelper from "../../../../../ade-cli/src/services/github/gitCredentialHelper";
 import { createProjectScaffoldService } from "../projects/projectScaffoldService";
 import { createDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { DAEX_COMPUTER_NOT_REGISTERED_CODE } from "../../../shared/codedError";
 import { checkPublishHistory, publishProjectRefs } from "../github/publishProjectRefs";
 import { createLaneFinishService } from "../lanes/laneFinishService";
 
@@ -53,46 +54,23 @@ it.each(["expo", "swiftui"] as const)("commits all generated %s starter files", 
   expect(git("-C", rootPath, "status", "--porcelain")).toBe("");
 });
 
-it.each([
-  { name: "clones once a new computer's registration lands", registersAfterMs: 4_000, reason: null },
-  { name: "says why when the computer never registers, and Git is not asked", registersAfterMs: Infinity, reason: /isn't on your DAEX account yet/ },
-])("a DAEX project's copy $name", async ({ registersAfterMs, reason }) => {
-  const gitToken = "daex_git_v1_" + "t".repeat(32);
-  let clock = 0;
+it("does not ask Git for a DAEX project's copy without a sign-in, and says why there is none", async () => {
   const client = createDaexGitTokenClient({
     getAccountAccessToken: async () => "account-fixture",
     getAccountDirectoryBaseUrl: () => DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
     getMachineKey: () => "machine-fixture",
     resolveProjectIdBySlug: () => "ap_" + "a".repeat(32),
-    now: () => clock,
-    sleep: async (ms) => { clock += ms; },
-    fetchImpl: async () => clock < registersAfterMs
-      ? Response.json({ error: { code: "unknown_machine", message: "Sign in on this computer first." } }, { status: 403 })
-      : Response.json({ token: gitToken }),
+    fetchImpl: async () => Response.json({ error: { code: "unknown_machine", message: "Sign in on this computer first." } }, { status: 403 }),
   });
-  const clones: Array<NodeJS.ProcessEnv | undefined> = [];
-  const original = gitProcess.runGit;
-  vi.spyOn(gitProcess, "runGit").mockImplementation(async (args, opts) => {
-    if (!args.includes("clone")) return original(args, opts);
-    clones.push(opts.env);
-    return original(["clone", "-q", cwd, path.join(root, "copy")], { ...opts, env: undefined });
-  });
+  const ran = vi.spyOn(gitProcess, "runGit");
   const service = createProjectScaffoldService({
     logger: { warn() {}, info() {}, debug() {}, error() {} } as never, githubService: {} as never, getDaexGitTokenClient: () => client,
   });
-  const copy = () => service.cloneRepository({ url: hosted, parentDir: root, name: "copy" });
-  if (!reason) {
-    expect((await copy()).rootPath).toBe(path.join(root, "copy"));
-    expect(clones).toHaveLength(1);
-    expect(Object.values(clones[0] ?? {})).toContain(`AUTHORIZATION: basic ${Buffer.from("x:" + gitToken).toString("base64")}`);
-    return;
-  }
-  await expect(copy()).rejects.toThrow(reason);
-  expect(clones).toEqual([]);
-  // The wait is once for each sign-in: the next Git command answers at once.
-  const waited = clock;
-  await expect(copy()).rejects.toThrow(reason);
-  expect(clock).toBe(waited);
+  await expect(service.cloneRepository({ url: hosted, parentDir: root, name: "copy" })).rejects.toMatchObject({
+    // The start of a cloud computer waits on this code (`cloudBootLaunch.ts`).
+    code: DAEX_COMPUTER_NOT_REGISTERED_CODE, message: expect.stringMatching(/isn't on your DAEX account yet/),
+  });
+  expect(ran.mock.calls.filter(([args]) => args.includes("clone"))).toEqual([]);
 });
 
 it("keeps the checkout and isolated helper when initial push verification goes offline", async () => {

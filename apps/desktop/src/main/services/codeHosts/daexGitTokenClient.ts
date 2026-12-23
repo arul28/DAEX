@@ -66,25 +66,16 @@ type CachedEntry = {
 const REFRESH_MARGIN_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const DAEX_GIT_TOKEN_PATTERN = /^daex_git_v\d+_[A-Za-z0-9_-]{24,}$/;
-/**
- * A computer gets tokens only once it is on the account, and it registers
- * itself a moment after its sign-in. The first Git command there can come
- * sooner (a new cloud computer clones at once), so it waits this long.
- */
-const REGISTRATION_WAIT_MS = 60_000;
-const REGISTRATION_RETRY_MS = 1_500;
 
 export type DaexGitTokenClientDeps = {
+  /** Null when signed out. Rejects when the account can't be reached. */
   getAccountAccessToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
   getAccountDirectoryBaseUrl: () => string | null | undefined;
   getMachineKey: () => string | null | undefined;
   /** Resolve a DAEX repository slug (`^[a-z0-9]{24}$`) to its `ap_...` account project id. */
   resolveProjectIdBySlug: (slug: string) => Promise<string | null> | string | null;
-  /** 0 for a process that lives for one Git command: it would wait again at every one. */
-  registrationWaitMs?: number;
   fetchImpl?: typeof fetch;
   now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
   logger?: {
     info?(event: string, meta?: Record<string, unknown>): void;
     warn?(event: string, meta?: Record<string, unknown>): void;
@@ -96,22 +87,21 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
   const now = deps.now ?? (() => Date.now());
   const cache = new Map<string, CachedEntry>();
   const inFlight = new Map<string, Promise<DaexGitTokenAnswer>>();
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.(); }));
   // A request that was sent before a sign-out or an invalidation must not put
   // its token back: `signIn` drops the answer, `cacheAge` only keeps it uncached.
   let signIn = 0;
   let cacheAge = 0;
-  // One wait for each sign-in: a computer that was removed from the account,
-  // or never registers, must not hold up every Git command.
-  let registrationDeadline: number | null = null;
 
   const cacheKey = (projectId: string, scope: DaexGitTokenScope): string => `${projectId}:${scope}`;
 
   const isFresh = (entry: CachedEntry): boolean => entry.result.expiresAtMs - now() > REFRESH_MARGIN_MS;
 
   const readServerRefusal = async (response: Response): Promise<{ code: string; message: string }> => {
-    const body = await response.json().catch(() => null) as { error?: unknown; code?: unknown; message?: unknown } | null;
-    const detail = body?.error && typeof body.error === "object" ? body.error as { code?: unknown; message?: unknown } : body;
+    const body = await response.json().catch(() => null) as { error?: unknown; code?: unknown } | null;
+    // `{ error: { code, message } }`, or `{ error: "<message>", code }` for a computer that was signed out.
+    const detail: { code?: unknown; message?: unknown } | null = body?.error && typeof body.error === "object"
+      ? body.error
+      : body && { code: body.code, message: body.error };
     return {
       code: typeof detail?.code === "string" && /^[a-z_]{1,64}$/.test(detail.code) ? detail.code : "",
       message: typeof detail?.message === "string" ? detail.message.trim().slice(0, 240) : "",
@@ -135,10 +125,13 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
       return refuse("unreachable");
     }
 
-    const bearer = (await deps.getAccountAccessToken().catch(() => {
+    let bearer: string;
+    try {
+      bearer = (await deps.getAccountAccessToken())?.trim() ?? "";
+    } catch {
       deps.logger?.warn?.("daex_git_token.account_unavailable");
-      return null;
-    }))?.trim() ?? "";
+      return refuse("unreachable");
+    }
     if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
     if (!bearer) return refuse("signed_out");
 
@@ -173,7 +166,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
           scope,
         });
         if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
-        if (response.status === 401) return refuse("signed_out");
+        if (response.status === 401) return refuse("signed_out", refusal.message);
         return refusal.code === "unknown_machine" ? refuse("unknown_machine") : refuse("refused", refusal.message);
       }
 
@@ -212,32 +205,6 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     }
   };
 
-  /** One token request, sent again while this computer's own registration is still on its way. */
-  const requestTokenOnceRegistered = async (
-    projectId: string,
-    slug: string,
-    scope: DaexGitTokenScope,
-  ): Promise<DaexGitTokenAnswer> => {
-    const started = signIn;
-    const askedAt = now();
-    for (;;) {
-      const answer = await requestToken(projectId, slug, scope);
-      if (signIn !== started) return answer.ok ? refuse("sign_in_changed") : answer;
-      if (answer.ok) {
-        registrationDeadline = 0;
-        if (now() - askedAt >= REGISTRATION_RETRY_MS) {
-          deps.logger?.info?.("daex_git_token.minted_after_wait", { ms: now() - askedAt, scope });
-        }
-        return answer;
-      }
-      if (answer.refusal.code !== "unknown_machine") return answer;
-      registrationDeadline ??= askedAt + (deps.registrationWaitMs ?? REGISTRATION_WAIT_MS);
-      if (now() + REGISTRATION_RETRY_MS >= registrationDeadline) return answer;
-      await sleep(REGISTRATION_RETRY_MS);
-      if (signIn !== started) return refuse("sign_in_changed");
-    }
-  };
-
   const requestTokenForProject = async (
     projectId: string,
     scope: DaexGitTokenScope,
@@ -262,7 +229,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     const pending = inFlight.get(key);
     if (pending) return await pending;
 
-    const promise = requestTokenOnceRegistered(cleanProjectId, options.slug ?? "", scope).finally(() => {
+    const promise = requestToken(cleanProjectId, options.slug ?? "", scope).finally(() => {
       if (inFlight.get(key) === promise) inFlight.delete(key);
     });
     inFlight.set(key, promise);
@@ -284,7 +251,7 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     if (!response.ok) {
       const { code, message } = await readServerRefusal(response);
       deps.logger?.warn?.("daex_git_token.project_lookup_rejected", { status: response.status, code: code || null });
-      return { refusal: response.status === 401 ? daexGitTokenRefusal("signed_out") : daexGitTokenRefusal("refused", message) };
+      return { refusal: daexGitTokenRefusal(response.status === 401 ? "signed_out" : "refused", message) };
     }
     const page = await response.json() as { projects?: Array<{ id: string; host: string; stableId: string; aliases?: string[]; removedAt: number | null; mergedInto: string | null }> };
     const id = page.projects?.find((p) => p.mergedInto == null
@@ -371,7 +338,6 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
 
   const clear = (): void => {
     signIn += 1;
-    registrationDeadline = null;
     startNewCacheAge();
     cache.clear();
   };
