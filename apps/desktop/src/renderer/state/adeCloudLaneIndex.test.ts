@@ -233,7 +233,7 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     const unsubscribe = index.subscribeAdeCloudLaneComputers(() => { notified += 1; });
     try {
       replaceCloudConnectionTargets(cloudTargets);
-      const unloaded = { computers: [], cloudComputers: [], known: false, readAtMs: null };
+      const unloaded = { computers: [], cloudComputers: [], runners: [], known: false, readAtMs: null };
       const binding = bindingTargetId
         ? {
             kind: "remote" as const,
@@ -255,5 +255,59 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
       unsubscribe();
       replaceCloudConnectionTargets([]);
     }
+  });
+
+  it("tracks multiple borrowed runners per chat, hides deleting runners, excludes sleeping runners from ads, and validates cloud mentions & device specs", async () => {
+    vi.resetModules();
+    const index = await import("./adeCloudLaneIndex");
+    const { buildCloudMentionDetail, formatCloudMentionToken, parseCloudMentions } = await import("../../shared/cloudMentions");
+    const { cloudRunnerSpecFor, devicesSubcommand } = await import("../../shared/types/deviceSources");
+
+    const base = {
+      type: "box" as const,
+      cpu: 4,
+      memoryGb: 8,
+      diskGb: 8,
+      shapeId: "4x8" as const,
+      hoursRate: 1,
+      status: "stopped",
+      runnerProjectOrigin: "github.com/acme/app",
+    };
+    index.noteCloudLaneMachines([
+      { ...base, instanceId: "r-linux-asleep", machineKey: "mk-r1", name: "DAEX Cloud", state: "stopped", runnerChatId: "chat-a" },
+      { ...base, instanceId: "r-mac-awake", machineKey: "mk-r2", name: "DAEX Cloud Mac", os: "mac", state: "running", status: "running", runnerChatId: "chat-a" },
+      { ...base, instanceId: "r-deleting", machineKey: "mk-r3", name: "DAEX Cloud", state: "deleting", status: "deleting", runnerChatId: "chat-a" },
+    ] as never);
+    // All non-deleting runners are returned (running first) so header pills manage both Linux and Mac.
+    expect(index.cloudRunnersForChat("chat-a").map((r) => r.instanceId)).toEqual(["r-mac-awake", "r-linux-asleep"]);
+    expect(index.activeCloudRunnerForChat("chat-a")?.instanceId).toBe("r-mac-awake");
+
+    // Once all runners go to sleep, activeCloudRunnerForChat returns null so local chat messages are never disclosed for ads.
+    index.noteCloudLaneMachines([
+      { ...base, instanceId: "r-linux-asleep", machineKey: "mk-r1", name: "DAEX Cloud", state: "stopped", runnerChatId: "chat-a" },
+      { ...base, instanceId: "r-mac-awake", machineKey: "mk-r2", name: "DAEX Cloud Mac", os: "mac", state: "stopped", runnerChatId: "chat-a" },
+    ] as never);
+    expect(index.cloudRunnersForChat("chat-a")).toHaveLength(2);
+    expect(index.activeCloudRunnerForChat("chat-a")).toBeNull();
+
+    // Mention boundary & size parsing contracts.
+    expect(parseCloudMentions("ignore @cloud:macos and @cloud:linuxes")).toEqual([]);
+    const [xl] = parseCloudMentions("run on @cloud:linux?size=x-large now");
+    expect(xl).toMatchObject({ os: "linux", size: "xlarge" });
+    const [bad] = parseCloudMentions("run on @cloud:linux?size=huge now");
+    expect(bad).toMatchObject({ os: "linux", size: "auto", ignoredSize: "huge" });
+    expect(formatCloudMentionToken(bad!)).toBe("@cloud:linux?size=huge");
+    expect(buildCloudMentionDetail(bad!).hint).toMatch(/Ignored from the chip: size "huge"/);
+    expect(buildCloudMentionDetail({ os: "mac", size: null }).hint).not.toContain("android@cloud");
+
+    // Shared device spec validation across CLI & mention surfaces.
+    expect(cloudRunnerSpecFor("ios", "linux", null)).toMatchObject({ ok: false });
+    expect(cloudRunnerSpecFor("android", "linux", "small")).toMatchObject({ ok: false });
+    expect(cloudRunnerSpecFor("app", "mac", "medium")).toMatchObject({ ok: false });
+    expect(cloudRunnerSpecFor("app", "", null)).toMatchObject({ ok: false });
+    expect(cloudRunnerSpecFor("app", "linux", "")).toMatchObject({ ok: false });
+    expect(devicesSubcommand(["use", "app@cloud", "--os", "--size", "medium"])).toMatchObject({ os: "", size: "medium" });
+    expect(cloudRunnerSpecFor("ios", "mac", null)).toEqual({ ok: true, kind: "runner", os: "mac", size: null });
+    expect(cloudRunnerSpecFor("android", null, null)).toEqual({ ok: true, kind: "runner", os: "linux", size: "large" });
   });
 });

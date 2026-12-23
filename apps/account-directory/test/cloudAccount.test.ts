@@ -17333,7 +17333,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     // Remove the remaining live shared computer so account deletion wipes everything cleanly.
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${LIVE_SHARED}`, { reason: "user" })).status).toBe(200);
     await deleteCloudAccount(harness.env as never, OWNER);
-    for (const table of ["cloud_chat_copies", "cloud_lane_backups", "cloud_session_copies", "cloud_fork_capsules", "cloud_git_summaries", "cloud_mention_snapshots", "cloud_bot_computers"]) {
+    for (const table of ["cloud_chat_copies", "cloud_lane_backups", "cloud_session_copies", "cloud_fork_capsules", "cloud_git_summaries", "cloud_mention_snapshots", "cloud_bot_computers", "cloud_chat_runners"]) {
       expect(harness.rows(`select 1 from ${table} where user_id = ?`, OWNER)).toEqual([]);
     }
     expect((await harness.env.CLOUD_CHATS!.list()).objects).toEqual([]);

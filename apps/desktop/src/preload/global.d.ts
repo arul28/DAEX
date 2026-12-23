@@ -23,7 +23,7 @@ import type {
   ProjectRemovalRequest,
   RemoteProjectRemovalInspection,
 } from "../shared/projectRemoval";
-import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudCreateProgress, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
+import type { CloudAccountState, CloudAgentLimits, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
 import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
@@ -5819,10 +5819,6 @@ declare global {
           readProof: (args: CloudSavedChatProofArgs) => Promise<CloudSavedChatProofResult | null>;
         };
         getStatus: () => Promise<CloudStatus | null>;
-        /** A copy or move reports through `onCreateProgress`, ending in `done` or `failed`. */
-        onCreateProgress: (cb: (progress: CloudCreateProgress) => void) => () => void;
-        /** Stops a create and deletes the box it made, unless it already signed in. */
-        cancelCreate: (requestId: string) => Promise<{ cancelled: boolean }>;
         /**
          * The account's boxes with state, size, price and spend. Account-level
          * (cloud access is the account's), so no pin: it answers the same on
@@ -5962,15 +5958,6 @@ declare global {
         openBillingPortal?: () => Promise<{ opened: boolean }>;
         /** Save a card with no charge so a too-new GitHub account gets the free hours now (`unlocked`: a card on file did it). Account level: no pin. */
         openFreeUnlock?: () => Promise<{ opened: boolean; unlocked: boolean }>;
-        /**
-         * Copy (fork) or move (box ↔ VM) one box. Both answer at once and
-         * report through `onCreateProgress` with this request id. Account
-         * level (they act on the account's cloud machines), so no pin.
-         */
-        copyMachine?: (args: { requestId: string; instanceId: string; name?: string | null; shape?: string | null }) => Promise<{ started: boolean }>;
-        moveMachine?: (args: { requestId: string; instanceId: string; machineKey?: string | null; to: "box" | "vm"; shape?: string | null }) => Promise<{ started: boolean }>;
-        /** Signs a box that was removed from the account ("Not in ADE") back in, as the same machine. Reports like a copy. */
-        reconnectMachine?: (args: { requestId: string; instanceId: string }) => Promise<{ started: boolean }>;
         personIsHere?: () => Promise<boolean>;
         pushAllWork?: (instanceId: string) => Promise<CloudMachineActionResult>;
         /** The account's lane backups (`laneBackups.ts`); the web reads them too. */

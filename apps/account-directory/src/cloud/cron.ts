@@ -191,6 +191,7 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     await env.DB.batch(pendingDeletes.flatMap((id) => [
       env.DB.prepare("delete from cloud_computers where instance_id = ?").bind(id),
       env.DB.prepare("delete from cloud_bot_computers where instance_id = ?").bind(id),
+      env.DB.prepare("delete from cloud_chat_runners where instance_id = ?").bind(id),
     ]));
   }
 

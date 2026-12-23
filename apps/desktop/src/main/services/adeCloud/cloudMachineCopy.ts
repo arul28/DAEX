@@ -1,29 +1,23 @@
 /**
- * Copy and move for cloud machines.
+ * Move for cloud machines (`moveCloudMachine`), used by lane size changes
+ * (`cloudLaneLife.ts`) when moving between standard and full computers.
  *
- * - **Copy** (`copyCloudMachine`): the provider's fork makes a second box with
- *   the same disk (repos, lanes, installed dependencies, build caches). It
- *   boots fresh and, through the copied-home guard, signed out as a new
- *   machine; ADE signs it in like a new one. That is "a fresh machine per
- *   lane, copied from a warm one": the copy is ready to work without cloning
- *   or installing anything again.
- * - **Move** (`moveCloudMachine`): the provider can't change a box's type, and a
- *   fork keeps it. So moving a box to a VM (or back) makes a new machine of
- *   the other type, streams the old one's home folder into it (every repo,
- *   lane worktree with its uncommitted work, project chat and provider
- *   sign-in, and the agents' own conversations from ADE's provider homes so
- *   each chat resumes its agent's session; never ADE's own identity or
- *   Docker's data), registers the projects there, gives it the old name, and
- *   deletes the old box.
+ * The provider can't change a box's type directly, so moving a box to a VM
+ * (or back) makes a new machine of the other type, streams the old one's home
+ * folder into it (every repo, lane worktree with its uncommitted work, project
+ * chat and provider sign-in, and the agents' own conversations from ADE's
+ * provider homes so each chat resumes its agent's session; never ADE's own
+ * identity or Docker's data), registers the projects there, gives it the old
+ * name, and deletes the old box.
  *
  * Moving a lane between this Mac and a cloud machine is the cross-machine
  * handoff (`ade chat move`), which already carries a lane's commits and
  * uncommitted work to any machine on the account.
  *
- * ADE's server runs both when it can (`copyOnServer`, `moveOnServer`), so
- * they go on with no app open and need no computer of the person's own; an
- * older server, or one whose computers can't run them yet, gets them run from
- * here, where signing the new machine in uses the approval window.
+ * ADE's server runs it when it can (`moveOnServer`), so it goes on with no app
+ * open and needs no computer of the person's own; an older server, or one whose
+ * computers can't run it yet, gets it run from here, where signing the new
+ * machine in uses the approval window.
  */
 
 import { randomUUID } from "node:crypto";
@@ -45,7 +39,6 @@ import { getErrorMessage } from "../shared/utils";
 import { CloudProviderError, type CloudProvider, type CloudInstance, type CloudLogger } from "./cloudProvider";
 import {
   CloudCreateCancelled,
-  bringCloudBoxIntoAde,
   createCloudMachine,
   normalizeCloudMachineName,
   type CloudMachineCreatorDeps,
@@ -62,7 +55,6 @@ import {
   MOVE_TRANSFER_TIMEOUT_MS,
   MOVE_UNPAUSE_COMMAND,
   PROJECTS_LIST_COMMAND,
-  copiedComputerMetadata,
   moveArchiveUrl,
   pauseAndServeHomeCommand,
   readProjectRoots,
@@ -70,7 +62,7 @@ import {
   registerProjectsCommand,
   FETCH_USED_AGENT_TOOLS_COMMAND,
 } from "../../../../../account-directory/src/cloud/computerCommands";
-import type { CloudCopyRecord, CloudCopyRequest, CloudMoveRecord } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudMoveRecord } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 
 export type CloudCopyDeps = CloudMachineCreatorDeps & {
@@ -83,11 +75,7 @@ export type CloudCopyDeps = CloudMachineCreatorDeps & {
   forgetMachineConnections?: (machine: { machineKey: string | null; instanceId: string }) => void;
 };
 
-/** A fork of a big disk answers 202 and finishes on its own; a warm VM took 167 s. */
-const FORK_READY_TIMEOUT_MS = 15 * 60_000;
 const POLL_MS = 3_000;
-/** The copy's hold on sleep (`cloudHoldCommand`); it expires on its own if ADE quits mid-way. */
-const COPY_HOLD_MS = 20 * 60_000;
 
 /** The lane facts a computer carries (`CLOUD_LANE_METADATA_KEYS`), for the computer that replaces it. */
 function laneMetadataOf(source: CloudInstance): Record<string, string> {
@@ -99,291 +87,13 @@ function laneMetadataOf(source: CloudInstance): Record<string, string> {
   return out;
 }
 
-async function waitForRunning(client: CloudProvider, instanceId: string, signal: AbortSignal | undefined, sleep: (ms: number) => Promise<void>): Promise<CloudInstance> {
-  const deadline = Date.now() + FORK_READY_TIMEOUT_MS;
-  for (;;) {
-    if (signal?.aborted) throw new CloudCreateCancelled();
-    const instance = await client.getInstance(instanceId).catch(() => null);
-    if (instance?.status === "running") return instance;
-    if (instance?.status === "failed") throw new Error(`${BRAND.CLOUD_NAME} couldn't make the copy${instance.statusReason?.message ? `: ${instance.statusReason.message}` : "."}`);
-    if (Date.now() > deadline) throw new Error(`${BRAND.CLOUD_NAME} didn't finish making the copy in time.`);
-    await sleep(POLL_MS);
-  }
-}
-
-export type CloudCopyArgs = {
-  instanceId: string;
-  name?: string | null;
-  shape?: CloudShapeId | null;
-  requestId?: string;
-  madeByChat?: string | null;
-  madeByAgent?: CloudAgentMaker | null;
-};
-
-export type CloudCopyResult = CloudCreateMachineResult & { copiedFrom: string; forkMs: number };
-
-/**
- * Copies a cloud machine into a new one with the same files, signed in as
- * a new machine of the account. A copy that never signs in is deleted.
- *
- * ADE's server runs it when it can (`copyOnServer`), so it goes on with this
- * app closed; an older server, or one whose computers can't read their
- * sign-in file yet, gets the copy run from here as before.
- */
-export async function copyCloudMachine(
-  deps: CloudCopyDeps,
-  args: CloudCopyArgs,
-  onProgress: (progress: CloudCreateProgress) => void,
-  options: { signal?: AbortSignal } = {},
-): Promise<CloudCopyResult> {
-  const requestId = args.requestId ?? randomUUID();
-  const client = await deps.client();
-  const served = await copyOnServer(deps, client, { ...args, requestId }, onProgress, options);
-  if (served) return served;
-  return await copyHere(deps, client, { ...args, requestId }, onProgress, options);
-}
-
 /**
  * The abort reason of a follower that went away (the window that asked
- * closed): a copy or move ADE's server runs goes on there, and only the
- * following here stops. Any other abort is the person's Cancel.
+ * closed): a move ADE's server runs goes on there, and only the following
+ * here stops. Any other abort is the person's Cancel.
  */
 export const CLOUD_STOP_FOLLOWING = "ade_cloud_stop_following";
 const stoppedFollowing = (signal: AbortSignal | undefined): boolean => signal?.aborted === true && signal.reason === CLOUD_STOP_FOLLOWING;
-
-/** The server's answers that mean "run the copy from here": copies off, or a computer on an older ADE (an older server answers 404). */
-const COPY_HERE_CODES = new Set(["server_copy_unavailable", "copy_needs_update"]);
-/** An agent maker, as the server names a copy's origin. */
-const COPY_ORIGIN: Record<CloudAgentMaker, NonNullable<CloudCopyRequest["origin"]>> = { chat: "agent", automation: "automation", mcp: "mcp" };
-
-/**
- * The server's copy (`POST /cloud/instances/:id/copy`), followed to its end
- * with the same progress stages as a copy run here. Null when this server
- * can't run one, so the caller runs it here.
- */
-async function copyOnServer(
-  deps: CloudCopyDeps,
-  client: CloudProvider,
-  args: CloudCopyArgs & { requestId: string },
-  onProgress: (progress: CloudCreateProgress) => void,
-  options: { signal?: AbortSignal },
-): Promise<CloudCopyResult | null> {
-  if (!client.startCopy || !client.readCopy) return null;
-  const logger: CloudLogger = deps.logger ?? {};
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const shape = args.shape ? cloudShape(args.shape) : null;
-  if (args.shape && !shape) throw new Error("Pick a size.");
-  const name = args.name?.trim() ? normalizeCloudMachineName(args.name.trim()) : null;
-  const start = async (copyId: string): Promise<CloudCopyRecord | null> => {
-    try {
-      return await client.startCopy!(args.instanceId, {
-        copyId,
-        ...(name ? { name } : {}),
-        ...(shape ? { resources: { cpu: shape.cpu, memoryGb: shape.memoryGb } } : {}),
-        // An agent's copy keeps its maker, so the agent limits hold as for one made here.
-        origin: args.madeByAgent ? COPY_ORIGIN[args.madeByAgent] : "person",
-        ...(args.madeByChat ? { madeByChat: args.madeByChat } : {}),
-      });
-    } catch (error) {
-      if (error instanceof CloudProviderError && (error.status === 404 || COPY_HERE_CODES.has(error.code ?? ""))) {
-        logger.info?.("cloud.machine_copy_here", { reason: error.code });
-        return null;
-      }
-      throw error;
-    }
-  };
-  // The copy's id is the request's, so the same request (a restart, a Retry) follows the same copy.
-  const first = await start(UUID.test(args.requestId) ? args.requestId : randomUUID());
-  if (!first) return null;
-  let record: CloudCopyRecord = first;
-  // A Retry of a copy that ended without one: a new one.
-  if (record.state === "failed" || record.state === "cancelled") {
-    const again = await start(randomUUID());
-    if (!again) return null;
-    record = again;
-  }
-  const copyId = record.copyId;
-  const progress = (stage: CloudCreateProgress["stage"], message: string, instanceId?: string | null, approvalUrl?: string | null) =>
-    onProgress({ requestId: args.requestId, stage, message, ...(instanceId ? { instanceId } : {}), ...(approvalUrl ? { approvalUrl } : {}) });
-  const startedAt = Date.now();
-  let forkMs = 0;
-  let lastLine = "";
-  let handedUrl: string | null = null;
-  let failures = 0;
-  /** The approval window open for one link (the desktop): closed when the copy goes on, or ends. */
-  const approval: { open: { url: string; controller: AbortController } | null } = { open: null };
-  const closeApproval = () => {
-    approval.open?.controller.abort();
-    approval.open = null;
-  };
-  try {
-    for (;;) {
-      if (options.signal?.aborted) {
-        // Its window went away: only the following stops; the copy goes on on ADE Cloud.
-        if (stoppedFollowing(options.signal)) throw new Error(`${BRAND.NAME} stopped following the copy here. It goes on on ${BRAND.CLOUD_NAME}; ${record.name} shows up under your computers.`);
-        if (record.cancellable && client.cancelCopy) {
-          // The person's Cancel. Before the copy signs in the server deletes it (now, or at its step's end); after, it is a whole computer.
-          const current = record;
-          record = await client.cancelCopy(copyId).catch((error: unknown): CloudCopyRecord => {
-            logger.warn?.("cloud.machine_copy_cancel_failed", { copyId, error: getErrorMessage(error) });
-            return { ...current, cancellable: false };
-          });
-        }
-      }
-      // A fresh approval link with the same line is news too: the card's Approve opens the current one.
-      const line = `${record.message}|${record.approvalUrl ?? ""}`;
-      if (record.state === "needs_approval" && record.approvalUrl) {
-        const url = record.approvalUrl;
-        if (deps.approveInWindow && approval.open?.url !== url) {
-          // With a window here (the desktop), the link opens in it, once per link, as a copy made here does.
-          closeApproval();
-          const controller = new AbortController();
-          approval.open = { url, controller };
-          void deps.approveInWindow({ url, mode: "browser", title: `Approve ${record.name}`, signal: controller.signal, onNeedsPerson: () => undefined })
-            .catch((error: unknown) => logger.warn?.("cloud.machine_copy_approval_window_failed", { copyId, error: getErrorMessage(error) }));
-        } else if (!deps.approveInWindow && deps.handOffApproval && url !== handedUrl) {
-          // With no window here (a brain on its own), the link goes to the person, once per link.
-          handedUrl = url;
-          let userCode = "";
-          try {
-            userCode = new URL(url).searchParams.get("user_code") ?? "";
-          } catch {
-            // A link with no code still opens the approval page.
-          }
-          deps.handOffApproval({ url, userCode, name: record.name });
-        }
-      } else {
-        closeApproval();
-      }
-      if (record.state === "copying") {
-        if (line !== lastLine) progress("creating", record.message, record.targetInstanceId);
-      } else if (record.state === "joining") {
-        if (!forkMs) forkMs = Date.now() - startedAt;
-        if (line !== lastLine) progress("signing_in", record.message, record.targetInstanceId);
-      } else if (record.state === "needs_approval") {
-        if (line !== lastLine) progress("approve_elsewhere", record.message, record.targetInstanceId, record.approvalUrl);
-      }
-      lastLine = line;
-      if (record.state === "done") break;
-      if (record.state === "failed") throw new Error(record.error ?? record.message);
-      if (record.state === "cancelled") throw new CloudCreateCancelled(record.message || "The copy was cancelled.");
-      await sleep(SERVER_MOVE_POLL_MS);
-      try {
-        record = await client.readCopy(copyId);
-        failures = 0;
-      } catch (error) {
-        failures += 1;
-        if (error instanceof CloudProviderError && error.status === 404) throw new Error(`${BRAND.CLOUD_NAME} lost track of the copy. Check your computers list.`);
-        if (failures >= SERVER_MOVE_READ_FAILURES) {
-          throw new Error(`${BRAND.NAME} can't reach ${BRAND.CLOUD_NAME} to follow the copy. It goes on there; check your computers list. (${getErrorMessage(error)})`);
-        }
-      }
-    }
-  } finally {
-    closeApproval();
-  }
-  const targetId = record.targetInstanceId!;
-  logger.info?.("cloud.machine_copied", { sourceId: args.instanceId, instanceId: targetId, onServer: true });
-  return {
-    instanceId: targetId,
-    machineKey: record.targetMachineKey ?? null,
-    name: record.name,
-    joined: record.targetMachineKey != null,
-    // The server named the machine row and the computer before it said done.
-    renamed: true,
-    copiedFrom: args.instanceId,
-    forkMs: forkMs || Date.now() - startedAt,
-  };
-}
-
-/** The copy run from this app, as before the server ran it. */
-async function copyHere(
-  deps: CloudCopyDeps,
-  client: CloudProvider,
-  args: CloudCopyArgs & { requestId: string },
-  onProgress: (progress: CloudCreateProgress) => void,
-  options: { signal?: AbortSignal },
-): Promise<CloudCopyResult> {
-  const { requestId } = args;
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const logger: CloudLogger = deps.logger ?? {};
-  const progress = (stage: CloudCreateProgress["stage"], message: string, instanceId?: string, approvalUrl?: string) =>
-    onProgress({ requestId, stage, message, ...(instanceId ? { instanceId } : {}), ...(approvalUrl ? { approvalUrl } : {}) });
-  const directory = deps.directoryBaseUrl();
-  if (!directory) throw new Error(`${BRAND.NAME}'s account service isn't configured on this computer, so it can't sign the copy in.`);
-  if (!(await deps.getAccountToken())) throw new Error(`Sign in to ${BRAND.NAME} on this computer first. The copy joins your account.`);
-  const source = await client.getInstance(args.instanceId);
-  if (!["running", "sleeping", "stopped"].includes(source.status)) {
-    throw new Error(`The computer is ${source.status}; ${BRAND.CLOUD_NAME} copies a computer that is running, asleep or stopped.`);
-  }
-  const shape = args.shape ? cloudShape(args.shape) : null;
-  if (args.shape && !shape) throw new Error("Pick a size.");
-  const name = normalizeCloudMachineName(args.name?.trim() || `${source.name ?? source.id} copy`);
-  try {
-    deps.pendingCreates?.begin(requestId, Date.now());
-  } catch (error) {
-    logger.warn?.("cloud.machine_copy_not_recorded", { error: getErrorMessage(error) });
-    throw new Error(`${BRAND.NAME} couldn't save a note of the copy it's about to make, so it didn't make one. Check that ${BRAND.NAME} can write to its folder, then try again.`);
-  }
-  progress("creating", `Copying ${source.name ?? source.id} on ${BRAND.CLOUD_NAME}…`);
-  // A running source must not fall asleep mid-copy.
-  if (source.status === "running") {
-    await client.exec(source.id, cloudHoldCommand("copy", COPY_HOLD_MS), { timeoutMs: 30_000, onlyIfRunning: true })
-      .catch((error: unknown) => logger.warn?.("cloud.machine_copy_hold_failed", { error: getErrorMessage(error) }));
-  }
-  const forkStarted = Date.now();
-  /** The fork, running; a fork that never ran is deleted. */
-  const forkAndWait = async (): Promise<CloudInstance> => {
-    let fork: CloudInstance;
-    try {
-      fork = await client.forkInstance(source.id, {
-        name,
-        ...(shape ? { resources: { cpu: shape.cpu, memory: shape.memoryGb } } : {}),
-        metadata: copiedComputerMetadata(source.metadata, {
-          ade_copied_from: source.id,
-          ...cloudMadeByMetadata(args),
-          ade_request_id: requestId,
-        }),
-      }, options.signal);
-    } catch (error) {
-      // Nothing to find but by the request id, which the next app start reconciles.
-      if (options.signal?.aborted) throw new CloudCreateCancelled();
-      throw error;
-    }
-    deps.pendingCreates?.attach(requestId, fork.id);
-    logger.info?.("cloud.machine_copy_started", { sourceId: source.id, instanceId: fork.id });
-    try {
-      if (fork.status !== "running") {
-        progress("creating", `${BRAND.CLOUD_NAME} is copying the disk. A big one takes a few minutes…`, fork.id);
-        fork = await waitForRunning(client, fork.id, options.signal, sleep);
-      }
-    } catch (error) {
-      const gone = await deleteCloudInstanceConfirmed(client, fork.id, { logger, sleep });
-      if (gone) deps.pendingCreates?.finish(requestId);
-      throw error;
-    }
-    return fork;
-  };
-  let fork: CloudInstance;
-  try {
-    fork = await forkAndWait();
-  } finally {
-    // The source's hold ends with the fork, worked or not; its time-out only
-    // covers an ADE that quit mid-copy.
-    if (source.status === "running") {
-      await client.exec(source.id, cloudReleaseHoldCommand("copy"), { timeoutMs: 30_000, onlyIfRunning: true })
-        .catch((error: unknown) => logger.warn?.("cloud.machine_copy_release_failed", { error: getErrorMessage(error) }));
-    }
-  }
-  const forkMs = Date.now() - forkStarted;
-  logger.info?.("cloud.machine_copied", { sourceId: source.id, instanceId: fork.id, forkMs });
-  // The source's sign-in files came with the disk; the copy signs in fresh.
-  await client.exec(fork.id, `rm -f "$ADE_HOME/logs/cloud-sign-in.log" "$ADE_HOME/logs/cloud-sign-in.pid"; ${cloudReleaseHoldCommand("copy")}`, { timeoutMs: 60_000 })
-    .catch((error: unknown) => logger.warn?.("cloud.machine_copy_cleanup_failed", { instanceId: fork.id, error: getErrorMessage(error) }));
-  // The copy came up signed out (the copied-home guard): sign it in like a new box.
-  const result = await bringCloudBoxIntoAde(deps, { client, instance: fork, name, requestId, signal: options.signal, progress, directory });
-  return { ...result, copiedFrom: source.id, forkMs };
-}
 
 export type CloudMoveResult = CloudCreateMachineResult & {
   movedFrom: string;

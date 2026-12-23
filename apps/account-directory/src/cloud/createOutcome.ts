@@ -44,6 +44,12 @@ export type CreateComputerExtras = {
    */
   bot?: { botId: string; projectOrigin: string | null };
   /**
+   * The local chat this borrowed runner computer belongs to: set only by the
+   * `runner` launch (`handleRunnerStart`). Client metadata never names one
+   * (`CLOUD_RUNNER_METADATA` is stripped from client metadata).
+   */
+  runner?: { chatId: string; projectOrigin: string | null };
+  /**
    * Server-resolved per-repo snapshot for this launch (`repoSnapshots.ts`).
    * Strictly resolved server-side by authenticated `userId` — NEVER supplied by a client.
    * `snapshotName` is passed to the provider, while `baseTemplateVersion` (`ade@N`) is

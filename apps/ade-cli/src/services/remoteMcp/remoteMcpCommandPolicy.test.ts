@@ -106,7 +106,6 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "a new cloud lane with --all-machines", ["lanes", "create", "--machine", "cloud", "--all-machines", "--name", "x"]],
     ["write", "a new cloud lane with --machine-project", ["lanes", "create", "--machine=cloud", "--machine-project", "p", "--name", "x"]],
     ["read", "cancelling a cloud lane launch", ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
-    ["read", "making an ADE Cloud machine", ["cloud", "create", "--kind", "box"]],
     ["write", "stopping a computer's work", ["cloud", "prepare-stop"]],
     ["write", "pushing a computer's lanes", ["cloud", "push-work"]],
     ["write", "saving a computer for rest", ["cloud", "save-for-rest", "--capsules"]],

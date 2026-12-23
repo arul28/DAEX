@@ -671,8 +671,8 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
    * the screenshot comes back in the answer for the daemon to file.
    */
   /**
-   * cloud machine making, for the runtime daemon: the brain decided and
-   * asked for approval; this app signs the new machine in through its window.
+   * DAEX Cloud notifications from the runtime daemon to the desktop window
+   * (out-of-chat approval cards).
    */
   async function handleCloud(name: string, params: Record<string, unknown>): Promise<unknown> {
     const actions = cloudDesktopActions();
@@ -682,12 +682,6 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     const input = isRecord(params.input) ? params.input : {};
     try {
       switch (name) {
-        case "create":
-          return await actions.create(input as Parameters<typeof actions.create>[0]);
-        case "copy":
-          return await actions.copy(input as Parameters<typeof actions.copy>[0]);
-        case "move":
-          return await actions.move(input as Parameters<typeof actions.move>[0]);
         case "notifyExternalApprovals": {
           const approvals = Array.isArray(input.approvals) ? input.approvals : [];
           await actions.notifyExternalApprovals?.(approvals as Parameters<NonNullable<typeof actions.notifyExternalApprovals>>[0]);

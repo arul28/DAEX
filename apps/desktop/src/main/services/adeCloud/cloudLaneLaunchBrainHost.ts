@@ -19,7 +19,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import type { CloudAgentMaker } from "../../../shared/adeCloud";
+import type { CloudAccountState, CloudAgentMaker } from "../../../shared/adeCloud";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import type { CloudLaneLaunchStatus } from "../../../shared/cloudLaneLaunch";
@@ -31,10 +31,16 @@ import type {
   RemoteRuntimeProjectRecord,
 } from "../../../shared/types";
 import { getErrorMessage, isRecord } from "../shared/utils";
-import type { CloudBrainMakerBase } from "./cloudBrainMaker";
+import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { cloudLaneLaunchOutcomes, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { BRAND } from "../../../shared/brand";
+
+/** The creator's deps a brain fills in with no desktop window. */
+export type CloudBrainMakerBase = Omit<CloudCopyDeps, "approveInWindow" | "handOffApproval" | "selfApproval"> & {
+  /** Plan and hours, for a sign-in the brain approves itself. */
+  account?: () => Promise<CloudAccountState | null>;
+};
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;

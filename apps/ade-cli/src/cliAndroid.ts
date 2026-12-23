@@ -406,13 +406,13 @@ const ANDROID_ERROR_HINTS: Record<AndroidErrorCode, string> = {
   ANDROID_TESTS_RUNNING: "hint: this lane's instrumentation tests already run. Wait for that run to finish, then try again.",
 };
 
-/** A cloud box has no KVM: the agent starts a lane on a full computer (agents never make a bare one). */
+/** A cloud box has no KVM: the agent starts a lane on a full computer. */
 const CLOUD_BOX_ANDROID_HINT =
   "hint: tell the user the message above in plain words. Push this lane's branch, then start a lane on a full computer on it: "
   + "`daex lanes create --machine cloud --size large --existing-branch <branch> --name <name>` "
   + `(${BRAND.NAME} asks the user, or the agent limits answer), then start a chat there: `
   + "`daex chat create --machine <its computer> --lane <its lane id> --provider <p> --model <id> --prompt \"<the task>\"`. "
-  + "Never make a computer (`daex cloud create`): agents start lanes. The `ade-cloud` skill has the steps.";
+  + "The `daex-cloud` skill has the steps.";
 
 const ANDROID_ERROR_HINT_ENTRIES = Object.entries(ANDROID_ERROR_HINTS) as Array<[AndroidErrorCode, string]>;
 
