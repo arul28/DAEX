@@ -296,6 +296,15 @@ it.each([
   expect(starts).toHaveLength(1);
 });
 
+it("a start that gets its computer brings back the launch that a second, refused Retry ended meanwhile", async () => {
+  const { exec, project, starts, launch } = await setup();
+  starts.push = (start) => {
+    exec("update cloud_launches set state = 'failed', error = 'Refused.'");
+    return Array.prototype.push.call(starts, start);
+  };
+  expect(await (await launch(project.origin)).json()).toMatchObject({ state: "joining", error: null, instanceId: "linux1" });
+});
+
 it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
   const { env, exec, send, token } = await unverifiedProject();
   env.CLOUD_PHONE_ACCESS = "all";
