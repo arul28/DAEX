@@ -864,6 +864,9 @@ async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Prom
   await env.DB.batch(goneFromProviderStatements(env, computer, now));
 }
 
+/** The create's launch, when it ended with no computer (a second Retry was refused meanwhile, `endRefusedRetry`): it gets none now. */
+const ENDED_LAUNCH_SQL = "select error from cloud_launches where launch_id = ? and user_id = ? and state = 'failed' and instance_id is null";
+
 /**
  * A reservation that makes the awake cap and the computer limit hold under
  * concurrent creates: the counts are in the same write as the insert, and the
@@ -938,6 +941,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and not exists (select 1 from cloud_computers where request_id = ? and user_id <> ?)
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
       and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
+      and not exists (${ENDED_LAUNCH_SQL})
       ${botGuard.sql}
       ${runnerGuard.sql}
       ${proofGuard.sql}
@@ -951,6 +955,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     args.requestId, account.user_id,
     args.requestId, account.user_id,
     args.moveFromInstanceId, args.moveFromInstanceId,
+    args.requestId, account.user_id,
     ...botGuard.binds,
     ...runnerGuard.binds,
     ...proofGuard.binds,
@@ -982,6 +987,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const tagTaken = await env.DB.prepare("select 1 as taken from cloud_computers where request_id = ? and user_id <> ? limit 1")
     .bind(args.requestId, account.user_id).first<{ taken: number }>();
   if (tagTaken) return { ok: false, response: badRequest("That request can't be used."), refusal: null };
+  const ended = await env.DB.prepare(ENDED_LAUNCH_SQL).bind(args.requestId, account.user_id).first<{ error: string | null }>();
+  if (ended) return { ok: false, response: fail("launch_closed", ended.error ?? "This launch isn't running.", 409), refusal: null };
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };

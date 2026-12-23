@@ -296,13 +296,16 @@ it.each([
   expect(starts).toHaveLength(1);
 });
 
-it("a start that gets its computer brings back the launch that a second, refused Retry ended meanwhile", async () => {
-  const { exec, project, starts, launch } = await setup();
-  starts.push = (start) => {
-    exec("update cloud_launches set state = 'failed', error = 'Refused.'");
-    return Array.prototype.push.call(starts, start);
-  };
-  expect(await (await launch(project.origin)).json()).toMatchObject({ state: "joining", error: null, instanceId: "linux1" });
+it("makes no computer for a launch that a second, refused Retry ended a moment before", async () => {
+  const { exec, rows, project, starts, launch } = await setup();
+  // The other Retry's refusal lands between this start's claim and its reservation.
+  exec(`create trigger other_retry after insert on cloud_launches begin
+    update cloud_launches set state = 'failed', error = 'Refused.' where launch_id = new.launch_id; end`);
+  const answer = await launch(project.origin);
+  expect(await answer.json()).toMatchObject({ error: { code: "launch_closed", message: "Refused." } });
+  expect(starts).toHaveLength(0);
+  expect(rows("select instance_id from cloud_computers")).toEqual([]);
+  expect(rows("select state, error from cloud_launches")).toEqual([{ state: "failed", error: "Refused." }]);
 });
 
 it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {

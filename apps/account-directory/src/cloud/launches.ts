@@ -1071,18 +1071,10 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
 }
 
 /**
- * A start got its computer: the launch joins next. One that ended meanwhile
- * with no computer (a second Retry that was refused) comes back, so the
- * computer never stays without its launch. A cancel stays.
- */
-const LAUNCH_HAS_COMPUTER_SQL = `
-  state = case when state = 'making' or (state = 'failed' and instance_id is null) then 'joining' else state end,
-  error = case when state = 'failed' and instance_id is null then null else error end`;
-
-/**
  * A refused Retry leaves a failed launch, with this reason and the messages
- * that wait in it. While a computer is reserved for the launch, a create may
- * still make it: then nothing changes here.
+ * that wait in it. Of two Retries at once, a computer reserved for the launch
+ * wins: then nothing changes here. Once the launch ended here, no computer
+ * can be reserved for it (`reserveComputer`).
  */
 async function endRefusedRetry(env: CloudEnv, userId: string, launchId: string, answer: Response, now: number): Promise<void> {
   const refusal = await answer.clone().json().catch(() => null) as { error?: { message?: string } } | null;
@@ -1493,7 +1485,7 @@ export async function startServerLaunch(
                  join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
                  join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
                  snapshot_info_json = ?,
-                 ${LAUNCH_HAS_COMPUTER_SQL},
+                 state = case when state = 'making' then 'joining' else state end,
                  updated_at = ?
            where launch_id = ?
         `).bind(
@@ -1519,7 +1511,7 @@ export async function startServerLaunch(
     // An earlier start made this computer, with the code worked out from the same salt.
     await env.DB.prepare(`
       update cloud_launches set instance_id = coalesce(instance_id, ?), join_expires_at = coalesce(join_expires_at, ?),
-        ${LAUNCH_HAS_COMPUTER_SQL}, updated_at = ?
+        state = case when state = 'making' then 'joining' else state end, updated_at = ?
       where launch_id = ?
     `).bind(outcome.instance.id, joinExpiresAt, now, launchId).run();
   } else if (outcome.kind !== "made") {
