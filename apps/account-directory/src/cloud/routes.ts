@@ -1186,6 +1186,20 @@ async function finishRestingUpdateWake(
 }
 
 /**
+ * The answer of a wake whose computer another request changed first: its state
+ * when it is awake or that update still runs. Null when the other request
+ * ended and left it asleep, so this wake goes on, from the row as it is now.
+ */
+async function wokenByAnother(env: CloudEnv, provider: CloudProvider, computer: ComputerRow): Promise<{ status: string; updated: boolean } | null> {
+  const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+  if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) return { status: seen.status, updated: true };
+  const row = await ownedComputer(env, computer.user_id, computer.instance_id);
+  if (!row || isUpdateOrRollbackInFlight(row)) return { status: "updating", updated: true };
+  Object.assign(computer, row);
+  return null;
+}
+
+/**
  * Puts a computer stranded on a failed update image back on the version before
  * (`rollbackFailedRestingUpdate`), as its wake. Null when it could not: the
  * wake goes on without it. A refusal that a later try can't change throws.
@@ -1199,10 +1213,7 @@ async function goBackOnWake(
   waitUntil?: CloudWaitUntil,
 ): Promise<{ status: string; updated: boolean } | null> {
   const rolled = await rollbackFailedRestingUpdate(env, provider, computer, now, { waitUntil });
-  if (rolled.outcome === "already_in_flight") {
-    const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-    return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
-  }
+  if (rolled.outcome === "already_in_flight") return await wokenByAnother(env, provider, computer);
   if (rolled.outcome === "rolled_back") {
     let status = rolled.status;
     if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
@@ -1287,14 +1298,14 @@ async function wakeOrUpdateComputer(
       } catch (error) {
         if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
         if (error instanceof CloudUpdateInProgressError) {
-          // Another concurrent wake already claimed the update: never issue a competing start.
-          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-          return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
+          // Another concurrent wake already claimed the update: never issue a competing start while it runs.
+          const other = await wokenByAnother(env, provider, computer);
+          if (other) return other;
         }
         logCloud("cloud.wake_update_fallback", {
           instanceId: computer.instance_id,
           wakeReason,
-          code: error instanceof CloudProviderError ? error.code : "unknown",
+          code: error instanceof CloudProviderError ? error.code : error instanceof CloudUpdateInProgressError ? "claimed_by_another" : "unknown",
         });
       }
       if (started) {

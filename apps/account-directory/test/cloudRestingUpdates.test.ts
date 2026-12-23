@@ -287,8 +287,15 @@ describe("a wake update whose computer went to rest", () => {
       values ('user_1', 'free', 100000, ?, ?, ?, ?)`, NOW - 60 * MINUTE, NOW + 30 * 24 * 60 * MINUTE, NOW, NOW);
     let starts = 0;
     let refused: string[] = [];
+    let other: Promise<unknown> | null = null;
     vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
-      if (String(url).endsWith("/start")) starts += 1;
+      if (String(url).endsWith("/start")) {
+        starts += 1;
+        if (refused.includes("start")) return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+      } else if (init?.method !== "POST" && other) {
+        await other;
+        return Response.json({ id: ID, status: "sleeping" });
+      }
       if (String(url).endsWith("/update")) {
         const { template } = JSON.parse(String(init?.body));
         updates.push(template);
@@ -353,7 +360,19 @@ describe("a wake update whose computer went to rest", () => {
     expect((await recordBootReport(env, await computer(), "1.2.3", newer + 62 * MINUTE, { health: { dbHealthy: true } })).dbHealthy).toBe(true);
     await setStatus("sleeping", newer + 70 * MINUTE, "user");
     await channelImage("ade@102");
+
+    // Two wakes at once, and the provider refuses all that the first one asks: the second starts the computer, and does not only say so.
+    refused = ["ade@102", "start"];
+    starts = 0;
+    other = prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), newer + 80 * MINUTE).then((outcome) => {
+      refused = [];
+      return outcome;
+    });
     expect(await realWake(newer + 80 * MINUTE)).toEqual(["ade@102"]);
+    expect([await other, starts, (await computer()).status]).toEqual(["failed", 2, "running"]);
+    other = null;
+    await setStatus("sleeping", newer + 90 * MINUTE, "user");
+    expect(await realWake(newer + 150 * MINUTE)).toEqual(["ade@102"]);
   });
 
   it("blocks rollback-on-wake when persistent disk db_compat_level exceeds previous_db_compat_level and suppresses stale resting alerts", async () => {
