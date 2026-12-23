@@ -870,16 +870,19 @@ fails at once (see
   it runs once more when the drive answers.
 - **A running Claude or Codex agent goes on.** What it sends waits in one line
   for the chat (`storageEventGate.ts`) and is handled once and in order when the
-  drive answers, before any waiting message. Codex's notifications, answers,
-  request timeouts and process end share the line. Claude's reader takes its next
+  drive answers, before any waiting message. Codex's notifications, answers and
+  process end share the line, and a request gets its full time again after it. Claude's reader takes its next
   message only after the held one, and its callbacks wait too (a model-switch hook
   for 20 s, because Claude Code gives up on it after 30 s). With no mark, each event passes
   in the same call.
-- **A Stop during that wait** is sent to the agent and answered to the person at
-  once. The turn's end shows behind the held events.
-- **The line ends** after 2 minutes, or at 100,000 events or 64 MB. Its events
-  are dropped, the agent stops, and the card's title says that a part of the turn
-  is missing. An agent that sends nothing, or that is at rest, is not stopped.
+- **A Stop during that wait opens the line.** What is held runs at once against
+  the silent drive, and the Stop then works as it does without a line: one
+  interrupt, one end, and the queue is cleared. If an event was lost, the chat
+  says once that a part of the turn is missing. The next turn waits again.
+- **The line ends** after 2 minutes, or at 100,000 events or 64 MB. Answers to
+  DAEX's own requests still run, so no request stays open. The events are
+  dropped, the agent stops, and the card's title says that a part of the turn is
+  missing. An agent that sends nothing, or that is at rest, is not stopped.
 - **Every other provider** can still fail a turn that is running when the drive
   stops, with one card.
 

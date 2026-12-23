@@ -346,7 +346,7 @@ describe("a project drive that does not answer", () => {
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
 
-  it.each(["the drive answers", "a Stop, then the drive answers", "the limit"])(
+  it.each(["the drive answers", "a Stop", "a Stop that loses a step", "the limit"])(
     "holds what a running Codex agent sends: %s",
     async (end) => {
       const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
@@ -361,9 +361,12 @@ describe("a project drive that does not answer", () => {
       try {
         await vi.advanceTimersByTimeAsync(1_000);
         setDrive(false);
-        say("two ");
-        say("three");
         const stop = end.startsWith("a Stop");
+        const loses = end === "a Stop that loses a step";
+        say("two ");
+        // Its handler reads the chat's row on the drive, so it fails when the Stop runs it.
+        if (loses) notify("thread/name/updated", { name: "A name", title: "A name" });
+        say("three");
         if (stop) {
           // The person gets the answer now, and Codex hears it now.
           const stopping = service.interrupt({ sessionId });
@@ -391,8 +394,7 @@ describe("a project drive that does not answer", () => {
           expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: "failed" })]);
           return;
         }
-        const missing = written("system_notice").filter((event) => /part of this turn is missing/.test(event.message));
-        console.log("TEXT", end, text, missing);
+        expect(written("system_notice").filter((event) => /part of this turn is missing/.test(event.message))).toHaveLength(loses ? 1 : 0);
         expect(text).toBe("one two three");
         expect(written("error")).toEqual([]);
         expect(written("done")).toEqual([expect.objectContaining({ turnId: "turn-1", status: stop ? "interrupted" : "completed" })]);

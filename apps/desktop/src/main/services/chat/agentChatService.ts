@@ -30347,7 +30347,8 @@ export function createAgentChatService(args: {
     // some runtimes mark the chat idle just before they emit the `done` that
     // says the turn was stopped (Codex).
     if (lastTurnWasStopped(managed)) return;
-    setTimeout(() => {
+    // Behind the turn's own end, when that waits for the drive.
+    setTimeout(() => storageOwed.run(() => {
       if (managed.deleted || lastTurnWasStopped(managed)) return;
       const noteUpdatedAt = sessionService.getStatusNoteUpdatedAt?.(managed.session.id);
       if (noteUpdatedAt) {
@@ -30367,7 +30368,7 @@ export function createAgentChatService(args: {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-    }, 0);
+    }), 0);
   };
 
   const markSessionIdleWithFreshCache = (managed: ManagedChatSession): void => {
@@ -30379,7 +30380,7 @@ export function createAgentChatService(args: {
       // Defer a tick (matching maybeRefreshIdleStatusLine) because Codex marks
       // the chat idle just before emitting the `done` event that sets
       // `lastTurnInterrupted`.
-      setTimeout(() => {
+      setTimeout(() => storageOwed.run(() => {
         if (
           managed.deleted
           || lastTurnWasStopped(managed)
@@ -30389,7 +30390,7 @@ export function createAgentChatService(args: {
           return;
         }
         runWorkOrganizationJevChecks(managed, turnStartedAt);
-      }, 0);
+      }), 0);
     }
     // Auto-recording on an Apple device is owned by the turn that started it
     // (`docs/plans/apple-device-env.md` §5). This is the provider-agnostic
