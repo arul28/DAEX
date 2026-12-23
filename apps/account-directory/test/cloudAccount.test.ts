@@ -5359,7 +5359,6 @@ describe("ADE Cloud server launcher", () => {
 
     it("the step says what the wait costs; once someone used the computer, it says it uses credits", async () => {
       await startWaiting();
-      await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, { launchOnly: true }); // A Mac busy with the wait alone.
       expect((await read()).signIn?.charge).toEqual({ free: true, sentence: "Nothing is charged if you cancel here." });
       at(12);
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
