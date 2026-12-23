@@ -223,8 +223,10 @@ export function createBotTexting(deps: BotTextingDeps) {
     try {
       const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<State>;
       if (saved?.v === 1) return { ...freshState(null), ...saved };
-    } catch {
-      // Missing or unreadable: nothing is owed.
+    } catch (error) {
+      // No file yet means nothing is owed. A broken one may have held an answer; its message can quote a text, so only the kind is logged.
+      const kind = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "unknown");
+      if (kind !== "ENOENT") logger.warn("bots.texting_state_unreadable", { error: kind });
     }
     return freshState(null);
   };
