@@ -61,7 +61,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
     async checkRemoteWorkTarget(
       machine: Pick<AdeAccountMachine, "machineKey" | "name" | "cloud">,
       callerChatSessionId: string | null,
-    ): Promise<{ allowAutoClone: boolean }> {
+    ): Promise<{ allowAutoClone: boolean; forbidWake?: boolean }> {
       const label = machine.name?.trim() || machine.machineKey;
       const unverifiableError = () => new AdeExpectedError(
         `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
@@ -121,7 +121,9 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       // never untrusted provider metadata.
       const runnerChat = instance.runnerChatId?.trim() || null;
       if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
-        return { allowAutoClone: true };
+        // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
+        // never silently via the generic `machines.call` wake fallback.
+        return { allowAutoClone: true, forbidWake: true };
       }
       throw privateLaneError(instance.name);
     },

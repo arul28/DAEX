@@ -302,7 +302,7 @@ export type AgentMachineBridgeOptions = {
   checkRemoteWorkTarget?: (
     machine: AdeAccountMachine,
     callerChatSessionId: string | null,
-  ) => Promise<{ allowAutoClone?: boolean } | void>;
+  ) => Promise<{ allowAutoClone?: boolean; forbidWake?: boolean } | void>;
   /**
    * The account project an id names, as this machine last read the account's
    * list: its ids after merges and its repository addresses. With it, an id
@@ -691,13 +691,16 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     picked?.(selected.machineKey);
     if (pool.isThisMachine(selected)) throw new MachineIsLocalError(machineName(selected));
     let allowAutoClone = false;
+    let forbidWake = false;
     if (options.checkRemoteWorkTarget && isRemoteWorkTargetCall(method, params)) {
       const checked = await options.checkRemoteWorkTarget(selected, input.caller?.chatSessionId?.trim() || null);
       allowAutoClone = checked?.allowAutoClone === true;
+      forbidWake = checked?.forbidWake === true;
     }
     // Only work asked of it starts a sleeping cloud computer; a read says it is asleep.
+    // Borrowed DAEX Cloud runners (`forbidWake`) are never woken here behind `cloud.runner_ensure`'s approval gate.
     const acquired = await acquireWaking(selected, {
-      mayWake: input.wake ?? (input.clone === true || machineCallStartsComputer(method, params)),
+      mayWake: forbidWake ? false : (input.wake ?? (input.clone === true || machineCallStartsComputer(method, params))),
       wake: (target) => wakeIfSleepingCloudMachine(target, input.onWakeProgress),
       refuseIfAsleep: async (target) => {
         if (await asleepForUse(target)) {

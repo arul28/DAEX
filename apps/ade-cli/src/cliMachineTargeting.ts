@@ -1036,7 +1036,10 @@ export async function createMachineRemoteConnection(
    * only stretched a lost link into minutes of waiting.
    */
   const wakeFor = (method: string, params: JsonObject | undefined, rules: MachineCallRules): { wake?: boolean; mayWake: boolean } => {
-    if (options.machineNoWake) return { wake: false, mayWake: false };
+    // Borrowed DAEX Cloud runners are started/woken exclusively through the
+    // approval-gated `cloud.runner_ensure` path — never let `machines.call`
+    // silently wake one behind the spend gate if it slept in between.
+    if (options.machineNoWake || options.cloudRunner) return { wake: false, mayWake: false };
     // No `wake` sent: the brain answers a sleeping computer as it does any read.
     if (isTerminalPollCall(method, params)) return { mayWake: false };
     if (options.machineCommandWakes || options.machineClone) return { wake: true, mayWake: true };

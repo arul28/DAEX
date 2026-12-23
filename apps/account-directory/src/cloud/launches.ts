@@ -2100,6 +2100,15 @@ async function handleRunnerStart(
         return badRequest("That launch id can't be used.");
       }
       if (!(row.state === "making" && !row.instance_id)) return json(recordOf(row, now), 200);
+      // Atomically renew `making` before provisioning so a concurrent `failUnjoinedLaunches`
+      // sweep cannot flip the launch to `failed` right before we create a computer.
+      const renewed = await env.DB.prepare(
+        "update cloud_launches set updated_at = ? where launch_id = ? and state = 'making' and instance_id is null",
+      ).bind(now, launchId).run();
+      if ((renewed.meta?.changes ?? 0) !== 1) {
+        const latest = (await readLaunch(env, launchId)) ?? row;
+        return json(recordOf(latest, now), 200);
+      }
       salt = row.join_salt ?? salt;
     }
   }
@@ -2229,7 +2238,9 @@ async function handleRunnerStart(
     return createAnswerOf(outcome);
   }
   const after = (await readLaunch(env, launchId))!;
-  if (after.state === "cancelled" && after.instance_id) await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
+  if ((after.state === "cancelled" || after.state === "failed") && after.instance_id) {
+    await deleteLaunchComputer(env, deps.provider, after, deps.now, CANCEL_DELETE, { owe: true });
+  }
   logCloud("cloud.launch_started", { userId, launchId, instanceId: after.instance_id, launchKind: "runner", os, sizeId: sizeTier, replay: outcome.kind === "replayed" });
   return json(recordOf(after, now), outcome.kind === "made" ? 201 : 200);
 }
@@ -3660,7 +3671,7 @@ export async function failUnjoinedLaunches(
   // (`request_id` cleared; the link above matched it by `request_id`).
   const leftByCancel = (await env.DB.prepare(`
     select l.* from cloud_launches l join cloud_computers c on c.instance_id = l.instance_id and c.user_id = l.user_id
-    where l.state = 'cancelled' and l.kind in ('chat', 'lane', 'runner') and l.join_used_at is null and coalesce(l.error, '') <> ?
+    where (l.state = 'cancelled' or (l.state = 'failed' and l.kind = 'runner')) and l.kind in ('chat', 'lane', 'runner') and l.join_used_at is null and coalesce(l.error, '') <> ?
       and c.deleted_at is null and c.machine_key is null and c.mac_delete_after_save_at is null and c.request_id = l.launch_id
     limit ?
   `).bind(CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, UNJOINED_PER_TICK).all<LaunchRow>()).results ?? [];
