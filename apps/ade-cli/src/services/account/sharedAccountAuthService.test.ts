@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -229,9 +230,14 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
     };
     const stored = (key = ACCOUNT_SESSION_CREDENTIAL_KEY) => JSON.parse(openFile().getSync(key) ?? "null") as Record<string, unknown> | null;
     const unsaved = () => openSpare().getSync("account.unsaved-session.v1");
+    // As v1.2.153-beta.5 keeps it: named by the hash of the stored text.
+    const setUnsavedInOldFormat = () => openSpare().setSync("account.unsaved-session.v1", JSON.stringify({
+      ...JSON.parse(unsaved()!),
+      replaces: createHash("sha256").update(openFile().getSync(ACCOUNT_SESSION_CREDENTIAL_KEY)!, "utf8").digest("hex"),
+    }));
     const setStored = (patch: Record<string, unknown>) =>
       openFile().setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify({ ...stored(), ...patch }));
-    return { clock, sent, during, start, stored, setStored, unsaved };
+    return { clock, sent, during, start, stored, setStored, unsaved, setUnsavedInOldFormat };
   };
 
   it.each([
@@ -290,6 +296,16 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
       run: async ({ clock, start, setStored }: ReturnType<typeof twoProcesses>) => {
         await start(101, { on: true }).getAccessToken();
         setStored({ rejectedAt: new Date(clock.nowMs).toISOString() });
+        clock.nowMs += 3_600_000;
+        await start(102, { on: false }).getAccessToken();
+        return {};
+      },
+    },
+    {
+      name: "an older build kept one that is not saved",
+      run: async ({ clock, start, setUnsavedInOldFormat }: ReturnType<typeof twoProcesses>) => {
+        await start(101, { on: true }).getAccessToken();
+        setUnsavedInOldFormat();
         clock.nowMs += 3_600_000;
         await start(102, { on: false }).getAccessToken();
         return {};
