@@ -22677,11 +22677,19 @@ function AgentChatPaneContent({
       };
       pendingSendListPatchRef.current = listPatch;
 
+      /**
+       * Asked right before the call that sends the message. Until then a window that closes puts the
+       * words back in the chat's draft; from here on the chat has them. False: they already went back.
+       */
+      const leavesWindowNow = (): boolean => {
+        if (backInDraft || takenBackBy()) return false;
+        endWaitInWindow?.();
+        return true;
+      };
+
       const steerMessage = async (): Promise<AgentChatSteerResult | null> => {
-        if (freeModelSendSeenRef.current && onFreeModelAtSend) {
-          await noteFreeModelChatSend(sessionId);
-          if (takenBackBy()) return null;
-        }
+        if (freeModelSendSeenRef.current && onFreeModelAtSend) await noteFreeModelChatSend(sessionId);
+        if (!leavesWindowNow()) return null;
         return await withChatPin(sendPin(), (chatPin) => agentChatApiRef.current.steer({
           sessionId,
           text: finalText,
@@ -22720,8 +22728,8 @@ function AgentChatPaneContent({
             && onFreeModelAtSend
           ) {
             await noteFreeModelChatSend(sessionId);
-            if (takenBackBy()) return;
           }
+          if (!leavesWindowNow()) return;
           sendTiming.attach(sessionId);
           sendTiming.mark("sendCalled");
           // Shows the turn as starting until its first event arrives (see
@@ -22802,7 +22810,6 @@ function AgentChatPaneContent({
         }
       };
 
-      endWaitInWindow?.();
       if (backInDraft) return null;
       const turnRuns = goesToBusyChat ? turnRunsNow() : turnActiveBySession[sessionId];
       if (turnRuns && !isCodexGoalSlashCommand && !takenBackBy()) {
