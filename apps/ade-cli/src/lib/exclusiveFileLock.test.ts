@@ -118,6 +118,31 @@ describe("the owner of a lock file", () => {
     // An older build's lock names no start: written before this process began, so not by it.
     expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs })).toBe(true);
     expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() + HOUR_MS })).toBe(false);
+
+    // Written about when this process began: the clocks cannot tell, so only its age ends it.
+    const [now, uptime, ticks] = [Date.now(), os.uptime(), performance.now()];
+    const start = Number(startId!.split(":").at(-1));
+    const startedAtMs = process.platform === "linux" ? now - uptime * 1000 + start * 10 : start;
+    // Five seconds after the start, the process is clearly the holder. macOS drops the part of a
+    // second of a start, so at 200 ms it can be a later process, as it is at minus one second.
+    const areGone = () => [5_000, 200, -1_000].map((offsetMs) =>
+      lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: startedAtMs + offsetMs }));
+    let laterMs = 5 * 60_000;
+    const clocks = [
+      vi.spyOn(Date, "now").mockImplementation(() => now + laterMs),
+      vi.spyOn(os, "uptime").mockImplementation(() => uptime + laterMs / 1000),
+      vi.spyOn(performance, "now").mockImplementation(() => ticks + laterMs),
+    ];
+    try {
+      expect(areGone()).toEqual([false, false, false]);
+      laterMs = 11 * 60_000;
+      // The computer may have slept, and the holder with it: watch the lock first.
+      expect(areGone()).toEqual([false, false, false]);
+      laterMs += 6_000;
+      expect(areGone()).toEqual([false, true, true]);
+    } finally {
+      for (const clock of clocks) clock.mockRestore();
+    }
   });
 
   it("leaves a live holder's lock alone, takes it once that process is killed, and keeps it against itself", async () => {
