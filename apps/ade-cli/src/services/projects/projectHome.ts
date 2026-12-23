@@ -26,7 +26,8 @@ import { realpathIfExists } from "./projectRoots";
  * - the key in the project: a copy, a restored backup or a move to another
  *   drive. Another folder than the one the key belongs to gets a copy of the
  *   settings, as a copied project folder always had.
- * A new clone in the place of an old one has neither, and starts empty.
+ * A new clone in the place of an old one has neither, and starts empty. Where
+ * the file system cannot identify a folder, the key alone tells them apart.
  *
  * Settings an older DAEX kept in the project come over once, at the first open
  * of a project this computer already had (`settingsFromProjectFolder`). The old
@@ -57,6 +58,8 @@ type About = {
   root: string;
   /** The project folder on disk (`folderIdentity`); null where the file system cannot say. */
   folder: string | null;
+  /** The key is in the project. Not so where it could not be written. */
+  marked?: boolean;
 };
 type Home = { key: string; dir: string; about: About };
 
@@ -149,9 +152,11 @@ function saveAbout(home: Home, about: About): Home {
 }
 
 /** `home` belongs to the project folder at `root` from now on. */
-function settleAt(machineDir: string, root: string, home: Home): Home {
+function settleAt(machineDir: string, root: string, home: Home, marked = home.about.marked): Home {
   const folder = folderIdentity(root);
-  const settled = pathsEqual(home.about.root, root) && home.about.folder === folder ? home : saveAbout(home, { ...home.about, root, folder });
+  const settled = pathsEqual(home.about.root, root) && home.about.folder === folder && home.about.marked === marked
+    ? home
+    : saveAbout(home, { ...home.about, root, folder, marked });
   const pointer = pathPointer(machineDir, root);
   if (readText(pointer)?.trim() !== home.key) writeFileAtomic(pointer, `${home.key}\n`, { mode: 0o600 });
   return settled;
@@ -161,8 +166,11 @@ function settleAt(machineDir: string, root: string, home: Home): Home {
 function homeOfFolder(machineDir: string, root: string): Home | null {
   const folder = folderIdentity(root);
   const here = homeAtPath(machineDir, root);
-  // Another folder in the same place only when both are known and differ.
-  if (here && (!folder || !here.about.folder || here.about.folder === folder)) return settleAt(machineDir, root, here);
+  // A new clone can be in the same place. Where one of the two is not known, the key that DAEX left in the project says it.
+  const isSame = here && (folder && here.about.folder
+    ? here.about.folder === folder
+    : !here.about.marked || keysInProject(machineDir, root).includes(here.key));
+  if (here && isSame) return settleAt(machineDir, root, here);
   if (!folder) return null;
   for (const key of ifThere(() => fs.readdirSync(homesDir(machineDir))) ?? []) {
     let home: Home | null = null;
@@ -190,11 +198,11 @@ function keysInProject(machineDir: string, root: string): string[] {
 }
 
 /**
- * Leaves the key in the project. Without it, only a copy or a restored backup
- * starts with no settings. Writes only new files in a folder of its own, never
- * through a link that is there.
+ * Leaves the key in the project, and says whether it is there. Without it, only
+ * a copy or a restored backup starts with no settings. Writes only new files in
+ * a folder of its own, never through a link that is there.
  */
-function writeKeyInProject(root: string, key: string, replaced: string | null, logger: Logger | null): void {
+function writeKeyInProject(root: string, key: string, replaced: string | null, logger: Logger | null): boolean {
   const dir = path.join(resolveProjectAdeDir(root), PROJECT_KEYS_DIR);
   const mark = path.join(dir, key);
   try {
@@ -202,15 +210,17 @@ function writeKeyInProject(root: string, key: string, replaced: string | null, l
       fs.mkdirSync(dir, { recursive: true });
       if (!isRealDirectory(dir)) {
         logger?.warn("project_home.key_not_written", { root, reason: "not_a_folder" });
-        return;
+        return false;
       }
       // Ignores itself too, also where an older DAEX writes the data folder's own list.
       writeFileAtomic(path.join(dir, ".gitignore"), "*\n", { renameOnly: true });
       fs.writeFileSync(mark, "", { flag: "wx" });
     }
     if (replaced) fs.rmSync(path.join(dir, replaced), { force: true });
+    return true;
   } catch (error) {
     logger?.warn("project_home.key_not_written", { root, reason: (error as NodeJS.ErrnoException).code ?? null });
+    return false;
   }
 }
 
@@ -241,8 +251,7 @@ function createHome(machineDir: string, root: string, files: ReadonlyMap<string,
   const about: About = { root, folder: folderIdentity(root) };
   const home = saveAbout({ key, dir, about }, about);
   // Before the path names it: who finds it there also finds its key in the project.
-  writeKeyInProject(root, key, copyOf?.key ?? null, logger);
-  return settleAt(machineDir, root, home);
+  return settleAt(machineDir, root, home, writeKeyInProject(root, key, copyOf?.key ?? null, logger));
 }
 
 function withHomesLock<T>(machineDir: string, logger: Logger | null, task: () => T): T {
@@ -268,7 +277,7 @@ export function openProjectHome(root: string, options: OpenProjectHomeOptions): 
   const logger = options.logger ?? null;
   const existing = homeOfFolder(machineDir, root);
   if (existing) {
-    writeKeyInProject(root, existing.key, null, logger);
+    settleAt(machineDir, root, existing, writeKeyInProject(root, existing.key, null, logger));
     return existing.dir;
   }
 

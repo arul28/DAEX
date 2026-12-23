@@ -24,7 +24,8 @@ project has a folder in DAEX's home (`apps/ade-cli/src/services/projects/project
   creation time: a rename, a move on one drive), then the key in the project (a
   copy, a backup, another drive). A copied project gets a copy of the settings.
   A new clone in the place of an old one starts empty; the account's settings
-  apply to it as to every clone.
+  apply to it as to every clone. Where the file system keeps no creation time,
+  the key alone tells the two apart.
 - **It stays** when the project leaves the list or its folder is deleted, so a
   copy, or the project itself, can come back with its settings.
 - **Settings from before** (an older DAEX kept them in the project) come over

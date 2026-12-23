@@ -84,16 +84,27 @@ describe("a project's settings in DAEX's home", () => {
     expect(settings(open(root, false))).toContain("mine.png");
   });
 
-  it("do not go to another folder that takes the project's place", () => {
+  it.each([
+    ["", true, (_home: string) => {}],
+    [", also where the file system cannot identify a folder", false, (home: string) => {
+      const about = path.join(home, "project.json");
+      write(about, JSON.stringify({ ...JSON.parse(fs.readFileSync(about, "utf8")), folder: null }));
+    }],
+  ])("do not go to another folder that takes the project's place%s", (_name, identified, forget) => {
     usedProject();
     const home = open();
+    forget(home);
+    expect(open()).toBe(home);
+    forget(home);
     const away = path.join(scratch, "away");
     fs.renameSync(root, away);
     fs.mkdirSync(root);
     git(root, "init", "-q");
     expect(settings(open())).toBeNull();
     // The first one still finds its own.
-    expect(open(away, false)).toBe(home);
+    const first = open(away, false);
+    expect(settings(first)).toContain("mine.png");
+    if (identified) expect(first).toBe(home);
   });
 
   it("leave a mark in the project without writing through a link that is there", () => {
@@ -111,8 +122,11 @@ describe("a project's settings in DAEX's home", () => {
     };
     const keys = path.join(root, ".ade", "project-keys");
     link(outside, keys, "dir");
-    open();
+    const unmarked = open();
     expect(fs.readdirSync(outside)).toEqual([".gitignore"]);
+    // Without the mark, the place alone names the project where the file system cannot.
+    write(path.join(unmarked, "project.json"), JSON.stringify({ root, folder: null, marked: false }));
+    expect(open()).toBe(unmarked);
 
     fs.unlinkSync(keys);
     fs.mkdirSync(keys);

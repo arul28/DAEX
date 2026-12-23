@@ -40,8 +40,19 @@ import type { LaneTemplateSecrets } from "./laneTemplateSecrets";
 import { readGitOriginUrlAsync, readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { pathKey } from "../shared/pathCompare";
 import { createFileVersionTracker, writeFileAtomic } from "../state/durableFile";
+import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import { getSharedAccountAuthService } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+
+/**
+ * The repository's keys in the account (`repositoryKeys`): saved to its current
+ * address, read from every address this computer proved (a rename). Null for a
+ * project with no remote.
+ */
+export function repositoryKeysOf(originUrl: string | null): RepositoryKeys | null {
+  const own = accountRepoScopeKey(originUrl);
+  return own ? repositoryKeysOnThisComputer(own, signedInAccount()) : null;
+}
 
 /** The account signed in on this computer. */
 export function signedInAccount(): string | null {
@@ -254,11 +265,8 @@ export function createNewLaneSettingsStore(args: {
 
   const computeLocation = (): SettingsLocation => {
     if (!args.readOriginUrl) return { scope: HERE_SCOPE, readScopes: [HERE_SCOPE, ACCOUNT_COPY_SCOPE], kind: "this-computer", repo: null };
-    const own = accountRepoScopeKey(args.readOriginUrl());
-    if (!own) throw new Error("A project with no remote has no rows in the account.");
-    // The repository's keys (`repositoryKeys`): saved to its current
-    // address, read from every address this computer proved (a rename).
-    const keys = repositoryKeysOnThisComputer(own, signedInAccount());
+    const keys = repositoryKeysOf(args.readOriginUrl());
+    if (!keys) throw new Error("A project with no remote has no rows in the account.");
     return { scope: keys.write, readScopes: keys.read, kind: "account-repo", repo: keys.write.slice("repo:".length) };
   };
 

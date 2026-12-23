@@ -19,14 +19,15 @@ import {
   NEW_LANE_DEFAULTS_KEY,
   newLaneChoiceRows,
   PROJECT_NEW_LANE_KEYS,
+  repositoryKeysOf,
   signedInAccount,
   type NewLaneAccountStore,
   type NewLaneChoices,
   type NewLaneSettingsStore,
 } from "./newLaneSettingsStore";
 
-/** Choices the account did not take, because another computer chose something else meanwhile. */
-const KEPT_CHOICES = `kept|${NEW_LANE_DEFAULTS_KEY}`;
+/** Choices the account did not take, because another computer chose something else meanwhile. One row for each repository. */
+const KEPT_SCOPE = "kept";
 /** The account that the copy, the changes and the kept choices in the file are for. */
 const OWNER = "owner|account";
 
@@ -66,7 +67,9 @@ function withTemplatesFromHere(account: LaneTemplate[], here: LaneTemplate[], be
  * The file also holds a copy of what the account said last, so a sign-out
  * changes nothing here. What a person then changes goes to that account after
  * the next sign-in and sync (`adoptLegacySettings`), and stays in use here
- * until then. While another account is signed in, it waits.
+ * until then. While another account is signed in, it waits. It belongs to this
+ * project: when the remote changed meanwhile, it goes to the repository the
+ * project has then, as the rest of the project's settings do.
  */
 export function createProjectNewLaneSettings(args: {
   projectRoot: string;
@@ -171,7 +174,7 @@ export function createProjectNewLaneSettings(args: {
     const next: Record<string, unknown> = { [OWNER]: userId };
     for (const [row, value] of Object.entries(rows)) {
       if (row === OWNER) continue;
-      const own = [HERE_SCOPE, ACCOUNT_COPY_SCOPE, "kept"].some((scope) => row.startsWith(`${scope}|`));
+      const own = [HERE_SCOPE, ACCOUNT_COPY_SCOPE, KEPT_SCOPE].some((scope) => row.startsWith(`${scope}|`));
       if (row.startsWith(`${userId}|`)) next[row.slice(userId.length + 1)] = value;
       // Without an owner, nobody was signed in yet: this account takes them.
       else next[own && typeof owner === "string" ? `${owner}|${row}` : row] = value;
@@ -242,21 +245,33 @@ export function createProjectNewLaneSettings(args: {
     if (Object.keys(take).length > 0) target.choose(take);
     // With the choices of an earlier time that still wait for an answer.
     const kept = Object.fromEntries(Object.entries({ ...keptChoices(), ...keep }).filter(([part]) => !(part in take)));
-    const { [KEPT_CHOICES]: _earlier, ...rest } = fileWithout(rows);
-    file.replaceRows({ ...rest, ...(Object.keys(kept).length > 0 ? { [KEPT_CHOICES]: kept } : {}) });
+    file.replaceRows(withKept(fileWithout(rows), kept));
     logger.info("lanes.new_lane_settings.brought_to_account", { taken: Object.keys(take), kept: Object.keys(keep) });
   };
 
+  /** Where the choices of this project's repository are kept, by each proved address; the current one first. */
+  const keptRows = (): string[] => (repositoryKeysOf(readOriginUrl())?.read ?? []).map((scope) => `${KEPT_SCOPE}|${scope}`);
+  const withKept = (rows: Record<string, unknown>, kept: Partial<NewLaneChoices>): Record<string, unknown> => {
+    const names = keptRows();
+    const rest = Object.fromEntries(Object.entries(rows).filter(([row]) => !names.includes(row)));
+    return Object.keys(kept).length > 0 ? { ...rest, [names[0]!]: kept } : rest;
+  };
   const keptChoices = (): Partial<NewLaneChoices> | null => {
     try {
       const rows = file.rows();
       const user = accountUser();
       // Another account's still, when the file could not be written.
       if (user && rows[OWNER] !== user) return null;
-      return (rows[KEPT_CHOICES] as Partial<NewLaneChoices> | undefined) ?? null;
+      return (keptRows().map((row) => rows[row]).find((kept) => kept !== undefined) as Partial<NewLaneChoices> | undefined) ?? null;
     } catch {
       return null;
     }
+  };
+
+  /** Only the kept choices that `waits` names still wait for an answer. */
+  const keepOpen = (kept: Partial<NewLaneChoices>, waits: (part: keyof NewLaneChoices) => boolean): void => {
+    const open = Object.fromEntries(Object.entries(kept).filter(([part]) => waits(part as keyof NewLaneChoices)));
+    if (!isDeepStrictEqual(open, kept)) file.replaceRows(withKept(file.rows(), open));
   };
 
   /** Runs a save, then brings the copy up to date. A choice that it changes settles its notice. */
@@ -268,8 +283,7 @@ export function createProjectNewLaneSettings(args: {
     try {
       if (kept && was) {
         const now = store.choicesHere();
-        const open = Object.fromEntries(Object.entries(kept).filter(([part]) => isDeepStrictEqual(was[part as keyof NewLaneChoices], now[part as keyof NewLaneChoices])));
-        if (!isDeepStrictEqual(open, kept)) file.replaceRows({ ...rowsWithout("kept"), ...(Object.keys(open).length > 0 ? { [KEPT_CHOICES]: open } : {}) });
+        keepOpen(kept, (part) => isDeepStrictEqual(was[part], now[part]));
       }
       rememberAccount();
     } catch (error) {
@@ -314,6 +328,12 @@ export function createProjectNewLaneSettings(args: {
           bringToAccount(account, saidBy(older.found), saidBy({}), older.rows, older.found[NEW_LANE_DEFAULTS_KEY] !== undefined);
         }
         const adopted = account.adoptLegacySettings();
+        const kept = keptChoices();
+        if (kept) {
+          // Another computer chose the same since.
+          const now = account.choicesHere();
+          keepOpen(kept, (part) => !isDeepStrictEqual(kept[part], now[part]));
+        }
         rememberAccount();
         return adopted;
       } catch (error) {
@@ -325,11 +345,13 @@ export function createProjectNewLaneSettings(args: {
 
   return {
     ...settings,
-    /** For Settings, with the project config's own (`projectConfigAccountLayer.ts`). */
+    /**
+     * For Settings, with the project config's own (`projectConfigAccountLayer.ts`).
+     * Every read of the project config asks for these, so nothing here may ask for a choice: that reads the project config (`legacy`).
+     */
     notices(): ProjectConfigAccountNotice[] {
-      const now = inUse().choicesHere();
-      const open = Object.entries(keptChoices() ?? {}).some(([part, value]) => !isDeepStrictEqual(value, now[part as keyof NewLaneChoices]));
-      return open ? [{ kind: "account_setting", key: NEW_LANE_DEFAULTS_KEY, label: "New lane defaults" }] : [];
+      inUse();
+      return keptChoices() ? [{ kind: "account_setting", key: NEW_LANE_DEFAULTS_KEY, label: "New lane defaults" }] : [];
     },
     /** The person's answer to that notice; false when there is none. A refused save throws, and the notice stays. */
     resolveNotice(key: string, choice: "use_local" | "keep"): boolean {
@@ -337,7 +359,7 @@ export function createProjectNewLaneSettings(args: {
       const kept = keptChoices();
       if (key !== NEW_LANE_DEFAULTS_KEY || !kept) return false;
       if (choice === "use_local") settings.choose(kept);
-      file.replaceRows(rowsWithout("kept"));
+      file.replaceRows(withKept(file.rows(), {}));
       return true;
     },
   };

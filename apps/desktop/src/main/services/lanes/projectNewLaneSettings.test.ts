@@ -35,15 +35,18 @@ const account: NewLaneAccountStore = {
   remove: (scope, key) => (auth.userId ? (rows.delete(`${scope}|${key}`), true) : false),
 };
 
-const computer = (name: string, origin: string | null = "https://github.com/acme/app.git", accountStore: NewLaneAccountStore | null = account) =>
-  createProjectNewLaneSettings({
+const computer = (name: string, origin: string | null = "https://github.com/acme/app.git", accountStore: NewLaneAccountStore | null = account) => {
+  const settings: ReturnType<typeof createProjectNewLaneSettings> = createProjectNewLaneSettings({
     projectRoot: path.join(dir, name),
     settingsDir: path.join(dir, `${name}-home`),
     accountStore,
-    projectConfigService: { get: () => ({ effective: {}, local: {} }) as unknown as ProjectConfigSnapshot },
+    // As the config service: each read of the settings asks for the notices too.
+    projectConfigService: { get: () => ({ effective: {}, local: {}, accountNotices: settings.notices() }) as unknown as ProjectConfigSnapshot },
     logger: { info: () => {}, warn: () => {} },
     readOriginUrl: () => origin,
   });
+  return settings;
+};
 const template = (id: string, name: string, envVars?: Record<string, string>): LaneTemplate => ({ id, name, ...(envVars ? { envVars } : {}) });
 const names = (settings: ReturnType<typeof computer>) => settings.getTemplates().map((entry) => entry.name).sort();
 
@@ -88,6 +91,8 @@ describe("new-lane settings of a project", () => {
 
     expect(laptop.getDefaults()).toMatchObject({ templateId: null, branchPattern: "mine/{slug}" });
     const [notice] = laptop.notices();
+    // It belongs to its repository: with another remote it is not shown.
+    expect(computer("laptop", "https://github.com/acme/other.git").notices()).toEqual([]);
     const mine = rows;
     rows = new Map();
     auth.userId = "another";
