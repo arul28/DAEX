@@ -42,7 +42,7 @@ type RuntimeEventWindowSubscriptionInput = Omit<
 const RUNTIME_EVENT_SUBSCRIPTION_IDLE_MS = 180_000;
 const RUNTIME_EVENT_SUBSCRIPTION_SWEEP_MS = 60_000;
 
-export function createRuntimeEventSubscriptionRegistry() {
+export function createRuntimeEventSubscriptionRegistry(options: { onSenderGone?: (senderId: number) => void } = {}) {
   const subscriptions = new Map<
     number,
     Map<string, RuntimeEventWindowSubscription>
@@ -151,6 +151,7 @@ export function createRuntimeEventSubscriptionRegistry() {
     sender.once("destroyed", () => {
       watchedSenders.delete(senderId);
       cleanupRuntimeEventSubscriptions(senderId);
+      options.onSenderGone?.(senderId);
     });
   }
 

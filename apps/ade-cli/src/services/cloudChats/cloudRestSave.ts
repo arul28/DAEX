@@ -71,7 +71,7 @@ import {
   routineEventFilterFromTrigger,
   type RoutineEventFilter,
 } from "../../../../desktop/src/shared/routineEventFilter";
-import { buildCloudMentionSnapshot } from "../../../../desktop/src/shared/cloudMentionSnapshot";
+import { buildCloudMentionSnapshot, savedMentionModels, type CloudMentionSnapshotModels } from "../../../../desktop/src/shared/cloudMentionSnapshot";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/files";
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
@@ -898,6 +898,8 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
   const { logger, instanceId } = deps;
   const statePath = path.join(deps.adeHome, "cloud", STATE_FILE);
   let queue: Promise<unknown> = Promise.resolve();
+  /** The model list each project's `@` menu was last saved with: it stands in for one that is late. */
+  const lastMentionModels = new Map<string, CloudMentionSnapshotModels>();
   const setCoverageProblem = (runtimes: readonly AdeRuntime[], message: string | null) => {
     for (const runtime of runtimes) {
       try {
@@ -1180,18 +1182,19 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         const timeLeft = () => deadline - Date.now();
         if (!idle() || timeLeft() <= 0) return;
         try {
-          const [read, models] = await Promise.all([
+          const [read, modelsNow] = await Promise.all([
             withinMs(chat.listMentionSnapshotRows(), timeLeft()),
-            withinMs(chat.listMentionSnapshotModels().catch((error: unknown) => {
+            withinMs(chat.listMentionSnapshotModels().then(savedMentionModels).catch((error: unknown) => {
               logger.warn("cloud.rest_save_models_failed", { error: errorText(error) });
               return null;
             }), Math.min(timeLeft(), MENTION_MODELS_READ_MS)),
           ]);
-          // A kind (or the models) that failed to read: only a first save goes out without it, marked
+          if (modelsNow) lastMentionModels.set(key, modelsNow);
+          // Never a reason to keep the rows and file names back: with no models at all, a device says some may be missing.
+          const models = modelsNow ?? lastMentionModels.get(key) ?? null;
+          // A kind that failed to read: only a first save goes out without it, marked
           // partial, and the server keeps a copy it already holds (this computer's record can be lost).
-          // An empty list is one too: an agent that starts slowly leaves it so, and a computer with a chat has a model.
-          const complete = read?.complete === true && Boolean(models?.length);
-          if (!read || (!complete && state.mentions?.[key] != null)) return;
+          if (!read || (!read.complete && state.mentions?.[key] != null)) return;
           const lanes = await runtimeLanes(runtime);
           if (!lanes) return;
           // The computer's lane; its main checkout only when it has no other (lane lists leave it out).
@@ -1206,11 +1209,11 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             if (!listed) return;
             files[lane.id] = listed;
           }
-          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, ...(models?.length ? { models } : {}) });
+          const snapshot = buildCloudMentionSnapshot({ savedAt: Date.now(), rows: read.rows, files, models });
           const { savedAt: _savedAt, ...shape } = snapshot;
           const hash = createHash("sha256").update(JSON.stringify(shape)).digest("hex");
           if (state.mentions?.[key] === hash || !idle() || timeLeft() <= 0) return;
-          const upload = { instanceId, projectKey: key, snapshot, ...(complete ? {} : { partial: true }) };
+          const upload = { instanceId, projectKey: key, snapshot, ...(read.complete ? {} : { partial: true }) };
           const answer = await api.putMentionSnapshot(machineKey, upload, { timeoutMs: timeLeft() });
           // `kept`: the server holds a newer copy (this computer's clock went back) or a whole one, so this one is tried again.
           if (!answer.kept) (state.mentions ??= {})[key] = hash;

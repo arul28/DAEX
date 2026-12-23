@@ -24,7 +24,8 @@ import { BOT_ASK_MAX_TEXT_CHARS, isBotQueuedSend, type BotChatPushPayload, type 
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
 import { boundChatRefusal, boundChatRefusals, type PartialAgentChatApi } from "../chat/boundAgentChatApi";
-import { personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
+import { createEventCursor, personalEnvelopeFromPayload } from "../personalChats/personalAgentChatApi";
+import { assertSendTaken } from "../chat/chatQueueFull";
 import { savedChatHistoryPage, savedChatSnapshot } from "../../state/cloudSavedChats";
 import { botsSnapshot, forgetBotSendQueued, isBotSendQueued, noteBotSendQueued, subscribeBots } from "../../state/botsStore";
 import { noteAdeCloudQueuedSend, refreshAdeCloudChatQueue, rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
@@ -100,7 +101,7 @@ function createBotEventDrain(
   streamEvents: (cursor: number) => Promise<PersonalChatStreamEventsResult>,
 ): { subscribe: (listener: (event: AgentChatEventEnvelope) => void) => () => void; noteActive: () => void } {
   const listeners = new Set<(event: AgentChatEventEnvelope) => void>();
-  let cursor = 0;
+  const cursor = createEventCursor();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let reading = false;
   let lastReadAt = 0;
@@ -127,9 +128,7 @@ function createBotEventDrain(
     reading = true;
     lastReadAt = Date.now();
     try {
-      const result = await streamEvents(cursor);
-      cursor = result.nextCursor ?? cursor;
-      const events = result.events ?? [];
+      const { events } = cursor.take(await streamEvents(cursor.at()));
       if (events.length) lastActiveAt = Date.now();
       for (const entry of events) {
         const envelope = personalEnvelopeFromPayload((entry.payload ?? {}) as Record<string, unknown>);
@@ -873,6 +872,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     }
     await home.opening?.();
     const result = await call<unknown>("send", args);
+    assertSendTaken(result);
     if (isBotQueuedSend(result)) noteBotSendQueued(botId);
     else drain.noteActive();
   };

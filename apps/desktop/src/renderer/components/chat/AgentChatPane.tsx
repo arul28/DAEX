@@ -321,6 +321,7 @@ import { chatApiPin, chatComputerAwayFailure, chatReadFailure, requireChatPin, w
 import { beginChatSendTiming, noteChatSendBubbleShown, noteChatSendTimingEvent, type ChatSendTimingHandle } from "./chatSendTiming";
 import {
   deliveredSendsFor,
+  forgetDeliveredSend,
   forgetUnconfirmedSend,
   isSendDelivered,
   countSentMessagesInEnvelopes,
@@ -512,7 +513,7 @@ import {
   resolveTurnActive,
   rowSaysTurnEnded,
 } from "./chatTurnState";
-import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
+import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting, peekChatSendStart } from "./chatSendStarts";
 import {
   beginCardAnswer,
   clearRestoredPendingInputDraft,
@@ -649,6 +650,7 @@ import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
 import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
 import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
+import { CHAT_QUEUE_FULL_MESSAGE } from "./chatQueueFull";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
@@ -721,6 +723,7 @@ import {
   patchOutgoingMessage,
   renameOutgoingMessage,
   rowsWithWords,
+  steerReachedAgent,
   takeBackSendingMessages,
   takeChatSendTurn,
   waitingSteerOfSend,
@@ -7201,7 +7204,7 @@ function AgentChatPaneContent({
    * closes before the last check puts each one's text and attachments in its
    * chat's saved draft.
    */
-  const sendsInDoubtRef = useRef<Map<string, UnsentSendRestore & { storageKey: string; clientSendId: string; arrived: () => boolean; takenBackBy: () => OutgoingMessage["takenBackBy"]; dropBubble: () => void }>>(new Map());
+  const sendsInDoubtRef = useRef<Map<string, UnsentSendRestore & { storageKey: string; clientSendId: string; arrived: () => boolean; takenBackBy: () => OutgoingMessage["takenBackBy"]; leavePane: () => void }>>(new Map());
   /**
    * A send's list update (the chat's recency and running state), held until
    * the frame with the bubble and the cleared composer is drawn. Anything that
@@ -13649,8 +13652,11 @@ function AgentChatPaneContent({
     : chatComputerChange ? "restarting" : chatCloudComputerAwake ? "unreachable" : "asleep";
   const [cloudQueueWaitExpiryTick, setCloudQueueWaitExpiryTick] = useState(0);
   // A view detached from the tail keeps the old rows it shows; Jump to latest reads the tail again.
+  // One that waited while another chat opened reads nothing: the pin is that chat's now.
   const rereadChatTail = useMemo(() => oneReadAtATime(async (sessionId) => (
-    !detachedHistorySessionsRef.current.has(sessionId) && await loadHistory(sessionId, { force: true })
+    renderSelectedSessionIdRef.current === sessionId
+    && !detachedHistorySessionsRef.current.has(sessionId)
+    && await loadHistory(sessionId, { force: true })
   )), [loadHistory]);
   const answeredSendId = optimisticOutgoingMessage?.answered && optimisticOutgoingMessage.envelope.event.type === "user_message"
     ? optimisticOutgoingMessage.envelope.event.clientSendId ?? null
@@ -14530,7 +14536,7 @@ function AgentChatPaneContent({
     // its machine; none known means no feed.
     type ChatEventListener = Parameters<typeof agentChatApiRef.current.onEvent>[0];
     const subscribe: ((listener: ChatEventListener) => () => void) | null = chatScope
-      ? (listener) => chatScope.agentChat.onEvent(listener)
+      ? (listener) => chatScope.agentChat.onEvent(listener, null as never, { onResync: onChatFeedResync })
       // ADE Web can render the pane before its bridge has the chat API
       // (ADE-WEB-7): the feed attaches when the API appears, rather than a
       // TypeError that takes the pane down. The ref is read again on each
@@ -15793,16 +15799,19 @@ function AgentChatPaneContent({
     else toastForOtherChat(sessionId, titleElsewhere, notice.message);
   }, [toastForOtherChat]);
 
-  /** Takes a queued message back. A cancel that fails leaves it in the queue, and the agent still gets it: that is said. */
+  /** Takes a queued message back. False: that failed, so it stays in the queue and the agent still gets it. That is said. */
   const cancelQueuedSteer = useCallback((
     sessionId: string,
     steerId: string,
     pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current),
-  ) => withChatPin(pin, (chatPin) => agentChatApiRef.current.cancelSteer({ sessionId, steerId }, chatPin))
-    .catch((error: unknown) => noteForChat(sessionId, {
-      message: `Couldn't remove the queued message: ${plainErrorText(error, CHAT_NO_ANSWER)}`,
-      kind: "failure",
-    }, "A message is still in the queue")), [noteForChat]);
+  ): Promise<boolean> => withChatPin(pin, (chatPin) => agentChatApiRef.current.cancelSteer({ sessionId, steerId }, chatPin))
+    .then(() => true, (error: unknown) => {
+      noteForChat(sessionId, {
+        message: `Couldn't remove the queued message: ${plainErrorText(error, CHAT_NO_ANSWER)}`,
+        kind: "failure",
+      }, "A message is still in the queue");
+      return false;
+    }), [noteForChat]);
   useShownOutgoingMessages(renderedSessionId === selectedSessionId ? renderedSessionId : null, outgoing.shown, selectedEvents, cancelQueuedSteer);
 
   // Resend the most recent user message after a recoverable provider failure.
@@ -16406,7 +16415,7 @@ function AgentChatPaneContent({
     flushPendingComposerDraftWrite();
     for (const send of sendsInDoubt.values()) {
       if (!send.arrived() && send.takenBackBy() !== "cancel") putUnsentSendInSavedDraft(send.storageKey, send, send.clientSendId);
-      send.dropBubble();
+      send.leavePane();
     }
     sendsInDoubt.clear();
   }, [flushPendingComposerDraftWrite, putUnsentSendInSavedDraft]);
@@ -20886,6 +20895,8 @@ function AgentChatPaneContent({
    * key: no pin. Files can't go this way yet: they stay in the box with a
    * line why. Answers `unsupported` for a client or server without the queue.
    */
+  // The last such send whose call gave no answer: the same words again are that message, not a second one.
+  const accountSendInDoubtRef = useRef<{ chatId: string; text: string; messageId: string } | null>(null);
   const sendThroughCloudQueue = useCallback(async (chat: { machineKey: string; chatId: string }): Promise<"sent" | "refused" | "unsupported"> => {
     const send = window.ade?.cloud?.sendChatMessage;
     if (!send) return "unsupported";
@@ -20903,7 +20914,8 @@ function AgentChatPaneContent({
       setError({ message: "This chat is still loading. Send again in a moment.", kind: "hint" });
       return "refused";
     }
-    const messageId = newClientSendId();
+    const inDoubt = accountSendInDoubtRef.current;
+    const messageId = inDoubt?.chatId === chat.chatId && inDoubt.text === text ? inDoubt.messageId : newClientSendId();
     // The box's agent: a model picked on another agent moves the chat to it, so the message shows as that
     // agent's and a gone computer's launch starts on it.
     const provider = sessionProvider ?? selectedSession?.provider ?? null;
@@ -20922,31 +20934,55 @@ function AgentChatPaneContent({
       { ...picked, ...(modelId ? { modelId } : {}) },
     );
     setChatSending(chat.chatId, true);
+    // It shows at once, as any message; the queue's own bubble takes its place, or the words return to the box.
+    const sentAt = new Date().toISOString();
+    addOutgoingMessage({
+      clientSendId: messageId, sessionId: chat.chatId, timestamp: sentAt, place: "conversation", text, attachments: [],
+      contextAttachments: [], turnId: null, state: "sending", steerId: null, takenBackBy: null,
+    });
+    noteCloudQueuedSendBubble(messageId, sentAt);
+    takeSentTextFromDraft(draftStorageKeyAtSend, chat.chatId, sentDraft);
+    let settled = false;
+    const putBack = () => {
+      if (settled) return;
+      settled = true;
+      flushPendingComposerDraftWrite();
+      putUnsentSendInSavedDraft(draftStorageKeyAtSend, {
+        text: sentDraft, attachments: [], attachmentDraftIds: [], contextAttachments: [],
+        iosContextItems: [], appControlContextItems: [], builtInBrowserContextItems: [],
+      }, null, true);
+    };
+    const endWaitInWindow = keepWaitingSend(messageId, putBack);
     try {
       const answer = await send({ ...chat, messageId, text, provider, modelId: modelId || null, ...(settings ? { settings } : {}), ...(sizeId ? { sizeId } : {}) });
+      accountSendInDoubtRef.current = null;
       if (answer.state === "unsupported") return "unsupported";
       if (answer.state === "refused") {
         noteForChat(chat.chatId, { message: answer.message, kind: "status" });
         return "refused";
       }
       // Queued: the chat shows it as its own queued row (`adeCloudChatQueue.ts`),
-      // the box clears, and the chat stays selected with the launch's card.
+      // and the chat stays selected with the launch's card.
       // The box's own picks too: the composer shows them until the computer saves them.
+      settled = true;
       noteQueuedChatPicksSent(chat.chatId, carried, pickedAtMs);
       noteAdeCloudQueuedSend(chat, answer, { text, provider, modelId: modelId || null });
       sentPromptHistory.record(text);
       // A size picked while the send was out stays for the next send.
       if (sizeId && peekNewComputerSize(chat.machineKey) === sizeId) pickNewComputerSize(chat.machineKey, null);
-      takeSentTextFromDraft(draftStorageKeyAtSend, chat.chatId, sentDraft);
       setCloudQueueSend({ chatId: chat.chatId, wake: answer.wake.state, launchId: answer.wake.launchId ?? null, text });
       return "sent";
     } catch (sendError) {
+      accountSendInDoubtRef.current = { chatId: chat.chatId, text, messageId };
       noteForChat(chat.chatId, { message: errorMessage(sendError), kind: "status" });
       return "refused";
     } finally {
+      endWaitInWindow();
+      dropOutgoingMessages(chat.chatId, new Set([messageId]));
+      putBack();
       setChatSending(chat.chatId, false);
     }
-  }, [attachments.length, buildDeferredSessionUpdate, chatForeignPin, contextAttachments.length, draftStore, modelId, noteForChat, selectedSession?.provider, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
+  }, [attachments.length, buildDeferredSessionUpdate, chatForeignPin, contextAttachments.length, draftStore, flushPendingComposerDraftWrite, modelId, noteCloudQueuedSendBubble, noteForChat, putUnsentSendInSavedDraft, selectedSession?.provider, sentPromptHistory, sessionProvider, setChatSending, takeSentTextFromDraft]);
 
   // Apply the pick on a limited chat after its model and controls render.
   const latestComposerPick = useRef(0);
@@ -22044,6 +22080,9 @@ function AgentChatPaneContent({
     const goesToBusyChat = selectedSessionId != null && !isCodexGoalSlashCommand
       && (turnActiveBySession[selectedSessionId] === true || chatSendGoingOut(selectedSessionId));
     const sendTurn = selectedSessionId ? takeChatSendTurn(selectedSessionId) : null;
+    // Only a send that was in doubt at Enter can be repeated by this one. One that fails while this waits
+    // behind it is another message, also with the same words.
+    const inDoubtAtEnter = new Set(selectedSessionId ? unconfirmedSendsFor(selectedSessionId).map(([, send]) => send.clientSendId) : []);
     // The box is empty from here on, and the message has not left this window
     // yet. When it does not go after all, its words return to its chat's box,
     // once, unless the person took them back with its X.
@@ -22062,6 +22101,29 @@ function AgentChatPaneContent({
       if (outgoingChatId) dropOutgoingMessages(outgoingChatId, new Set([sendId]));
     };
     const takenBackBy = () => outgoingMessagesOf(outgoingChatId).find((message) => message.clientSendId === sendId)?.takenBackBy ?? null;
+    const residentRows = (sessionId: string) => [
+      ...(eventsBySessionRef.current[sessionId] ?? []),
+      ...(detachedLiveEventsBySessionRef.current[sessionId] ?? []),
+    ];
+    const sayAgentHasIt = (sessionId: string) => noteForChat(
+      sessionId,
+      { message: "The agent already had this message, so it was not removed.", kind: "status" },
+      "A message was not removed",
+    );
+    // Taken back while the call was out, and the chat has it in its queue. True: it is off, and no agent had it.
+    // Then what Stop took back returns to the box.
+    const takeOffQueue = async (sessionId: string, steerId: string, by: "cancel" | "stop"): Promise<boolean> => {
+      if (!await cancelQueuedSteer(sessionId, steerId, sendPin())) return false;
+      if (steerReachedAgent(residentRows(sessionId), steerId)) {
+        if (by === "cancel") sayAgentHasIt(sessionId);
+        return false;
+      }
+      if (by === "stop") {
+        forgetDeliveredSend(sendId);
+        putBackInDraft();
+      }
+      return true;
+    };
     // The mode a message to a running turn goes with. Only one the chat's own
     // provider accepts (the table in shared/types/chat.ts), not the picked
     // model's: the two differ while another model is selected mid-turn. With
@@ -22289,7 +22351,13 @@ function AgentChatPaneContent({
       // changes the chat: its model pick is not theirs. They may have started a turn.
       if (sendTurn) await sendTurn.turn;
       if (backInDraft || takenBackBy()) return null;
-      const chatBusy = goesToBusyChat && selectedSessionId ? turnActiveBySessionRef.current[selectedSessionId] === true : turnActive;
+      // An earlier message the chat took a moment ago starts a turn, before its first event is here.
+      const turnRunsNow = (): boolean => {
+        const starting = peekChatSendStart(selectedSessionId);
+        return (selectedSessionId != null && turnActiveBySessionRef.current[selectedSessionId] === true)
+          || (starting != null && !starting.viaQueue);
+      };
+      const chatBusy = goesToBusyChat ? turnRunsNow() : turnActive;
       // Files and comments kept on this device while the chat's computer
       // rested go to it now, before the message and before the exclusion
       // list below (`prepareDeviceHeldForSend`). One that can't go sends
@@ -22461,7 +22529,8 @@ function AgentChatPaneContent({
       // A retry reuses the id only while the earlier send is still in doubt.
       // It may have arrived while this pane was closed, and a message that is
       // already in the chat must not swallow the new one as its repeat.
-      const known = unconfirmedSend(identityKey);
+      const earlier = unconfirmedSend(identityKey);
+      const known = earlier && inDoubtAtEnter.has(earlier.clientSendId) ? earlier : null;
       const knownArrived = known != null && sendArrived(known);
       if (knownArrived && known) {
         markSendDelivered(known);
@@ -22659,7 +22728,7 @@ function AgentChatPaneContent({
 
       endWaitInWindow?.();
       if (backInDraft) return null;
-      const turnRuns = goesToBusyChat ? turnActiveBySessionRef.current[sessionId] === true : turnActiveBySession[sessionId];
+      const turnRuns = goesToBusyChat ? turnRunsNow() : turnActiveBySession[sessionId];
       if (turnRuns && !isCodexGoalSlashCommand && !takenBackBy()) {
         showOutgoing(null);
         try {
@@ -22674,6 +22743,7 @@ function AgentChatPaneContent({
       }
       if (!steerResult && !sentAsTurn) {
         // Taken back before the chat had it.
+        showOutgoing(null);
         putBackInDraft();
         return null;
       }
@@ -22691,7 +22761,12 @@ function AgentChatPaneContent({
       if (takenBack) {
         // Taken back while the call was out: it leaves the queue. One the agent already has stays, as its own row.
         const { steerId, queued } = steerResult ?? { steerId: null, queued: false };
-        if (steerId && queued) await cancelQueuedSteer(sessionId, steerId, sendPin());
+        if (steerId && queued) {
+          if (await takeOffQueue(sessionId, steerId, takenBack)) return null;
+        } else if (takenBack === "stop") {
+          // The Stop ended the turn it would have started before that turn had it.
+          if (steerResult?.recorded === false) putBackInDraft();
+        } else if (steerResult?.reason !== "queue_full") sayAgentHasIt(sessionId);
       } else if (!heldElsewhere && steerResult?.reason !== "queue_full" && steerResult?.recorded !== false) {
         const answered: Partial<OutgoingMessage> = {
           state: "sent",
@@ -22735,7 +22810,7 @@ function AgentChatPaneContent({
           return null;
         }
         putSendBackInComposer();
-        setError({ message: "Message not sent — the queue is full. Wait for the current turn to finish, then resend.", kind: "status" });
+        setError({ message: CHAT_QUEUE_FULL_MESSAGE, kind: "status" });
         return null;
       }
       sentPromptHistory.record(text);
@@ -22774,10 +22849,6 @@ function AgentChatPaneContent({
       // but the person would still see them queued up for a second Enter.
       const arrivedAnyway = handedOff != null && !notSent && sendArrived(handedOff);
       const mayStillArrive = handedOff != null && !notSent && outcomeUnknown;
-      const residentRows = (sessionId: string) => [
-        ...(eventsBySessionRef.current[sessionId] ?? []),
-        ...(detachedLiveEventsBySessionRef.current[sessionId] ?? []),
-      ];
       if (arrivedAnyway && handedOff) {
         markSendDelivered({
           ...handedOff,
@@ -22787,10 +22858,11 @@ function AgentChatPaneContent({
         forgetUnconfirmedSend(handedOff.identityKey, handedOff.clientSendId);
         clearSentAttachmentOriginals(attachmentDraftIdsAtSend, attachmentDraftIdsRef.current);
       }
-      if (takenBackBy() && (arrivedAnyway || !mayStillArrive)) {
+      const takenBack = takenBackBy();
+      if (takenBack && (arrivedAnyway || !mayStillArrive)) {
         // Nothing to report. One that waits in the chat's queue leaves it.
         const steerId = arrivedAnyway && handedOff ? waitingSteerOfSend(residentRows(handedOff.sessionId), handedOff.clientSendId) : null;
-        if (steerId && handedOff) void cancelQueuedSteer(handedOff.sessionId, steerId, sendPin());
+        if (steerId && handedOff) await takeOffQueue(handedOff.sessionId, steerId, takenBack);
         if (!arrivedAnyway) putBackInDraft();
         return null;
       }
@@ -22855,7 +22927,11 @@ function AgentChatPaneContent({
           clientSendId: pending.clientSendId,
           arrived,
           takenBackBy,
-          dropBubble: dropOutgoing,
+          // One taken back leaves the chat's queue once a pane shows its row (`useShownOutgoingMessages`).
+          leavePane: () => {
+            if (takenBackBy()) patchOutgoingMessage(pending.sessionId, sendId, { state: "sent" });
+            else dropOutgoing();
+          },
         };
         sendsInDoubtRef.current.set(pending.clientSendId, inDoubt);
         // A retry of the same message has its own checks.
@@ -22897,8 +22973,6 @@ function AgentChatPaneContent({
               if (rows && !wasTakenBackBy && !arrived()) patchOutgoingMessage(pending.sessionId, sendId, { state: "sent" });
               else if (final || rows) dropOutgoing();
               if (rows) {
-                const steerId = wasTakenBackBy ? waitingSteerOfSend(rows, pending.clientSendId) : null;
-                if (steerId) void cancelQueuedSteer(pending.sessionId, steerId, sendPin());
                 // It did arrive after all: an identical message later today is a
                 // message of its own, not a repeat of this one.
                 markSendDelivered({
@@ -22908,6 +22982,8 @@ function AgentChatPaneContent({
                 });
                 forgetUnconfirmedSend(pending.identityKey, pending.clientSendId);
                 setError((current) => (current === waitingMessage ? null : current));
+                const steerId = wasTakenBackBy ? waitingSteerOfSend(rows, pending.clientSendId) : null;
+                if (wasTakenBackBy && steerId) await takeOffQueue(pending.sessionId, steerId, wasTakenBackBy);
                 return;
               }
               if (index < checkDelays.length - 1) {
@@ -25532,13 +25608,13 @@ function AgentChatPaneContent({
     () => chatComputerChange != null && !selectedSessionAwaitingInput && transcriptHasUnfinishedTurn(selectedEvents),
     [chatComputerChange, selectedEvents, selectedSessionAwaitingInput],
   );
-  // The lane job's own bar says the same above the box, so the strip adds only what becomes of a cut turn.
+  // The lane job's own bar says the same above the box, so the strip adds only what becomes of a cut turn, and that it takes too long.
   const shownComputerChange = chatComputerChange != null
     && !subagentView
     && !turnActive
     && !chatComputerGone
     && renderedSessionId === selectedSessionId
-    && (changeCutTurn || (!chatConnectionMark && chatLaneJob?.phase !== "running"))
+    && (changeCutTurn || chatComputerChange.late || (!chatConnectionMark && chatLaneJob?.phase !== "running"))
     ? chatComputerChange
     : null;
   // Sits above the prompt box, which stays mounted: typed text never hides.

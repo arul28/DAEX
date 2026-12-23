@@ -2874,7 +2874,8 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   built): opening the menu puts them where the computer's live list would go
   (`useRestingMentionModels.ts`), so `@neon` works on a device that never saw
   the computer awake. With no saved models the menu offers DAEX Cloud's own
-  list and says that some may be missing. The phone does not read `models` yet. A client downloads it
+  list. It says that some may be missing then, and when the saved list says so
+  (`truncated`: it was cut to fit, or built before any agent was asked). The phone does not read `models` yet. A client downloads it
   once per sleep (re-asks at most every 30 s; the first read waits <=800 ms).
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A

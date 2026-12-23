@@ -44,7 +44,7 @@ export type CloudMentionSnapshotFiles = {
 export type CloudMentionSnapshotModels = {
   /** The computer's own model list, only the models it can run now. */
   groups: AgentChatModelCatalogGroup[];
-  /** It has more models than were saved. */
+  /** It has more models than were saved, or may have. */
   truncated: boolean;
 };
 
@@ -237,15 +237,24 @@ function fitRows<T>(rows: T[], kindOf: (row: T) => string, budget: number): T[] 
   return rows.filter((_, index) => keep.has(index));
 }
 
-/** The computer's models that fit their share, each agent's first ones first. */
-function fitModels(groups: AgentChatModelCatalogGroup[]): CloudMentionSnapshotModels | null {
+/**
+ * A computer's model list as its copy keeps it: the models it can run now, as
+ * many as fit their share, each agent's first ones first. Null: it can run
+ * none now (its agents did not start yet), so there is nothing to keep.
+ */
+export function savedMentionModels({ groups, mayLackSome }: {
+  /** `AgentChatModelCatalog.groups`. */
+  groups: AgentChatModelCatalogGroup[];
+  /** The computer did not ask its agents yet. */
+  mayLackSome: boolean;
+}): CloudMentionSnapshotModels | null {
   const all: Array<{ group: string; model: AgentChatModelCatalogModel }> = [];
   modelGroups(groups, (model, group) => all.push({ group, model }) > 0);
   const fitted = fitRows(all, (entry) => entry.group, MODELS_MAX_BYTES);
   const kept = new Set(fitted.map(({ group, model }) => `${group}\n${model.id}`));
   return readModels({
     groups: modelGroups(groups, (model, group) => kept.has(`${group}\n${model.id}`)),
-    truncated: fitted.length < all.length,
+    truncated: mayLackSome || fitted.length < all.length,
   });
 }
 
@@ -279,21 +288,19 @@ export function buildCloudMentionSnapshot(args: {
   rows: ChatMentionSuggestion[];
   /** By lane id; each list already in browse order (`quickOpen` with an empty query). */
   files: Record<string, FilesQuickOpenItem[]>;
-  /** The computer's model list (`AgentChatModelCatalog.groups`). */
-  models?: AgentChatModelCatalogGroup[];
+  models?: CloudMentionSnapshotModels | null;
 }): CloudMentionSnapshot {
   const rows = readCloudMentionSnapshot({ version: CLOUD_MENTION_SNAPSHOT_VERSION, savedAt: args.savedAt, rows: args.rows, files: {} })?.rows ?? [];
   const lanes = Object.entries(args.files)
     .filter(([laneId]) => isChatMentionId(laneId))
     .slice(0, MAX_LANES)
     .map(([laneId, items]) => ({ laneId, items: items.filter((item) => item.path && item.path.length <= MAX_PATH) }));
-  const models = args.models ? fitModels(args.models) : null;
   const whole: CloudMentionSnapshot = {
     version: CLOUD_MENTION_SNAPSHOT_VERSION,
     savedAt: args.savedAt,
     rows,
     files: Object.fromEntries(lanes.map(({ laneId, items }) => [laneId, laneFiles(laneId, items, Infinity)])),
-    ...(models ? { models } : {}),
+    ...(args.models ? { models: args.models } : {}),
   };
   if (utf8Bytes(JSON.stringify(whole)) <= CLOUD_MENTION_SNAPSHOT_MAX_BYTES) return whole;
 

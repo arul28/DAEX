@@ -4951,7 +4951,10 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
     remoteRuntimeEventInFlight = false;
     if (remoteRuntimeEventRepollWhenDone) {
       remoteRuntimeEventRepollWhenDone = false;
-      if (nextDelayMs != null) nextDelayMs = 0;
+      // Also for a poll that just parked: the news that asked for this re-read
+      // may be the link it parked for. A machine still offline parks it again.
+      remoteRuntimeEventPollParked = false;
+      nextDelayMs = 0;
     }
     if (
       nextDelayMs != null &&

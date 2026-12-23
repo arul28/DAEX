@@ -107,7 +107,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
               <span>{formatCloudGb(total)} used of {formatCloudGb(lane.diskGb)}</span>
               <span />
               <span />
-              <span>{lane.state === "awake" ? "" : "Asleep: its last measure"}</span>
+              <span>{lane.state === "awake" ? "" : lane.state === "asleep" ? "Asleep: its last measure" : "Its last measure"}</span>
             </li>
           </ul>
         </div>

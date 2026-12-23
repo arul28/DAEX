@@ -272,7 +272,8 @@ export function ChatMachineWakeBanner({ style }: {
   headerLaneId?: string | null;
 }) {
   const machine = useChatMachineWake();
-  if (machine.gone || !machine.resting || !machine.error) return null;
+  // Also for a computer that does not rest: "Connect now" on one that restarts too long fails here too.
+  if (machine.gone || !machine.error) return null;
   return (
     <Banner
       layout="inline"

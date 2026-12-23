@@ -63,7 +63,8 @@ export function useCloudComputerChange(args: {
   const late = change?.late === true;
   // The same object while nothing about it changed: the strip's slot is memoized on it.
   const stable = useMemo(() => change, [kind, late, change?.lateAtMs]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { change: stable, settling: settleUntilMs != null };
+  // Also while DAEX still tells the chat that asked for the change to go on.
+  return { change: stable, settling: settleUntilMs != null || job?.requestResumePending === true };
 }
 
 /** Above the prompt box while the chat's computer goes through a planned change. */

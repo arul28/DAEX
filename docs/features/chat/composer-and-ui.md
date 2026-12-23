@@ -378,10 +378,13 @@ See [Remote runtime](../remote-runtime/README.md#a-slow-or-dropping-link).
   "Sending…", where it will stay: in the conversation, or in the queue above the
   box. It gives way to its row by send id or steer id. Several go out one after
   another; one still waiting for its turn is saved to the chat's draft when the
-  window goes away, and Stop with "clear" takes it back.
+  window goes away. Stop with "clear" gives back every one the agent does not
+  have: the brain refuses one that came in before the Stop. An ordinary send
+  whose queue is full comes back too (`chatQueueFull.ts`). The same words count
+  as a repeat of an earlier send only when that one was in doubt at Enter.
 - **A row that does not come.** When a message has arrived and the chat does not
   show it, the pane reads the chat's newest part again, up to four times
-  (`useChatFeedCatchUp.ts`). It also reads once each time the live feed says it
+  (`useChatFeedCatchUp.ts`). A read that failed does not count as the last. It also reads once each time the live feed says it
   may have missed something.
 - A send that lost its answer holds the words up to two minutes (ten for
   another machine) while it checks the chat.

@@ -66,8 +66,12 @@ export type ClientSendLedger = {
     whenTakenWithoutResult: () => T,
     extras?: ClientSendExtras<T>,
   ): Promise<T>;
-  /** The running send for this chat wrote the user's message. */
-  noteMessageWritten(sessionId: string): void;
+  /**
+   * The running send for this chat wrote the user's message. `steerId`: it is
+   * that steer's row, which for a send that is a steer itself may be another
+   * one's (its interrupt fails the message that was on its way).
+   */
+  noteMessageWritten(sessionId: string, steerId?: string | null): void;
   /** When the running send for this chat wrote the user's message (ms since epoch); null while it has not. */
   messageWrittenAt(sessionId: string): number | null;
   /**
@@ -204,9 +208,11 @@ export function createClientSendLedger(options: {
         settle();
       }
     },
-    noteMessageWritten(sessionId) {
+    noteMessageWritten(sessionId, steerId) {
       const scope = scopes.getStore();
-      if (scope && scope.sessionId === sessionId) scope.writtenAt ??= now();
+      if (!scope || scope.sessionId !== sessionId) return;
+      if (steerId && scope.steerId && steerId !== scope.steerId) return;
+      scope.writtenAt ??= now();
     },
     messageWrittenAt(sessionId) {
       const scope = scopes.getStore();

@@ -1016,6 +1016,7 @@ export function registerRuntimeBridge({
     });
     return response.result;
   };
+  const subscribeRetry = createRuntimeEventSubscribeRetry();
   const {
     addRuntimeEventSubscription,
     attachRuntimeEventSubscriptionCleanup,
@@ -1024,7 +1025,7 @@ export function registerRuntimeBridge({
     getRuntimeEventSubscription,
     refreshRuntimeEventSubscription,
     removeRuntimeEventSubscription,
-  } = createRuntimeEventSubscriptionRegistry();
+  } = createRuntimeEventSubscriptionRegistry({ onSenderGone: (senderId) => subscribeRetry.forget(senderId) });
   const remoteOpenProjectGenerations = new Map<string, number>();
   let remoteOpenProjectGeneration = 0;
   let lastDiscoveredMachines: RemoteRuntimeDiscoveryResult["machines"] = [];
@@ -1584,7 +1585,6 @@ export function registerRuntimeBridge({
     }
   };
 
-  const subscribeRetry = createRuntimeEventSubscribeRetry();
   /** Tells the window later that it has no stream (`runtimeEventSubscribeRetry.ts`). */
   const noticeRuntimeEventStreamMissing = (sender: WebContents, bindingKey: string, requestKey: string): void => {
     const senderId = sender.id;

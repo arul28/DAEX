@@ -263,7 +263,7 @@ describe("createCloudRestSave @ menu", () => {
       },
       agentChatService: {
         listMentionSnapshotRows: async () => ({ rows: [{ kind: "lane", id: "lane-1", title }], complete }),
-        listMentionSnapshotModels: async () => modelGroups,
+        listMentionSnapshotModels: async () => ({ groups: modelGroups, mayLackSome: false }),
       },
       fileService: {
         listQuickOpenPaths: vi.fn(async () => [

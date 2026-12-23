@@ -310,7 +310,7 @@ function RestingCloudToolSavedPreview({
     // Saved file tree index from the resting lane's mention snapshot (zero wake).
     const mentionFilesRead: Promise<{ files: string[]; truncated: boolean }> =
       isFiles && machineKey && normalizedOrigin
-        ? savedMentionSnapshot({ machineKey, projectKey: normalizedOrigin, laneId }, { waitMs: null })
+        ? savedMentionSnapshot({ machineKey, projectKey: normalizedOrigin, laneId }, { waitMs: null, fresh: true })
             .then((snap) => {
               const entry = snap?.files?.[laneId] ?? (snap?.files ? Object.values(snap.files)[0] : undefined);
               return { files: entry?.files ?? [], truncated: Boolean(entry?.truncated) };

@@ -66,6 +66,13 @@ export function useShownOutgoingMessages(
   /** Takes a queued message back from the chat's computer. */
   cancelQueuedSteer: (sessionId: string, steerId: string) => unknown,
 ): void {
+  // A chat that opens reads its history, and that holds every message its
+  // computer took, perhaps above the part the chat loads. So none waits here.
+  useEffect(() => {
+    if (!sessionId) return;
+    dropOutgoingMessages(sessionId, new Set(outgoingMessagesOf(sessionId)
+      .flatMap((message) => (message.state === "sent" && !message.takenBackBy ? [message.clientSendId] : []))));
+  }, [sessionId]);
   useEffect(() => {
     if (!sessionId) return;
     for (const message of shown) {

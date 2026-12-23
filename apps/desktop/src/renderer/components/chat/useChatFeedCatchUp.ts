@@ -9,14 +9,15 @@
  * - a message has arrived (the account's queue delivered it, or the chat's
  *   computer answered its send) and the chat still does not show it. That read
  *   repeats a few times and then stops. A queued message's bubble stays, and
- *   the line under the chat no longer says that the agent is starting.
+ *   the line under the chat no longer says that the agent is starting. A read
+ *   that failed proves nothing, so only one that worked can be the last.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CloudChatQueuedMessage } from "../../../../../account-directory/src/cloud/contract";
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 
-/** The waits before each read for a delivered message without a row. No more reads after the last. */
+/** The waits before each read for a delivered message without a row. The last one repeats until a read works. */
 const DELIVERED_ROW_REREAD_MS = [1_000, 3_000, 8_000, 20_000] as const;
 
 /** Rows only an agent at work writes. Notices, statuses and the person's own messages are not proof. */
@@ -83,7 +84,7 @@ export function useChatFeedCatchUp(args: {
   events: readonly AgentChatEventEnvelope[];
   /**
    * Reads the newest part of the chat again and merges it: no row shows twice,
-   * none is lost. False: it did not read (the view shows an older part).
+   * none is lost. False: it did not read (it failed, or the view shows an older part).
    */
   readHistory: (sessionId: string) => Promise<boolean>;
   /** The reads ran out, and the chat's history holds no row for these `sentIds`. */
@@ -117,14 +118,15 @@ export function useChatFeedCatchUp(args: {
         void latest.current.readHistory(sessionId).then((didRead) => {
           // The row came: `arrivedIds` changed, and this effect ended.
           if (stopped) return;
-          if (attempt + 1 < DELIVERED_ROW_REREAD_MS.length) {
-            readAfterWait(attempt + 1);
+          const last = DELIVERED_ROW_REREAD_MS.length - 1;
+          if (!didRead || attempt < last) {
+            readAfterWait(Math.min(attempt + 1, last));
             return;
           }
           const ids = new Set(arrivedIds.split("\0"));
           setGaveUpOn((before) => new Set([...before, ...ids]));
           const sent = latest.current.sentIds.filter((id) => ids.has(id));
-          if (didRead && sent.length) latest.current.onNoRow(sessionId, new Set(sent));
+          if (sent.length) latest.current.onNoRow(sessionId, new Set(sent));
         });
       }, DELIVERED_ROW_REREAD_MS[attempt]);
     };

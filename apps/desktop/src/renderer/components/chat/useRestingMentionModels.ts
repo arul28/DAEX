@@ -52,7 +52,8 @@ export function useRestingMentionModels(args: {
       if (!known) setUnsavedFor(sessionId);
       return known != null;
     }
-    if (!known || Date.parse(known.fetchedAt) < saved.savedAt) {
+    // A list cut to fit its copy never takes the place of a whole one.
+    if (!known || (Date.parse(known.fetchedAt) < saved.savedAt && !saved.models?.truncated)) {
       rememberRuntimeCatalog(catalog, { mode: "cached", scopeKey });
       noteRuntimeCatalogScopePin(scopeKey, readPin);
     }

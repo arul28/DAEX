@@ -10,6 +10,7 @@ import type {
 } from "../../../shared/types";
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
+import { assertSendTaken } from "../chat/chatQueueFull";
 import { boundChatRefusal, boundChatRefusals, sessionFromSummary, type PartialAgentChatApi } from "../chat/boundAgentChatApi";
 
 /**
@@ -60,19 +61,44 @@ export function personalEnvelopeFromPayload(payload: Record<string, unknown>): A
 }
 
 /**
+ * Where a reader of a runtime's event buffer stands. A runtime that restarted
+ * counts its events from the start again, so the reader does too: with the old
+ * place it would read nothing until the new count passed it.
+ */
+export function createEventCursor(): {
+  at: () => number;
+  /** Takes one answer. `missed`: some events may be lost, after a restart or when the buffer dropped them. */
+  take: (result: PersonalChatStreamEventsResult) => { events: PersonalChatStreamEventsResult["events"]; missed: boolean };
+} {
+  let cursor = 0;
+  let epoch: string | null = null;
+  return {
+    at: () => cursor,
+    take(result) {
+      const first = epoch == null;
+      const restarted = !first && Boolean(result.eventEpoch) && result.eventEpoch !== epoch;
+      epoch = result.eventEpoch || epoch;
+      cursor = restarted ? 0 : result.nextCursor ?? cursor;
+      // The new count's own events come with the next read.
+      return { events: restarted ? [] : result.events ?? [], missed: restarted || (!first && result.gap === true) };
+    },
+  };
+}
+
+/**
  * The buffered event drain a bound chat adapter reads its live events from
  * (a machine's personal chats, a scout's chat): one reader for every
  * subscriber, started by the first and stopped by the last, reading the
  * runtime's event buffer by cursor. It never reads while the window is
  * hidden; becoming visible reads again at once from where it stopped, so
  * nothing is missed. Each event's `payload` is the chat envelope itself (or
- * wraps it: `personalEnvelopeFromPayload`).
+ * wraps it: `personalEnvelopeFromPayload`). `onResync`: some may be missing.
  */
 export function createChatEventDrain(
   streamEvents: (cursor: number) => Promise<PersonalChatStreamEventsResult>,
-): { subscribe: (listener: (event: AgentChatEventEnvelope) => void) => () => void } {
-  const listeners = new Set<(event: AgentChatEventEnvelope) => void>();
-  let cursor = 0;
+): { subscribe: (listener: (event: AgentChatEventEnvelope) => void, onResync?: () => void) => () => void } {
+  const listeners = new Map<(event: AgentChatEventEnvelope) => void, (() => void) | undefined>();
+  const cursor = createEventCursor();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let polling = false;
   const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -84,13 +110,17 @@ export function createChatEventDrain(
     if (!listeners.size || polling || hidden()) return;
     polling = true;
     try {
-      const result = await streamEvents(cursor);
-      cursor = result.nextCursor ?? cursor;
-      for (const entry of result.events ?? []) {
+      const { events, missed } = cursor.take(await streamEvents(cursor.at()));
+      for (const entry of events) {
         const envelope = personalEnvelopeFromPayload((entry.payload ?? {}) as Record<string, unknown>);
         if (!envelope) continue;
-        for (const listener of [...listeners]) {
+        for (const listener of [...listeners.keys()]) {
           try { listener(envelope); } catch { /* a listener's failure is its own */ }
+        }
+      }
+      if (missed) {
+        for (const onResync of [...listeners.values()]) {
+          try { onResync?.(); } catch { /* a listener's failure is its own */ }
         }
       }
     } catch {
@@ -101,8 +131,8 @@ export function createChatEventDrain(
     }
   };
   return {
-    subscribe(listener) {
-      listeners.add(listener);
+    subscribe(listener, onResync) {
+      listeners.set(listener, onResync);
       if (listeners.size === 1) {
         if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
         if (timer == null && !polling) void poll();
@@ -155,7 +185,9 @@ export function createPersonalAgentChatApi(bridge: PersonalChatsBridge): Machine
       const { laneId: _laneId, ...rest } = args;
       return sessionFromSummary(await call<AgentChatSessionSummary>("create", { ...rest, personalProfile: "assistant" }));
     },
-    send: (args: Record<string, unknown>) => call<void>("send", { ...args, ...ASSISTANT_CLAIM }),
+    send: async (args: Record<string, unknown>) => {
+      assertSendTaken(await call<unknown>("send", { ...args, ...ASSISTANT_CLAIM }));
+    },
     steer: (args: Record<string, unknown>) => call("steer", { ...args, ...ASSISTANT_CLAIM }),
     cancelSteer: (args: unknown) => call<void>("cancelSteer", args),
     editSteer: (args: unknown) => call<void>("editSteer", args),
@@ -202,7 +234,8 @@ export function createPersonalAgentChatApi(bridge: PersonalChatsBridge): Machine
     saveTempAttachment: (args: { data: string; filename: string }) =>
       call<{ path: string }>("saveTempAttachment", { base64: args.data, filename: args.filename }),
     getImageDataUrl: (path: string) => call<{ dataUrl: string }>("getImageDataUrl", { path }),
-    onEvent: (listener: (event: AgentChatEventEnvelope) => void) => drain.subscribe(listener),
+    onEvent: (listener: (event: AgentChatEventEnvelope) => void, _pin?: unknown, options?: { onResync?: () => void }) =>
+      drain.subscribe(listener, options?.onResync),
   } satisfies PersonalAgentChatApi;
   // The one widening: callers see the full project shape, and treat the
   // methods this adapter leaves out as optional by checking for them.

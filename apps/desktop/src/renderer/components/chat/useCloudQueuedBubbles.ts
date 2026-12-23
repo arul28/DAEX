@@ -104,8 +104,9 @@ export function cloudWakeWaitLabel(state: {
   isMac?: boolean;
   agentLabel: string;
 }): string | null {
-  if (state.connected) return `Starting ${state.agentLabel}…`;
+  // First: a computer about to restart for a change can still be connected.
   if (state.change) return CLOUD_COMPUTER_CHANGE_LABEL[state.change];
+  if (state.connected) return `Starting ${state.agentLabel}…`;
   if (state.computerUpdating) return CLOUD_COMPUTER_CHANGE_LABEL.update;
   if (state.computerAwake) return "Computer is awake · connecting…";
   if (state.isMac) return "Starting the Mac…";
@@ -199,7 +200,7 @@ export function cloudQueueWaitLine(
   if (state.laneChange === "move" || state.wake === "moving") label = CLOUD_COMPUTER_CHANGE_LABEL.move;
   else if (state.laneChange === "resize") label = CLOUD_COMPUTER_CHANGE_LABEL[state.change === "grow" ? "grow" : "size"];
   else if (state.wake === "launching" || open.some((message) => message.launchId)) label = "Starting a new computer…";
-  else if (isDelivering) label = `Starting ${state.agentLabel}…`;
+  else if (isDelivering && !state.change) label = `Starting ${state.agentLabel}…`;
   else if (state.change || state.computerUpdating || state.computerAwake || state.waking) {
     label = cloudWakeWaitLabel({
       connected: false,

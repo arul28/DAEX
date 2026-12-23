@@ -119,6 +119,11 @@ export function markSendDelivered(send: UnconfirmedSend, now = Date.now()): void
   pruneDelivered(now);
 }
 
+/** The chat gave the message back before the agent had it (Stop): its words belong in the composer again. */
+export function forgetDeliveredSend(clientSendId: string): void {
+  delivered.delete(clientSendId);
+}
+
 /** Whether a pane has seen this send in its chat (within the keep window). */
 export function isSendDelivered(clientSendId: string | null | undefined, now = Date.now()): boolean {
   if (!clientSendId) return false;

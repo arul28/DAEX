@@ -59,7 +59,8 @@ export async function restingMentionSnapshot(
 /** The same for a computer, project and lane. */
 export async function savedMentionSnapshot(
   address: MentionAddress,
-  options: { waitMs?: number | null } = {},
+  /** `fresh`: a caller that asks once waits for the check, also when the window holds a copy. */
+  options: { waitMs?: number | null; fresh?: boolean } = {},
 ): Promise<CloudMentionSnapshot | null> {
   // Another account in this window starts empty: it never sees the last one's file names.
   const stamp = accountReadStamp();
@@ -88,7 +89,7 @@ export async function savedMentionSnapshot(
   }
   const waitMs = options.waitMs === undefined ? FIRST_READ_WAIT_MS : options.waitMs;
   const pending = entry.inFlight;
-  const snapshot = entry.snapshot ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
+  const snapshot = (options.fresh && pending ? null : entry.snapshot) ?? (pending ? await (waitMs == null ? pending : withinMs(pending, waitMs)) : null);
   // The account changed during the wait: the answer is the last account's.
   return isAccountReadCurrent(stamp) ? snapshot : null;
 }
