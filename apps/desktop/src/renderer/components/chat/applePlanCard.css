@@ -523,6 +523,8 @@
   color: var(--color-fg);
 }
 
+.ade-apple-plan-recovery > [data-prompt-card-stop] > * { margin-left: auto; }
+
 .ade-apple-plan-recovery .ade-apple-plan-secondary-btn {
   --ap-ink: var(--color-fg);
   --ap-hair: color-mix(in srgb, var(--color-fg) 8%, transparent);

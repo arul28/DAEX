@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { hasLocalBranch } from "./branchSafety";
 import { runGit } from "./git";
@@ -37,14 +39,22 @@ export async function hasNoCommitYet(cwd: string, timeoutMs = LOCAL_TIMEOUT_MS):
 /**
  * Puts `branch`, which has no commit, on the first commit. It writes no file
  * and no index entry: what the folder holds stays there as uncommitted work.
- * True when the branch has a commit now, also one that somebody else made in
- * the same moment.
+ * Returns the branch's commit: another one when somebody was faster, and null
+ * when it still has none.
  */
-export async function startBranchAtFirstCommit(cwd: string, branch: string): Promise<boolean> {
-  if (!await writeFirstCommit(cwd)) return false;
+export async function startBranchAtFirstCommit(cwd: string, branch: string): Promise<string | null> {
+  if (!await writeFirstCommit(cwd)) return null;
   const ref = `refs/heads/${branch}`;
   // The empty old value: only while the branch is not there.
   const made = await runGit(["update-ref", ref, FIRST_COMMIT.oid, ""], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
-  if (made.exitCode === 0) return true;
-  return (await runGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS })).exitCode === 0;
+  if (made.exitCode === 0) {
+    // A clone of an empty project has no index, and DAEX takes a folder without one for a copy that was cut off.
+    const index = await runGit(["rev-parse", "--git-path", "index"], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+    if (index.exitCode === 0 && !fs.existsSync(path.resolve(cwd, index.stdout.trim()))) {
+      await runGit(["read-tree", FIRST_COMMIT.oid], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+    }
+    return FIRST_COMMIT.oid;
+  }
+  const taken = await runGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd, timeoutMs: LOCAL_TIMEOUT_MS });
+  return taken.exitCode === 0 ? taken.stdout.trim() : null;
 }

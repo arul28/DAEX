@@ -471,6 +471,8 @@ export function piUiRequestToPendingInput(
     label: option.label,
     value: option.value,
     ...(option.description ? { description: option.description } : {}),
+    ...(option.recommended === true ? { recommended: true } : {}),
+    ...(option.preview ? { preview: option.preview } : {}),
   }));
   const hasOptions = Boolean(options?.length);
   return {
@@ -492,6 +494,7 @@ export function piUiRequestToPendingInput(
       allowsFreeform: !hasOptions,
       ...(payload.kind === "secret" ? { isSecret: true } : {}),
       ...(payload.defaultValue != null ? { defaultAssumption: payload.defaultValue } : {}),
+      ...(payload.placeholder ? { placeholder: payload.placeholder } : {}),
     }],
     allowsFreeform: !hasOptions,
     blocking: true,

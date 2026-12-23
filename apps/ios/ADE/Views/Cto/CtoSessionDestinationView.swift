@@ -13,6 +13,8 @@ struct CtoSessionDestinationView: View {
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
+  /// A home that signs in again (`ctoHomeOfflineCopy`).
+  @ObservedObject private var computerActions = CloudComputerActions.shared
 
   var navigationChrome: WorkSessionNavigationChrome = .pushedDetail
   var title = "CTO"
@@ -86,7 +88,7 @@ struct CtoSessionDestinationView: View {
         state: .asleep,
         line: copy.line,
         message: copy.message,
-        actionTitle: "Reconnect",
+        actionTitle: copy.actionTitle,
         action: {
           Task {
             await syncService.reconnectCtoHome()

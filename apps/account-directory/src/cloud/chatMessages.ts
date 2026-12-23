@@ -27,6 +27,7 @@ import {
   type CloudBotAskEnvelope,
   type CloudRemoteWakeEnvelope,
   CLOUD_BOT_COMPUTER_GONE_CODE,
+  CLOUD_COMPUTER_SIGNED_OUT_REFUSAL,
 } from "./contract";
 import { BOT_ASK_MAX_HOPS, isBotId } from "../../../desktop/src/shared/types/bots";
 import { BRAND } from "../../../desktop/src/shared/brand";
@@ -903,6 +904,8 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     if (!target.computer || target.computer.bot_id !== botAsk.botId) {
       return fail(CLOUD_BOT_COMPUTER_GONE_CODE, `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`, 409);
     }
+    // A person's message waits for "Sign in again", which they see on the chat. An agent sees nothing there, so it is told now.
+    if (target.computer.signed_out_at != null) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
   }
   const missingFile = await attachmentsUploaded(env, userId, attachments);
   if (missingFile) return badRequest(missingFile);

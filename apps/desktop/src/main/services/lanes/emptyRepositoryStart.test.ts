@@ -34,9 +34,9 @@ const startIn = (cwd: string) => {
   return resolveLaneStart({ start: { from: "default", on: "remote" }, projectRoot: cwd, defaultBranch: "trunk", primary: main, folders: [main] });
 };
 
-const operations = (cwd: string) => createGitOperationsService({
+const operations = (cwd: string, branchRef = "trunk") => createGitOperationsService({
   laneService: {
-    getLaneBaseAndBranch: () => ({ baseRef: "trunk", branchRef: "trunk", worktreePath: cwd, laneType: "primary" }),
+    getLaneBaseAndBranch: () => ({ baseRef: "trunk", branchRef, worktreePath: cwd, laneType: branchRef === "trunk" ? "primary" : "worktree" }),
     invalidateListCache() {}, listBranchOwners: () => [],
   } as never,
   operationService: { start: () => ({ operationId: "op" }), finish() {}, list: () => [], listHeadChanges: () => [] } as never,
@@ -60,6 +60,8 @@ it("starts a lane on a cloud computer in an empty repository, and puts the first
   expect(await startIn(cwd)).toMatchObject({ startSha: FIRST_COMMIT.oid, startRef: "origin/trunk", copyFrom: null, notes: [] });
   expect(online()).toBe(`refs/heads/trunk ${FIRST_COMMIT.oid}`);
   expect(git(cwd, "status", "--porcelain", "--branch")).toBe("## trunk...origin/trunk");
+  // Without an index a restart takes this folder for a copy that was cut off.
+  expect(fs.existsSync(path.join(cwd, ".git", "index"))).toBe(true);
 });
 
 it.each(["heads/other", "tags/v1"])("puts nothing online when the remote has only %s", async (ref) => {
@@ -144,4 +146,23 @@ it("a folder that never uploaded gets other work with Pull, a file on both sides
   git(mine, "commit", "-q", "--no-edit");
   await service.push({ laneId: "main" });
   expect(git(remote, "ls-tree", "--name-only", "trunk").split("\n")).toEqual(["both.txt", "mine.txt", "theirs.txt"]);
+});
+
+it("a lane that started empty while the project was not reachable gets the project's own work later", async () => {
+  const mine = folder("mine", "init");
+  git(mine, "remote", "set-url", "origin", path.join(root, "not-there.git"));
+  expect(await startIn(mine)).toMatchObject({ startSha: FIRST_COMMIT.oid, notes: [EMPTY_PROJECT_WORDS.startedEmptyOffline] });
+  const lane = path.join(root, "lane");
+  git(mine, "worktree", "add", "-q", "-b", "work", lane, "trunk");
+  write(lane, "mine.txt", "mine");
+  git(lane, "add", ".");
+  git(lane, "commit", "-qm", "mine");
+  const theirs = folder("theirs", "init");
+  write(theirs, "theirs.txt", "theirs");
+  git(theirs, "add", ".");
+  git(theirs, "commit", "-qm", "theirs");
+  git(theirs, "push", "-q", "origin", "trunk");
+  git(mine, "remote", "set-url", "origin", remote);
+  await operations(lane, "work").sync({ laneId: "lane", mode: "merge", baseRef: "trunk" });
+  expect(git(lane, "ls-tree", "--name-only", "HEAD").split("\n")).toEqual(["mine.txt", "theirs.txt"]);
 });

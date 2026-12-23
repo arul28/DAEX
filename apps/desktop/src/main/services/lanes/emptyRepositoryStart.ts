@@ -14,8 +14,8 @@ const REMOTE_LOOK_TIMEOUT_MS = 20_000;
 const FIRST_PUSH_TIMEOUT_MS = 60_000;
 
 export type EmptyRepositoryStart =
-  /** The remote has work, and it is fetched now: resolve the start again. */
-  | { kind: "fetched" }
+  /** There is work now, fetched from the remote or committed here meanwhile: resolve the start again. */
+  | { kind: "has_work" }
   /** The repository has its first commit now, and the lane starts there. */
   | { kind: "started"; branch: string; startRef: string; sha: string; copyFrom: LaneStartFolder | null; notes: string[] }
   /** Not an empty repository, or it can't start this way. */
@@ -73,7 +73,7 @@ export async function startEmptyRepository(
   logger?: Logger,
 ): Promise<EmptyRepositoryStart> {
   const git = (args: string[]) => runGit(args, { cwd: projectRoot, timeoutMs: LOCAL_TIMEOUT_MS });
-  const refs = await git(["for-each-ref", "--count=1", "--format=%(refname)"]);
+  const refs = await git(["for-each-ref", "--count=1", "--format=%(refname)", "refs/heads", "refs/remotes"]);
   if (refs.exitCode !== 0 || refs.stdout.trim()) return { kind: "no" };
   const head = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
   const branch = head.exitCode === 0 ? head.stdout.trim() : "";
@@ -88,7 +88,7 @@ export async function startEmptyRepository(
     return Boolean((await git(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin"])).stdout.trim());
   };
   const remote = await lookAtRemote(projectRoot);
-  if (remote === "has_work" && await fetchedRemoteWork()) return { kind: "fetched" };
+  if (remote === "has_work" && await fetchedRemoteWork()) return { kind: "has_work" };
 
   const files = primary ? await snapshotFolderTree(primary.worktreePath).catch(() => null) : EMPTY_TREE;
   if (files === null || !await writeFirstCommit(projectRoot)) return { kind: "no" };
@@ -97,10 +97,12 @@ export async function startEmptyRepository(
   if (remote === "empty" && isAdeCloudComputer()) {
     pushed = await pushFirstCommit(projectRoot, branch, logger);
     // Refused because somebody was faster: their work is the start.
-    if (!pushed && await lookAtRemote(projectRoot) === "has_work" && await fetchedRemoteWork()) return { kind: "fetched" };
+    if (!pushed && await lookAtRemote(projectRoot) === "has_work" && await fetchedRemoteWork()) return { kind: "has_work" };
   }
 
-  if (!await startBranchAtFirstCommit(projectRoot, branch)) return { kind: "no" };
+  const start = await startBranchAtFirstCommit(projectRoot, branch);
+  if (!start) return { kind: "no" };
+  if (start !== FIRST_COMMIT.oid) return { kind: "has_work" };
   logger?.info("lane.empty_start.started", { branch, remote, pushed, hasFiles: files !== EMPTY_TREE });
   return {
     kind: "started",

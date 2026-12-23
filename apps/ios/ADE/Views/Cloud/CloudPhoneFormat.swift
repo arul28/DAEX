@@ -367,6 +367,7 @@ func cloudLastRun(_ machine: CloudPhoneMachine, now: Date) -> String {
 
 func cloudStateTone(_ machine: CloudPhoneMachine) -> ADEKitTone {
   if machine.unavailable != nil, !machine.isAwake { return .warn }
+  if machine.signedOut { return .warn }
   if let phase = machine.macPhase { return phase.tone }
   if machine.isAwake { return .ok }
   if machine.isMoving { return .warn }
@@ -1089,6 +1090,15 @@ enum CloudMacWords {
   /// `CLOUD_COMPUTER_UNAVAILABLE_SENTENCE`, for a server that sent no message.
   static let unavailableSentence = "This lane's computer isn't available right now, so \(Brand.name) can't wake it or send it messages. The lane, its work and its chats are kept."
   static let unavailableLabel = "Not available"
+  /// `CLOUD_COMPUTER_SIGNED_OUT_LABEL`, `CLOUD_COMPUTER_SIGNED_OUT_SENTENCE` and `CLOUD_COMPUTER_SIGN_IN_LABEL`.
+  static let signedOutLabel = "Signed out"
+  static let signedOutSentence = "It can't run chats until it signs in to \(Brand.name) again. Its files are safe. Signing in stops work that still runs on it."
+  static let signInLabel = "Sign in again"
+  /// A wake that can't bring it back (`CLOUD_COMPUTER_SIGNED_OUT_CONNECT`).
+  static let signedOutConnect = "This computer is signed out of \(Brand.name). Open it in \(Brand.cloudName) and choose \(signInLabel)."
+  /// The chat's line and its empty page while a computer is signed out, or signs in again.
+  static func signedOutTitle(signingIn: Bool) -> String { signingIn ? "Signing in the computer…" : "Computer signed out" }
+  static func signedOutDetail(signingIn: Bool) -> String { signingIn ? "This takes a few minutes. Keep \(Brand.name) open." : signedOutSentence }
 
   /// `CLOUD_MAC_STATE_SENTENCES`, for a state the server sent no message with.
   static func stateSentence(_ state: String) -> String? {

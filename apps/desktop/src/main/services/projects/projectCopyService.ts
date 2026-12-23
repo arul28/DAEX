@@ -1,6 +1,5 @@
 import { ensureDirectory, hasCompleteCheckout } from "./projectScaffoldService";
 import { runGit } from "../git/git";
-import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 import { renameRetryingOnWindowsAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
@@ -72,18 +71,21 @@ async function stat(file: string) {
   }
 }
 
-async function isVerifiedEmptyFreshClone(folder: string, remoteUrl: string): Promise<boolean> {
-  if ((await stat(path.join(folder, ".git", "index.lock"))) !== null) return false;
-  const localRefs = await runGit(["for-each-ref", "--format=%(refname)"], { cwd: folder, timeoutMs: 10_000 });
-  if (localRefs.exitCode !== 0 || localRefs.stdoutTruncated || localRefs.stdout.trim() !== "") return false;
-  const remoteRefs = await runGitWithGithubAuthFallback(
-    ["ls-remote", "--refs", "--heads", "--tags", remoteUrl],
-    { cwd: folder, timeoutMs: 15_000 },
-  );
-  return remoteRefs.exitCode === 0 && !remoteRefs.stdoutTruncated && remoteRefs.stdout.trim() === "";
+/**
+ * A finished copy of a project that had no commit then: no ref at all, and the
+ * branch that Git sets up as a clone's last step. The project itself can have
+ * its first commit by now, from another computer that started beside this one.
+ */
+async function isCopyOfEmptyProject(folder: string): Promise<boolean> {
+  if (await stat(path.join(folder, ".git", "index.lock"))) return false;
+  const read = (args: string[]) => runGit(args, { cwd: folder, timeoutMs: 10_000 });
+  const refs = await read(["for-each-ref", "--count=1", "--format=%(refname)"]);
+  if (refs.exitCode !== 0 || refs.stdout.trim()) return false;
+  const branch = (await read(["symbolic-ref", "--quiet", "--short", "HEAD"])).stdout.trim();
+  return Boolean(branch) && (await read(["config", "--local", "--get", `branch.${branch}.merge`])).exitCode === 0;
 }
 
-async function matches(folder: string, aliases: Set<string>, options?: { emptyFreshCloneRemoteUrl?: string }) {
+async function matches(folder: string, aliases: Set<string>) {
   const dir = await stat(folder);
   if (!dir?.isDirectory() || (process.getuid && dir.uid !== process.getuid())) return false;
   const git = path.join(folder, ".git");
@@ -91,8 +93,7 @@ async function matches(folder: string, aliases: Set<string>, options?: { emptyFr
     || !(await stat(path.join(git, "HEAD")))?.isFile()) return false;
   const origin = parseCodeHostRemote(canonicalGitOriginUrl((await readCheckoutOrigins(folder)).simple));
   if (!origin || !aliases.has(origin.repoKey)) return false;
-  if (await hasCompleteCheckout(folder)) return true;
-  return Boolean(options?.emptyFreshCloneRemoteUrl) && await isVerifiedEmptyFreshClone(folder, options!.emptyFreshCloneRemoteUrl!);
+  return await hasCompleteCheckout(folder) || await isCopyOfEmptyProject(folder);
 }
 
 async function findNearby(parents: Set<string>, aliases: Set<string>) {
@@ -274,7 +275,6 @@ export function createProjectCopyService(deps: {
     const startedAt = Date.now();
     job.done = (async () => {
       let result: CloneProjectResult = { rootPath: root };
-      const freshMatchOpts = plan.placement === "clone" ? { emptyFreshCloneRemoteUrl: plan.url } : undefined;
       if (plan.placement === "clone") {
         ensureDirectory(plan.parent);
         if (pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent) || await stat(root)) throw new Error("The destination changed. Check again.");
@@ -284,7 +284,7 @@ export function createProjectCopyService(deps: {
         try {
           const copied = await executor({ url: plan.url, parentDir: stage, name: path.basename(root) });
           check();
-          if (!(await matches(copied.rootPath, plan.aliases, freshMatchOpts)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
+          if (!(await matches(copied.rootPath, plan.aliases)) || await stat(root) || pathKey(await fs.realpath(plan.parent)) !== pathKey(plan.parent)) {
             throw new Error("Could not verify the copy. Check the destination.");
           }
           check();
@@ -301,7 +301,7 @@ export function createProjectCopyService(deps: {
           await fs.rm(stage, { recursive: true, force: true }).catch(() => logger?.warn("project_copy.cleanup_failed"));
         }
       }
-      if (!(await matches(root, plan.aliases, freshMatchOpts))) throw new Error("The existing checkout changed. Check again.");
+      if (!(await matches(root, plan.aliases))) throw new Error("The existing checkout changed. Check again.");
       check();
       const record = registry.add(root, { catalogVisibility: "recent", registrationSource: "desktop" });
       update("ready", { result: { ...result, projectId: record.projectId, displayName: record.displayName } });

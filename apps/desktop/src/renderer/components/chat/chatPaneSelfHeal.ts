@@ -55,12 +55,15 @@ export function resolveSubagentDisplayStatus(args: {
   standby?: boolean;
   childSessionId?: string | null;
   childStatus?: "running" | "completed" | "failed" | "stopped" | null;
+  /** Set for a helper on another machine: what happens to this chat's machine does not touch it. */
+  childMachineName?: string | null;
   runtimeAlive?: boolean;
   machineRests?: boolean;
   computerGone?: boolean;
 }): SubagentDisplayStatus {
   const base = args.childStatus ?? args.status;
   if (base !== "running") return base;
+  if (args.childMachineName) return "running";
   const hasChildChat = Boolean(args.childSessionId?.trim());
   if (
     (!hasChildChat && args.runtimeAlive === false)
@@ -152,7 +155,8 @@ export function selfHealSubagentSnapshots(
     const childSessionId = paneRowChildSessionId(snapshot);
     const childState = paneChildState(
       childSessionId ? statuses?.get(childSessionId) : undefined,
-      runtimeGone,
+      // A chat on another machine outlives this chat's runtime and computer.
+      runtimeGone && !snapshot.childMachineName,
     );
     if (childState === undefined) return snapshot;
     const terminal = decideOrphanSubagentTerminal({

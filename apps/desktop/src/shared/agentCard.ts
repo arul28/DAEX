@@ -156,6 +156,8 @@ export const AGENT_CARD_LABELS = {
   healthNoReplyShort: (minutes: number) => `No reply for ${minutes} min`,
   healthQuietShort: (minutes: number) => `Quiet for ${minutes} min`,
   healthNotRespondingShort: (minutes: number) => `Not responding for ${minutes} min`,
+  healthRetryingSilentShort: (agent: string) => `Stopped responding. ${agent} is retrying`,
+  healthRetryingErrorShort: (agent: string) => `Could not answer. ${agent} is retrying`,
   healthStuckWaitingShort: "Stuck waiting on a card that never came",
   resumeStoppedShort: "Stopped mid-turn",
   resumeFailedShort: "Turn failed",

@@ -133,7 +133,7 @@ export async function resolveLaneStart(args: {
   /** A repository with no commit at all starts from its remote's work, or from the first commit made now. */
   const emptyRepositoryStart = async (): Promise<ResolvedLaneStart | null> => {
     const empty = await startEmptyRepository(projectRoot, args.primary, args.logger);
-    if (empty.kind === "fetched") return await resolveLaneStart({ ...args, skipFetch: true, fetchedRemote: null });
+    if (empty.kind === "has_work") return await resolveLaneStart({ ...args, skipFetch: true, fetchedRemote: null });
     if (empty.kind === "no") return null;
     return { start, sourceBranch: empty.branch, startRef: empty.startRef, startSha: empty.sha, copyFrom: empty.copyFrom, notes: empty.notes };
   };

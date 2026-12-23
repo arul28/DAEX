@@ -11,6 +11,7 @@ import { createGlobSearchTool } from "./globSearch";
 import { webFetchTool } from "./webFetch";
 import { webSearchTool } from "./webSearch";
 import type { AgentChatApprovalDecision, AgentChatEvent, PendingInputKind, WorkerSandboxConfig } from "../../../../shared/types";
+import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../../../shared/questionOptions";
 import { DEFAULT_WORKER_SANDBOX_CONFIG } from "./workerSandboxDefaults";
 import {
   getErrorMessage,
@@ -2621,7 +2622,7 @@ const askUserToolOptionSchema = z.object({
   value: z.string().optional().describe("Optional stable value to return for this option"),
   description: z.string().optional().describe("Optional short sentence explaining the option"),
   recommended: z.boolean().optional().describe("Whether this option should be highlighted as recommended"),
-  preview: z.string().optional().describe("Optional preview content shown alongside the option"),
+  preview: z.string().optional().describe(OPTION_PREVIEW_TOOL_DESCRIPTION),
   previewFormat: z.enum(["markdown", "html"]).optional().describe("Preview rendering format"),
 });
 
