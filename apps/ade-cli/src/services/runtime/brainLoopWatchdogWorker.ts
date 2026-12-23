@@ -571,8 +571,9 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       }
 
       if (evaluation.blocked) {
-        // A freeze the machine caused is waited out (see brainLoopFreezeCause);
-        // only the brain's own freeze, or a wait past the ceiling, restarts it.
+        // A freeze the machine caused is waited out (see brainLoopFreezeCause),
+        // and so is any freeze right after a wake; only the brain's own freeze
+        // at another time, or a wait past the ceiling, restarts it.
         // Judged again every tick: a freeze that outlasts the machine's trouble
         // is the brain's own.
         const usage = usageNow();

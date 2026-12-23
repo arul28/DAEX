@@ -36,7 +36,7 @@ export class ExclusiveFileLockTimeoutError extends Error {}
 // instead of the permission error the user could act on. EBUSY stays: it is what
 // a sharing-mode conflict from an antivirus scanner holding the file surfaces as,
 // and that one genuinely does resolve on its own.
-export function isExclusiveFileLockContention(error: unknown): boolean {
+function isExclusiveFileLockContention(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code;
   if (code === "EEXIST") return true;
   if (process.platform !== "win32") return false;

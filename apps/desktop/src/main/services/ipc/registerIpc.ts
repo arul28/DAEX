@@ -14727,6 +14727,7 @@ export function registerIpc({
   });
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
+    await accountBridge.waitUntilSignOutCanSave();
     const status = accountBridge.signOut();
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);

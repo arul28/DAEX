@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "../git/git";
+import { isWindowsTransientLockError } from "../shared/layers/layerFileIo";
 import { releaseLockFile, tryClaimLockFile } from "../shared/lockFile";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import { writeFileAtomicAsync } from "../state/durableFile";
@@ -198,10 +199,9 @@ function writeManifest(
   );
 }
 
-function isSkillsLockContention(code: string | undefined): boolean {
-  if (code === "EEXIST") return true;
-  // On Windows, opening a delete-pending lock file fails with EPERM/EACCES/EBUSY.
-  return process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
+function isSkillsLockContention(error: unknown): boolean {
+  // On Windows, opening a delete-pending lock file fails with a transient lock error.
+  return (error as NodeJS.ErrnoException).code === "EEXIST" || isWindowsTransientLockError(error);
 }
 
 async function acquireSkillsLock(skillsDir: string, signal?: AbortSignal): Promise<() => void> {
@@ -209,7 +209,7 @@ async function acquireSkillsLock(skillsDir: string, signal?: AbortSignal): Promi
   const deadline = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
   while (true) {
     if (signal?.aborted) throw new Error("App Store Connect skills sync aborted.");
-    const attempt = tryClaimLockFile(lockPath, (error) => isSkillsLockContention((error as NodeJS.ErrnoException).code));
+    const attempt = tryClaimLockFile(lockPath, isSkillsLockContention);
     if (!("heldError" in attempt)) return () => releaseLockFile(attempt);
     if (Date.now() >= deadline) {
       throw new Error("Timed out waiting for another App Store Connect skills sync to finish.");

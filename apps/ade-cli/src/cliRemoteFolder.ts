@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { lockOwnerIsGone } from "../../desktop/src/main/services/shared/lockFile";
+import { ownProcessStartId, writerProcessState } from "../../desktop/src/main/services/shared/lockFile";
 import { pathComparisonKey } from "../../desktop/src/main/services/shared/pathCompare";
 import { pathIsWithinRoot } from "../../desktop/src/shared/pathContainment";
 import { findProjectRoots, getGitRemote, isRecord, type JsonObject } from "./cli";
@@ -324,15 +324,6 @@ export function rememberFolderRouteProject(machine: string, folderId: string, pr
   }
 }
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
 /** A follower refreshes its lock this often; one not refreshed for `FOLLOW_LOCK_STALE_MS` is gone. */
 const FOLLOW_HEARTBEAT_MS = 60_000;
 const FOLLOW_LOCK_STALE_MS = 5 * 60_000;
@@ -340,14 +331,20 @@ const FOLLOW_LOCK_STALE_MS = 5 * 60_000;
 /**
  * The pid of a live follower in a lock file, or null. A lock nobody
  * refreshed lately was left by a follower that was killed or crashed: its pid
- * may name another process by now, so it is never trusted.
+ * may name another process by now, so it is never trusted. `certain` is false
+ * when the OS did not say whether it is that same process.
  */
-function lockHolder(lock: string): number | null {
+function lockHolder(lock: string): { pid: number; certain: boolean } | null {
   try {
     if (Date.now() - fs.statSync(lock).mtimeMs > FOLLOW_LOCK_STALE_MS) return null;
-    const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown; startedAt?: unknown };
+    const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown; startId?: unknown; startedAt?: unknown };
     if (typeof held.pid !== "number" || held.pid === process.pid) return null;
-    return lockOwnerIsGone({ id: null, pid: held.pid, startId: null, createdAtMs: Date.parse(String(held.startedAt)) }) ? null : held.pid;
+    const state = writerProcessState({
+      pid: held.pid,
+      startId: typeof held.startId === "string" ? held.startId : null,
+      createdAtMs: Date.parse(String(held.startedAt)),
+    });
+    return state === "gone" ? null : { pid: held.pid, certain: state === "running" };
   } catch {
     return null;
   }
@@ -356,7 +353,7 @@ function lockHolder(lock: string): number | null {
 /** The pid of a follower already keeping this folder in step with this Mac, or null. */
 export function runningFollower(machine: string, root: string): number | null {
   try {
-    return lockHolder(followLockPath(machine, remoteFolderId(root)));
+    return lockHolder(followLockPath(machine, remoteFolderId(root)))?.pid ?? null;
   } catch {
     return null;
   }
@@ -364,7 +361,13 @@ export function runningFollower(machine: string, root: string): number | null {
 
 /** Takes the follower lock for this process; false when a live follower holds it. */
 function takeFollowLock(lock: string, held: FollowerKeeps): boolean {
-  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), mode: held.mode, appPath: held.appPath });
+  const body = JSON.stringify({
+    pid: process.pid,
+    startId: ownProcessStartId() ?? undefined,
+    startedAt: new Date().toISOString(),
+    mode: held.mode,
+    appPath: held.appPath,
+  });
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       fs.writeFileSync(lock, body, { flag: "wx" });
@@ -477,10 +480,11 @@ export function stopFolderFollower(machine: string, root: string): boolean {
   } catch {
     return false;
   }
-  const pid = lockHolder(lock);
-  if (!pid) return false;
+  const holder = lockHolder(lock);
+  // Never end a process that only has the follower's pid. Windows cannot tell, so there the fresh heartbeat decides.
+  if (!holder || (!holder.certain && process.platform !== "win32")) return false;
   try {
-    process.kill(pid);
+    process.kill(holder.pid);
   } catch {
     return false;
   }

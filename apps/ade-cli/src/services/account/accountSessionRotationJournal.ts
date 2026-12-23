@@ -19,7 +19,7 @@
 
 import { CredentialFileLockTimeoutError } from "../credentials/credentialFileIo";
 import type { SyncCredentialStore } from "../credentials/credentialStore";
-import { lockOwnerIsGone } from "../../../../desktop/src/main/services/shared/lockFile";
+import { ownProcessStartId, writerProcessIsGone } from "../../../../desktop/src/main/services/shared/lockFile";
 import {
   supportsAtomicCredentialUpdate,
   updateCredentialKeySync,
@@ -50,6 +50,8 @@ export type RotationJournalEntry = {
   oldRefreshTokenHash: string;
   startedAt: string;
   pid: number;
+  /** See `processStartId`; null in an older build's entry and on Windows. */
+  startId?: string | null;
   source: AccountSessionMutationSource | null;
   userId: string | null;
 };
@@ -84,6 +86,7 @@ export function parseRotationJournal(
       oldRefreshTokenHash,
       startedAt,
       pid: typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) ? parsed.pid : 0,
+      startId: readNonEmptyString(parsed.startId),
       source: source === "brain" || source === "cli" || source === "desktop" ? source : null,
       userId: readNonEmptyString(parsed.userId),
     };
@@ -150,7 +153,7 @@ type BeginDecision =
 export function createRotationJournal(args: RotationJournalArgs): RotationJournal {
   const ownerRuns = (entry: RotationJournalEntry): boolean => args.pidAlive
     ? args.pidAlive(entry.pid)
-    : entry.pid > 0 && !lockOwnerIsGone({ id: null, pid: entry.pid, startId: null, createdAtMs: Date.parse(entry.startedAt) });
+    : entry.pid > 0 && !writerProcessIsGone({ pid: entry.pid, startId: entry.startId, createdAtMs: Date.parse(entry.startedAt) });
 
   const read = (): RotationJournalEntry | null => {
     try {
@@ -164,15 +167,18 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
     }
   };
 
-  const serialize = (entry: { oldRefreshTokenHash: string; userId: string | null }): string =>
-    JSON.stringify({
+  const serialize = (entry: { oldRefreshTokenHash: string; userId: string | null }): string => {
+    const startId = args.pid === process.pid ? ownProcessStartId() : null;
+    return JSON.stringify({
       version: 1,
       oldRefreshTokenHash: entry.oldRefreshTokenHash,
       startedAt: new Date(args.now()).toISOString(),
       pid: args.pid,
+      ...(startId ? { startId } : {}),
       source: args.source,
       userId: entry.userId,
     });
+  };
 
   const decide = (
     existing: RotationJournalEntry | null,
@@ -271,6 +277,7 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
         return finalizeBegin(decide(read(), entry), entry);
       }
 
+      const next = serialize(entry);
       let decision: BeginDecision | undefined;
       updateCredentialKeySync(
         args.credentialStore,
@@ -280,7 +287,7 @@ export function createRotationJournal(args: RotationJournalArgs): RotationJourna
           if (decision.kind === "peer_in_flight" || decision.kind === "already_ours") {
             return undefined;
           }
-          return serialize(entry);
+          return next;
         },
       );
       if (!decision) {

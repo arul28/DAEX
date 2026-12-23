@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 import type { AccountAuthService } from "./accountAuthService";
+import { createUnsavedSessionSpare } from "./accountUnsavedSession";
 import {
   DEFAULT_ADE_CLERK_ISSUER,
   DEFAULT_ADE_CLERK_JWKS_URL,
@@ -170,6 +171,16 @@ describe("getSharedAccountAuthService resolves CLERK OAuth config as an atomic p
     } finally {
       save.mockRestore();
     }
+  });
+
+  it("keeps a newer unsaved sign-in when an older one is dropped", () => {
+    const spare = createUnsavedSessionSpare(new EncryptedFileCredentialStore({ secretsDir: uniqueSecretsDir() }));
+    spare.keep("second refresh", "second stored");
+    spare.drop("first stored");
+    expect(spare.read("second stored")).toBe("second refresh");
+    expect(spare.read("first stored")).toBeNull();
+    spare.drop("second stored");
+    expect(spare.read("second stored")).toBeNull();
   });
 
   it("does not combine an issuer from one project with a clientId from another", async () => {

@@ -13,6 +13,7 @@ import {
   type WindowsLockRetryOptions,
 } from "./layerFileIo";
 import { lockOwnerIsGone, ownProcessStartId } from "../lockFile";
+import { processWide } from "../processWide";
 import {
   hasConfiguredPublicKeys,
   parseAndVerifyLayerManifest,
@@ -48,8 +49,8 @@ import {
 /**
  * Atomic on-disk store for signed JS/skills layers under `<adeHome>/layers/<component>/`.
  *
- * Pure Node built-ins only (`node:crypto`, `node:fs`, `node:path`) — zero
- * Electron or product-specific imports. Uses temp-write + fsync + atomic rename
+ * Node built-ins and the shared lock and file helpers only — zero Electron or
+ * product-specific imports. Uses temp-write + fsync + atomic rename
  * with Windows transient file-lock retries (`EPERM`/`EACCES`/`EBUSY`) and `.lkg`
  * recovery so a crash or corrupt `state.json` fails closed to the built-in bundle.
  */
@@ -61,8 +62,11 @@ const STAGING_DIR_NAME = "staging";
 const STATE_LOCK_FILENAME = ".state.lock";
 const STATE_LOCK_REAP_PREFIX = ".state.lock.reap-";
 const STATE_LOCK_MAX_REAP_GENERATIONS = 8;
-const PROCESS_REAP_NONCE = crypto.randomBytes(8).toString("hex");
+const PROCESS_REAP_NONCE = processWide("layerStore.nonce", () => crypto.randomBytes(8).toString("hex"));
+const heldStateLockTokens = processWide("layerStore.held", () => new Set<string>());
 const STATE_LOCK_EMPTY_STALE_MS = 2_000;
+/** A claim whose record took this long to write is given up: another process may be removing it as empty. */
+const STATE_LOCK_CLAIM_LIMIT_MS = 1_000;
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_POLL_WAITS_MS = [2, 5, 10, 20, 35, 50] as const;
 const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -140,12 +144,19 @@ function inspectStaleLock(lockPath: string, currentRealMs: number): { stale: boo
   // from an earlier process that had the same id.
   if (holderPid === process.pid) return { stale: !raw.includes(`\n${PROCESS_REAP_NONCE}\n`), content: raw };
   return {
-    stale: lockOwnerIsGone({ id: null, pid: holderPid, startId, createdAtMs: stampedMs > 0 ? stampedMs : Number.NaN }),
+    stale: lockOwnerIsGone(
+      { id: null, pid: holderPid, startId, createdAtMs: stampedMs > 0 ? stampedMs : stat.mtimeMs },
+      { heldBriefly: true },
+    ),
     content: raw,
   };
 }
 
 /**
+ * The same takeover as `lockFile.ts`, kept apart because this lock is not
+ * JSON: an older build reads line 1 as the process id, and would never remove
+ * a lock it cannot read that from.
+ *
  * Serializes stale-lock reclamation through generation-numbered guard files
  * keyed to the dead lock's content hash (`.state.lock.reap-<digest>-<gen>`).
  *
@@ -585,11 +596,16 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       let fd: number | null = null;
       let createdClaim = false;
       try {
+        const claimedAtMs = Date.now();
         fd = fs.openSync(stateLockPath, "wx", 0o600);
         createdClaim = true;
         fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n${PROCESS_REAP_NONCE}\n${ownProcessStartId() ?? ""}\n`, "utf8");
+        const isLate = Math.abs(Date.now() - claimedAtMs) > STATE_LOCK_CLAIM_LIMIT_MS;
+        // Through the open file, which is ours in any case: empty again, it is reaped by its age.
+        if (isLate) fs.ftruncateSync(fd, 0);
         fs.closeSync(fd);
         fd = null;
+        if (isLate) continue;
         // Verify our claim was not reaped as an empty file during a pause
         // between `openSync("wx")` and `writeFileSync` before entering the
         // critical section.
@@ -600,6 +616,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           confirmed = false;
         }
         if (confirmed) {
+          heldStateLockTokens.add(token);
           return { token, reapedStale };
         }
         continue;
@@ -641,6 +658,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
             if (
               existingRaw.startsWith(`${process.pid}\n`)
               && existingRaw.includes(`\n${PROCESS_REAP_NONCE}\n`)
+              && !heldStateLockTokens.has(existingRaw.split("\n")[2]!)
             ) {
               retryWindowsSyncLock(() => fs.unlinkSync(stateLockPath));
               continue;
@@ -668,6 +686,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   };
 
   const releaseStateLock = (lease: { token: string; reapedStale: boolean }): void => {
+    heldStateLockTokens.delete(lease.token);
     try {
       const raw = fs.readFileSync(stateLockPath, "utf8");
       if (!raw.includes(lease.token)) {

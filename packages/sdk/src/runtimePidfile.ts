@@ -126,12 +126,15 @@ export type ReclaimOptions = {
 };
 
 /**
- * How far from the pidfile timestamp a genuine runtime may have started. Our
- * runtime starts a beat BEFORE its pidfile is written (the file lands only
- * after a successful connect), and a clock can be corrected in between, so a
- * small skew is normal; minutes of it are not.
+ * How long before its pidfile a genuine runtime may have started: the file
+ * lands only after a successful connect, which a busy computer delays.
  */
-const START_TIME_TOLERANCE_MS = 120_000;
+const START_BEFORE_RECORD_MS = 120_000;
+/**
+ * How long after it. A process that got the pid later always started after the
+ * record, so this only covers rounding and a small clock correction.
+ */
+const START_AFTER_RECORD_MS = 5_000;
 
 const DEFAULT_TERMINATE_GRACE_MS = 3_000;
 
@@ -240,10 +243,10 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
   // home), the process is alive, and nothing answers the socket — every check
   // above passes and we SIGTERM, then SIGKILL, an innocent process. Silently.
   //
-  // A process that started long before our record was written, or any time after
-  // it, cannot be the process our record describes. If the start time cannot be read at all we decline to
-  // kill: an unverified pid stays alive, because a leaked runtime is recoverable
-  // and killing the wrong process is not.
+  // A process that started minutes before our record was written, or after it,
+  // cannot be the process our record describes. If the start time cannot be read at all
+  // we decline to kill: an unverified pid stays alive, because a leaked runtime is
+  // recoverable and killing the wrong process is not.
   const startedAt = Date.parse(record.startedAt);
   const processStart = await readProcessStart(record.pid, options.processStartedAt);
   if (!processStart) {
@@ -253,7 +256,8 @@ export async function reclaimStaleRuntime(options: ReclaimOptions): Promise<Recl
       reason: "could not read the process start time to confirm the pid was not recycled",
     };
   }
-  if (Number.isFinite(startedAt) && Math.abs(processStart.getTime() - startedAt) > START_TIME_TOLERANCE_MS) {
+  const startedAfterRecordMs = processStart.getTime() - startedAt;
+  if (startedAfterRecordMs > START_AFTER_RECORD_MS || startedAfterRecordMs < -START_BEFORE_RECORD_MS) {
     await removeRuntimePidfile(home);
     return {
       action: "left",

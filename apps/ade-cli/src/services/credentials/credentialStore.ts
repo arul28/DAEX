@@ -151,7 +151,7 @@ export type SyncCredentialStore = CredentialStore & {
    * must not fail: that write then has nothing to wait for. False when a live
    * process kept the lock for the whole wait. Never throws.
    */
-  waitUntilWritable?(key: string): Promise<boolean>;
+  waitUntilWritable?(key: string, timeoutMs?: number): Promise<boolean>;
   /**
    * A stable name for the storage behind this store, equal for every store
    * object over the same file. Callers that coordinate across instances (the
@@ -1125,17 +1125,45 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       }, { timeoutMs: READ_LOCK_TIMEOUT_MS });
     } catch (error) {
       if (!(error instanceof CredentialFileLockTimeoutError)) throw error;
-      // Another process is busy with the file. This read writes nothing, and
-      // every writer replaces the file whole, so it needs no lock. The next
-      // read makes the repairs this one leaves.
-      return this.readAll({ forWrite: false, rebind: false })[normalized] ?? null;
+      return this.readWithoutLock(normalized);
     }
   }
 
-  async waitUntilWritable(): Promise<boolean> {
+  /**
+   * A read while another process is busy with the file. It writes nothing, and
+   * every writer replaces the file whole, so it needs no lock. The next read
+   * makes the repairs this one leaves. A key that is not here can still be in
+   * a set-aside store that only the locked read merges back, so that reads as
+   * "unreadable" and not as a computer that has no such key.
+   */
+  private readWithoutLock(key: string): string | null {
+    let hasMachineKey = false;
+    try {
+      hasMachineKey = readMachineKeyIfExists(this.machineKeyPath) !== null;
+    } catch {
+      // The other process is writing it right now.
+    }
+    // Without the key, `readAll` would make one, and that needs the lock.
+    const value = hasMachineKey ? this.readAll({ forWrite: false, rebind: false })[key] ?? null : null;
+    if (value !== null) return value;
+    const setAside = readCredentialStoreQuarantine(this.credentialsPath);
+    const isHidden = hasMachineKey
+      ? Boolean(setAside?.recoverable && !quarantineHasExpired(setAside))
+      : fs.existsSync(this.credentialsPath);
+    if (isHidden) {
+      this.lastReadState = "unreadable";
+      this.lastReadFailureReason = "no_os_key_material";
+    } else if (!hasMachineKey) {
+      this.lastReadState = "missing";
+      this.lastReadFailureReason = null;
+    }
+    return null;
+  }
+
+  async waitUntilWritable(_key: string, timeoutMs?: number): Promise<boolean> {
     if (this.storeFolderMissing()) return true;
     try {
-      await this.withLockAsync(() => undefined);
+      await this.withLockAsync(() => undefined, { timeoutMs });
       return true;
     } catch (error) {
       // Any other failure (a full disk) is for the write itself to report.
@@ -1534,9 +1562,9 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
       // synchronous PowerShell spawn budgeted at 30 s, and one that has to
       // create the key spawns twice (protect, then unprotect). This path can
       // take up to two uncached reads — the failing one above plus the
-      // refreshed one below — while holding the credential file lock, whose
-      // peer timeout is 15 s, so a peer process can see "Timed out waiting for
-      // ADE credential store lock" during a recovery. The common case is
+      // refreshed one below — while holding the credential file lock, for
+      // which a peer waits 3 s (synchronous) or 15 s, so a peer process can see
+      // "Timed out waiting for DAEX credential store lock" during a recovery. The common case is
       // cheaper: the failing read is usually served from cache, which is the
       // premise of the self-heal. Accepted because the alternative is no
       // self-heal at all; raising the lock timeout or moving key-material reads

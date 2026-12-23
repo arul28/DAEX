@@ -8,6 +8,7 @@ import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
 import { canonicalizePosixPath, pathKey } from "../shared/pathCompare";
+import { processWide } from "../shared/processWide";
 import { readVolumeSpace } from "../storage/volume";
 import { parseDatabaseCopyName } from "../startupRecovery/goBackPlan";
 import { writeFileAtomic } from "./durableFile";
@@ -287,7 +288,7 @@ const SNAPSHOT_HEADROOM_BYTES = 256 * 1024 * 1024;
 const SNAPSHOT_PAGES_PER_STEP = 256;
 
 /** The copies this process is writing now. */
-const snapshotTempsInUse = new Set<string>();
+const snapshotTempsInUse = processWide("dbCompatRecord.snapshotTemps", () => new Set<string>());
 
 /**
  * Removes half-written snapshots left by a process that was killed mid-copy.

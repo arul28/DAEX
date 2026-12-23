@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import {
-  isLockHeldByThisProcess,
   releaseLockFile,
   tryClaimLockFile,
   type LockFileClaim,
@@ -20,7 +19,7 @@ import {
  */
 
 /**
- * How long a writer waits for the credential-file lock before giving up.
+ * How long a writer that waits asynchronously does so before giving up.
  *
  * Exported because cross-process protocols layered on the credential store have
  * to out-wait it. In particular the account service polls for a peer's rotated
@@ -611,8 +610,6 @@ export function withCredentialFileLock<T>(
   try {
     claim = tryClaimCredentialLock(lockPath, deadline);
     while (claim === null) {
-      // Async work in this process has it, and cannot finish while this blocks.
-      if (isLockHeldByThisProcess(lockPath)) throw new CredentialFileLockTimeoutError();
       sleepSync(LOCK_RETRY_MS);
       claim = tryClaimCredentialLock(lockPath, deadline);
     }
@@ -640,7 +637,7 @@ export function withCredentialFileLock<T>(
  */
 export async function withCredentialFileLockAsync<T>(
   lockPath: string,
-  fn: () => T | Promise<T>,
+  fn: () => T,
   options: { timeoutMs?: number } = {},
 ): Promise<T> {
   await ensureDirMode700Async(path.dirname(lockPath));
@@ -650,11 +647,10 @@ export async function withCredentialFileLockAsync<T>(
     await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
     claim = tryClaimCredentialLock(lockPath, deadline);
   }
+  // The holder that a synchronous caller gave up on is done.
+  lastSyncTimeouts.delete(lockPath);
   try {
-    const result = fn();
-    // Awaiting a plain value would hold the lock across a turn, where a
-    // synchronous caller in this process could ask for it.
-    return result instanceof Promise ? await result : result;
+    return fn();
   } finally {
     releaseLockFile(claim);
   }

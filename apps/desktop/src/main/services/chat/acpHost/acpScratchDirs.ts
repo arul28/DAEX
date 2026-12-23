@@ -19,6 +19,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { processWide } from "../../shared/processWide";
 
 const SCRATCH_ROOT_NAME = "ade-agent-tmp";
 const OWNER_PATTERN = /^(\d+)-[a-z0-9]+-[0-9a-f]+$/;
@@ -28,7 +29,7 @@ export function acpScratchRoot(): string {
 }
 
 /** The directories this process handed out. Any other under its pid is from an earlier process with the same pid. */
-const ownDirNames = new Set<string>();
+const ownDirNames = processWide("acpScratchDirs.own", () => new Set<string>());
 
 /** A fresh path for one launch. Nothing is created until the spawn. */
 export function allocateAcpScratchDir(provider: string): string {

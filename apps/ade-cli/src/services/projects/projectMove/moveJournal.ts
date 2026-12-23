@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "../../../../../desktop/src/main/services/state/durableFile";
-import { lockOwnerIsGone } from "../../../../../desktop/src/main/services/shared/lockFile";
+import { writerProcessIsGone } from "../../../../../desktop/src/main/services/shared/lockFile";
 import { pathsEqual } from "../../../../../desktop/src/main/services/shared/pathCompare";
 import type { ProjectMoveRecord } from "../../../../../desktop/src/shared/types/projectMove";
 import { resolveMachineAdeDir } from "../machineLayout";
@@ -72,12 +72,12 @@ export function markMoveActive(moveId: string, active: boolean): void {
  * an unrelated process by now: after a reboot (a power cut mid-copy), or when
  * that process started after the move did.
  */
-export function isMoveProcessAlive(record: Pick<ProjectMoveRecord, "moveId" | "pid" | "bootMinute" | "startedAt">): boolean {
+export function isMoveProcessAlive(record: Pick<ProjectMoveRecord, "moveId" | "pid" | "bootMinute" | "startId" | "startedAt">): boolean {
   const { pid } = record;
   if (!pid) return false;
   if (pid === process.pid) return activeMoveIds.has(record.moveId);
-  if (record.bootMinute != null && Math.abs(record.bootMinute - currentBootMinute()) > 1) return false;
-  return !lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: record.startedAt });
+  if (!record.startId && record.bootMinute != null && Math.abs(record.bootMinute - currentBootMinute()) > 1) return false;
+  return !writerProcessIsGone({ pid, startId: record.startId, createdAtMs: record.startedAt });
 }
 
 function recordPath(moveId: string): string {

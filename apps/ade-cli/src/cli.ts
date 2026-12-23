@@ -49605,14 +49605,17 @@ async function runAccountLogin(
     }
 
     const finishSignedIn = async (authStatus: JsonObject): Promise<{ output: string; exitCode: number }> => {
-      // The sign-in counts only once the brain reads it back from this
-      // computer: a brain that could not save it knows it from memory alone.
-      const saved = await runAccountAction("status").catch(() => null);
-      if (saved?.signedIn !== true) {
+      // "Signed in" is what the next command will find, not what this sign-in
+      // said about itself: an older brain can answer that without a saved session.
+      const saved = await runAccountAction("status");
+      const isAnotherAccount = asString(saved.userId) !== null
+        && asString(authStatus.userId) !== null
+        && asString(saved.userId) !== asString(authStatus.userId);
+      if (saved.signedIn !== true || isAnotherAccount) {
         process.stderr.write(
-          `${BRAND.NAME} could not save your sign-in on this computer, so you are not signed in. Run \`daex login\` again.\n`,
+          `${BRAND.NAME} could not save your sign-in on this computer${isAnotherAccount ? ", so the earlier account is still signed in" : ", so you are not signed in"}. Run \`daex login\` again.\n`,
         );
-        return { output: formatOutput(saved ?? { signedIn: false }, options, "account-auth"), exitCode: 1 };
+        return { output: formatOutput(saved, options, "account-auth"), exitCode: 1 };
       }
       const identity = asString(authStatus.email)
         ?? asString(authStatus.name)

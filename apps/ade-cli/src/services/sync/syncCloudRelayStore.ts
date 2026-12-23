@@ -2,8 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHmac, randomBytes } from "node:crypto";
 import { safeJsonParse } from "../../../../desktop/src/main/services/shared/utils";
-import { isExclusiveFileLockContention } from "../../lib/exclusiveFileLock";
-import { releaseLockFile, tryClaimLockFile, type LockFileClaim } from "../../../../desktop/src/main/services/shared/lockFile";
+import { ExclusiveFileLockTimeoutError, withExclusiveFileLockSync } from "../../lib/exclusiveFileLock";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { DEFAULT_ADE_TUNNEL_RELAY_URL } from "../../../../desktop/src/shared/accountDirectory";
 import { FileStampedMemo, readTextIfExists } from "../../lib/fileStampedMemo";
@@ -30,7 +29,6 @@ export type SyncRelayPreference = {
 };
 
 const IDENTITY_CONFIG_LOCK_WAIT_MS = 2_000;
-const IDENTITY_CONFIG_LOCK_RETRY_MS = 10;
 
 /**
  * Sibling copy of the identity file, rewritten after every successful write.
@@ -371,7 +369,6 @@ export function createSyncCloudRelayStore(args: {
   const rotationLockPath = `${args.filePath}.rotate.lock`;
   const backupPath = `${args.filePath}${IDENTITY_BACKUP_SUFFIX}`;
   const lockWaitMs = Math.max(0, args.lockWaitMs ?? IDENTITY_CONFIG_LOCK_WAIT_MS);
-  const lockWaiter = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   const now = args.now ?? Date.now;
   const log = args.logger;
   /** This store has checked the backup once (each new store does, as before). */
@@ -602,17 +599,6 @@ export function createSyncCloudRelayStore(args: {
     };
   };
 
-  const acquireRotationLockWithWait = (waitMs: number): LockFileClaim | null => {
-    const deadline = Date.now() + Math.max(0, waitMs);
-    while (true) {
-      const attempt = tryClaimLockFile(rotationLockPath, isExclusiveFileLockContention, { heldBriefly: true });
-      if (!("heldError" in attempt)) return attempt;
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) return null;
-      Atomics.wait(lockWaiter, 0, 0, Math.min(IDENTITY_CONFIG_LOCK_RETRY_MS, remainingMs));
-    }
-  };
-
   const busyError = (): Error =>
     new Error(`The ${BRAND.NAME} Relay configuration is being updated by another live ${BRAND.NAME} process.`);
 
@@ -701,29 +687,28 @@ export function createSyncCloudRelayStore(args: {
     // The constructor makes the folder once per process; a write must not
     // fail because something removed it since.
     fs.mkdirSync(secretsDir, { recursive: true });
-    const lease = acquireRotationLockWithWait(waitMs);
-    if (!lease) {
+    try {
+      return withExclusiveFileLockSync(rotationLockPath, () => {
+        // Read only after acquiring the shared lock so every whole-file update
+        // is based on the latest identity, relay URL, and budgets.
+        const current = resolve();
+        const outcome = update(current.state);
+        if (current.needsWrite || outcome.changed) {
+          write(outcome.state);
+          // Logged only after the write lands: an event announcing an identity
+          // that failed to persist would be worse than silence.
+          if (current.event) logIdentityEvent(current.event);
+          if (outcome.event) logIdentityEvent(outcome.event);
+        }
+        // What the file now holds, so every store in this process sees a
+        // rotation or a repair on its very next read.
+        identityMemo.remember(identityKey, outcome.state);
+        return { state: outcome.state, result: outcome.result };
+      }, { waitMs, label: "the relay identity lock" });
+    } catch (error) {
+      if (!(error instanceof ExclusiveFileLockTimeoutError)) throw error;
       if (onLocked) return onLocked();
       throw busyError();
-    }
-    try {
-      // Read only after acquiring the shared lock so every whole-file update
-      // is based on the latest identity, relay URL, and budgets.
-      const current = resolve();
-      const outcome = update(current.state);
-      if (current.needsWrite || outcome.changed) {
-        write(outcome.state);
-        // Logged only after the write lands: an event announcing an identity
-        // that failed to persist would be worse than silence.
-        if (current.event) logIdentityEvent(current.event);
-        if (outcome.event) logIdentityEvent(outcome.event);
-      }
-      // What the file now holds, so every store in this process sees a
-      // rotation or a repair on its very next read.
-      identityMemo.remember(identityKey, outcome.state);
-      return { state: outcome.state, result: outcome.result };
-    } finally {
-      releaseLockFile(lease);
     }
   };
 

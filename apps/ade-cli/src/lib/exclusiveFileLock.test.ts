@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   lockOwnerIsGone,
   processStartId,
@@ -52,23 +52,6 @@ describe("withExclusiveFileLock", () => {
     await Promise.all([first, second]);
 
     expect(events).toEqual(["first:start", "first:end", "second"]);
-    expect(fs.existsSync(lockPath)).toBe(false);
-  });
-
-  it("reaps a lock whose recorded pid was reused by a live process", async () => {
-    const lockPath = tempLockPath();
-    // The pid is alive, but it cannot be the writer: the lock predates this
-    // boot, so whichever identity rule answers, the holder is gone.
-    fs.writeFileSync(lockPath, JSON.stringify({ id: "older-owner", pid: process.pid }));
-    const beforeBoot = new Date(Date.now() - os.uptime() * 1_000 - 120_000);
-    fs.utimesSync(lockPath, beforeBoot, beforeBoot);
-    let ran = false;
-
-    await withExclusiveFileLock(lockPath, async () => {
-      ran = true;
-    }, { waitMs: 1_000, label: "test lock" });
-
-    expect(ran).toBe(true);
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 
@@ -123,16 +106,17 @@ describe("the owner of a lock file", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("tells a live holder from a later process with the same id", () => {
+  // Windows tells by the open file instead, as the next test shows.
+  it.skipIf(process.platform === "win32")("tells a live holder from a later process with the same id", () => {
     const pid = peer.pid!;
     const startId = processStartId(pid);
-    // Held for hours by a process that still runs: never taken, whatever its age.
-    expect(lockOwnerIsGone({ id: "a", pid, startId, createdAtMs: Date.now() - 14 * HOUR_MS })).toBe(false);
-    if (process.platform === "win32") return;
+    const createdAtMs = Date.now() - 14 * HOUR_MS;
     expect(startId).not.toBeNull();
-    expect(lockOwnerIsGone({ id: "a", pid, startId: `${startId}0`, createdAtMs: Date.now() - 14 * HOUR_MS })).toBe(true);
+    // Held for hours by a process that still runs: never taken, whatever its age.
+    expect(lockOwnerIsGone({ id: "a", pid, startId, createdAtMs })).toBe(false);
+    expect(lockOwnerIsGone({ id: "a", pid, startId: `${startId}0`, createdAtMs })).toBe(true);
     // An older build's lock names no start: written before this process began, so not by it.
-    expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() - 14 * HOUR_MS })).toBe(true);
+    expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs })).toBe(true);
     expect(lockOwnerIsGone({ id: null, pid, startId: null, createdAtMs: Date.now() + HOUR_MS })).toBe(false);
   });
 
@@ -141,6 +125,8 @@ describe("the owner of a lock file", () => {
 
     peer.kill("SIGKILL");
     await new Promise((resolve) => peer.once("exit", resolve));
+    // A lock younger than a second is waited for in any case.
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: peer.pid, createdAt: new Date(Date.now() - 5_000).toISOString() }));
 
     const claim = tryClaimLockFile(lockPath, isExists) as LockFileClaim;
     expect(claim).toHaveProperty("id");
@@ -148,5 +134,27 @@ describe("the owner of a lock file", () => {
     expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
     releaseLockFile(claim);
     expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  // Windows never removes a lock that is open, so there nobody can take it over meanwhile.
+  it.skipIf(process.platform === "win32")("gives its claim up after a pause in which another process took the lock over", () => {
+    const now = Date.now;
+    let pausedMs = 0;
+    const other = JSON.stringify({ id: "other", pid: process.ppid, startId: processStartId(process.ppid) });
+    // The computer sleeps right after the file is made and before its owner is in it.
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+      if (pausedMs === 0 && fs.existsSync(lockPath)) {
+        pausedMs = 60_000;
+        fs.unlinkSync(lockPath);
+        fs.writeFileSync(lockPath, other);
+      }
+      return now() + pausedMs;
+    });
+    try {
+      expect(tryClaimLockFile(lockPath, isExists)).toHaveProperty("heldError");
+      expect(fs.readFileSync(lockPath, "utf8")).toBe(other);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
