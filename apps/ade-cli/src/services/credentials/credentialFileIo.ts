@@ -217,8 +217,8 @@ const NO_HARD_LINKS_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS",
 
 /**
  * Creates the file with `contents`, whole and on the disk, or throws EEXIST and
- * leaves the one that is there. A power cut never leaves an empty file: the
- * name is made only after the flush.
+ * leaves the one that is there. The name is made only after the flush, so a
+ * power cut leaves no empty file (a disk without hard links still can, see below).
  */
 export function createFileDurable(filePath: string, contents: string): void {
   const dirPath = path.dirname(filePath);
@@ -230,7 +230,7 @@ export function createFileDurable(filePath: string, contents: string): void {
     retryWindowsSyncLock(() => fs.linkSync(tmpPath, filePath));
   } catch (error) {
     if (!NO_HARD_LINKS_CODES.has(errorCodeOf(error))) throw error;
-    // Still flushed, but not whole at once.
+    // Not whole at once. A rename would be, but it can replace the key that another process uses.
     writeFlushed(filePath, contents, "wx");
   } finally {
     removeQuietly(tmpPath);
