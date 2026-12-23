@@ -20,6 +20,7 @@ import { createMusicService } from "./musicService";
 import { createMusicNowPlayingBridge } from "./musicNowPlayingBridge";
 import { createMusicRouter, createMusicSettings, type MusicRouter } from "./musicProviderRouter";
 import { createSpotifyService } from "./spotifyService";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -87,7 +88,7 @@ export function registerMusicIpc(args: {
     hostExecutable,
     isPackaged: app.isPackaged,
     userDataDir: musicDir,
-    appVersion: app.getVersion(),
+    appVersion: effectiveAppVersion(app.getVersion()),
     tokens,
     credentials: args.credentials,
     volume: settings.volumeFor("apple"),

@@ -10,6 +10,7 @@ import { createLayerStore } from "../shared/layers/layerStore";
 import type { ResolvedLayerRuntime } from "../shared/layers/layerRuntimeConfig";
 import { compareLayerSemver } from "../shared/layers/layerVerifier";
 import type { FastLayerHost } from "./autoUpdateService";
+import { noteInPlaceLayerVersion } from "./effectiveAppVersion";
 import {
   activateStagedFastLayer,
   captureLayerFailure,
@@ -209,6 +210,7 @@ export function createDesktopFastLayerHost(deps: {
         rendererSwap = () => {
           handle.setRendererReader(resolved.reader);
           appliedInPlace = { version: staged.version, layerId, appliedAt: Date.now() };
+          noteInPlaceLayerVersion(staged.version);
         };
       }
 

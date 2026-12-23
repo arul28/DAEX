@@ -947,6 +947,17 @@ unreadable or corrupt file counts as off.
   (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
   updates` hint), and Settings › General › `Every machine` (`Manual updates`
   tag).
+- **Which version a desktop call site reads**: `app.getVersion()` is the shell
+  binary on disk, and a fast layer never changes it. Desktop code wraps every
+  read (`effectiveAppVersion.ts`). `effectiveAppVersion(app.getVersion())` is
+  the version that runs: `app.getInfo`, the latest-release and track checks,
+  the version written to databases, chats, terminals, sync, DAEX Cloud and
+  issue reports. It also follows a renderer-only layer that was swapped in
+  without a relaunch. `shellAppVersion(app.getVersion())` is the installed
+  binary: `desktop-app.json`, `shell-compat.json`, the rescue archives, the
+  Windows and AppImage installers, the bundled runtime binaries and the bundle
+  ownership check. `check-repo-invariants.mjs` refuses a bare read outside
+  `bootShimEntry.ts`.
 - **Reported app version after a fast layer**: the brain reports the version
   the installed app runs, not only the shell binary's version
   (`readInstalledDesktopAppEffective` in `nativeHelperPaths.ts`). It is used

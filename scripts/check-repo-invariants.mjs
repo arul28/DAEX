@@ -32,6 +32,9 @@
  *  10. Every `ios_simulator` action whose domain method requires a human
  *      `writer` (`requireValidHumanWriter` in `applePlanRuntime.ts`) lists
  *      `writer` in its input contract's `publicKeys`.
+ *  11. Desktop code never reads a bare `app.getVersion()`: after a fast layer
+ *      update it still answers the shell binary's version. Each read says which
+ *      version it means with `effectiveAppVersion(...)` or `shellAppVersion(...)`.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -711,22 +714,22 @@ const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
 const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
 
-/** Renderer source texts, read once per run; two checks scan them. */
-const rendererSourceCache = new Map();
-function readRendererSources(srcDir) {
-  let sources = rendererSourceCache.get(srcDir);
+/** Source texts of a folder, read once per run; several checks scan them. */
+const sourceCache = new Map();
+function readSources(srcDir) {
+  let sources = sourceCache.get(srcDir);
   if (!sources) {
-    sources = listRendererSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
-    rendererSourceCache.set(srcDir, sources);
+    sources = listSources(srcDir).map((file) => ({ file, text: fs.readFileSync(file, "utf8") }));
+    sourceCache.set(srcDir, sources);
   }
   return sources;
 }
 
-function listRendererSources(dir, out = []) {
+function listSources(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) listRendererSources(full, out);
+    if (entry.isDirectory()) listSources(full, out);
     else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) out.push(full);
   }
   return out;
@@ -740,7 +743,7 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
     [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
   );
   const missing = new Set();
-  for (const { text } of readRendererSources(srcDir)) {
+  for (const { text } of readSources(srcDir)) {
     // Every match contains this literal, so files without it cannot match.
     if (!text.includes("placeholder:text-")) continue;
     for (const match of text.matchAll(PLACEHOLDER_UTILITY)) {
@@ -750,6 +753,48 @@ export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
   return [...missing].sort().map(
     (cls) => `${FOUNDATION_CSS_REL}: add \`${cls}\` to the light-theme placeholder rule (both :is() lists).`,
   );
+}
+
+const DESKTOP_SRC_REL = "apps/desktop/src";
+/** The boot shim runs before `__daexBoot` exists; the other file defines the two wrappers. */
+const BARE_APP_VERSION_ALLOWED = new Set([
+  "apps/desktop/src/main/bootShimEntry.ts",
+  "apps/desktop/src/main/services/updates/effectiveAppVersion.ts",
+]);
+const APP_GET_VERSION = /\bapp\s*(?:\?\.|\.)\s*getVersion\b/g;
+// What may stand directly before a read: the wrapper's open paren, then
+// optionally a `typeof app?.getVersion === "function"` guard.
+const APP_VERSION_WRAPPER = /\b(?:effective|shell)AppVersion\(\s*(?:typeof\s+(?:app\??\.getVersion\s*===\s*["']function["']\s*\?\s*)?)?$/;
+const QUOTED_TEXT = /(["'])(?:\\.|(?!\1)[^\\\n])*\1/g;
+
+/**
+ * `app.getVersion()` is the version of the `.app` / `ADE.exe` on disk. A fast
+ * layer update does not change it, so a bare read reports the old version.
+ */
+export function checkAppVersionReads(root = DEFAULT_ROOT) {
+  const srcDir = path.join(root, DESKTOP_SRC_REL);
+  if (!fs.existsSync(srcDir)) return [];
+  const errors = [];
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    for (const { file, text } of readSources(path.join(srcDir, entry.name))) {
+      if (text.search(APP_GET_VERSION) < 0) continue;
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (BARE_APP_VERSION_ALLOWED.has(rel)) continue;
+      // A mention inside plain quotes is text; a `${...}` in a template is code.
+      const code = withoutComments(text).replace(QUOTED_TEXT, (quoted) =>
+        quoted.includes("getVersion") && !quoted.includes("${") ? '""' : quoted);
+      for (const match of code.matchAll(APP_GET_VERSION)) {
+        if (APP_VERSION_WRAPPER.test(code.slice(Math.max(0, match.index - 200), match.index))) continue;
+        const line = code.slice(code.lastIndexOf("\n", match.index) + 1).split("\n", 1)[0].trim();
+        errors.push(
+          `${rel}: \`${line}\` reads a bare app.getVersion(). Use effectiveAppVersion(app.getVersion()) for the version that runs, ` +
+            "or shellAppVersion(app.getVersion()) for the installed shell binary.",
+        );
+      }
+    }
+  }
+  return errors;
 }
 
 const WORKER_OPTIONS_REL = "apps/desktop/vite.workerOptions.ts";
@@ -858,7 +903,7 @@ export function checkStrictWorkerBundles(root = DEFAULT_ROOT) {
   }
   const srcDir = path.join(root, RENDERER_SRC_REL);
   if (fs.existsSync(srcDir)) {
-    for (const { file, text } of readRendererSources(srcDir)) {
+    for (const { file, text } of readSources(srcDir)) {
       if (text.includes("papaparse") && PAPAPARSE_WORKER_RE.test(withoutComments(text))) {
         errors.push(`${path.relative(root, file).replace(/\\/g, "/")}: papaparse \`worker: true\` hangs in packaged builds; use files/v2/viewers/csvParse.ts.`);
       }
@@ -891,7 +936,7 @@ export function checkRendererWorkerErrorHandlers(root = DEFAULT_ROOT) {
       errors.push(`${WORKER_ERRORS_HELPER_REL}: \`attachWorkerErrorHandlers\` must wire \`error\` (with \`event.preventDefault()\`) and \`messageerror\`.`);
     }
   }
-  for (const { file, text } of readRendererSources(srcDir)) {
+  for (const { file, text } of readSources(srcDir)) {
     if (/(?:\.worker\.tsx?|\.d\.ts)$/.test(file)) continue;
     const rel = path.relative(root, file).replace(/\\/g, "/");
     if (rel === WORKER_ERRORS_HELPER_REL) continue;
@@ -1212,6 +1257,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
     ...checkLightPlaceholderList(root),
+    ...checkAppVersionReads(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),

@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   checkAgentSkillFreshness,
+  checkAppVersionReads,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
@@ -354,6 +355,48 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors.join("\n"), /missing-helper\.ts.*attachWorkerErrorHandlers/);
       assert.match(errors.join("\n"), /window-worker\.ts.*attachWorkerErrorHandlers/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a bare app.getVersion() and accepts reads that name the version they mean", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, "apps/desktop/src", rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      write("main/bootShimEntry.ts", "const shellVersion = app.getVersion();\n");
+      write("main/bare.test.ts", "expect(app.getVersion()).toBe('1');\n");
+      write(
+        "main/wrapped.ts",
+        [
+          "// app.getVersion() in a comment",
+          'const note = "app.getVersion() in a string";',
+          "const a = effectiveAppVersion(app.getVersion());",
+          "const b = shellAppVersion(\n  app.getVersion(),\n);",
+          'const c = effectiveAppVersion(app.getVersion?.() ?? "0.0.0");',
+          'const d = shellAppVersion(typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0");',
+        ].join("\n"),
+      );
+      assert.deepEqual(checkAppVersionReads(dir), []);
+
+      const bare = [
+        "const a = { appVersion: app.getVersion() };",
+        "const b = app.getVersion?.() ?? null;",
+        "const c = `Couldn't read ${app.getVersion()}, it isn't there`;",
+        "const d = other(effectiveAppVersion(x), app.getVersion());",
+      ];
+      bare.forEach((line, index) => write(`preload/bare${index}.ts`, `${line}\n`));
+      // A second root: the check reads each folder once per run.
+      const second = path.join(dir, "second");
+      fs.mkdirSync(second);
+      fs.renameSync(path.join(dir, "apps"), path.join(second, "apps"));
+      const errors = checkAppVersionReads(second);
+      assert.equal(errors.length, bare.length);
+      bare.forEach((_, index) => assert.ok(errors.some((e) => e.includes(`src/preload/bare${index}.ts`))));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
