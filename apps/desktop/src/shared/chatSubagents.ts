@@ -1142,7 +1142,10 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     const parentToolUseId = incomingParentToolUseId ?? existing?.parentToolUseId ?? null;
     const isTerminalEvent = type === "subagent_result" || type === "subagent.completed";
     const settled = existing != null && existing.status !== "running";
-    if (existing && isUntrueSubagentEvent({ ...event, type }, { ...existing, settled })) {
+    if (existing && isUntrueSubagentEvent(
+      { type, resumed: event.resumed, status: event.status, stopSource: event.stopSource, stopReason: event.stopReason },
+      { settled, agentType: existing.agentType, childMachineName: existing.childMachineName },
+    )) {
       // The alias/placeholder entries above are already gone; keep the row
       // under its canonical id unchanged.
       snapshots.set(id, existing);
@@ -1210,7 +1213,7 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
       const status = event.status === "failed" || event.status === "stopped" || event.status === "completed" ? event.status : "completed";
       snapshots.set(id, { ...base, status, standby: undefined });
     } else if (type === "subagent_progress" || type === "subagent.progress") {
-      const isStandby = isSubagentStandbyProgress({ ...event, summary: summaryFromEvent });
+      const isStandby = isSubagentStandbyProgress({ standby: event.standby, lastToolName: event.lastToolName, summary: summaryFromEvent });
       snapshots.set(id, { ...base, status: "running", ...(isStandby ? { standby: true } : { standby: undefined }) });
     } else {
       snapshots.set(id, { ...base, status: "running", standby: undefined });

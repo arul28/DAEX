@@ -49,6 +49,7 @@ import { hasTable, openReadOnlyDatabase } from "../../../projects/readOnlySqlite
 import { antigravityCliDir } from "../../../ai/antigravityAuth";
 import { getMachineMainLogger } from "../../../logging/machineLogger";
 import { pathKey } from "../../../shared/pathCompare";
+import type { AgentChatProviderRetry } from "../../../../../shared/types";
 import { isAgentConversationId } from "../../../../../shared/types/teamBoard";
 
 /** One step's payload is read up to this many bytes. */
@@ -538,15 +539,22 @@ export function readAntigravitySteps(file: string, afterIdx: number, limit = 200
   });
 }
 
+/** The newest `limit` steps, oldest first. */
+export function readAntigravityTail(file: string, limit = ANTIGRAVITY_RUN_STATE_STEPS): AntigravityStep[] | undefined {
+  return readAntigravityStepsBefore(file, null, limit)?.rows.map((row) => row.step).reverse();
+}
+
 /** Whether a conversation's run goes on or has stopped, from the newest steps of its log. */
 export type AntigravityRunState = {
   state: "working" | "waiting";
   /** The newest step's own time; null when none of the steps read carries one. */
   atMs: number | null;
+  /** It is inside a tool call: no new step comes until that call ends. */
+  toolRunning?: true;
 };
 
-/** The newest steps read to judge whether a run stopped. */
-const RUN_STATE_STEPS = 6;
+/** The newest steps that say whether a run stopped. */
+export const ANTIGRAVITY_RUN_STATE_STEPS = 6;
 /** agy's last word on a run it gave up. Its other error steps are tries it repeats by itself. */
 const RUN_ENDED_ERROR = /Agent execution terminated/;
 
@@ -557,10 +565,12 @@ export function antigravityStepAtMs(step: AntigravityStep): number | null {
 
 /** Null when the log cannot be read or is empty. */
 export function readAntigravityRunState(file: string): AntigravityRunState | null {
-  const last = antigravityLastStepIndex(file);
-  if (last === undefined || last < 0) return null;
-  const steps = readAntigravitySteps(file, last - RUN_STATE_STEPS, RUN_STATE_STEPS);
-  if (!steps?.length) return null;
+  return antigravityRunStateOf(readAntigravityTail(file) ?? []);
+}
+
+/** The same, from the log's newest steps (`ANTIGRAVITY_RUN_STATE_STEPS`), oldest first. */
+export function antigravityRunStateOf(steps: readonly AntigravityStep[]): AntigravityRunState | null {
+  if (!steps.length) return null;
   const atMs = steps.reduce<number | null>((newest, step) => {
     const at = antigravityStepAtMs(step);
     return at != null && (newest == null || at > newest) ? at : newest;
@@ -574,44 +584,43 @@ export function readAntigravityRunState(file: string): AntigravityRunState | nul
     // The results of the turn's last tool batch: a turn that parked in
     // `swarm_wait` waits; a tool left running in the background does not hold it.
     let parked = false;
+    let toolRunning = false;
     for (let i = steps.length - 1; i >= 0; i--) {
       const step = steps[i]!;
       if (step.kind !== "tool") break;
       if (step.toolCall.name === "swarm_wait" && (step.status === "done" || step.status === "running")) parked = true;
+      if (step.status === "running") toolRunning = true;
     }
-    return { state: parked ? "waiting" : "working", atMs };
+    if (parked) return { state: "waiting", atMs };
+    return { state: "working", atMs, ...(toolRunning ? { toolRunning } : {}) };
   }
   if (newest.kind === "error" && RUN_ENDED_ERROR.test(newest.text)) return { state: "waiting", atMs };
   return { state: "working", atMs };
 }
-
-/** agy's own retry of a model request, as its log records each failed try. */
-export type AntigravityRetry = { attempt: number; cause: "silent" | "error" };
 
 // No word boundary before it: the length byte in front can read as a letter.
 const RETRY_ERROR = /API error \(attempt (\d+)\): ([^\n]*)/;
 const RETRY_LOOKBACK_STEPS = 12;
 
 /**
- * The retry agy is in the middle of, or null. Each failed try is an error step
+ * The retry agy is in the middle of, and the failed try's step, or null. Each failed try is an error step
  * ("API error (attempt 1): request failed: stream idle timeout (5m0s)…", seen
  * 1.5.32) in this conversation's own log, so it is never another chat's. Only
  * a try with nothing finished after it counts: an answer or a tool ends it, a
  * user message starts a request of its own, and any other error ("Agent
  * execution terminated…") is agy giving up.
  */
-export function readAntigravityRetry(file: string): AntigravityRetry | null {
-  const last = antigravityLastStepIndex(file);
-  if (last === undefined || last < 0) return null;
-  const steps = readAntigravitySteps(file, last - RETRY_LOOKBACK_STEPS, RETRY_LOOKBACK_STEPS) ?? [];
+export function readAntigravityRetry(file: string): { idx: number; retry: AgentChatProviderRetry } | null {
+  const steps = readAntigravityTail(file, RETRY_LOOKBACK_STEPS) ?? [];
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i]!;
     if (step.kind === "error") {
       const match = RETRY_ERROR.exec(step.text);
-      return match ? { attempt: Number(match[1]), cause: /\bidle timeout\b/i.test(match[2]!) ? "silent" : "error" } : null;
+      if (!match) return null;
+      return { idx: step.idx, retry: { attempt: Number(match[1]), cause: /\bidle timeout\b/i.test(match[2]!) ? "silent" : "error" } };
     }
-    // The next try, still being written.
-    if (step.kind === "reply" && step.status === "running") continue;
+    // The next try, with nothing said yet. Once it has words, the model answers again.
+    if (step.kind === "reply" && step.status === "running" && !step.text.trim() && !step.thinking.trim()) continue;
     if (step.kind === "message" || step.kind === "other") continue;
     return null;
   }

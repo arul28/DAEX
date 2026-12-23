@@ -1139,10 +1139,11 @@ decides for every restart kind.
   or only its output looked like a turn. An idle CLI reopens silently.
 - The rows of the work a restart stopped close in the same step as the notice
   that says so. When only an agent's process ends (idle cleanup, a crash, a
-  model switch), `closeOpenProcessRows` closes the rows that process had open,
-  for every provider (`chatProcessRows.ts`); the agent is told with its next
-  turn. A helper chat on another machine is never closed by either: its own
-  machine reports its end.
+  model switch), `createChatProcessRows` closes the rows that process had open,
+  for every provider (`chatProcessRows.ts`); a chat at rest then says what it
+  lost and tells the agent with its next turn. Nothing here closes a helper
+  chat on another machine (its own machine reports its end) or the helpers of a
+  Cursor Cloud run (they close when Cursor says the run ended).
 - Entry points all go through `runRestartRecoveryIfPending`: the stale-run sweep
   (5 s after start, then every minute), load/startup for `detached` rows, and a
   turn start.

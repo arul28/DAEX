@@ -14,7 +14,7 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { Logger } from "../logging/logger";
 import { nowIso } from "../shared/utils";
-import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo, type QuietResolution } from "./chatQuietWatchdog";
+import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietEvidence, type QuietInfo, type QuietResolution } from "./chatQuietWatchdog";
 
 /**
  * What ADE does when a chat's turn goes quiet, for every provider: the
@@ -97,12 +97,11 @@ export type QuietTurnSession = {
   turnOpenWork?: Set<string>;
 };
 
-/** What an agent's own records say about a silence DAEX was told nothing about. */
-export type QuietTurnEvidence = {
-  /** The newest thing a helper did (ms), or null when no helper did anything since the silence began. */
-  helperActiveAt: number | null;
-  /** The agent is retrying its model request. Null without a record of one: nothing is guessed. */
-  retry: NonNullable<TurnHealthEvent["providerRetry"]> | null;
+/** The receipt a quiet card becomes once its silence is over. */
+const QUIET_ENDED_COPY: Record<QuietResolution, (name: string) => string> = {
+  activity: (name) => `${name} is answering again.`,
+  helper: (name) => `${name}'s subagent is working.`,
+  ended: (name) => `${name}'s turn ended.`,
 };
 
 /** While a card is up, how often the agent's records are read for helper work no event reports. */
@@ -148,7 +147,7 @@ export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
    * The agent's own records about a silence that began at `sinceMs`. Null for
    * an agent that keeps none DAEX can read.
    */
-  quietEvidence?: (managed: TManaged, sinceMs: number) => QuietTurnEvidence | null;
+  quietEvidence?: (managed: TManaged, sinceMs: number) => QuietEvidence | null;
   /** Codex keeps its own restart (`recoverCodexTurn`, the legacy wire call). */
   recoverCodexTurn: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
   /**
@@ -204,11 +203,18 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   /** The key a card's "Still waiting on you" is posted under, apart from its turn's quiet card; once per card. */
   const waitingKey = (turnId: string, pendingItemId: string): string => `${turnId}#waiting_on_you#${pendingItemId}`;
 
+  const stopEvidencePoll = (sessionId: string): void => {
+    const poll = evidencePolls.get(sessionId);
+    if (poll) clearInterval(poll);
+    evidencePolls.delete(sessionId);
+  };
+
   /** Forget this turn's posted keys; true when its quiet card was up. */
   const dropCard = (sessionId: string, turnId: string): boolean => {
     const posted = cardTurnIds.get(sessionId);
     if (!posted) return false;
     const hadCard = posted.has(turnId);
+    if (hadCard) stopEvidencePoll(sessionId);
     for (const key of [...posted]) {
       if (key === turnId || key.startsWith(`${turnId}#waiting_on_you#`)) posted.delete(key);
     }
@@ -231,7 +237,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     emitTurnRecovery(managed, {
       turnId,
       state: "recovered",
-      message: how === "activity" ? `${name} is answering again.` : `${name}'s turn ended.`,
+      message: QUIET_ENDED_COPY[how](name),
       automatic: true,
       action: "wait",
     });
@@ -344,7 +350,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       lastProgressAt: number;
       silentMs: number;
       /** Only from the agent's own record of it. DAEX never retries here itself. */
-      providerRetry?: QuietTurnEvidence["retry"];
+      providerRetry?: QuietEvidence["retry"];
     },
   ): void => {
     const sessionId = managed.session.id;
@@ -410,23 +416,17 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     deps.persistChatState(managed);
   };
 
-  const stopEvidencePoll = (sessionId: string): void => {
-    const poll = evidencePolls.get(sessionId);
-    if (poll) clearInterval(poll);
-    evidencePolls.delete(sessionId);
-  };
-
   /** The card comes down as soon as a helper works again, also when only the agent's own log shows it. */
   const watchEvidenceBehindCard = (sessionId: string, turnId: string, sinceMs: number): void => {
     stopEvidencePoll(sessionId);
     const poll = setInterval(() => {
       const managed = deps.getManaged(sessionId);
-      if (!managed || managed.deleted || !cardTurnIds.get(sessionId)?.has(turnId)) {
-        stopEvidencePoll(sessionId);
-        return;
-      }
-      const at = deps.quietEvidence?.(managed, sinceMs)?.helperActiveAt;
-      if (at) watchdog.helperActivity(sessionId, at);
+      const evidence = managed && !managed.deleted && !managed.closed && deps.turnRunning(managed)
+        ? deps.quietEvidence?.(managed, sinceMs)
+        : null;
+      // The agent's process, its turn or the chat is gone: no helper can work for it.
+      if (!evidence) stopEvidencePoll(sessionId);
+      else if (evidence.helperActiveAt) watchdog.helperActivity(sessionId, evidence.helperActiveAt);
     }, CARD_EVIDENCE_POLL_MS);
     (poll as { unref?: () => void }).unref?.();
     evidencePolls.set(sessionId, poll);
@@ -464,16 +464,16 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
         pendingItemId,
         silentMs: info.silentMs,
       });
-      watchdog.keepWaiting(info.sessionId, info.turnId, { explained: true });
+      watchdog.silenceExplained(info.sessionId, info.turnId);
       return;
     }
     if (info.phase === "mid_turn" && (managed.turnOpenWork?.size ?? 0) > 0) {
       logger.info("agent_chat.quiet_watch_suspended", { sessionId: info.sessionId, turnId: info.turnId, reason: "open_work" });
-      watchdog.keepWaiting(info.sessionId, info.turnId, { explained: true });
+      watchdog.silenceExplained(info.sessionId, info.turnId);
       return;
     }
-    const evidence = deps.quietEvidence?.(managed, info.lastActivityAt) ?? null;
-    if (evidence?.helperActiveAt && evidence.helperActiveAt > info.lastActivityAt) {
+    const evidence = deps.quietEvidence?.(managed, info.waitingSince) ?? null;
+    if (evidence?.helperActiveAt) {
       logger.info("agent_chat.quiet_watch_suspended", { sessionId: info.sessionId, turnId: info.turnId, reason: "helper_active" });
       watchdog.helperActivity(info.sessionId, evidence.helperActiveAt);
       return;

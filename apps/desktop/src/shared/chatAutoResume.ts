@@ -794,7 +794,9 @@ export function collectRestartCancelledWork(
   // restart's damage. Spawn names come from `subagent_started`: a row's label
   // follows its progress ("Running Sleep 590 seconds…"), not what the agent
   // was asked to do.
-  const restartClosedIds = new Set<string>();
+  // Kept with its time: a row's own end is what counts, and a stop recorded
+  // for a helper that had already ended is no end (`isUntrueSubagentEvent`).
+  const restartClosedAt = new Set<string>();
   // Rows whose end names another cause: the agent's process ended while the
   // brain went on. Those were reported then, and are not this restart's.
   const otherwiseClosedIds = new Set<string>();
@@ -820,7 +822,7 @@ export function collectRestartCancelledWork(
     if (event.type === "subagent_result" || event.type === "scheduled_work_update") {
       const id = event.type === "subagent_result" ? event.taskId : event.id;
       if (isRestartStopReason(event.stopReason)) {
-        if (envelope.timestamp > lastDoneAt) restartClosedIds.add(id);
+        if (envelope.timestamp > lastDoneAt) restartClosedAt.add(`${id} ${envelope.timestamp}`);
       } else if (event.stopReason) {
         otherwiseClosedIds.add(id);
       }
@@ -831,7 +833,7 @@ export function collectRestartCancelledWork(
     at: string | null | undefined,
     id: string,
   ): boolean =>
-    restartClosedIds.has(id)
+    restartClosedAt.has(`${id} ${at ?? ""}`)
     || Boolean(summary
       && ORPHAN_RESTART_SUMMARIES.has(summary)
       && !otherwiseClosedIds.has(id)
@@ -957,7 +959,8 @@ export function backgroundLossCauseForTeardown(reason: string): BackgroundLossCa
   switch (reason) {
     case "idle_ttl":
     case "budget_eviction":
-      return "eviction";
+      // A cleanup that ended work the chat still claimed passes "eviction".
+      return "idle";
     case "pool_compaction":
     case "model_switch":
     case "restart":

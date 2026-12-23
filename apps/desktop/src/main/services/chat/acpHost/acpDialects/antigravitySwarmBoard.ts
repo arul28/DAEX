@@ -53,6 +53,7 @@ import {
   antigravitySwarmWorkerState,
   readAntigravityRunState,
   type AntigravityRunState,
+  type AntigravitySwarmMemberState,
 } from "./antigravitySessionLog";
 
 const BOARD_FILE = "board.jsonl";
@@ -147,7 +148,13 @@ function runState(conversationId: string, cliDir: string): Promise<AntigravityRu
   return runStateCache(file, async () => readAntigravityRunState(file), null);
 }
 
-async function memberOf(name: string, raw: RawMember, args: { coordinatorId: string; cliDir: string; activeSince: number }): Promise<TeamBoardMember> {
+/**
+ * The running chat's own answer for a worker (`AcpBackgroundWork.swarmWorkerState`),
+ * so the panel and the chat never disagree: it also knows how long the computer slept.
+ */
+type LiveWorkerState = (conversationId: string) => AntigravitySwarmMemberState | null;
+
+async function memberOf(name: string, raw: RawMember, args: { coordinatorId: string; cliDir: string; activeSince: number; liveState?: LiveWorkerState }): Promise<TeamBoardMember> {
   const role = str(raw.role) || null;
   const conversationId = str(raw.conversation_id);
   const lead = role === "coordinator" || conversationId === args.coordinatorId;
@@ -155,7 +162,9 @@ async function memberOf(name: string, raw: RawMember, args: { coordinatorId: str
   // `antigravityConversationFile` refuses an id that is not one.
   const run = conversationId && !record.removed ? await runState(conversationId, args.cliDir) : null;
   const atMs = run?.atMs ?? null;
-  const worker = antigravitySwarmWorkerState(record, run, { at: atMs, since: args.activeSince, now: Date.now() });
+  const worker = record.removed
+    ?? args.liveState?.(conversationId)
+    ?? antigravitySwarmWorkerState(record, run, { at: atMs, since: args.activeSince, now: Date.now() });
   const state: TeamBoardMemberState = worker === "working" ? "working" : worker === "parked" ? "waiting" : "retired";
   const readable = Boolean(conversationId) && isAgentConversationId(conversationId) && !lead;
   return {
@@ -284,6 +293,7 @@ export async function readAntigravitySwarmBoard(args: {
    * since then is not working, whatever its log ends on.
    */
   activeSince: number;
+  liveState?: LiveWorkerState;
   cliDir?: string;
 }): Promise<TeamBoardSnapshot | null> {
   const cliDir = args.cliDir ?? antigravityCliDir();
@@ -299,7 +309,7 @@ export async function readAntigravitySwarmBoard(args: {
   ]);
   const roster = rosterOf(membersFile);
   if (!roster.length && !board) return null;
-  const members = (await Promise.all(roster.map(([name, raw]) => memberOf(name, raw, { coordinatorId: args.coordinatorId, cliDir, activeSince: args.activeSince }))))
+  const members = (await Promise.all(roster.map(([name, raw]) => memberOf(name, raw, { coordinatorId: args.coordinatorId, cliDir, activeSince: args.activeSince, liveState: args.liveState }))))
     .sort((a, b) => Number(b.lead) - Number(a.lead));
   const names = members.map((member) => member.name);
   const posts = (board?.lines ?? [])

@@ -1,3 +1,4 @@
+import type { AgentChatProviderRetry } from "../../../shared/types";
 import { CODEX_COMPACTION_STALL_MS } from "./codexAppServerFeatures";
 
 /**
@@ -81,7 +82,7 @@ export type QuietWatch = {
   /** When the turn started (or the watch was armed). */
   startedAt: number;
   /** Start of the current wait: the last activity, arm, Keep waiting, or a wake. */
-  lastActivityAt: number;
+  waitingSince: number;
   /** Start of the silence itself: a person's Keep waiting starts a new wait, not a new silence. */
   silentSince: number;
   /** True once the agent produced anything this turn. */
@@ -159,8 +160,16 @@ const COMPACTION_EVENTS: ReadonlySet<string> = new Set(["context_compact", "code
  */
 const SUSPENDED_LATENESS_MS = 60_000;
 
-/** How a silence `onQuiet` reported ended. */
-export type QuietResolution = "activity" | "ended";
+/** How a silence `onQuiet` reported ended: the agent did something, one of its helpers did, or the turn is over. */
+export type QuietResolution = "activity" | "helper" | "ended";
+
+/** What an agent's own records say about a silence DAEX was told nothing about. */
+export type QuietEvidence = {
+  /** The newest thing a helper did since the silence began (ms). Null when none did. */
+  helperActiveAt: number | null;
+  /** The agent is retrying its model request. Null without a record of one: nothing is guessed. */
+  retry: AgentChatProviderRetry | null;
+};
 
 export type ChatQuietWatchdog = ReturnType<typeof createChatQuietWatchdog>;
 
@@ -168,8 +177,7 @@ export function createChatQuietWatchdog(options: {
   /** The watch went quiet past its budget. The watch is disarmed first; call `keepWaiting` to watch again. */
   onQuiet: (info: QuietInfo) => void;
   /**
-   * The silence `onQuiet` reported for this turn is over: the agent did
-   * something again (`activity`), or the turn ended (`ended`).
+   * The silence `onQuiet` reported for this turn is over.
    */
   onQuietResolved?: (sessionId: string, turnId: string, how: QuietResolution) => void;
   /** A deadline the machine slept through: the wait started again instead of `onQuiet`. */
@@ -199,7 +207,7 @@ export function createChatQuietWatchdog(options: {
     const watch = watches.get(sessionId);
     if (!watch) return;
     watch.phase = phaseOf(watch);
-    const dueAt = watch.lastActivityAt + thresholdOf(watch);
+    const dueAt = watch.waitingSince + thresholdOf(watch);
     // A timer due at (about) the same moment is already right.
     if (watch.timer && Math.abs(watch.dueAt - dueAt) < granularity) return;
     if (watch.timer) clearTimeout(watch.timer);
@@ -216,7 +224,7 @@ export function createChatQuietWatchdog(options: {
     const at = now();
     const thresholdMs = thresholdOf(watch);
     // Activity moved the deadline after this timer was set (throttled re-arm).
-    if (at < watch.lastActivityAt + thresholdMs - granularity) {
+    if (at < watch.waitingSince + thresholdMs - granularity) {
       schedule(sessionId);
       return;
     }
@@ -224,7 +232,7 @@ export function createChatQuietWatchdog(options: {
     // machine's, not the agent's: watch again from the wake.
     if (at - watch.dueAt > SUSPENDED_LATENESS_MS) {
       const lateMs = at - watch.dueAt;
-      watch.lastActivityAt = at;
+      watch.waitingSince = at;
       watch.silentSince = at;
       schedule(sessionId);
       options.onSleptThrough?.(sessionId, watch.turnId, lateMs);
@@ -240,18 +248,18 @@ export function createChatQuietWatchdog(options: {
   };
 
   /** Something happened at `at`: the wait starts there, and a silence `onQuiet` reported is over. */
-  const restartWait = (watch: Watch, at: number): void => {
-    watch.lastActivityAt = at;
+  const restartWait = (watch: Watch, at: number, by: "activity" | "helper"): void => {
+    watch.waitingSince = at;
     watch.silentSince = at;
     if (!watch.quiet) return;
     watch.quiet = false;
-    options.onQuietResolved?.(watch.sessionId, watch.turnId, "activity");
+    options.onQuietResolved?.(watch.sessionId, watch.turnId, by);
   };
 
   /** Activity of the watched turn's own agent. */
   const touch = (watch: Watch): void => {
     watch.sawActivity = true;
-    restartWait(watch, now());
+    restartWait(watch, now(), "activity");
   };
 
   const arm = (args: { sessionId: string; provider: string; turnId: string; startedAt?: number }): void => {
@@ -267,7 +275,7 @@ export function createChatQuietWatchdog(options: {
       turnId: args.turnId,
       phase: "first_event",
       startedAt: at,
-      lastActivityAt: at,
+      waitingSince: at,
       silentSince: at,
       sawActivity: false,
       openCompactions: new Set(),
@@ -294,7 +302,7 @@ export function createChatQuietWatchdog(options: {
   const helperActivity = (sessionId: string, at: number = now()): void => {
     const watch = watches.get(sessionId);
     if (!watch || at <= watch.silentSince) return;
-    restartWait(watch, Math.min(at, now()));
+    restartWait(watch, Math.min(at, now()), "helper");
     schedule(sessionId);
   };
 
@@ -325,19 +333,22 @@ export function createChatQuietWatchdog(options: {
 
   /**
    * "Keep waiting": watch the same turn again from now, same phase. The silence
-   * goes on, so a next card tells its whole length. `explained` when something
-   * accounts for it (an open command, a pending approval): then it was none.
+   * goes on, so a next card tells its whole length.
    */
-  const keepWaiting = (sessionId: string, turnId: string, options?: { explained?: boolean }): boolean => {
+  const keepWaiting = (sessionId: string, turnId: string): boolean => {
     const watch = watches.get(sessionId);
     if (!watch || watch.turnId !== turnId) return false;
-    watch.lastActivityAt = now();
-    if (options?.explained) watch.silentSince = watch.lastActivityAt;
+    watch.waitingSince = now();
     watch.quiet = false;
     if (watch.timer) clearTimeout(watch.timer);
     watch.timer = null;
     schedule(sessionId);
     return true;
+  };
+
+  /** Something accounts for the silence so far (an open command, a pending approval), so it was none. */
+  const silenceExplained = (sessionId: string, turnId: string): void => {
+    if (keepWaiting(sessionId, turnId)) watches.get(sessionId)!.silentSince = now();
   };
 
   /** The turn ended: a silence still on record is over. With a turn id, only that turn's watch. */
@@ -385,6 +396,7 @@ export function createChatQuietWatchdog(options: {
     clear,
     end,
     keepWaiting,
+    silenceExplained,
     observe,
     get: (sessionId: string): QuietInfo | null => {
       const watch = watches.get(sessionId);

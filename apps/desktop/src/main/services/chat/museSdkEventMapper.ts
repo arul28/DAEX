@@ -887,6 +887,7 @@ export function mapMuseNotification(
           return [{
             type: "subagent_progress",
             taskId: item.itemId,
+            ...(item.subagentId ? { agentId: item.subagentId } : {}),
             provider: "muse",
             summary: item.statusLine,
             ...(item.turnId ? { turnId: item.turnId } : {}),

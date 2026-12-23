@@ -1795,6 +1795,8 @@ import {
   isBackgroundShellCommand,
   isNonAgentTaskRun,
   isRealSubagent,
+  isSubagentStandbyProgress,
+  isUntrueSubagentEvent,
   preferSubagentSummary,
   subagentAgentKey,
   subagentSnapshotsFromEvents,
@@ -1806,6 +1808,7 @@ import {
   mergeScheduledWorkEvent,
   SCHEDULED_WAKE_FIRE_TOLERANCE_MS,
 } from "../../../shared/chatScheduledWork";
+import { sleptBetweenTicks } from "../power/wakeSettle";
 import type { MachinePowerSource } from "../../../../../ade-cli/src/services/power/machinePowerMonitor";
 import { createHostSleepChipTracker, sessionTurnInFlight } from "./hostSleepChipTracker";
 import { ChatWakeDeferredError, createChatWaitRegistry, type ChatWaitRegistry } from "./chatWaitRegistry";
@@ -8425,7 +8428,6 @@ const DRAFT_WARMUP_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 /** How long a retried send is recognized (a wake and reconnect take seconds; this is wide). */
 const CLIENT_SEND_DEDUPE_MS = 10 * 60_000;
 const SESSION_CLEANUP_INTERVAL_MS = 15 * 1000; // check every 15 seconds
-const COMPUTER_SLEPT_MS = 60 * 1000; // a check this late did not run: the computer slept
 /** Longest a fresh Codex runtime's first turn waits for its skill list. */
 const CODEX_SKILL_CATALOG_SETTLE_MS = 1_500;
 const CODEX_SKILL_CATALOG_POLL_MS = 100;
@@ -19733,12 +19735,20 @@ export function createAgentChatService(args: {
     event: Extract<AgentChatEvent, { type: "subagent_started" | "subagent_progress" | "subagent_result" }>,
     timestamp: string,
   ): void => {
+    const key = subagentAgentKey(event) ?? event.taskId;
+    const parentMatch = findSubagentSnapshotByParent(map, event.parentToolUseId, { taskId: event.taskId, agentId: event.agentId });
+    const previous = map.get(key) ?? map.get(event.taskId) ?? parentMatch?.[1];
+    const settled = previous != null && previous.status !== "running";
+    if (previous && isUntrueSubagentEvent(event, {
+      settled,
+      agentType: previous.agentType,
+      childMachineName: previous.childMachineName,
+    })) return;
+    const adoptEventTaskId = Boolean(parentMatch && parentMatch[0] !== key);
+    if (key !== event.taskId) map.delete(event.taskId);
+    if (parentMatch && parentMatch[0] !== key) map.delete(parentMatch[0]);
     if (event.type === "subagent_started") {
-      const key = subagentAgentKey(event) ?? event.taskId;
-      const parentMatch = findSubagentSnapshotByParent(map, event.parentToolUseId, { taskId: event.taskId, agentId: event.agentId });
-      const previous = map.get(key) ?? map.get(event.taskId) ?? parentMatch?.[1];
-      if (key !== event.taskId) map.delete(event.taskId);
-      if (parentMatch && parentMatch[0] !== key) map.delete(parentMatch[0]);
+      const childMachineName = event.childMachineName ?? previous?.childMachineName;
       map.set(key, {
         taskId: event.taskId,
         agentId: event.agentId ?? previous?.agentId,
@@ -19752,8 +19762,10 @@ export function createAgentChatService(args: {
         description: event.description,
         title: previous?.title ?? (event.description?.trim() || undefined),
         status: "running",
+        standby: undefined,
+        ...(childMachineName ? { childMachineName } : {}),
         turnId: event.turnId ?? undefined,
-        startTimestamp: previous?.startTimestamp ?? timestamp,
+        startTimestamp: settled ? timestamp : previous?.startTimestamp ?? timestamp,
         background: event.background ?? false,
         spawnDepth: event.spawnDepth ?? previous?.spawnDepth,
         resourceLinks: event.resourceLinks?.length ? event.resourceLinks : previous?.resourceLinks,
@@ -19764,12 +19776,6 @@ export function createAgentChatService(args: {
       return;
     }
     if (event.type === "subagent_progress") {
-      const key = subagentAgentKey(event) ?? event.taskId;
-      const parentMatch = findSubagentSnapshotByParent(map, event.parentToolUseId, { taskId: event.taskId, agentId: event.agentId });
-      const previous = map.get(key) ?? map.get(event.taskId) ?? parentMatch?.[1];
-      const adoptEventTaskId = Boolean(parentMatch && parentMatch[0] !== key);
-      if (key !== event.taskId) map.delete(event.taskId);
-      if (parentMatch && parentMatch[0] !== key) map.delete(parentMatch[0]);
       map.set(key, {
         taskId: adoptEventTaskId ? event.taskId : previous?.taskId ?? event.taskId,
         agentId: event.agentId ?? previous?.agentId,
@@ -19785,6 +19791,8 @@ export function createAgentChatService(args: {
         // unanswered ask rather than progressing.
         status: "running",
         blockedReason: event.blockedReason ?? null,
+        standby: isSubagentStandbyProgress(event) || undefined,
+        ...(previous?.childMachineName ? { childMachineName: previous.childMachineName } : {}),
         turnId: event.turnId ?? previous?.turnId,
         startTimestamp: previous?.startTimestamp ?? timestamp,
         summary: preferSubagentSummary(previous?.summary, event.summary) ?? undefined,
@@ -19799,12 +19807,6 @@ export function createAgentChatService(args: {
       });
       return;
     }
-    const key = subagentAgentKey(event) ?? event.taskId;
-    const parentMatch = findSubagentSnapshotByParent(map, event.parentToolUseId, { taskId: event.taskId, agentId: event.agentId });
-    const previous = map.get(key) ?? map.get(event.taskId) ?? parentMatch?.[1];
-    const adoptEventTaskId = Boolean(parentMatch && parentMatch[0] !== key);
-    if (key !== event.taskId) map.delete(event.taskId);
-    if (parentMatch && parentMatch[0] !== key) map.delete(parentMatch[0]);
     const status = event.status === "failed"
       ? "failed"
       : event.status === "stopped"
@@ -19821,6 +19823,8 @@ export function createAgentChatService(args: {
       description: previous?.description ?? event.summary ?? "",
       ...(previous?.title ? { title: previous.title } : {}),
       status,
+      standby: undefined,
+      ...(previous?.childMachineName ? { childMachineName: previous.childMachineName } : {}),
       turnId: event.turnId ?? previous?.turnId,
       startTimestamp: previous?.startTimestamp,
       endTimestamp: timestamp,
@@ -30477,7 +30481,9 @@ export function createAgentChatService(args: {
       transcriptEvents,
       eventHistoryBySession.get(managed.session.id) ?? [],
     );
-    const cancelled = collectRestartCancelledWork(chatEvents, {
+    // A Cursor Cloud run goes on without this computer: nothing of it was lost.
+    const runsElsewhere = cursorSessionRunsInCloud(managed.session);
+    const cancelled = runsElsewhere ? [] : collectRestartCancelledWork(chatEvents, {
       excludeIds: new Set([...reported, ...(options?.excludeIds ?? [])]),
     });
     if (cancelled.length > 0) {
@@ -30486,11 +30492,13 @@ export function createAgentChatService(args: {
     }
     // With the notice below, not at the sweep's next pass: a chat must not say
     // its work was stopped while the rows of that work still count up.
-    staleRunSweep.terminalizeStaleRowsForSession(
-      managed,
-      getRestartRecoveryStopAttribution(readPersistedState(managed.session.id)),
-      chatEvents,
-    );
+    if (!runsElsewhere) {
+      staleRunSweep.terminalizeStaleRowsForSession(
+        managed,
+        getRestartRecoveryStopAttribution(readPersistedState(managed.session.id)),
+        chatEvents,
+      );
+    }
     // Why the previous brain ended, when this start could tell (null in a
     // process that is not the brain, or with nothing to name), and only when
     // that restart is the one that cut this chat off: the chat has an event
@@ -33886,7 +33894,13 @@ export function createAgentChatService(args: {
   };
 
   /** The helper and background rows each chat's agent process has open. */
-  const processRows = createChatProcessRows<ManagedChatSession>();
+  const processRows = createChatProcessRows<ManagedChatSession>({
+    closeRows: (managed, attribution, events) => {
+      staleRunSweep.terminalizeStaleRowsForSession(managed, attribution, events);
+    },
+    reportLoss: (managed, events, cause) =>
+      reportLostBackgroundWork(managed, collectRestartCancelledWork(events), { cause, waiting: false }),
+  });
 
   /** Held Antigravity text let out as is (`antigravityGoalMarkerCarry`): not read for markers again. */
   const antigravityReleasedText = new WeakSet<AgentChatEvent>();
@@ -33946,13 +33960,9 @@ export function createAgentChatService(args: {
     // A helper that ended and starts again went back to work. Said here for every
     // provider: the iPhone keeps a finished card finished without it. A `/swarm`
     // worker says it itself, since its roster is also read again on a reopen.
-    if (
-      event.type === "subagent_started"
-      && !event.resumed
-      && event.agentType !== "swarm"
-      && processRows.hasEnded(managed, event)
-    ) {
-      event = { ...event, resumed: true };
+    if (event.type === "subagent_started" && !event.resumed && event.agentType !== "swarm") {
+      const known = findSubagentSnapshot(managed, subagentAgentKey(event) ?? event.taskId);
+      if (known && known.status !== "running") event = { ...event, resumed: true };
     }
     if (managed.runtime?.kind === "claude") {
       const spawnNames = managed.runtime.subagentSpawnNameById;
@@ -38816,36 +38826,15 @@ export function createAgentChatService(args: {
     });
   };
 
-  /**
-   * This chat's agent process is gone, and every helper and background command
-   * it ran went with it: close their rows now, so no screen goes on saying they
-   * run. Returns what was closed. Spawned DAEX chats are never among them.
-   */
-  const closeOpenProcessRows = (managed: ManagedChatSession): AgentChatEventEnvelope[] => {
-    if (managed.deleted) return [];
-    const open = processRows.takeOpen(managed);
-    if (open.length) {
-      staleRunSweep.terminalizeStaleRowsForSession(
-        managed,
-        { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED },
-        open,
-      );
-    }
-    return open;
-  };
-
-  /**
-   * `closeOpenProcessRows` for a provider that reports no loss of its own. A
-   * chat at rest also says what it lost, and the agent is told on its next
-   * turn; nothing starts by itself. A turn that was cut off says so already.
-   */
+  /** A runtime's process ended: its rows close with it, unless its work runs on the provider's own computers. */
   const closeRowsOfEndedProcess = (
     managed: ManagedChatSession,
+    runtime: ChatRuntime,
     args: { cause: BackgroundLossCause; atRest: boolean },
   ): void => {
-    const closed = closeOpenProcessRows(managed);
-    if (!args.atRest) return;
-    reportLostBackgroundWork(managed, collectRestartCancelledWork(closed), { cause: args.cause, waiting: false });
+    const runsElsewhere = (runtime.kind === "cursor" && (Boolean(runtime.activeCloudRunId) || runtime.cloudRuns.size > 0))
+      || (runtime.kind === "acp" && isDevinCloudAcpSession(managed.session));
+    if (!runsElsewhere) processRows.closeEnded(managed, args);
   };
 
   /** An ACP agent's own background work, ended with its process: rows closed, loss reported. */
@@ -38990,12 +38979,7 @@ export function createAgentChatService(args: {
     const tornDown = managed.runtime;
     const tombstonedBefore = new Set(cancelledPersistedSteerIds.get(managed) ?? []);
     const atRest = !runtimeMidTurn(managed) && managed.session.status !== "active";
-    // An idle cleanup that reaches live work only through the silence backstop
-    // says so itself; any other one found a chat that claimed no work.
-    const lossCause: BackgroundLossCause = options?.backgroundLossCause
-      ?? ((openCodeReason === "idle_ttl" || openCodeReason === "budget_eviction") && !hasRuntimeActiveWorkload(tornDown)
-        ? "idle"
-        : backgroundLossCauseForTeardown(openCodeReason));
+    const lossCause = options?.backgroundLossCause ?? backgroundLossCauseForTeardown(openCodeReason);
 
     const preserveProviderResumeState =
       (managed.runtime.kind === "claude" || managed.runtime.kind === "cursor" || managed.runtime.kind === "pi" || managed.runtime.kind === "copilot"
@@ -39352,13 +39336,14 @@ export function createAgentChatService(args: {
       managed.runtime = null;
     }
     // Rows still open went with the process. Not after a shutdown: the next
-    // start's restart recovery closes those and tells the agent. Not for a run
-    // on the provider's own computers, which goes on without this process.
-    // Claude closes its own once its tasks settle (`stopActiveClaudeSubagents`).
-    const runsElsewhere = (tornDown.kind === "cursor" && (Boolean(tornDown.activeCloudRunId) || tornDown.cloudRuns.size > 0))
-      || (tornDown.kind === "acp" && isDevinCloudAcpSession(managed.session));
-    if (tornDown.kind !== "claude" && openCodeReason !== "shutdown" && !runsElsewhere) {
-      closeRowsOfEndedProcess(managed, { cause: lossCause, atRest });
+    // start's restart recovery closes those and tells the agent. Claude closes
+    // its own once its tasks settle (`stopActiveClaudeSubagents`).
+    if (tornDown.kind !== "claude" && openCodeReason !== "shutdown") {
+      // `handle_close` ends the agent's process, not the chat.
+      const cause = openCodeReason !== "handle_close" || options?.backgroundLossCause
+        ? lossCause
+        : options?.codexAppServerUnresponsive ? "runtime_exit" : "explicit_restart";
+      closeRowsOfEndedProcess(managed, tornDown, { cause, atRest });
     }
     // A saved queue this teardown cancelled leaves the file now. The last
     // save ran while the runtime still held it, and a closing chat may never
@@ -47702,9 +47687,7 @@ export function createAgentChatService(args: {
           // The agent's subagents and background tools died with it: settle
           // their cards, and stop counting them as work that keeps the chat open.
           endAcpBackgroundWork(managed, runtime, { cause: "runtime_exit", waiting: false });
-          if (!isDevinCloudAcpSession(managed.session)) {
-            closeRowsOfEndedProcess(managed, { cause: "runtime_exit", atRest: !runtime.busy });
-          }
+          closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
           managed.runtimeInvalidated = true;
           managed.acpReasoningEffortInvalidated = false;
           settleOpenCards(managed, { reason: "worker_exit", runtime });
@@ -49830,7 +49813,7 @@ export function createAgentChatService(args: {
         // Its background tools and subagents died with it, and no longer count as work.
         runtime.runningBackgroundItems.clear();
         for (const item of runtime.subagentItems.values()) item.running = false;
-        closeRowsOfEndedProcess(managed, { cause: "runtime_exit", atRest: !runtime.busy });
+        closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: !runtime.busy });
         if (!runtime.busy && exit.kind !== "clean") {
           emitChatEvent(managed, {
             type: "system_notice",
@@ -53697,6 +53680,10 @@ export function createAgentChatService(args: {
       stopSource: attribution.stopSource,
       ...(attribution.stopReason ? { stopReason: attribution.stopReason } : {}),
     } as const;
+    // Without a query its process is gone. Not once another runtime took over: the open rows can be that one's.
+    const closeRowsOfEndedQuery = (): void => {
+      if (!runtime.query && (!managed.runtime || managed.runtime === runtime)) processRows.closeOpen(managed);
+    };
     closeDetachedClaudeToolCalls(managed, runtime, summary);
     // Close any still-running Workflow agent rows first — they are tracked
     // separately from activeSubagents (they are snapshot-derived, not SDK
@@ -53718,7 +53705,7 @@ export function createAgentChatService(args: {
     const activeSubagents = [...runtime.activeSubagents.values()];
     if (activeSubagents.length === 0) {
       syncClaudeBackgroundWorkAnchor(runtime);
-      if (!runtime.query) closeOpenProcessRows(managed);
+      closeRowsOfEndedQuery();
       return;
     }
 
@@ -53786,7 +53773,7 @@ export function createAgentChatService(args: {
     }));
     // With its query gone the process is too: what no map above named (a task
     // known only from the background level) ends here as well.
-    if (!runtime.query) closeOpenProcessRows(managed);
+    closeRowsOfEndedQuery();
   };
 
   /** Stop one OpenCode background shell or running child session by its id. */
@@ -54779,6 +54766,8 @@ export function createAgentChatService(args: {
     state: CodexSubagentThreadState | undefined,
     event: Extract<AgentChatEvent, { type: "subagent_result" }>,
   ): void {
+    // The result can wait for its token count; the helper has ended already.
+    processRows.observe(managed, event);
     codexSubagentResults({
       managed,
       state,
@@ -56646,15 +56635,17 @@ export function createAgentChatService(args: {
         }
       }
 
-      if ((tool === "send_input" || tool === "resume_agent") && eventKind === "completed") {
+      if (tool === "send_input" || tool === "resume_agent") {
         const targetIds = receiverIds.length ? receiverIds : [itemId];
         for (const targetId of targetIds) {
           const existing = runtime.activeSubagents.get(targetId);
           const threadState = runtime.codexSubagentThreads.get(targetId);
-          if (threadState) {
+          // From the request on: the child's turn can start before the call ends.
+          if (threadState && (eventKind === "started" || threadState.status !== "running")) {
             threadState.resumeExpected = true;
-            threadState.interruptPending = false;
           }
+          if (eventKind !== "completed") continue;
+          if (threadState) threadState.interruptPending = false;
           emitChatEvent(managed, {
             type: "subagent_progress",
             taskId: targetId,
@@ -57563,7 +57554,7 @@ export function createAgentChatService(args: {
         });
         // Watched again: once the card is answered, a silence after it still
         // gets the quiet card.
-        quietTurns.keepWaiting(managed.session.id, turnId, { explained: true });
+        quietTurns.silenceExplained(managed.session.id, turnId);
         return;
       }
       const threadId = managed.session.threadId?.trim();
@@ -57686,7 +57677,7 @@ export function createAgentChatService(args: {
           openWorkCount: managed.turnOpenWork?.size ?? 0,
           openItemType: openWorkItem ? stringOrNull(openWorkItem.type) : null,
         });
-        quietTurns.keepWaiting(managed.session.id, turnId, { explained: true });
+        quietTurns.silenceExplained(managed.session.id, turnId);
         return;
       }
 
@@ -59793,7 +59784,7 @@ export function createAgentChatService(args: {
       closed: managed.closed,
       mode,
     });
-    teardownRuntime(managed, "idle_ttl", { deadCodexRuntime: mode });
+    teardownRuntime(managed, "idle_ttl", { deadCodexRuntime: mode, backgroundLossCause: "runtime_exit" });
     return true;
   };
 
@@ -79263,8 +79254,9 @@ export function createAgentChatService(args: {
         const resumableReason = runtime.interrupted
           ? "stopped" as const
           : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" as const : "failed" as const;
-        if (resumableReason === "worker_exit" && !runtime.activeCloudRunId && runtime.cloudRuns.size === 0) {
-          closeRowsOfEndedProcess(managed, { cause: "runtime_exit", atRest: false });
+        // Also when a Stop is what ended the worker.
+        if (resumableReason === "worker_exit" || !isCursorSdkPooledAlive(runtime.sdk)) {
+          closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: false });
         }
         if (classified) holdQueueIfUsageLimitFailure(managed, classified);
         cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
@@ -80814,6 +80806,11 @@ export function createAgentChatService(args: {
         }
       }
 
+      // The run ended, seen for the first time: a helper it never reported on ended with it.
+      if (latestRun && !isCloudRunStillLive(latestRun.status) && !hydratedBefore.has(latestRun.runId) && hydrated.has(latestRun.runId)) {
+        staleRunSweep.terminalizeStaleRowsForSession(managed, { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED });
+      }
+
       if (emittedVisible) {
         flushBufferedReasoning(managed);
         flushBufferedText(managed);
@@ -81846,7 +81843,7 @@ export function createAgentChatService(args: {
         if (!target || current?.kind !== "copilot" || current.sdk !== acquired.pooled) return;
         settleOpenCards(target, { reason: "worker_exit", runtime: current });
         cancelCopilotShellAuthPrompts(target, current);
-        closeRowsOfEndedProcess(target, { cause: "runtime_exit", atRest: !current.busy });
+        closeRowsOfEndedProcess(target, current, { cause: "runtime_exit", atRest: !current.busy });
         current.interrupted = true;
         current.turnSettled?.(true);
         closeOpenCopilotCompactions(target);
@@ -82778,7 +82775,7 @@ export function createAgentChatService(args: {
           runtime: existing,
           providerReason: "Droid tool approval was cancelled because the runtime restarted.",
         });
-        closeRowsOfEndedProcess(managed, { cause: workerAlive ? "reconfigure" : "runtime_exit", atRest: !existing.busy });
+        closeRowsOfEndedProcess(managed, existing, { cause: workerAlive ? "reconfigure" : "runtime_exit", atRest: !existing.busy });
         releaseDroidSdkConnection(existing.poolKey, existing.poolGeneration);
         managed.runtime = null;
       } else {
@@ -83161,6 +83158,9 @@ export function createAgentChatService(args: {
         runtime,
         providerReason: "Droid tool approval was cancelled because the turn failed.",
       });
+      if (managed.runtime === runtime && !isDroidSdkPooledAlive(runtime.sdk)) {
+        closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: false });
+      }
 
       if (!treatAsInterrupt) holdQueueIfUsageLimitFailure(managed, classified);
       cancelQueuedSteers(managed, runtime, treatAsInterrupt ? "interrupted" : "failed");
@@ -93542,7 +93542,7 @@ export function createAgentChatService(args: {
       ? managed.runtime.pendingSteers.length
       : 0;
     const snapshots = settleSpawnedChatRows(trimmed, await getTrackedSubagents(trimmed));
-    const runningWithTool = snapshots.find((snapshot) => snapshot.status === "running" && snapshot.lastToolName?.trim());
+    const runningWithTool = snapshots.find((snapshot) => snapshot.status === "running" && !snapshot.standby && snapshot.lastToolName?.trim());
     // The account is extra: an unreadable registry leaves it off, logged.
     let instanceId: string | null = null;
     try {
@@ -93587,6 +93587,7 @@ export function createAgentChatService(args: {
         parentAgentId: snapshot.parentAgentId ?? null,
         description: snapshot.description,
         status: snapshot.status,
+        ...(snapshot.standby ? { standby: true } : {}),
         ...(snapshot.background != null ? { background: snapshot.background } : {}),
         ...(snapshot.spawnDepth != null ? { spawnDepth: snapshot.spawnDepth } : {}),
         startTimestamp: snapshot.startTimestamp,
@@ -101225,16 +101226,15 @@ export function createAgentChatService(args: {
 
   // --- Session inactivity cleanup ---
   /**
-   * The cleanup clock ticks every 15 seconds, so a much longer gap is this
-   * computer asleep. Nothing could report then, so it is no chat's silence:
-   * without this, the first look after a night asleep counted hours of it and
-   * stopped background helpers that had just woken with the computer.
+   * The computer's sleep is no chat's silence: without this, the first look
+   * after a night asleep counted hours of it and stopped background helpers
+   * that had just woken with the computer.
    */
   let lastIdleLookAt = Date.now();
   const discountComputerSleep = (now: number): void => {
-    const sleptMs = now - lastIdleLookAt - SESSION_CLEANUP_INTERVAL_MS;
+    const sleptMs = sleptBetweenTicks(lastIdleLookAt, now, SESSION_CLEANUP_INTERVAL_MS);
     lastIdleLookAt = now;
-    if (sleptMs < COMPUTER_SLEPT_MS) return;
+    if (!sleptMs) return;
     for (const managed of managedSessions.values()) {
       if (managed.runtime) managed.lastActivityTimestamp = Math.min(now, managed.lastActivityTimestamp + sleptMs);
     }
@@ -101274,7 +101274,7 @@ export function createAgentChatService(args: {
       if (silentForMs < timeoutMs) continue;
       try {
         if (exemptionStale) announceExpiredWorkloadExemption(managed, silentForMs);
-        teardownRuntime(managed, "idle_ttl");
+        teardownRuntime(managed, "idle_ttl", exemptionStale ? { backgroundLossCause: "eviction" } : undefined);
       } catch (error) {
         // The teardown saves the chat; a project folder that stops answering
         // throws there. A throw from this timer is uncaught and would skip
@@ -101322,6 +101322,8 @@ export function createAgentChatService(args: {
       return processRegistry?.isProcessIdentityLive(owner.pid, owner.startedAt ?? null) ?? false;
     },
     chatRuntimeAdoptable: (sessionId, options) => chatRuntimeAdoptable(sessionId, undefined, options),
+    // `hydrateCursorCloudOpenChat` closes these once Cursor says the run ended.
+    runsElsewhere: (managed) => cursorSessionRunsInCloud(managed.session),
     peekManagedSession: (sessionId) => managedSessions.get(sessionId),
     ensureManagedSession,
     liveRuntimeSessionIds: () => [...managedSessions]
@@ -101679,13 +101681,10 @@ export function createAgentChatService(args: {
           // activity. Same rule as the idle sweep otherwise — whichever path
           // ends work the session still claimed has to say so.
           const silentNowMs = Date.now() - managed.lastActivityTimestamp;
-          if (
-            hasRuntimeActiveWorkload(managed.runtime)
-            && isRuntimeWorkloadExemptionStale(managed.runtime, silentNowMs)
-          ) {
-            announceExpiredWorkloadExemption(managed, silentNowMs);
-          }
-          teardownRuntime(managed, "budget_eviction");
+          const stale = hasRuntimeActiveWorkload(managed.runtime)
+            && isRuntimeWorkloadExemptionStale(managed.runtime, silentNowMs);
+          if (stale) announceExpiredWorkloadExemption(managed, silentNowMs);
+          teardownRuntime(managed, "budget_eviction", stale ? { backgroundLossCause: "eviction" } : undefined);
         },
       });
     }
@@ -105297,12 +105296,15 @@ export function createAgentChatService(args: {
     if (provider === "antigravity") {
       const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
       if (!coordinatorId) return null;
-      // Workers live in the agent's process: what an earlier one wrote is history.
-      const openedAt = managed?.runtime?.kind === "acp" ? managed.runtime.backgroundWork?.openedAt : undefined;
+      // Workers live in the agent's process: what an earlier one wrote is
+      // history, and with none open nobody works. Another brain's process is
+      // not known here, so there a worker's last step alone decides.
+      const work = managed?.runtime?.kind === "acp" ? managed.runtime.backgroundWork : null;
       return readAntigravitySwarmBoard({
         coordinatorId,
         cursor: boardCursor,
-        activeSince: openedAt ?? (Date.parse(processRegistry?.startedAt ?? "") || serviceStartedAtMs),
+        liveState: (conversationId) => work?.swarmWorkerState?.(conversationId) ?? null,
+        activeSince: work?.openedAt ?? (chatOwnedByAnotherBrain(normalizedSessionId) ? 0 : Number.POSITIVE_INFINITY),
       });
     }
     if (provider !== "claude") return null;

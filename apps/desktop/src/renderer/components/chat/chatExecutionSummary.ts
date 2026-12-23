@@ -187,18 +187,6 @@ function resolveSubagentSnapshot(
   };
 }
 
-/** The event says something untrue about this row (`isUntrueSubagentEvent`): the row stays as it is. */
-function keepRowAsIs(
-  snapshots: Map<string, ChatSubagentSnapshot>,
-  key: string,
-  existing: ChatSubagentSnapshot | undefined,
-  event: ChatSubagentEvent,
-): boolean {
-  if (!existing || !isUntrueSubagentEvent(event, { ...existing, settled: existing.status !== "running" })) return false;
-  snapshots.set(key, existing);
-  return true;
-}
-
 function mergeSubagentTaskId(
   existingTaskId: string | undefined,
   eventTaskId: string,
@@ -245,9 +233,16 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
   for (const envelope of events) {
     const event = normalizeSubagentLifecycleEvent(envelope.event);
     if (!event) continue;
+    const { key, existing, adoptedPlaceholder } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
+    if (existing && isUntrueSubagentEvent(event, {
+      settled: existing.status !== "running",
+      agentType: existing.agentType,
+      childMachineName: existing.childMachineName,
+    })) {
+      snapshots.set(key, existing);
+      continue;
+    }
     if (event.type === "subagent_started") {
-      const { key, existing } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
-      if (keepRowAsIs(snapshots, key, existing, event)) continue;
       const taskId = mergeSubagentTaskId(existing?.taskId, event.taskId, true);
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = event.spawnKind ?? existing?.spawnKind;
@@ -294,8 +289,6 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
     }
 
     if (event.type === "subagent_progress") {
-      const { key, existing, adoptedPlaceholder } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
-      if (keepRowAsIs(snapshots, key, existing, event)) continue;
       const taskId = mergeSubagentTaskId(existing?.taskId, event.taskId, adoptedPlaceholder);
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = existing?.spawnKind;
@@ -341,8 +334,6 @@ export function deriveChatSubagentSnapshots(events: AgentChatEventEnvelope[]): C
     }
 
     if (event.type === "subagent_result") {
-      const { key, existing, adoptedPlaceholder } = resolveSubagentSnapshot(snapshots, event, resolvedKeysByParent);
-      if (keepRowAsIs(snapshots, key, existing, event)) continue;
       const taskId = mergeSubagentTaskId(existing?.taskId, event.taskId, adoptedPlaceholder);
       const agentId = event.agentId ?? existing?.agentId;
       const spawnKind = existing?.spawnKind;

@@ -1966,6 +1966,12 @@ export type ContextCompactFailReason = "interrupted" | "timed_out" | "teardown" 
 /** What a `generated_media` event made. `model` is a 3D model (GLB, glTF, FBX, USDZ). */
 export type GeneratedMediaKind = "image" | "video" | "model";
 
+/**
+ * A provider's own record that it is retrying the model request: `silent` when
+ * the model stopped sending, `error` when the request failed.
+ */
+export type AgentChatProviderRetry = { attempt: number; cause: "silent" | "error" };
+
 export type AgentChatEvent =
   | {
       type: "user_message";
@@ -3065,12 +3071,8 @@ export type AgentChatEvent =
       recoveryCount: number;
       supportedActions: AgentChatTurnRecoveryAction[];
       automaticRecoveryAttempted: boolean;
-      /**
-       * The provider's own record shows it is retrying the model request:
-       * `silent` when the model stopped sending, `error` when the request
-       * failed. Absent when nothing shows a retry. DAEX itself retries nothing.
-       */
-      providerRetry?: { attempt: number; cause: "silent" | "error" };
+      /** Absent when nothing shows a retry. DAEX itself retries nothing. */
+      providerRetry?: AgentChatProviderRetry;
       /** Owning child chat when this health event is mirrored into a parent. */
       sourceSessionId?: string;
       /**
@@ -4583,6 +4585,10 @@ export type AgentChatSubagentSnapshot = {
    * authority for `ade chat status`.
    */
   blockedReason?: string | null;
+  /** Running, but parked: it waits for a message and does nothing. */
+  standby?: boolean;
+  /** The other machine a spawned chat runs on. */
+  childMachineName?: string | null;
   turnId?: string;
   startTimestamp?: string;
   endTimestamp?: string;

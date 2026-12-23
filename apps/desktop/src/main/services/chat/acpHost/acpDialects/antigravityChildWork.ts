@@ -55,12 +55,15 @@
 import fs from "node:fs";
 
 import { SESSION_STALE_AFTER_MS } from "../../../../../shared/sessionCanonicalState";
+import { sleptBetweenTicks } from "../../../power/wakeSettle";
 import type { AcpBackgroundEvent, AcpBackgroundWork } from "../acpHostTypes";
 import {
   ANTIGRAVITY_HELPER_SILENCE_MS,
+  ANTIGRAVITY_RUN_STATE_STEPS,
   antigravityConversationFile,
   antigravityLastStepIndex,
   antigravityLaunchedConversationIds,
+  antigravityRunStateOf,
   antigravityStepAtMs,
   antigravitySwarmMembersFile,
   antigravitySwarmWorkerState,
@@ -68,6 +71,7 @@ import {
   readAntigravityRunState,
   readAntigravitySteps,
   readAntigravitySwarmRoster,
+  readAntigravityTail,
   type AntigravityRunState,
   type AntigravityStep,
   type AntigravitySwarmMember,
@@ -75,12 +79,12 @@ import {
 import { createAntigravityWorkflowTracker } from "./antigravityWorkflowWork";
 
 const POLL_MS = 2_000;
+/** A step dated this far ahead of the clock was written before the clock was set back. */
+const CLOCK_TOLERANCE_MS = 5_000;
 /** After the last child settles and the parent's log goes quiet, how long to keep watching for a launch. */
 const REPLY_GRACE_MS = 90_000;
 /** A child with no new step this long is let go. */
 const SILENCE_MS = ANTIGRAVITY_HELPER_SILENCE_MS;
-/** A poll this late was not running: the machine slept (the quiet watch's bar, `SUSPENDED_LATENESS_MS`). */
-const SLEPT_LATENESS_MS = 60_000;
 /** A child whose log ends on cancelled calls, with no refusal, is stopped once it stays unchanged this long. */
 const STOPPED_QUIET_MS = 10_000;
 /**
@@ -131,6 +135,10 @@ type Child = {
   lastTool: string | null;
   /** When it last did something, by its steps' own times until `caughtUp`; 0 when nothing says. */
   lastActivityAt: number;
+  /** When this process found it (0 for an earlier process's): the silence's start until its log is read to the end. */
+  foundAt: number;
+  /** A swarm worker's newest steps, kept so that its state costs no second read. */
+  tail: AntigravityStep[];
   signature: string;
   /** The child's newest step is a reply with text and no tool call: its run ended. */
   endedOnReply: boolean;
@@ -148,13 +156,18 @@ type Child = {
    * settles a step in place, so the next read starts there again: a call
    * refused after its card waited is read as refused, not as pending forever.
    */
-  unsettled: { idx: number; tailBefore: Child["stoppedTail"] } | null;
+  unsettled: { idx: number; tailBefore: Child["stoppedTail"]; mark: string } | null;
 };
 
 type FinishedParent = { file: string; cursor: number; signature: string };
 
 type ToolStep = Extract<AntigravityStep, { kind: "tool" }>;
 type MessageStep = Extract<AntigravityStep, { kind: "message" }>;
+
+/** What a step in progress looks like now: approved, or with more output, it reads differently in place. */
+function pendingMark(step: ToolStep | Extract<AntigravityStep, { kind: "reply" }>): string {
+  return `${step.idx} ${step.status} ${step.text.length} ${step.kind === "reply" ? step.thinking.length : 0}`;
+}
 
 function parseArgs(args: string): Record<string, unknown> {
   try {
@@ -192,6 +205,20 @@ function logSignature(file: string | null): string {
   return `${fileSignature(file) ?? "-"}|${fileSignature(`${file}-wal`) ?? "-"}`;
 }
 
+/** `read`, once for each write to the log: the quiet watch asks again every few seconds while its card is up. */
+function oncePerWrite<T>(read: (file: string) => T | null): (file: string) => T | null {
+  const known = new Map<string, { signature: string; value: T }>();
+  return (file) => {
+    const signature = logSignature(file);
+    const last = known.get(file);
+    if (last?.signature === signature) return last.value;
+    const value = read(file);
+    // Null can be a log that was locked just now: ask again.
+    if (value !== null) known.set(file, { signature, value });
+    return value;
+  };
+}
+
 export function createAntigravityBackgroundWork(args: {
   sessionId: string;
   emit: (events: AcpBackgroundEvent[]) => void;
@@ -207,10 +234,15 @@ export function createAntigravityBackgroundWork(args: {
     cliDir: args.cliDir,
     now,
   });
-  // History before this runtime opened is not news.
-  let cursor = parentFile ? antigravityLastStepIndex(parentFile) ?? -1 : -1;
+  const readRunState = oncePerWrite(readAntigravityRunState);
+  const readRetry = oncePerWrite(readAntigravityRetry);
+  // History before this runtime opened is not news. Undefined until the log
+  // could be read once: read from its start, it would announce every old helper.
+  let cursor = parentFile ? antigravityLastStepIndex(parentFile) : -1;
   let parentSignature = logSignature(parentFile);
   let swarmSignature: string | null | undefined = undefined;
+  /** The roster on disk is still the one an earlier process left. */
+  let rosterIsHistory = true;
   /** When this process opened: a swarm worker's older steps are history. */
   const openedAt = now();
   const launches = new Map<string, Launch>();
@@ -227,6 +259,8 @@ export function createAntigravityBackgroundWork(args: {
   let lastSwarmAddCallId: string | null = null;
   /** Tool steps still running after their turn, by step index: when each was first seen. */
   const commands = new Map<number, number>();
+  /** The open turn's launches, read off the parent's log without moving its own cursor. */
+  const turnLaunches = { cursor: -1, signature: "", ids: new Set<string>() };
   /** The parent log's signature when the commands' statuses were last read. */
   let commandSignature = "";
   let inTurn = false;
@@ -258,6 +292,8 @@ export function createAntigravityBackgroundWork(args: {
     caughtUp: false,
     lastTool: null,
     lastActivityAt,
+    foundAt: now(),
+    tail: [],
     signature: "",
     endedOnReply: false,
     result: null,
@@ -280,10 +316,14 @@ export function createAntigravityBackgroundWork(args: {
     });
   };
 
+  /** The start of a child's silence. */
+  const silentSince = (child: Child): number =>
+    child.caughtUp ? child.lastActivityAt : Math.max(child.lastActivityAt, child.foundAt);
+
   /** Brings a worker's state up to date, and tells the chat when it changed. */
   const updateSwarmState = (child: Child, worker: SwarmWorker, events: AcpBackgroundEvent[]) => {
     const state = antigravitySwarmWorkerState(worker.member.record, worker.run, {
-      at: child.lastActivityAt || null,
+      at: silentSince(child) || null,
       since: openedAt,
       now: now(),
     }) === "working" ? "working" : "parked";
@@ -380,20 +420,25 @@ export function createAntigravityBackgroundWork(args: {
    * own log (`readChild`), and a worker's board notices in the coordinator's
    * inbox settle nothing.
    *
-   * `history`: the roster as this process found it. Its workers belong to an
-   * earlier process and are only watched (see the file header).
+   * The first roster read is history when the file was there as this process
+   * opened: its workers belong to an earlier process and are only watched (see
+   * the file header).
    */
-  const readSwarmRoster = (events: AcpBackgroundEvent[], history = false): void => {
+  const readSwarmRoster = (events: AcpBackgroundEvent[]): void => {
     if (!swarmFile) return;
     const signature = fileSignature(swarmFile);
     if (signature === swarmSignature) return;
     if (signature === null) {
       swarmSignature = null;
+      rosterIsHistory = false;
       return;
     }
     const roster = readAntigravitySwarmRoster(args.sessionId, args.cliDir);
+    // Half written: read again on the next pass, still as history if it was.
     if (!roster) return;
     swarmSignature = signature;
+    const history = rosterIsHistory;
+    rosterIsHistory = false;
     const seenInRoster = new Set<string>();
     for (const member of roster.members) {
       const childId = member.conversationId;
@@ -408,9 +453,16 @@ export function createAntigravityBackgroundWork(args: {
         child.swarm = worker;
         children.set(childId, child);
         if (history) {
-          child.signature = logSignature(child.file);
-          child.cursor = child.file ? antigravityLastStepIndex(child.file) ?? -1 : -1;
-          child.caughtUp = true;
+          child.foundAt = 0;
+          const signature = logSignature(child.file);
+          const tail = child.file ? readAntigravityTail(child.file) : undefined;
+          // A log that cannot be read now is read from its start later, by its steps' own times.
+          if (tail) {
+            child.signature = signature;
+            child.cursor = tail.at(-1)?.idx ?? -1;
+            child.tail = tail;
+            child.caughtUp = true;
+          }
           continue;
         }
         announceSwarmWorker(child, worker, returning, events);
@@ -460,26 +512,35 @@ export function createAntigravityBackgroundWork(args: {
   };
 
   /**
+   * Every parent step after `after`, a batch at a time: a long turn can add
+   * more than one batch, and a launch past the first must not be missed. Not
+   * `ok` when a read failed or more is left: the caller reads on next time.
+   */
+  const readParentSteps = (after: number): { steps: AntigravityStep[]; ok: boolean } => {
+    const steps: AntigravityStep[] = [];
+    if (!parentFile) return { steps, ok: true };
+    for (let batch = 0; batch < MAX_READ_BATCHES; batch++) {
+      const read = readAntigravitySteps(parentFile, steps.at(-1)?.idx ?? after, READ_BATCH);
+      if (!read) return { steps, ok: false };
+      steps.push(...read);
+      if (read.length < READ_BATCH) return { steps, ok: true };
+    }
+    return { steps, ok: false };
+  };
+
+  /**
    * New parent steps: launches and the results of open children. False when
    * a read failed (a locked log): the caller keeps the old signature so the
    * next tick reads again from the cursor.
    */
   const readParent = (events: AcpBackgroundEvent[], options: { trackCommands?: boolean } = {}): boolean => {
     if (!parentFile) return true;
-    const trackCommands = options.trackCommands ?? true;
-    let ok = true;
-    // Every unread step, a batch at a time: a long turn can add more than
-    // one batch, and a launch past the first must not be missed.
-    const steps: AntigravityStep[] = [];
-    for (let batch = 0; batch < MAX_READ_BATCHES; batch++) {
-      const read = readAntigravitySteps(parentFile, steps.at(-1)?.idx ?? cursor, READ_BATCH);
-      if (!read) {
-        ok = false;
-        break;
-      }
-      steps.push(...read);
-      if (read.length < READ_BATCH) break;
+    if (cursor === undefined) {
+      cursor = antigravityLastStepIndex(parentFile);
+      return cursor !== undefined;
     }
+    const trackCommands = options.trackCommands ?? true;
+    const { steps, ok } = readParentSteps(cursor);
     for (const step of steps) {
       cursor = Math.max(cursor, step.idx);
       if (step.kind === "reply") {
@@ -529,13 +590,13 @@ export function createAntigravityBackgroundWork(args: {
       const caughtUp = steps.length < READ_BATCH;
       if (caughtUp) child.signature = signature;
       const cursorBefore = child.cursor;
-      const unsettledBefore = child.unsettled?.idx ?? null;
+      const pendingBefore = child.unsettled?.mark;
       let lastTool = child.lastTool;
       if (child.unsettled) child.stoppedTail = child.unsettled.tailBefore;
       child.unsettled = null;
       for (const step of steps) {
         if (!child.unsettled && (step.kind === "tool" || step.kind === "reply") && (step.status === "running" || step.status === "waiting")) {
-          child.unsettled = { idx: step.idx, tailBefore: child.stoppedTail };
+          child.unsettled = { idx: step.idx, tailBefore: child.stoppedTail, mark: pendingMark(step) };
         }
         child.cursor = Math.max(child.cursor, step.idx);
         if (!child.caughtUp) child.lastActivityAt = Math.max(child.lastActivityAt, antigravityStepAtMs(step) ?? 0);
@@ -566,13 +627,13 @@ export function createAntigravityBackgroundWork(args: {
         }
       }
       // New to a log already read to its end: it happened now. A write that
-      // moved no step (agy folding its WAL) is not activity.
-      if (child.caughtUp && (child.cursor > cursorBefore || (child.unsettled?.idx ?? null) !== unsettledBefore)) {
+      // changed no step (agy folding its WAL) is not activity.
+      if (child.caughtUp && (child.cursor > cursorBefore || child.unsettled?.mark !== pendingBefore)) {
         child.lastActivityAt = now();
       }
       if (caughtUp && !child.caughtUp) {
         child.caughtUp = true;
-        if (!child.lastActivityAt) child.lastActivityAt = now();
+        child.lastActivityAt ||= child.foundAt;
       }
       // A reply partway through the log is not its end. A batch that did not
       // reach the end reads on from the cursor, never back from a step.
@@ -584,7 +645,10 @@ export function createAntigravityBackgroundWork(args: {
       if (child.swarm) {
         const stateBefore = child.swarm.state;
         child.lastTool = lastTool;
-        if (caughtUp && child.file) child.swarm.run = readAntigravityRunState(child.file);
+        if (steps.length) {
+          child.tail = [...child.tail.filter((step) => step.idx < steps[0]!.idx), ...steps].slice(-ANTIGRAVITY_RUN_STATE_STEPS);
+        }
+        child.swarm.run = caughtUp ? antigravityRunStateOf(child.tail) : readRunState(child.file!);
         updateSwarmState(child, child.swarm, events);
         // A change of state already said what it does.
         if (toolChanged && stateBefore === "working" && child.swarm.state === "working" && lastTool !== SWARM_WAIT_TOOL) {
@@ -594,9 +658,6 @@ export function createAntigravityBackgroundWork(args: {
         child.lastTool = lastTool;
         events.push({ kind: "subagent_progress", taskId: child.taskId, summary: `Running ${lastTool}`, lastToolName: lastTool });
       }
-    } else if (!child.caughtUp && !child.lastActivityAt) {
-      // No log to read yet: it only just joined.
-      child.lastActivityAt = now();
     }
     if (child.swarm !== null) {
       // `members.json` says when a worker is off the swarm; a refused call
@@ -629,7 +690,7 @@ export function createAntigravityBackgroundWork(args: {
       settle(child.taskId, "stopped", "Antigravity stopped this subagent.", events);
       return;
     }
-    if (now() - child.lastActivityAt > SILENCE_MS) {
+    if (now() - silentSince(child) > SILENCE_MS) {
       settle(child.taskId, "stopped", "No result came back from the subagent.", events);
     }
   };
@@ -671,12 +732,15 @@ export function createAntigravityBackgroundWork(args: {
   /** A machine that slept wrote no steps: its sleep is nobody's silence. */
   const discountSleep = (): void => {
     const at = now();
-    const slept = at - lastTickAt - POLL_MS;
+    const slept = sleptBetweenTicks(lastTickAt, at, POLL_MS);
     lastTickAt = at;
-    if (slept < SLEPT_LATENESS_MS) return;
-    for (const child of children.values()) if (child.lastActivityAt) child.lastActivityAt += slept;
-    for (const [idx, since] of commands) commands.set(idx, since + slept);
-    if (lastSettledAt) lastSettledAt += slept;
+    if (!slept) return;
+    for (const child of children.values()) {
+      if (child.lastActivityAt) child.lastActivityAt = Math.min(at, child.lastActivityAt + slept);
+      if (child.foundAt) child.foundAt = Math.min(at, child.foundAt + slept);
+    }
+    for (const [idx, since] of commands) commands.set(idx, Math.min(at, since + slept));
+    if (lastSettledAt) lastSettledAt = Math.min(at, lastSettledAt + slept);
     workflows.discountSleep(slept);
   };
 
@@ -711,14 +775,30 @@ export function createAntigravityBackgroundWork(args: {
   }
 
   /** Conversations this turn launched that `readParent` has not reached: it reads them when the turn ends. */
-  const launchedThisTurn = (): string[] => {
-    const steps = parentFile ? readAntigravitySteps(parentFile, cursor, READ_BATCH) ?? [] : [];
-    return steps.flatMap((step) =>
-      step.kind === "tool" && step.toolCall.name === "invoke_subagent" ? antigravityLaunchedConversationIds(step.text) : []);
+  const launchedThisTurn = (): Iterable<string> => {
+    if (cursor === undefined) return [];
+    if (turnLaunches.cursor < cursor) {
+      turnLaunches.cursor = cursor;
+      turnLaunches.signature = "";
+      turnLaunches.ids.clear();
+    }
+    const signature = logSignature(parentFile);
+    if (signature === turnLaunches.signature) return turnLaunches.ids;
+    const { steps, ok } = readParentSteps(turnLaunches.cursor);
+    if (ok) turnLaunches.signature = signature;
+    for (const step of steps) {
+      if (step.kind === "tool" && step.toolCall.name === "invoke_subagent") {
+        // It names its helper once it is done: start here again next time.
+        if (step.status === "running" || step.status === "waiting") break;
+        for (const id of antigravityLaunchedConversationIds(step.text)) turnLaunches.ids.add(id);
+      }
+      turnLaunches.cursor = step.idx;
+    }
+    return turnLaunches.ids;
   };
 
   // The workers already on the roster are an earlier process's.
-  readSwarmRoster([], true);
+  readSwarmRoster([]);
 
   return {
     openedAt,
@@ -763,6 +843,8 @@ export function createAntigravityBackgroundWork(args: {
     },
     hasOpenWork: () => !disposed && (activeChildCount() + commands.size > 0 || workflows.hasOpenWork()),
     runningCount: () => (disposed ? 0 : activeChildCount() + commands.size + workflows.runningCount()),
+    swarmWorkerState: (conversationId) =>
+      children.get(conversationId)?.swarm?.state ?? (refusedSwarmIds.has(conversationId) ? "stopped" : null),
     quietEvidence(sinceMs) {
       if (disposed) return { helperActiveAt: null, retry: null };
       const files = new Set<string>();
@@ -776,8 +858,21 @@ export function createAntigravityBackgroundWork(args: {
         if (!member.record.removed) watch(member.conversationId);
       }
       let newest = 0;
-      for (const file of files) newest = Math.max(newest, readAntigravityRunState(file)?.atMs ?? 0);
-      return { helperActiveAt: newest > sinceMs ? newest : null, retry: parentFile ? readAntigravityRetry(parentFile) : null };
+      const at = now();
+      for (const file of files) {
+        const run = readRunState(file);
+        // A step "later than now" was written before the clock was set back.
+        if (!run?.atMs || run.atMs > at + CLOCK_TOLERANCE_MS) continue;
+        // A long tool writes nothing until it ends: its helper is at work now.
+        const inTool = run.toolRunning && run.atMs >= openedAt - 1_000 && at - run.atMs <= SILENCE_MS;
+        newest = Math.max(newest, inTool ? at : run.atMs);
+      }
+      // The parent's cursor stands where this turn began: an older failed try is an earlier turn's.
+      const failed = parentFile && cursor !== undefined ? readRetry(parentFile) : null;
+      return {
+        helperActiveAt: newest > sinceMs ? newest : null,
+        retry: failed && failed.idx > cursor! ? failed.retry : null,
+      };
     },
     dispose() {
       if (disposed) return;

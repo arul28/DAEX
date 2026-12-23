@@ -203,12 +203,13 @@ export function mapOpenCodeChildEvent(
       if (!child.settled) return [];
       child.settled = false;
       return [{
-        type: "subagent_progress",
+        type: "subagent_started",
+        resumed: true,
         taskId: childId,
         parentToolUseId: state.callForChild(childId),
         description: child.description,
-        summary: child.description,
         turnId: child.turnId,
+        ...(child.model ? { model: child.model } : {}),
       }];
     case "session.execution.succeeded":
       return settle("completed", child.lastText?.trim() || child.description);
