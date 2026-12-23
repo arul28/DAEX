@@ -27,9 +27,10 @@ import type {
   AgentChatSubagentTranscriptMessage,
   AgentChatUpdateSessionArgs,
 } from "../../shared/types/chat";
-import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudLaneColorOf, nativeSubagentCopyId, savedChatSettingsSummaryFields, savedChatsMachineKey, type CloudSavedChatPage, type CloudSavedChatRow, type CloudSessionEdit } from "../../shared/cloudSavedChats";
+import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf, nativeSubagentCopyId, savedChatSettingsSummaryFields, savedChatsMachineKey, type CloudSavedChatPage, type CloudSavedChatRow, type CloudSessionEdit } from "../../shared/cloudSavedChats";
 import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../shared/types/remoteRuntime";
 import { isRemoteCallNotSentError, isRemoteMachineAwayError } from "../../shared/runtimeErrors";
+import type { ChatLaunchSnapshot } from "../../shared/types/chatLaunch";
 import type { LaneSummary } from "../../shared/types/lanes";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import type { TerminalSessionSummary } from "../../shared/types/sessions";
@@ -374,6 +375,19 @@ export function savedChatHistoryPage(page: CloudSavedChatPage, sessionId: string
     hasMore: page.hasMore,
     sessionFound: true,
     savedCopy: true,
+  };
+}
+
+/** What the launch that made a chat knows about it, as saved row fields. */
+function launchedChatFields(launch: ChatLaunchSnapshot | null | undefined): Partial<CloudSavedChatRow> {
+  if (!launch?.modelId) return {};
+  return {
+    title: launch.title,
+    laneId: launch.laneId,
+    laneName: launch.laneName,
+    provider: chatProviderForModel(launch.modelId),
+    model: launch.modelId,
+    settings: cloudChatRowSettingsOf({ ...launch.chatSettings, modelId: launch.modelId }),
   };
 }
 
@@ -825,7 +839,9 @@ function moveRefusal(message: string): Error {
  * computer was deleted never sends here: the chat pane hands the message to
  * the account's queue, and a new computer continues the chat. A rename or a
  * delete of a chat whose computer is not awake goes to the account
- * (`editAtRest`), which has the computer do the same at its next wake.
+ * (`editAtRest`), which has the computer do the same at its next wake. A
+ * computer that just started has saved nothing about its chat yet: until it
+ * does, the chat shows what its launch knows (`launchOf`).
  */
 export function withSavedChatReads(
   api: AgentChatApi,
@@ -833,6 +849,7 @@ export function withSavedChatReads(
   machineOnline: (machineId: string) => boolean,
   reach?: SavedChatReach | null,
   editAtRest?: (location: SavedChatLocation, pin: OpenProjectBinding | null | undefined, edit: CloudSessionEdit) => Promise<void>,
+  launchOf?: (chatId: string) => ChatLaunchSnapshot | null,
 ): AgentChatApi {
   if (!bridge) return api;
   const locate = (sessionId: string, pin?: OpenProjectBinding | null) => savedChatLocation(pin, sessionId, machineOnline);
@@ -939,6 +956,7 @@ export function withSavedChatReads(
       projectId: pin.projectId,
       projectRoot: pin.rootPath,
       lastActivityAt: null,
+      ...launchedChatFields(launchOf?.(sessionId)),
     };
     return {
       machineKey,
@@ -1195,7 +1213,8 @@ export function withSavedChatReads(
     },
     getSummary: async (args, pin) => {
       const savedOrCachedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
-        if (location.row.model || location.row.provider || location.row.title) {
+        // A row the account never saved (`updatedAt` 0) knows at most the launch: this device's copy is newer.
+        if (location.row.updatedAt > 0 && (location.row.model || location.row.provider || location.row.title)) {
           return savedChatSummary(location);
         }
         const disk = peekCloudTranscriptDiskCache(args.sessionId);
