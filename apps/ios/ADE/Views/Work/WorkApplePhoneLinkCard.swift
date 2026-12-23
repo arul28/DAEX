@@ -109,6 +109,7 @@ struct WorkApplePhoneLinkCard: View {
   /// Opens a lane's simulator live in this chat; nil where the chat has no tools.
   @Environment(\.workWatchSimulator) private var watchSimulator
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.colorScheme) private var colorScheme
 
   @State private var opening = false
   /// Why the last tap didn't open, in plain words.
@@ -264,9 +265,9 @@ struct WorkApplePhoneLinkCard: View {
     } label: {
       Image(systemName: "questionmark")
         .font(.system(size: 9.5, weight: .heavy))
-        .foregroundStyle(setupTipOpen ? Color.white : WorkApplePlanInk.ink2)
+        .foregroundStyle(setupTipOpen ? WorkPromptCard.mainInk(colorScheme).label : WorkApplePlanInk.ink2)
         .frame(width: 18, height: 18)
-        .background(setupTipOpen ? WorkApplePlanInk.violet : WorkApplePlanInk.hair2, in: Circle())
+        .background(setupTipOpen ? WorkPromptCard.mainInk(colorScheme).fill : WorkApplePlanInk.hair2, in: Circle())
         .padding(4)
         .contentShape(Rectangle())
         .padding(-4)
@@ -367,10 +368,10 @@ struct WorkApplePhoneLinkCard: View {
           .minimumScaleFactor(0.85)
       }
       .font(font(15, .semibold))
-      .foregroundStyle(expired ? WorkApplePlanInk.offInk : Color.white)
+      .foregroundStyle(expired ? WorkApplePlanInk.offInk : WorkPromptCard.mainInk(colorScheme).label)
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity, minHeight: 44)
-      .background(expired ? WorkApplePlanInk.offFill : WorkApplePlanInk.violetInk, in: Capsule())
+      .background(expired ? WorkApplePlanInk.offFill : WorkPromptCard.mainInk(colorScheme).fill, in: Capsule())
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)

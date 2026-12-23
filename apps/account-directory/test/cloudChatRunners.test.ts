@@ -223,7 +223,8 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     const secondJson = await second.json() as { launchId: string; instanceId: string | null };
     expect(secondJson.launchId).toBe(firstJson.launchId);
     const settled = await (await send("GET", `/cloud/launches/${secondJson.launchId}`)).json() as { instanceId: string };
-    expect(settled.instanceId).toBe(firstJson.instanceId);
+    // Either request may win; the other can answer before the computer has its id.
+    expect(settled.instanceId).toBe(firstJson.instanceId ?? secondJson.instanceId);
     expect(settled.instanceId).toBeTruthy();
 
     // Active launches list must hide `kind: "runner"` so older clients never read it as a lane.
@@ -244,7 +245,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(creates).toHaveLength(1);
 
     // Requesting a larger tier while a Small Linux runner exists returns 409 instead of creating a second VM.
-    expect((await send("PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "done" })).status).toBe(200);
+    expect((await send("PUT", `/cloud/launches/${firstJson.launchId}/stages`, { state: "done" })).status).toBe(200);
     const tooSmall = await send("POST", "/cloud/launches", {
       launchId: "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
       kind: "runner",
@@ -256,7 +257,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(creates).toHaveLength(1);
 
     // A failed runner is excluded from reuse so the chat can boot a replacement.
-    await db.DB.prepare("update cloud_computers set status = 'failed' where instance_id = ?").bind(firstJson.instanceId).run();
+    await db.DB.prepare("update cloud_computers set status = 'failed' where instance_id = ?").bind(settled.instanceId).run();
     const replaced = await send("POST", "/cloud/launches", {
       launchId: "8b9c0d1e-2f3a-4b4c-8d5e-6f7a8b9c0d1e",
       kind: "runner",
@@ -265,7 +266,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       sizeId: "medium",
     });
     expect(replaced.status).toBe(201);
-    expect(((await replaced.json()) as { instanceId: string }).instanceId).not.toBe(firstJson.instanceId);
+    expect(((await replaced.json()) as { instanceId: string }).instanceId).not.toBe(settled.instanceId);
     expect(creates).toHaveLength(2);
   });
 });

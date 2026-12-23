@@ -1,7 +1,8 @@
 /*
- * The connect card in the composer. It wears the integration page's banner
- * (the maker's art, the 3D logo) and takes `--ig-accent` from the maker's
- * color, so it reads as the same object as the Settings page it saves into.
+ * The provider cards in the composer (`providerCardFrame.tsx`): the maker's
+ * art and 3D logo in a banner, `--ig-accent` from the maker's color. The
+ * fields, tabs, codes and links below also sit in the prompt box's own cards,
+ * which give them the theme's colors (`promptCard.css`).
  */
 
 .ade-icc {
@@ -97,20 +98,7 @@
   font-size: 13px;
   line-height: 1.2;
 }
-.ade-icc-heading-dim { opacity: 0.72; }
 .ade-icc-title { font-weight: 680; letter-spacing: -0.01em; }
-.ade-icc-asker {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: rgba(10, 11, 14, 0.55);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
-  color: #fff;
-}
-.ade-icc[data-light="true"] .ade-icc-asker { background: rgba(16, 21, 28, 0.86); box-shadow: none; }
 .ade-icc-banner-tools {
   position: relative;
   z-index: 1;
@@ -118,52 +106,6 @@
   align-items: center;
   gap: 4px;
   flex: none;
-}
-.ade-icc-chip {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  margin-right: 2px;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.28);
-  font-size: 10.5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.ade-icc[data-light="true"] .ade-icc-chip { background: rgba(255, 255, 255, 0.7); }
-.ade-icc-chip[data-tone="warn"] { background: rgba(250, 204, 21, 0.22); color: rgb(254, 240, 138); }
-.ade-icc[data-light="true"] .ade-icc-chip[data-tone="warn"] { background: rgba(250, 204, 21, 0.35); color: #5c4400; }
-.ade-icc-setup-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.24);
-  color: inherit;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 580;
-  white-space: nowrap;
-  cursor: pointer;
-  opacity: 0.92;
-  transition: opacity 140ms ease, background 140ms ease, border-color 140ms ease;
-}
-.ade-icc[data-light="true"] .ade-icc-setup-btn {
-  background: rgba(255, 255, 255, 0.72);
-  border-color: rgba(16, 21, 28, 0.14);
-}
-.ade-icc-setup-btn:hover {
-  opacity: 1;
-  background: rgba(0, 0, 0, 0.38);
-  border-color: rgba(255, 255, 255, 0.36);
-}
-.ade-icc[data-light="true"] .ade-icc-setup-btn:hover {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: rgba(16, 21, 28, 0.24);
 }
 .ade-icc-close {
   display: inline-grid;
@@ -200,14 +142,6 @@
   overflow: hidden;
 }
 
-.ade-icc-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
 .ade-icc-tabs {
   display: inline-flex;
   flex: none;
@@ -239,164 +173,6 @@
 }
 .ade-icc-tab:disabled { cursor: default; }
 
-.ade-icc-fields {
-  display: flex;
-  flex: 1 1 220px;
-  gap: 8px;
-  min-width: 0;
-  align-items: flex-end;
-}
-.ade-icc-labeled-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  flex: 1 1 0;
-  min-width: 0;
-}
-.ade-icc-labeled-field[data-secret="true"] { flex-grow: 1.4; }
-.ade-icc-field-label {
-  font-size: 11px;
-  font-weight: 580;
-  color: color-mix(in srgb, var(--color-fg) 68%, transparent);
-  line-height: 1.2;
-}
-.ade-icc-asc-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-.ade-icc-asc-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.ade-icc-asc-local {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid color-mix(in srgb, var(--color-fg) 10%, transparent);
-}
-.ade-icc-asc-local-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.ade-icc-asc-local-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.ade-icc-asc-local-text b {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
-.ade-icc-asc-local-text span {
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: color-mix(in srgb, var(--color-fg) 62%, transparent);
-}
-.ade-icc-asc-local-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-.ade-icc-switch {
-  position: relative;
-  flex: none;
-  width: 34px;
-  height: 19px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 18%, transparent);
-  cursor: pointer;
-  transition: background 150ms ease;
-}
-.ade-icc-switch[aria-checked="true"] {
-  background: var(--ig-accent, var(--color-accent, #1a7cf5));
-}
-.ade-icc-switch:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.ade-icc-switch-thumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 15px;
-  height: 15px;
-  border-radius: 999px;
-  background: var(--color-bg, #fff);
-  transition: left 150ms ease;
-}
-.ade-icc-switch[aria-checked="true"] .ade-icc-switch-thumb {
-  left: 17px;
-}
-.ade-icc-input {
-  display: flex;
-  align-items: center;
-  flex: 1 1 0;
-  gap: 2px;
-  min-width: 0;
-  height: 32px;
-  padding: 0 4px 0 10px;
-  border-radius: 9px;
-  background: rgba(0, 0, 0, 0.26);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 8%, transparent);
-  transition: box-shadow 140ms ease;
-}
-.ade-icc-input[data-secret="true"] { flex-grow: 1.4; }
-.ade-icc-input:focus-within {
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--ig-accent) 70%, transparent),
-    0 0 0 3px color-mix(in srgb, var(--ig-accent) 18%, transparent);
-}
-.ade-icc-input > input {
-  flex: 1 1 auto;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-fg);
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12.5px;
-  outline: none;
-}
-/* The field rings its frame (`.ade-icc-input:focus-within`), so the global
-   input focus ring, whose long :not() chain outranks a class, stays off. */
-.ade-icc-input > input,
-.ade-icc-input > input:focus,
-.ade-icc-input > input:focus-visible {
-  height: 100%;
-  padding: 0;
-  border: 0 !important;
-  border-radius: 0;
-  box-shadow: none !important;
-  outline: none;
-  appearance: none;
-}
-.ade-icc-input > input::placeholder {
-  font-family: var(--font-sans, inherit);
-  color: color-mix(in srgb, var(--color-fg) 28%, transparent);
-}
-.ade-icc-icon-button {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: color-mix(in srgb, var(--color-fg) 42%, transparent);
-  cursor: pointer;
-}
-.ade-icc-icon-button:hover { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
-
 .ade-icc-link {
   display: inline-flex;
   align-items: center;
@@ -413,8 +189,6 @@
   cursor: pointer;
 }
 .ade-icc-link:hover { text-decoration: underline; text-underline-offset: 2px; }
-/* A quiet text button (Deny, Not now): 4.5:1 on the card in both themes. */
-.ade-icc-link-dim { color: color-mix(in srgb, var(--color-fg) 58%, transparent); }
 
 .ade-icc-primary {
   flex: none;
@@ -454,29 +228,6 @@
   color: rgba(255, 255, 255, 0.86);
 }
 .ade-icc-primary:focus-visible { outline: 2px solid var(--ig-accent); outline-offset: 2px; }
-.ade-icc-primary-mark { display: inline-flex; line-height: 0; }
-
-/* GitHub's device code, while it waits for the person on github.com. */
-.ade-icc-code { display: inline-flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; }
-.ade-icc-code-value {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 32px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 9px;
-  background: rgba(0, 0, 0, 0.3);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ig-accent) 45%, transparent);
-  color: var(--color-fg);
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: 0.12em;
-  cursor: pointer;
-}
-.ade-icc-code-value > svg { color: color-mix(in srgb, var(--color-fg) 50%, transparent); }
-.ade-icc-wait { color: color-mix(in srgb, var(--color-fg) 45%, transparent); }
 
 /* ── Transcript receipt ── */
 .ade-icc-receipt-logo {
@@ -489,161 +240,13 @@
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
-/* Narrow: Jira's three fields stack, the button keeps its own line. */
-@container (max-width: 520px) {
-  .ade-icc-row[data-fields="3"] .ade-icc-fields { flex-basis: 100%; flex-direction: column; }
-  .ade-icc-row[data-fields="3"] .ade-icc-input { flex: none; }
-}
-
-/* ── Shared Connection Approval & Composio Connect cards ── */
-.ade-cap-actions-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.ade-cap-action {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent);
-}
-.ade-cap-action[data-tier="delete"] {
-  border-color: rgba(220, 38, 38, 0.34);
-  background: rgba(220, 38, 38, 0.08);
-}
-.ade-cap-action-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.ade-cap-action-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
-.ade-cap-account-pill {
-  font-size: 11px;
-  color: color-mix(in srgb, var(--color-fg) 68%, transparent);
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-}
-.ade-cap-tier-pill {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ig-accent) 20%, transparent);
-  color: var(--color-fg);
-}
-.ade-cap-tier-pill[data-tier="delete"] {
-  background: rgba(220, 38, 38, 0.22);
-  color: #FCA5A5;
-}
-.ade-cap-fields {
-  margin: 0;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 3px 10px;
-  font-size: 11.5px;
-}
-.ade-cap-field {
-  display: contents;
-}
-.ade-cap-field dt {
-  color: color-mix(in srgb, var(--color-fg) 52%, transparent);
-  font-weight: 500;
-}
-.ade-cap-field dd {
-  margin: 0;
-  color: color-mix(in srgb, var(--color-fg) 88%, transparent);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ade-cap-expand {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 6px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: color-mix(in srgb, var(--color-fg) 68%, transparent);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 550;
-  cursor: pointer;
-}
-.ade-cap-expand:hover {
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-}
-.ade-cap-buttons {
-  margin-top: 2px;
-}
-.ade-cap-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 9px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 14%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  color: var(--color-fg);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 580;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.ade-cap-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-fg) 12%, transparent);
-}
-.ade-cap-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-.ade-cap-btn-danger {
-  border-color: rgba(220, 38, 38, 0.55);
-  background: #DC2626;
-  color: #fff;
-}
-.ade-cap-btn-danger:hover:not(:disabled) {
-  background: #B91C1C;
-}
-.ade-cap-btn-ghost {
-  border-color: transparent;
-  background: transparent;
-  color: color-mix(in srgb, var(--color-fg) 72%, transparent);
-}
-.ade-cap-btn-ghost:hover:not(:disabled) {
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
-}
-
-
 .ade-icc[data-provider] .ade-icc-heading-text {
   overflow: visible;
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.ade-icc[data-provider] .ade-icc-setup-btn { height: 34px; }
 .ade-icc[data-provider] .ade-icc-close { width: 34px; height: 34px; }
 @container (max-width: 480px) {
-  .ade-icc[data-provider] .ade-icc-heading-dim,
-  .ade-icc[data-provider] .ade-icc-asker { display: none; }
   .ade-icc[data-provider] .ade-icc-banner {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -652,10 +255,4 @@
   }
   .ade-icc[data-provider] .ade-icc-banner-tools { display: contents; }
   .ade-icc[data-provider] .ade-icc-close { grid-area: 1 / 3; z-index: 1; }
-  .ade-icc[data-provider] .ade-icc-setup-btn {
-    grid-area: 2 / 2 / 3 / -1;
-    justify-self: start;
-    z-index: 1;
-  }
-  .ade-icc[data-provider] .ade-icc-chip { grid-column: 2 / -1; justify-self: start; z-index: 1; }
 }
