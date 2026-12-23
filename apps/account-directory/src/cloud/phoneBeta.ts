@@ -9,7 +9,7 @@
 
 import { fail, json } from "./http";
 import { enforcePhoneAllowance, phoneAccessSetting, stopAccountPhones } from "./phones";
-import { MAC_TESTERS, PHONE_TESTERS, logCloud, reportCloudFailure, testerAddStatement, type CloudEnv, type TesterList } from "./store";
+import { MAC_TESTERS, PHONE_TESTERS, UPSTREAM_TESTERS, logCloud, reportCloudFailure, testerAddStatement, type CloudEnv, type TesterList } from "./store";
 
 /** Clerk's lookups wait this long. */
 const REQUEST_TIMEOUT_MS = 20_000;
@@ -86,11 +86,14 @@ export async function resolvePendingTesters(env: CloudEnv, list: TesterList, now
   }
 }
 
-/** Both lists' waiting emails (the owner check, about hourly). */
+/** Every list's waiting emails (the owner check, about hourly). */
 export async function resolvePendingPhoneBeta(env: CloudEnv, now: number): Promise<void> {
   await resolvePendingTesters(env, PHONE_TESTERS, now);
   await resolvePendingTesters(env, MAC_TESTERS, now).catch((error: unknown) => {
     reportCloudFailure("cloud.mac_tester_pending_failed", { message: error instanceof Error ? error.message : "unknown" });
+  });
+  await resolvePendingTesters(env, UPSTREAM_TESTERS, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.upstream_tester_pending_failed", { message: error instanceof Error ? error.message : "unknown" });
   });
 }
 

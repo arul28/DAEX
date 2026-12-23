@@ -1,5 +1,5 @@
 /**
- * The 120 sheet URLs, in their own chunk: `botSprites.ts` imports this file
+ * The sheet URLs, in their own chunk: `botSprites.ts` imports this file
  * only when an avatar first plays, so the first bundle carries none of them.
  * Each URL is a hashed file next to the bundle; nothing here fetches a sheet.
  */

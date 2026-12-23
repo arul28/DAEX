@@ -14,6 +14,7 @@ import {
   ChatCircleDots,
   Eye,
   FolderOpen,
+  GitFork,
   GitMerge,
   Globe,
   Laptop,
@@ -106,6 +107,8 @@ import { useHomeRowRemoval } from "./useHomeRowRemoval";
 import { plainErrorText } from "../../lib/plainError";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
+import { useUpstreamReaches } from "../../state/cloudAccountStore";
+import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
@@ -139,6 +142,7 @@ export function ProjectWelcomePage() {
     notifyDesktopWindowReady();
   }, []);
   const navigate = useNavigate();
+  const upstreamReaches = useUpstreamReaches();
   const workspace = useOptionalWebWorkspace();
   const webMode = isWebClientMode() && workspace != null;
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
@@ -1069,6 +1073,13 @@ export function ProjectWelcomePage() {
             </Suspense>
           ) : (
             <>
+              {/* Focus view has no row of actions, so DAEX Upstream's button is here. */}
+              {upstreamReaches && homeMode === "chat" ? (
+                <button type="button" className="ade-home-action ade-home-customize ade-home-corner-link" onClick={() => navigate(UPSTREAM_ROUTE)}>
+                  <GitFork size={16} aria-hidden />
+                  {BRAND.UPSTREAM_TAB_LABEL}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="ade-home-action ade-home-customize"
@@ -1245,6 +1256,17 @@ export function ProjectWelcomePage() {
                       <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
                       <BotsTabBadge needsYouOnly />
                     </button>
+                    {upstreamReaches ? (
+                      <button
+                        type="button"
+                        className="ade-home-action ade-home-icon-action"
+                        aria-label={BRAND.UPSTREAM_TAB_LABEL}
+                        title={BRAND.UPSTREAM_TAB_LABEL}
+                        onClick={() => navigate(UPSTREAM_ROUTE)}
+                      >
+                        <GitFork size={17} aria-hidden />
+                      </button>
+                    ) : null}
                     {/* The desktop's own browser and Apple Music, each a tab of its
                         own, as square app-icon buttons beside the text actions. */}
                     {browserAvailable ? (

@@ -39,7 +39,7 @@ import type { CloudChatSendAnswer } from "../../shared/adeCloudMachine";
 import type { CloudTierId } from "../../shared/cloudTiers";
 import type { AgentChatSendArgs } from "../../shared/types/chat";
 import type { OpenProjectBinding } from "../../shared/types/core";
-import { noteQueuedChatPicksSent, pickedChatProvider, queuedSendSettings, savedChatLocation, savedChatLocationForSession, type SavedChatQueueTarget } from "./cloudSavedChats";
+import { noteQueuedChatPicksSent, pickedChatProvider, queuedSendSettings, savedChatLocation, savedChatLocationForSession, subscribeSavedChatLocations, type SavedChatQueueTarget } from "./cloudSavedChats";
 import { BRAND } from "../../shared/brand";
 import { cloudMachineWakeSettled, refreshCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
@@ -389,6 +389,22 @@ export function subscribeAdeCloudChatQueue(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/** The key of the computer a chat is queued under: its saved copy's, else the one a send from this window went to. */
+function queueMachineKeyOf(pin: OpenProjectBinding | null | undefined, sessionId: string | null | undefined): string | null {
+  if (!sessionId) return null;
+  const location = savedChatLocation(pin, sessionId, () => false) ?? savedChatLocationForSession(sessionId);
+  return location?.machineKey ?? queuedAddresses.get(sessionId) ?? null;
+}
+
+function subscribeQueueMachineKey(listener: () => void): () => void {
+  const offQueue = subscribeAdeCloudChatQueue(listener);
+  const offCopies = subscribeSavedChatLocations(listener);
+  return () => {
+    offQueue();
+    offCopies();
+  };
+}
+
 /** A send still in the queue and able to proceed without the person. */
 export function pendingCloudSend(chatId: string, messageId: string): CloudChatQueuedMessage | null {
   const machineKey = queuedAddresses.get(chatId);
@@ -466,9 +482,9 @@ export function useAdeCloudChatQueue(args: {
   dismiss: (messageId: string) => void;
 } {
   const { pin, sessionId, onScreen } = args;
-  const location = sessionId ? savedChatLocation(pin, sessionId, () => false) ?? savedChatLocationForSession(sessionId) : null;
-  const machineKey = location?.machineKey ?? (sessionId ? queuedAddresses.get(sessionId) : undefined) ?? null;
-  const chatId = location?.chatId ?? (machineKey ? sessionId ?? null : null);
+  // Subscribed, not only read: the list with the saved copy, or a send, can come after the pane last rendered.
+  const machineKey = useSyncExternalStore(subscribeQueueMachineKey, () => queueMachineKeyOf(pin, sessionId), () => null);
+  const chatId = machineKey ? sessionId ?? null : null;
   const key = machineKey && chatId ? keyOf(machineKey, chatId) : null;
   const state = useSyncExternalStore(subscribeAdeCloudChatQueue, () => (key ? states.get(key) ?? EMPTY : EMPTY), () => EMPTY);
   const refresh = useCallback(() => {

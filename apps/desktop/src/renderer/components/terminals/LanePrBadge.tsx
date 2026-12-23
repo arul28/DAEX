@@ -50,7 +50,8 @@ function reviewStatusLabel(status: PrSummary["reviewStatus"]): string {
   }
 }
 
-const BADGE_TRIGGER_CLASS =
+/** A small link in a row of work, at the scale of the row's live status. */
+export const WORK_BADGE_CLASS =
   "-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg";
 
 function handleActivateKeyDown(
@@ -76,15 +77,18 @@ function PrStateGlyph({
   return <Icon size={size} weight="bold" className="shrink-0" style={{ color }} aria-hidden />;
 }
 
+type BadgePr = Pick<PrSummary, "state" | "githubPrNumber" | "stack">;
+
 function PrBadgeContent({
   pr,
   iconColor,
   labelColor,
   trailing,
 }: {
-  pr: PrSummary;
+  pr: BadgePr;
   iconColor: string;
-  labelColor: string;
+  /** Null: the icon alone says the state. */
+  labelColor: string | null;
   trailing?: React.ReactNode;
 }) {
   return (
@@ -92,9 +96,40 @@ function PrBadgeContent({
       <PrStateGlyph state={pr.state} color={iconColor} />
       <span className="tabular-nums">#{pr.githubPrNumber}</span>
       <GitHubStackBadge stack={pr.stack} compact bare />
-      <span style={{ color: labelColor }}>{lanePrStateLabel(pr.state)}</span>
+      {labelColor ? <span style={{ color: labelColor }}>{lanePrStateLabel(pr.state)}</span> : null}
       {trailing}
     </>
+  );
+}
+
+/** One pull request in a row of work: its number and how it stands. A click opens it. */
+export function PrBadge({ pr, tooltip, bare = false, onOpen }: {
+  pr: BadgePr;
+  tooltip: string;
+  /** Without the word of its state, beside a status that says more. */
+  bare?: boolean;
+  onOpen: (event: React.SyntheticEvent) => void;
+}) {
+  const color = lanePrStateColor(pr.state);
+  const stackDescription = pr.stack
+    ? `, position ${pr.stack.position} of ${pr.stack.size} in GitHub Stack #${pr.stack.number}`
+    : "";
+  return (
+    // Its own one-line tooltip, and the row's detail card stays away while
+    // the pointer is here: this trigger opens the PR, not the chat.
+    <PaneTooltip label={tooltip} side="bottom" className="shrink-0">
+      <span
+        {...rowHoverSuppressProps}
+        role="button"
+        tabIndex={0}
+        onClick={onOpen}
+        onKeyDown={(event) => handleActivateKeyDown(event, onOpen)}
+        className={WORK_BADGE_CLASS}
+        aria-label={`Pull request #${pr.githubPrNumber}, ${lanePrStateLabel(pr.state)}${stackDescription}`}
+      >
+        <PrBadgeContent pr={pr} iconColor={color} labelColor={bare ? null : color} />
+      </span>
+    </PaneTooltip>
   );
 }
 
@@ -131,9 +166,6 @@ export function LanePrBadge({
 }) {
   const allPrs = prs && prs.length > 0 ? prs : [pr];
   const primaryPr = pickPrimaryPr(allPrs) ?? pr;
-  const stackDescription = primaryPr.stack
-    ? `, position ${primaryPr.stack.position} of ${primaryPr.stack.size} in GitHub Stack #${primaryPr.stack.number}`
-    : "";
   const open = (event: React.SyntheticEvent, target: PrSummary) => {
     event.stopPropagation();
     onOpen(target);
@@ -145,25 +177,7 @@ export function LanePrBadge({
   };
 
   if (allPrs.length === 1) {
-    const color = lanePrStateColor(primaryPr.state);
-    const label = lanePrStateLabel(primaryPr.state);
-    return (
-      // Its own one-line tooltip, and the row's detail card stays away while
-      // the pointer is here: this trigger opens the PR, not the chat.
-      <PaneTooltip label={`Open PR #${primaryPr.githubPrNumber}`} side="bottom" className="shrink-0">
-      <span
-        {...rowHoverSuppressProps}
-        role="button"
-        tabIndex={0}
-        onClick={openPill}
-        onKeyDown={(event) => handleActivateKeyDown(event, openPill)}
-        className={BADGE_TRIGGER_CLASS}
-        aria-label={`Pull request #${primaryPr.githubPrNumber}, ${label}${stackDescription}`}
-      >
-        <PrBadgeContent pr={primaryPr} iconColor={color} labelColor={color} />
-      </span>
-      </PaneTooltip>
-    );
+    return <PrBadge pr={primaryPr} tooltip={`Open PR #${primaryPr.githubPrNumber}`} onOpen={openPill} />;
   }
 
   const aggregate = lanePrAggregateAttention(allPrs);
@@ -246,7 +260,7 @@ export function LanePrBadge({
           tabIndex={0}
           onClick={openPill}
           onKeyDown={(event) => handleActivateKeyDown(event, openPill)}
-          className={BADGE_TRIGGER_CLASS}
+          className={WORK_BADGE_CLASS}
           aria-label={`${prTitle(primaryPr)}; ${allPrs.length - 1} other pull requests on this lane`}
           aria-haspopup="dialog"
         >

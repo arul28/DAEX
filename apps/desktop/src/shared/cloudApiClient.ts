@@ -118,6 +118,7 @@ import {
   type CloudServerLaunchRequest,
   type CloudBotLaunchRequest,
 } from "../../../account-directory/src/cloud/contract";
+import type { CloudUpstreamHome, CloudUpstreamIssueDetail, CloudUpstreamStart, CloudUpstreamTask } from "../../../account-directory/src/cloud/contract";
 import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceMacViewPath } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
@@ -513,6 +514,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** `enabled` false with `readOnly` true: blocked, but reading works (`reason` is the server's sentence). */
     access: () => request<CloudAccess>("GET", CLOUD_PATHS.access),
     account: () => request<CloudAccountState>("GET", CLOUD_PATHS.account, { conditional: true }),
+    /** DAEX Upstream's page. Null: it does not reach this account, or an older server. */
+    upstreamHome: () => orNullOn404(() => request<CloudUpstreamHome>("GET", CLOUD_PATHS.upstream, { conditional: true })),
+    /** One issue with its text and comments. A refusal says why it is not offered. */
+    upstreamIssue: (repo: string, number: number) =>
+      request<CloudUpstreamIssueDetail>("GET", `${CLOUD_PATHS.upstreamIssue}?repo=${encodeURIComponent(repo)}&number=${number}`, { conditional: true }),
+    upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**
      * Enter a friend's invite (a link or the code) for this account
      * (`POST /cloud/referrals/redeem`). A refusal throws `CloudApiError` with

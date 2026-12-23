@@ -12,7 +12,7 @@
 
 /* Keep the folder browser on the original material. The project flows and
    standalone dialogs share one rim, with no second backdrop filter. */
-.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud {
+.ade-project-flow, .ade-dialog-panel.ade-project-panel {
   --project-ease: cubic-bezier(.16, 1, .3, 1);
   --project-accent: #c9b8ff;
   --project-focus: #ac94ff;
@@ -25,7 +25,7 @@
   --project-glint: rgb(255 255 255 / 14%);
   font-variant-numeric: tabular-nums;
 }
-[data-theme="light"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) {
+[data-theme="light"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) {
   --project-accent: #5233ce;
   --project-focus: #6d4aff;
   --project-live: #067657;
@@ -118,7 +118,7 @@
   outline: 2px solid var(--project-focus, var(--color-accent));
   outline-offset: 2px;
 }
-:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) :is(.ade-project-input, .kit-input):focus-within {
+:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) :is(.ade-project-input, .kit-input):focus-within {
   border-color: var(--project-focus);
   outline: 1px solid var(--project-focus);
   outline-offset: -1px;
@@ -344,17 +344,6 @@
 .ade-project-chip-mark { color: var(--project-accent); }
 .ade-project-route-note { font-size: 12px; color: var(--kit-text-3); }
 
-.ade-project-cloud.kit-card {
-  background: var(--kit-card-bg);
-  border-color: var(--project-edge);
-  box-shadow: inset 0 1px var(--project-glint);
-}
-.ade-project-cloud .kit-card-head { min-height: 46px; height: auto; padding-block: 7px; font-weight: 600; letter-spacing: -.012em; }
-.ade-project-cloud .ade-project-well { width: 32px; height: 28px; border-radius: 8px; }
-.ade-project-cloud .ade-step[data-state="running"] .ade-step-mark { color: var(--project-accent); }
-.ade-project-cloud .ade-step[data-state="done"] .ade-step-mark { color: var(--project-live); }
-/* The shared steps draw the SVG stroke. Here the finished check scales in. */
-.ade-project-cloud .ade-step[data-fresh="true"] .ade-step-mark-check { animation: none; stroke-dashoffset: 0; }
 .ade-project-success {
   position: relative;
   display: grid;
@@ -397,20 +386,20 @@
 
 /* Only transforms and opacity move. Gate all motion, including the kit's
    transitions and spinners, on both the OS and the in-app preference. */
-:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) :is(button, .kit-row, .kit-input) {
+:is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) :is(button, .kit-row, .kit-input) {
   transition: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-motion="reduced"]) {
-    :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) button:enabled {
+    :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) button:enabled {
       transition: transform 190ms var(--project-ease);
     }
-    :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) button:enabled:active { transform: scale(.98); }
+    :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) button:enabled:active { transform: scale(.98); }
     .ade-project-title, .ade-project-repos, .ade-project-connect, .ade-project-view > :first-child, .ade-dialog-body > .ade-gh-publish-body {
       animation: project-enter 270ms var(--project-ease) backwards;
     }
     .ade-project-tick:checked, .ade-project-ok, .ade-project-folders [aria-checked="true"] .ade-project-symbol,
-    .ade-gh-publish-choice[aria-checked="true"] .ade-project-well, .ade-project-cloud .ade-step[data-fresh="true"] .ade-step-mark {
+    .ade-gh-publish-choice[aria-checked="true"] .ade-project-well {
       animation: project-check 300ms var(--project-ease) backwards;
     }
     .ade-project-success { animation: project-check 450ms var(--project-ease) backwards; }
@@ -418,14 +407,14 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud),
-  :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) * {
+  :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel),
+  :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) * {
     animation: none !important;
     transition: none !important;
   }
 }
-html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud),
-html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) * {
+html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel),
+html[data-motion="reduced"] :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel) * {
   animation: none !important;
   transition: none !important;
 }

@@ -1013,6 +1013,9 @@ export function flushWorkViewStatePersistForTests(): void {
  * Reads one project's persisted view state straight from the blob. Surface
  * stores hydrate through this rather than trusting the root store's copy, which
  * only learns about a surface's edits when that surface is LRU-evicted.
+ *
+ * The lane scopes are those of every project: a lane on another machine or on
+ * DAEX Cloud shows in this project, and its scope has that machine's key.
  */
 function readPersistedWorkViewForProject(projectKey: string): {
   view: WorkProjectViewState | null;
@@ -1021,11 +1024,7 @@ function readPersistedWorkViewForProject(projectKey: string): {
   const key = normalizeProjectKey(projectKey);
   if (!key) return { view: null, laneScopes: {} };
   const persisted = readPersistedWorkViewState();
-  const laneScopes: Record<string, WorkProjectViewState> = {};
-  for (const [scopeKey, value] of Object.entries(persisted.laneWorkViewByScope)) {
-    if (laneScopeBelongsToProject(scopeKey, key)) laneScopes[scopeKey] = value;
-  }
-  return { view: persisted.workViewByProject[key] ?? null, laneScopes };
+  return { view: persisted.workViewByProject[key] ?? null, laneScopes: persisted.laneWorkViewByScope };
 }
 
 function normalizeProjectKey(projectRoot: string | null | undefined): string {
@@ -1961,6 +1960,8 @@ export type AppState = {
   browserTabOpen: boolean;
   /** The machine-level Music top tab is in the tab strip. Survives project transitions, like Browser. */
   musicTabOpen: boolean;
+  /** DAEX Upstream's machine-level tab (`/upstream`). */
+  upstreamTabOpen: boolean;
   /**
    * The Browser tab's docked chat. `chat` is the personal chat the dock shows,
    * kept until the user starts a new one; `targetKey` is the machine it lives
@@ -2290,6 +2291,7 @@ export type AppState = {
   closePersonalChatsTab: () => void;
   setBrowserTabOpen: (open: boolean) => void;
   setMusicTabOpen: (open: boolean) => void;
+  setUpstreamTabOpen: (open: boolean) => void;
   setBrowserDock: (patch: Partial<BrowserDockState>) => void;
   refreshProject: () => Promise<void>;
   refreshLanes: (options?: {
@@ -2810,6 +2812,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   personalChatsTabOpen: false,
   browserTabOpen: false,
   musicTabOpen: false,
+  upstreamTabOpen: false,
   browserDock: { open: false, chat: null },
   laneSnapshots: [],
   lanes: [],
@@ -3718,6 +3721,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     if (browserTabOpen && !get().browserTabOpen) captureHomeTabOpened("browser");
     set({ browserTabOpen });
   },
+  setUpstreamTabOpen: (upstreamTabOpen) => set({ upstreamTabOpen }),
   setMusicTabOpen: (musicTabOpen) => {
     if (musicTabOpen && !get().musicTabOpen) captureHomeTabOpened("music");
     set({ musicTabOpen });
@@ -5076,6 +5080,7 @@ export function createProjectAppStore(
     personalChatsTabOpen: false,
     browserTabOpen: false,
     musicTabOpen: false,
+    upstreamTabOpen: false,
     theme: rootState.theme,
     themeId: rootState.themeId,
     customThemes: rootState.customThemes,
@@ -5380,6 +5385,37 @@ export function retainProjectAppStoreState(
       sessionsCacheByProject,
     };
   });
+}
+
+/** What every open surface takes from the window: the look, the sounds and the switches of the person. */
+export function projectSurfacePreferences(s: AppState): Partial<AppState> {
+  return {
+  theme: s.theme,
+  themeId: s.themeId,
+  customThemes: s.customThemes,
+  themeFollowsSystem: s.themeFollowsSystem,
+  interfacePreferences: s.interfacePreferences,
+  systemColorScheme: s.systemColorScheme,
+  terminalPreferences: s.terminalPreferences,
+  codeBlockCopyButtonPosition: s.codeBlockCopyButtonPosition,
+  agentTurnCompletionSound: s.agentTurnCompletionSound,
+  agentTurnCompletionSoundVolume: s.agentTurnCompletionSoundVolume,
+  agentTurnCompletionSoundQuietWhenFocused: s.agentTurnCompletionSoundQuietWhenFocused,
+  chatFontSizePx: s.chatFontSizePx,
+  chatUserMinimapEnabled: s.chatUserMinimapEnabled,
+  chatTranscriptDensity: s.chatTranscriptDensity,
+  chatChromeTint: s.chatChromeTint,
+  chatUserBubbleFill: s.chatUserBubbleFill,
+  chatShellGeometry: s.chatShellGeometry,
+  smartTooltipsEnabled: s.smartTooltipsEnabled,
+  promptClipboardCopyEnabled: s.promptClipboardCopyEnabled,
+  launchPromptClipboardNoticeEnabled: s.launchPromptClipboardNoticeEnabled,
+  draftsButtonEnabled: s.draftsButtonEnabled,
+  voiceInputEnabled: s.voiceInputEnabled,
+  codexVoice: s.codexVoice,
+  appleDevice: s.appleDevice,
+  androidDevice: s.androidDevice,
+  };
 }
 
 export function hydrateProjectAppStore(store: AppStoreApi, state: Partial<AppState>): void {

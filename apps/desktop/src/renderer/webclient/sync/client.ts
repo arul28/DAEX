@@ -1193,6 +1193,12 @@ export class AdeSyncClient {
     return await this.requestProjectCatalog(timeoutMs);
   }
 
+  /** The host's projects as they are now, for a project it made since its last catalog. */
+  async refreshProjectCatalog(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<SyncProjectCatalogPayload> {
+    this.requireReadyGeneration();
+    return await this.requestProjectCatalog(timeoutMs);
+  }
+
   private async requestProjectCatalog(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<SyncProjectCatalogPayload> {
     const generation = this.clientGeneration;
     const shouldSendRequest = this.pendingProjectCatalog.length === 0;

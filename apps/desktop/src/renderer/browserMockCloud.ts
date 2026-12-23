@@ -42,6 +42,7 @@
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
+import { mockUpstreamChats } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
 import {
   CLOUD_MACHINE_DEFAULT_NAME,
@@ -783,6 +784,8 @@ export function applyBrowserMockCloud(ade: any): void {
   });
   if (macParam === "1") machines.push(...mockMacMachines(now));
   let state = account(fix, machines, now);
+  // `&mockUpstream=`: the account DAEX Upstream is open for (`browserMockUpstream.ts`).
+  if (param("mockUpstream")) state = { ...state, upstream: { chats: mockUpstreamChats() } };
   onMockGithubConnected = () => {
     // The account's own read lifts the GitHub hold; Free Models it held unlock with it.
     const next = withCredits(account(fix, machines, Date.now()));

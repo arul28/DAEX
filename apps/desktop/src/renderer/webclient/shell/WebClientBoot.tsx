@@ -21,7 +21,8 @@ import {
 } from "../preConnectAnalytics";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
-import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
+import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
+import { readPendingTarget, readPendingUpstreamPage, stashPendingTarget, stashPendingUpstreamPage } from "./pendingTarget";
 import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
@@ -43,6 +44,7 @@ const APP_ROUTE_ROOTS = [
   "/chats",
   "/shared",
   "/bots",
+  "/upstream",
 ];
 
 function isAppRoute(pathname: string): boolean {
@@ -239,7 +241,8 @@ export function WebClientBoot() {
             const parsed = path === "/open"
               ? parseOpenTarget(searchAtBoot)
               : parseWebPath(`${path}${searchAtBoot}`);
-            stashPendingTarget(parsed);
+            if (isUpstreamRoute(path)) stashPendingUpstreamPage(path);
+            else stashPendingTarget(parsed);
             return parsed;
           })
         : Promise.resolve(readPendingTarget());
@@ -265,7 +268,7 @@ export function WebClientBoot() {
         if (disposed) return;
         Object.assign(window.ade, { account: createAccountNamespace(accountClient) });
         window.history.replaceState(null, "", WELCOME_PATH);
-        const linkWaiting = (pendingTarget ?? readPendingTarget()) != null || peekCloudLink() != null;
+        const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingUpstreamPage()) != null || peekCloudLink() != null;
         const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
         captureWebPreConnectStep("gate_viewed", null);
         setPhase({

@@ -4,8 +4,6 @@ import { subscribeIssueCreated } from "../../lib/issueCreateRequests";
 import { connectGithubForCloud, openGithubSettings } from "../../lib/githubConnect";
 import { isMissingGithubAuthError } from "../../lib/githubIntegrationStatus";
 import { useGithubConnectMode } from "../../lib/githubConnectMode";
-import { relativeWhen } from "../../lib/format";
-import { LinearAssigneeAvatar } from "../app/LinearIssueBrowserRows";
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
@@ -21,6 +19,8 @@ import {
 } from "./githubIssueStore";
 import { buildGitHubLaunchIssue } from "../../lib/linearBatchLaunch";
 import { useIssueLaunchSelection } from "./useIssueLaunchSelection";
+import { GitHubIssueRowContent } from "./GitHubIssueRow";
+import { ANY_ISSUE, IssueFilterSelect } from "./IssueFilterSelect";
 import { IssueNoMachineNotice } from "./issueViewerParts";
 import { DirectIssuesList } from "../prs/DirectPrsList";
 import { useActiveProjectRoot } from "../../state/appStore";
@@ -41,8 +41,6 @@ const STATE_FILTERS: Array<{ value: GitHubIssueStateFilter; label: string }> = [
   { value: "all", label: "All" },
 ];
 
-const ANY = "";
-
 function matches(issue: GitHubIssueDetail, query: string): boolean {
   if (!query) return true;
   const haystack = [
@@ -56,31 +54,6 @@ function matches(issue: GitHubIssueDetail, query: string): boolean {
   return haystack.includes(query);
 }
 
-function FilterSelect({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  options: string[];
-  onChange: (value: string) => void;
-}) {
-  if (options.length === 0) return null;
-  return (
-    <select
-      aria-label={label}
-      className="h-7 min-w-0 max-w-[140px] rounded-md border border-[color:var(--kit-rule)] bg-transparent px-1.5 text-[11.5px] text-fg/85 outline-none focus:border-[color:var(--color-accent)]"
-      value={value}
-      onChange={(event) => onChange(event.target.value)}
-    >
-      <option value={ANY}>{label}: any</option>
-      {options.map((option) => <option key={option} value={option}>{option}</option>)}
-    </select>
-  );
-}
-
 export function GitHubIssuesPane({
   repo,
   refreshKey,
@@ -91,9 +64,9 @@ export function GitHubIssuesPane({
 }) {
   const [state, setState] = useState<GitHubIssueStateFilter>("open");
   const [query, setQuery] = useState("");
-  const [assignee, setAssignee] = useState(ANY);
-  const [label, setLabel] = useState(ANY);
-  const [milestone, setMilestone] = useState(ANY);
+  const [assignee, setAssignee] = useState(ANY_ISSUE);
+  const [label, setLabel] = useState(ANY_ISSUE);
+  const [milestone, setMilestone] = useState(ANY_ISSUE);
   const [selected, setSelected] = useState<number | null>(null);
   const list = useGitHubIssueList(repo, state);
   const { refresh } = list;
@@ -138,9 +111,9 @@ export function GitHubIssuesPane({
     const needle = query.trim().toLowerCase();
     return list.issues.filter((issue) =>
       matches(issue, needle)
-      && (assignee === ANY || issue.assignees.some((entry) => entry.login === assignee))
-      && (label === ANY || issue.labels.some((entry) => entry.name === label))
-      && (milestone === ANY || issue.milestone === milestone));
+      && (assignee === ANY_ISSUE || issue.assignees.some((entry) => entry.login === assignee))
+      && (label === ANY_ISSUE || issue.labels.some((entry) => entry.name === label))
+      && (milestone === ANY_ISSUE || issue.milestone === milestone));
   }, [assignee, label, list.issues, milestone, query]);
 
   const {
@@ -194,9 +167,9 @@ export function GitHubIssuesPane({
                 </button>
               ))}
             </div>
-            <FilterSelect label="Assignee" value={assignee} options={options.assignees} onChange={setAssignee} />
-            <FilterSelect label="Label" value={label} options={options.labels} onChange={setLabel} />
-            <FilterSelect label="Milestone" value={milestone} options={options.milestones} onChange={setMilestone} />
+            <IssueFilterSelect label="Assignee" value={assignee} options={options.assignees} onChange={setAssignee} />
+            <IssueFilterSelect label="Label" value={label} options={options.labels} onChange={setLabel} />
+            <IssueFilterSelect label="Milestone" value={milestone} options={options.milestones} onChange={setMilestone} />
           </div>
         </div>
         <div className={cn("min-h-0 flex-1 overflow-y-auto p-1.5", launchSelectedCount > 0 && "pb-12")} role="list" aria-label="Issues">
@@ -272,19 +245,14 @@ export function GitHubIssuesPane({
                     onClick={() => setSelected(issue.number)}
                     {...intentTargetProps(setRowIntent, issue.number)}
                   >
-                    <span className="mt-[2px]"><GitHubIssueStateIcon state={issue.state} stateReason={issue.stateReason} /></span>
-                    <span className="min-w-0 flex-1">
-                      <span className="line-clamp-2 text-[12.5px] leading-snug text-fg/90">{issue.title}</span>
-                      <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[color:var(--kit-text-3)]">
-                        <span className="kit-num">#{issue.number}</span>
-                        <span>·</span>
-                        <span className="shrink-0">{relativeWhen(issue.updatedAt)}</span>
-                        {issue.labels.slice(0, 3).map((entry) => (
-                          <span key={entry.name} title={entry.name} className="block h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: entry.color ?? "var(--kit-fill)" }} />
-                        ))}
-                      </span>
-                    </span>
-                    {issue.assignees[0] ? <LinearAssigneeAvatar name={issue.assignees[0].login} avatarUrl={issue.assignees[0].avatarUrl} size={18} /> : null}
+                    <GitHubIssueRowContent
+                      icon={<GitHubIssueStateIcon state={issue.state} stateReason={issue.stateReason} />}
+                      title={issue.title}
+                      number={issue.number}
+                      when={issue.updatedAt}
+                      labels={issue.labels}
+                      person={issue.assignees[0]}
+                    />
                   </button>
                 </div>
               </div>

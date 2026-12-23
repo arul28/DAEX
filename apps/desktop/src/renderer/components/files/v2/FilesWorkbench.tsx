@@ -106,6 +106,7 @@ import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../../shared/adeC
 import { BRAND } from "../../../../shared/brand";
 import { isReadStillOwned } from "../../../state/accountOwnedCaches";
 import { accountReadStamp } from "../../../state/accountScopedStorage";
+import { useRowsWithoutUpstream } from "../../../state/upstreamLanes";
 
 /**
  * Below this pane width the embedded workbench shows ONE surface at a time.
@@ -312,7 +313,8 @@ function FilesWorkbenchOnCopy({
   // Seed from the cross-mount cache so a repeat visit renders immediately.
   const cachedWorkspaces = readCachedWorkspaces(projectCacheKey);
   const initialWorkspaceId = defaultFilesWorkspaceId(cachedWorkspaces, globalLaneId);
-  const [workspaces, setWorkspaces] = useState<FilesWorkspace[]>(cachedWorkspaces);
+  const [listedWorkspaces, setWorkspaces] = useState<FilesWorkspace[]>(cachedWorkspaces);
+  const workspaces = useRowsWithoutUpstream(listedWorkspaces);
   const [workspacesLoaded, setWorkspacesLoaded] = useState<boolean>(cachedWorkspaces.length > 0);
   const [workspacesLoadError, setWorkspacesLoadError] = useState<string | null>(null);
   const [workspacesListedCacheKey, setWorkspacesListedCacheKey] = useState<string | null>(null);

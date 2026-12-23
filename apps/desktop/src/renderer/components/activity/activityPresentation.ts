@@ -353,3 +353,13 @@ export function activityActionTone(
   if (kind === "open" || kind === "restart") return "secondary";
   return "ghost";
 }
+
+/**
+ * The status note. `preview` is the agent's own words; `detail` is the
+ * publisher's fallback sentence. When the account has hide-details on, the
+ * publisher's already-redacted `privacyPreview` is the only line allowed out.
+ */
+export function activityCardPreview(item: AttentionItem, hideDetails: boolean): string {
+  if (hideDetails) return item.privacyPreview.trim();
+  return (item.preview || item.detail || item.privacyPreview || "").trim();
+}

@@ -527,11 +527,20 @@ describe("session entry policy", () => {
     });
   });
 
-
-
-
-
-
+  it("ends an agent that hangs while it opens a stored session, and a fresh process opens the same one", async () => {
+    const agents: MockAcpAgent[] = [];
+    const spawn = () => {
+      const agent = createMockAcpAgent();
+      const hangs = agents.length === 0;
+      agent.on(ACP_METHOD.sessionResume, hangs ? () => new Promise(() => {}) : () => ({ result: {} }));
+      agents.push(agent);
+      return agent.child;
+    };
+    const harness = makeHarness({ ...acpDialectFor("antigravity"), sessionOpenTriesMs: [20, 5_000] });
+    const session = await withDeadline("open", harness.open({ existingSessionId: "kept-session", adeHasTranscript: true, spawnOverride: spawn }));
+    expect(session).toMatchObject({ sessionId: "kept-session", entryPlan: { mode: "resume" } });
+    expect(agents).toHaveLength(2);
+  });
 
   it("sends the grok auto-mode neutralizer after session/new, not before", async () => {
     const harness = makeHarness(grokDialect);

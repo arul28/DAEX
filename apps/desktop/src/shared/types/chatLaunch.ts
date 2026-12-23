@@ -165,6 +165,8 @@ export type ChatLaunchCloudState = {
   instanceId: string | null;
   /** Set on a failed launch the server refused with a code the card answers itself (`computer_limit`); absent otherwise. */
   refusal?: ChatLaunchCloudRefusal | null;
+  /** On a refused start: the GitHub page that fixes it (`trustedGithubPageUrl`), as a button beside Retry; absent when there is none. */
+  fix?: { label: string; url: string } | null;
   /** The computer's ADE account machine key, once it joined. */
   machineKey: string | null;
   /**

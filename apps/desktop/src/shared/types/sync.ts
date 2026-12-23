@@ -3281,6 +3281,8 @@ export type SyncCliLaunchProvider =
 export type SyncStartCliSessionArgs = {
   laneId: string;
   provider: SyncCliLaunchProvider;
+  /** Shell only: the chat that owns the terminal, as `pty.create` takes it. Kept when that chat is in the lane. */
+  chatSessionId?: string | null;
   permissionMode?: AgentChatPermissionMode | null;
   droidPermissionMode?: AgentChatDroidPermissionMode | null;
   /** Muse's own mode; the host keeps it only for a Muse start (`trackedCliNativeModes`). */

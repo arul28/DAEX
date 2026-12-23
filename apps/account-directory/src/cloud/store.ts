@@ -143,6 +143,14 @@ export type CloudEnv = CallerTokenEnv & CloudEmailEnv & {
   GITHUB_APP_TOKEN_KEY?: string;
   GITHUB_WEB_BASE_URL?: string;
   GITHUB_API_BASE_URL?: string;
+  /**
+   * The "DAEX Upstream" GitHub OAuth app (`upstreamGithub.ts`). With both, the
+   * server's reads of public repositories count against the app (5,000 an
+   * hour); without the secret they count against a shared address (60 an hour).
+   */
+  UPSTREAM_GITHUB_CLIENT_ID?: string;
+  /** Secret. */
+  UPSTREAM_GITHUB_CLIENT_SECRET?: string;
 };
 
 /** The deployed production Worker, where a missing secret or an email that can't be sent is a failure, not a setup. */
@@ -477,6 +485,10 @@ const REQUESTS_PER_MINUTE = {
   bot_reads: 60,
   /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */
   agent_ledger_write: 30,
+  /** DAEX Upstream's page and its issues (`upstream.ts`), kept apart from the starts. */
+  upstream_reads: 90,
+  /** Issues one account starts in DAEX Upstream. */
+  upstream_starts: 20,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */
@@ -2005,24 +2017,26 @@ export async function loadAccount(env: CloudEnv, userId: string, now: number): P
 
 /**
  * The owner's lists of testers by email: the ADE Cloud iPhone's beta
- * (`phoneBeta.ts`) and the DAEX Cloud Mac's (`macSwitch.ts`). Each is a pair
+ * (`phoneBeta.ts`), the DAEX Cloud Mac's (`macSwitch.ts`) and DAEX Upstream's
+ * (`upstream.ts`). Each is a pair
  * of tables of one shape: the accounts on it (`user_id`, the `email` the
  * owner typed, `added_at`) and the emails no account had yet
  * (`email`, `added_at`, `checked_at`). One mechanism adds, claims, retries
- * and removes for both (`handleOwnerTesterList` in `phoneBeta.ts`).
+ * and removes for all of them (`handleOwnerTesterList` in `phoneBeta.ts`).
  */
 export type TesterList = {
   /** The accounts on the list. A constant, never input: it is put in the SQL. */
-  table: "cloud_phone_beta" | "cloud_mac_testers";
+  table: "cloud_phone_beta" | "cloud_mac_testers" | "cloud_upstream_testers";
   /** The emails waiting for an account. */
-  pendingTable: "cloud_phone_beta_pending" | "cloud_mac_testers_pending";
+  pendingTable: "cloud_phone_beta_pending" | "cloud_mac_testers_pending" | "cloud_upstream_testers_pending";
   /** The log and Sentry name of its events (`cloud.<event>_claimed`). */
-  event: "phone_beta" | "mac_tester";
+  event: "phone_beta" | "mac_tester" | "upstream_tester";
 };
 
 export const PHONE_TESTERS: TesterList = { table: "cloud_phone_beta", pendingTable: "cloud_phone_beta_pending", event: "phone_beta" };
 export const MAC_TESTERS: TesterList = { table: "cloud_mac_testers", pendingTable: "cloud_mac_testers_pending", event: "mac_tester" };
-const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS];
+export const UPSTREAM_TESTERS: TesterList = { table: "cloud_upstream_testers", pendingTable: "cloud_upstream_testers_pending", event: "upstream_tester" };
+const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS, UPSTREAM_TESTERS];
 
 /**
  * Puts `userId` on a tester list, keeping `email` (the address the owner

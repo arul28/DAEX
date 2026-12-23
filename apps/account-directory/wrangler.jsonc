@@ -361,6 +361,9 @@
     // and the two GitHub bases the sign-in calls. The bases are settings so a
     // local run can point at a fake GitHub; leave them at GitHub's own.
     "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+    // The "DAEX Upstream" GitHub OAuth app (src/cloud/upstreamGithub.ts). Its secret is
+    // UPSTREAM_GITHUB_CLIENT_SECRET; without it GitHub answers only 60 reads an hour.
+    "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
     "GITHUB_WEB_BASE_URL": "https://github.com",
     "GITHUB_API_BASE_URL": "https://api.github.com",
     // DAEX Voice (`src/daexVoice.ts`) silent daily safety caps. Setting any cap
@@ -507,6 +510,7 @@
         // GitHub App sign-in, restated for the same reason. The two secrets
         // are set with `wrangler secret put … --env production`.
         "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+        "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
         // The App's first callback URL's origin: GitHub's install page returns only there (GITHUB_APP_INSTALL_CALLBACK_ORIGIN,
         // src/githubApp/routes.ts). The workers.dev hostname every client calls, so the sign-in's own callback (already registered) is it.
         "GITHUB_APP_INSTALL_CALLBACK_ORIGIN": "https://ade-account-directory-production.arulsharma1028.workers.dev",

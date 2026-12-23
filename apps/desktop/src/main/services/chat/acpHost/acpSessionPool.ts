@@ -124,8 +124,11 @@ export type AcpPooledConnection = {
   connection: AcpConnection;
   generation: number;
   poolKey: string;
-  /** Release this lease. Idempotent. */
-  release: () => void;
+  /**
+   * Release this lease. Idempotent. `keepWarm: false` ends a process that
+   * nobody else holds at once: it hangs, so the next lease must not get it.
+   */
+  release: (options?: { keepWarm?: boolean }) => void;
   /** End the process now, whatever the reference count says. */
   evict: (reason: string) => void;
 };
@@ -225,14 +228,16 @@ export function createAcpSessionPool(): AcpSessionPool {
       connection: entry.connection,
       generation,
       poolKey,
-      release: () => {
+      release: (options) => {
         if (released) return;
         released = true;
         const current = entries.get(poolKey);
         // A stale release must not touch the connection that replaced this one.
         if (!current || current.generation !== generation) return;
         current.refCount = Math.max(0, current.refCount - 1);
-        if (current.refCount === 0) startIdleTimer(poolKey, current);
+        if (current.refCount > 0) return;
+        if (options?.keepWarm === false) dropEntry(poolKey, current, "the agent stopped answering");
+        else startIdleTimer(poolKey, current);
       },
       evict: (reason: string) => {
         released = true;

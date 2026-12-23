@@ -1,22 +1,13 @@
 /*
- * "Get started with ADE": the steps card on Home, the slim steps strip on a
- * project page, and the setup card of a chat on a new ADE Cloud computer.
- * Kit surfaces only. The one motion is the check that draws itself when a
- * step finishes while the person watches (once, about 0.4 s, off under
- * reduced motion).
+ * "Get started with DAEX": the steps card on Home. Kit surfaces only. The one
+ * motion is the check that draws itself when a step finishes while the person
+ * watches (once, about 0.4 s, off under reduced motion).
  */
 
 .ade-steps {
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-.ade-steps[data-layout="strip"] {
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 14px;
 }
 
 .ade-step {
@@ -29,19 +20,8 @@
   border-radius: var(--radius-md);
 }
 
-.ade-steps[data-layout="strip"] .ade-step {
-  grid-template-columns: 16px auto auto;
-  min-height: 26px;
-  padding: 2px 0;
-  gap: 6px;
-}
-
 .ade-step[data-current="true"] {
   background: var(--kit-hover);
-}
-
-.ade-steps[data-layout="strip"] .ade-step[data-current="true"] {
-  background: none;
 }
 
 .ade-step-title {
@@ -65,21 +45,12 @@
   color: var(--kit-text-3);
 }
 
-.ade-steps[data-layout="strip"] .ade-step-hint {
-  display: none;
-}
-
 /* The mark: a ring while to do, a filled ring with a check when done. */
 .ade-step-mark {
   width: 18px;
   height: 18px;
   flex: none;
   color: var(--kit-text-3);
-}
-
-.ade-steps[data-layout="strip"] .ade-step-mark {
-  width: 16px;
-  height: 16px;
 }
 
 .ade-step[data-state="done"] .ade-step-mark { color: var(--kit-ok); }

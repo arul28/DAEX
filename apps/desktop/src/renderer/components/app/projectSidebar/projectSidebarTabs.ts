@@ -3,6 +3,7 @@ import {
   Clock,
   FileCode,
   GitBranch,
+  GitFork,
   GitPullRequest,
   HourglassSimple,
   Robot,
@@ -40,6 +41,8 @@ export const PROJECT_SIDEBAR_FOOTER_TABS: ProjectSidebarTab[] = [
   { to: "/history", label: "History", icon: HourglassSimple },
   // DAEX Scouts: drawn as the person's own scouts (`BotsCluster`), not this icon.
   { to: "/bots", label: BRAND.BOTS_TAB_LABEL, icon: Robot },
+  // Shown only to an account DAEX Upstream reaches (`useUpstreamReaches`).
+  { to: "/upstream", label: BRAND.UPSTREAM_TAB_LABEL, icon: GitFork },
 ];
 
 export const PROJECT_SIDEBAR_TOGGLE_KEYBINDING = { id: "shell.sidebar.toggle", fallback: "Mod+B" };

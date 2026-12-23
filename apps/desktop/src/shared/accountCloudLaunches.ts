@@ -47,15 +47,6 @@ export {
 import { CloudApiError, type CloudApiClient } from "./cloudApiClient";
 
 export type AccountCloudLaunchesBridge = {
-  start: (launch: CloudLaunchStartRequest) => Promise<CloudLaunchRecord>;
-  /** A file of the first message, before `start` names it by `fileId` (`PUT /cloud/launches/:id/files/:fileId`). */
-  uploadFile?: (launchId: string, fileId: string, bytes: Uint8Array, contentType: string) => Promise<{ fileId: string; sizeBytes: number }>;
-  status: (launchId: string) => Promise<CloudLaunchRecord>;
-  active: () => Promise<CloudLaunchList>;
-  /** `deleteComputer`: only after the person saw that someone used its computer (`computerInUse`); without it such a computer is kept. */
-  cancel: (launchId: string, options?: { deleteComputer?: boolean }) => Promise<CloudLaunchRecord>;
-  messages: (launchId: string) => Promise<{ messages: CloudLaunchMessage[] }>;
-  addMessage: (launchId: string, message: { messageId: string; text: string }) => Promise<CloudLaunchMessage>;
   signIns: () => Promise<CloudAccountSignInsWithCarried>;
   saveSignIn: (signInId: string, key: string) => Promise<CloudAccountSignIns>;
   removeSignIn: (signInId: string) => Promise<CloudAccountSignIns>;
@@ -95,11 +86,4 @@ export const CLOUD_LAUNCH_IN_PROGRESS: ReadonlySet<CloudLaunchState> = new Set<C
 /** A new launch id: the server takes only a UUID. */
 export function newCloudLaunchId(): string {
   return globalThis.crypto.randomUUID();
-}
-
-/** A new id for a queued message: 1 to 64 of `A-Za-z0-9_-`. */
-export function newCloudMessageId(): string {
-  const bytes = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(bytes);
-  return `msg_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }

@@ -10,7 +10,7 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
-import { useAccountCloudLaunches } from "../../state/accountCloudLaunches";
+import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAccountSavedChats } from "../../state/savedChatsOfOrigin";
 import { useAppStore } from "../../state/appStore";
@@ -56,7 +56,6 @@ function openAccountProject(project: { id: string; name: string }): void {
 export function useGetStartedState({ priorWork }: { priorWork: boolean | null }) {
   const github = useGithubAccountApp();
   const list = useAccountProjectList();
-  const launches = useAccountCloudLaunches();
   const cloudLanes = useAdeCloudLaneComputers();
   const savedChats = useAccountSavedChats();
   // Finished once per account: another account in this browser starts over.
@@ -69,11 +68,12 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
   const localGithub = useLocalGithubReachable();
   const githubDone = github.connected || localGithub === true;
   const projectDone = projects.length > 0;
-  const chatDone = priorWork === true || launches.entries.some((entry) => Boolean(entry.record?.sessionId)) || cloudLanes.computers.length > 0
-    || savedChats.length > 0;
+  const chatDone = priorWork === true || cloudLanes.computers.length > 0 || savedChats.length > 0;
   const allDone = projectDone && chatDone;
   // Unknown is not "to do": the card waits for the reads before it shows.
-  const known = github.loaded && localGithub != null && list.state === "ready" && launches.known && priorWork != null;
+  // (The web keeps no copy of the account's cloud computers: there they count once this page read them.)
+  const known = github.loaded && localGithub != null && list.state === "ready" && priorWork != null
+    && (cloudLanes.known || !accountCloudLaunchesAvailable());
   useEffect(() => {
     // Only once every read is in: a step still loading never counts as done for good.
     if (!allDone || !known || !accountProjectListUserId()) return;

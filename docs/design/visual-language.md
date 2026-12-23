@@ -136,6 +136,10 @@ Code: `apps/desktop/src/renderer/scene/`, styles in `styles/scene.css`.
   hand). Settings lists every picture, marks which fit this screen, and lets
   any be put in or left out. When nothing fits (a 6K display) the gradient
   shows instead of a stretched picture.
+- **A page can have a picture of its own.** `PagePictureContext`
+  (`useScene.ts`) makes everything inside it draw one fixed picture; the
+  person's choice and the theme colours it gives stay. DAEX Upstream uses it.
+  Keep it for a place that is a world of its own, not for one more page.
 - **One picture, many surfaces.** `SceneImageLayer` draws a window-aligned
   slice of the same picture behind each surface, so the top bar, the home page
   and the new chat page read as one continuous image. The Chats page and the

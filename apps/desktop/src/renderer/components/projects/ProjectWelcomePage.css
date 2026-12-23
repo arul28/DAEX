@@ -1239,6 +1239,7 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   flex: none;
   box-shadow: inset 0 1px rgb(255 255 255 / 10%), 0 4px 12px -6px rgb(9 6 27 / 30%);
 }
+.ade-home-corner-tools .ade-home-corner-link { width: auto; padding: 0 14px 0 12px; }
 .ade-home-corner-tools .ade-home-customize:hover {
   background: color-mix(in srgb, var(--color-fg) 9%, var(--color-surface));
 }

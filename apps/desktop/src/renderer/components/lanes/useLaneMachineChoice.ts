@@ -20,6 +20,7 @@ import { useMachinePlacement } from "./useMachinePlacement";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudLaneTarget } from "./useAdeCloudLaneTarget";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useActiveStartOn } from "../../state/repositoryScope";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 
 export type LaneMachineTarget = {
   /** That machine's copy of the repository: where every call for the new lane goes. */
@@ -57,7 +58,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
   const projectBinding = useAppStore((s) => s.projectBinding);
   const project = useAppStore((s) => s.project);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
-  const unionMachines = useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId);
+  const unionMachines = useMachinesWithoutUpstream(useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId));
 
   const { snapshot: remoteSnapshot, loaded: snapshotLoaded } = useRemoteConnectionSnapshot(open);
   /** The machine the user picked; "" until they pick one. */

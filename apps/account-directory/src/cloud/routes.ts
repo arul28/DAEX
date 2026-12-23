@@ -138,6 +138,7 @@ import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
+import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
@@ -3429,6 +3430,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     const freeModels = await routeFreeModels(request, path, env, caller.userId, now, waitUntil);
     if (freeModels) return freeModels;
   }
+  // DAEX Upstream (`upstream.ts`): rows and GitHub's public API only, no provider.
+  const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
+  if (upstream) return upstream;
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
   const writeBucket = writeBucketOf(path, request.method);
   if (writeBucket && !await takeRequest(env, caller.userId, writeBucket, now)) return tooManyRequests();

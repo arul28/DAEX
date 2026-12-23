@@ -122,6 +122,11 @@ async function openPullRequest(
     return;
   }
   const lane = context.lanes?.find((row) => row.id === pr.laneId) ?? null;
+  // The chat's own PR, when the window's lists have no row for the chat's lane.
+  if (!lane && scope.sessionId && scope.laneId === pr.laneId && canHostVisitingPr(scope.sessionId)) {
+    openPrInChatToolsPane({ laneId: pr.laneId, sessionId: scope.sessionId, prId: pr.id });
+    return;
+  }
   if (lane) {
     const chats = (context.sessions ?? []).filter((row) => row.laneId === lane.id && !row.ptyId);
     const latestChat = [...chats].sort((a, b) =>

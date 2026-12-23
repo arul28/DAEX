@@ -19,6 +19,7 @@ import {
   Folder,
   FolderOpen,
   GearSix,
+  GitFork,
   Plus,
   Plugs,
   TextT,
@@ -80,6 +81,10 @@ import { findMachineProject, remoteProjectBindingKey } from "../../../shared/pro
 import { captureError } from "../../../shared/sentry/capture";
 import { rememberProjectOriginSummaries, rememberPublishedOrigin } from "../lanes/laneMachines";
 import { resetAppZoom, zoomAppIn, zoomAppOut } from "../../lib/appZoom";
+import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
+import { UPSTREAM_SCENE } from "../../scene/sceneLibrary";
+import { useUpstreamReaches } from "../../state/cloudAccountStore";
+import { PagePictureContext } from "../../scene/useScene";
 import { consumeAppMenuCommand, installFindKeyBridge } from "../../lib/appMenuCommands";
 import { consumeAppZoomCommand } from "../../lib/appZoomCommands";
 import { cn } from "../ui/cn";
@@ -727,6 +732,7 @@ export function TopBar({
   personalChatsRouteActive = false,
   browserRouteActive = false,
   musicRouteActive = false,
+  upstreamRouteActive = false,
   accountRouteActive = false,
   hubRouteActive = false,
   sharedLaneGrantId = null,
@@ -740,6 +746,8 @@ export function TopBar({
   browserRouteActive?: boolean;
   /** The machine-level Music tab (`/music`) is in front. */
   musicRouteActive?: boolean;
+  /** DAEX Upstream (`/upstream`) is in front. */
+  upstreamRouteActive?: boolean;
   accountRouteActive?: boolean;
   hubRouteActive?: boolean;
   /**
@@ -757,7 +765,7 @@ export function TopBar({
 } = {}) {
   const project = useAppStore((s) => s.project);
   // A machine-level tab (Chats, Browser) is in front, not a project surface.
-  const machineRouteActive = personalChatsRouteActive || browserRouteActive || musicRouteActive || sharedLaneGrantId != null;
+  const machineRouteActive = personalChatsRouteActive || browserRouteActive || musicRouteActive || upstreamRouteActive || sharedLaneGrantId != null;
   const laneShareTabCount = useLaneShareGuestStore((s) => s.openTabs.length);
   const theme = useAppStore((s) => s.theme);
   const usageHeaderPreferences = useUsageHeaderPreferences();
@@ -789,6 +797,11 @@ export function TopBar({
   const setBrowserTabOpen = useAppStore((s) => s.setBrowserTabOpen);
   const musicTabOpen = useAppStore((s) => s.musicTabOpen);
   const setMusicTabOpen = useAppStore((s) => s.setMusicTabOpen);
+  // A tab in the background goes when the account it belongs to does.
+  const upstreamTabKept = useAppStore((s) => s.upstreamTabOpen);
+  const upstreamReaches = useUpstreamReaches(upstreamTabKept);
+  const upstreamTabOpen = upstreamTabKept && (upstreamReaches || upstreamRouteActive);
+  const setUpstreamTabOpen = useAppStore((s) => s.setUpstreamTabOpen);
   const projectTransition = useAppStore((s) => s.projectTransition);
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
   // Which open tabs have a loaded project: only those switch at once.
@@ -937,10 +950,11 @@ export function TopBar({
   }, [project?.rootPath]);
   // Hide the Publish CTA when ANY origin remote is configured — including
   // non-GitHub origins, which would cause publishCurrentProject to throw
-  // remote_already_exists.
+  // remote_already_exists. On the project's own tab only: over Chats or
+  // Upstream it would publish a project that is not on the screen.
   const showPublishPill =
+    projectSurfaceVisible &&
     workspaceProjectOpen &&
-    Boolean(project?.rootPath) &&
     hasGitHubRemote === false &&
     hasOrigin === false;
   // Other computers online, as a person counts them: every DAEX Cloud computer
@@ -1941,10 +1955,12 @@ export function TopBar({
     personalChatsRouteActive,
     browserRouteActive,
     musicRouteActive,
+    upstreamRouteActive,
     hubRouteActive,
     personalChatsTabOpen,
     browserTabOpen,
     musicTabOpen,
+    upstreamTabOpen,
     isSettingsTabOpen,
     isNewTabOpen,
   ].join("|");
@@ -2986,6 +3002,13 @@ export function TopBar({
           no seam. */}
       <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
         <WorkToolPickerBackdrop theme={theme} field="window" />
+        {/* Upstream has a picture of its own. It lies on the one above, so
+            leaving the tab shows that one again at once. */}
+        {upstreamRouteActive ? (
+          <PagePictureContext.Provider value={UPSTREAM_SCENE}>
+            <ChatSceneBackdrop />
+          </PagePictureContext.Provider>
+        ) : null}
       </div>
       {projectSurfaceVisible ? (
         <ProjectSidebarToggle shortcut={sidebarToggleShortcut} locked={projectSidebarLocked} />
@@ -3025,6 +3048,7 @@ export function TopBar({
           personalChatsTabOpen ||
           browserTabOpen ||
           musicTabOpen ||
+          upstreamTabOpen ||
           laneShareTabCount > 0 ? (
             <>
               {tabGroups.map((group) => {
@@ -3367,6 +3391,24 @@ export function TopBar({
                   </React.Suspense>
                 </ShellNavTab>
               ) : null}
+              {upstreamTabOpen ? (
+                <ShellNavTab
+                  active={upstreamRouteActive}
+                  label={BRAND.UPSTREAM_TAB_LABEL}
+                  onActivate={() => {
+                    if (remoteOpenPending) cancelRemoteOpen();
+                    if (!upstreamRouteActive) onNavigate?.("/upstream");
+                  }}
+                  onClose={() => {
+                    setUpstreamTabOpen(false);
+                    if (upstreamRouteActive) onNavigate?.("/work", { replace: true });
+                  }}
+                  closeTitle={`Close ${BRAND.UPSTREAM_TAB_LABEL}`}
+                >
+                  <GitFork size={15} weight="duotone" className="shrink-0 text-accent" />
+                  <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.UPSTREAM_TAB_LABEL}</span>
+                </ShellNavTab>
+              ) : null}
               <LaneShareTabs
                 activeGrantId={sharedLaneGrantId || null}
                 onBeforeActivate={() => { if (remoteOpenPending) cancelRemoteOpen(); }}
@@ -3405,6 +3447,7 @@ export function TopBar({
                         [personalChatsTabOpen, "/bots"],
                         [browserTabOpen, "/browser"],
                         [musicTabOpen, "/music"],
+                        [upstreamTabOpen, "/upstream"],
                       ] as const).find(([open]) => open)?.[1];
                     if (machineTabRoute) onNavigate?.(machineTabRoute);
                   }}

@@ -20,12 +20,12 @@
  */
 
 import {
-  CLOUD_MACHINE_DEFAULT_NAME,
   CLOUD_WAKE_PORT,
   CLOUD_WAKE_PORT_LABEL,
   cloudInstanceType,
   cloudShape,
   isCloudMachineKind,
+  normalizeCloudMachineName,
   type CloudCreateMachineArgs,
   type CloudCreateMachineResult,
   type CloudCreateProgress,
@@ -276,10 +276,7 @@ function approvalErrorMessage(status: number, code: string | null): string {
   return `${BRAND.NAME}'s account service refused the sign-in (${status}).`;
 }
 
-export function normalizeCloudMachineName(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
-  return cleaned || CLOUD_MACHINE_DEFAULT_NAME;
-}
+export { normalizeCloudMachineName };
 
 /** A published release a machine can install (`ade brain update --version`), or null. */
 export function cloudMinAdeVersion(version: string | null | undefined): string | null {

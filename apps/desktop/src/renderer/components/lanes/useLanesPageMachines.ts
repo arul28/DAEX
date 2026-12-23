@@ -23,6 +23,7 @@ import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachin
 import { machineIsCloudResting } from "../../state/cloudRestingRows";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useCloudViewOnScreen } from "../../state/crossMachineLanes";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 import { reconnectingRowNote, sliceUnconfirmed, sliceUpdatedAtMs, useCrossMachineFreshness } from "../../state/crossMachineLaneMemory";
 import { isCloudConnectionTarget, isSavedChatsMachineId } from "../../state/cloudSavedChats";
 import {
@@ -123,7 +124,7 @@ export function useLanesPageMachines({
   // ADE Cloud computers the account no longer has (`computerGone`, decided by
   // the account's computer list) are no machine: their lanes are listed below
   // as rows of their own (`deletedLanes`), never as a machine or a chip.
-  const crossMachineEntries = useRootAppStore((state) => state.crossMachineLaneCatalogByMachineId);
+  const crossMachineEntries = useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachineLaneCatalogByMachineId));
   const goneMachineKey = useMemo(
     () => Object.values(crossMachineEntries ?? {}).filter((entry) => entry.computerGone === true).map((entry) => entry.machineId).sort().join("\u0000"),
     [crossMachineEntries],

@@ -71,6 +71,8 @@ export type AdeCloudTrayNotice = {
   /** One short line for a narrow prompt box, so the label never wraps there. */
   short: string;
   actions: AdeCloudTrayAction[];
+  /** The read this answer waits for is still running: a prompt handed over from Home waits for it too. */
+  checking?: boolean;
   /**
    * The free plan's GitHub rule is why the hours are 0 (not hours spent):
    * the tray shows the hold, with "Add a card (no charge)" or "Connect
@@ -466,7 +468,12 @@ export const ANTIGRAVITY_NOT_CARRIED_SENTENCE =
  * again. Never stored; a failed read is "not known" (null), which keeps
  * today's default.
  */
-function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | null): { carried: boolean | null; nothingSignedIn: boolean | null } {
+function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | null): {
+  carried: boolean | null;
+  /** The first read hasn't answered or failed yet. */
+  checking: boolean;
+  nothingSignedIn: boolean | null;
+} {
   const [answer, setAnswer] = useState<{ key: string; carried: boolean | null; nothingSignedIn: boolean | null } | null>(null);
   const scope = useAccountScope();
   // A fresh web draft keys the read on the draft, so Antigravity coming and
@@ -496,6 +503,7 @@ function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | nu
       },
       // Unknown stays unknown; the next focus reads again (Antigravity only).
       (error: unknown) => {
+        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null });
         captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
       },
     );
@@ -522,7 +530,7 @@ function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | nu
     };
   }, [read, readKey, wanted]);
   const current = answer && answer.key === readKey ? answer : null;
-  return { carried: wanted ? current?.carried ?? null : null, nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null };
+  return { carried: wanted ? current?.carried ?? null : null, checking: wanted && !current, nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null };
 }
 
 export function useAdeCloudComposer(input: {
@@ -653,7 +661,7 @@ export function useAdeCloudComposer(input: {
    * on the new computer.
    * The same sentences main would refuse with, so none appears after Send.
    */
-  const { carried: antigravityCarried, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
+  const { carried: antigravityCarried, checking: antigravityChecking, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
     Boolean(mode && input.showControls && !input.isCliDraft && input.provider === "antigravity"),
     mode && input.showControls && !input.isCliDraft ? input.freeDefaultDraftKey ?? null : null,
   );
@@ -691,6 +699,7 @@ export function useAdeCloudComposer(input: {
         message: ANTIGRAVITY_NOT_CARRIED_SENTENCE,
         short: "Sign in to Antigravity on your computer first.",
         actions: [],
+        checking: antigravityChecking,
       };
     }
     if (!newLane) return null;
@@ -744,6 +753,7 @@ export function useAdeCloudComposer(input: {
     return null;
   }, [
     antigravityCarried,
+    antigravityChecking,
     draft.account,
     draft.doBlock,
     gitRefusal,

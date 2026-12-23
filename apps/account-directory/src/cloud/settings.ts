@@ -106,6 +106,8 @@ export const CLOUD_SETTINGS = {
   mac_computers: ["off", "testers", "all"],
   /** Minutes with no work before a Mac stops (it keeps only its drive). */
   mac_idle_stop_minutes: ["5", "3", "10", "15"],
+  /** DAEX Upstream (`upstream.ts`): nobody, the owner's testers by email (`cloud_upstream_testers`), or everyone. */
+  upstream: ["off", "testers", "all"],
 } as const satisfies Record<string, readonly [string, ...string[]]>;
 
 export type CloudSettingKey = keyof typeof CLOUD_SETTINGS;

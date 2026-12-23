@@ -8,7 +8,7 @@
  * another copy when its computer leaves.
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { githubRepoIdentityFromOrigin, type AccountProjectView } from "../../shared/accountProject";
 import {
   adeCloudAccountProjectId,
@@ -19,6 +19,7 @@ import {
 } from "../../shared/adeCloud/binding";
 import { captureError } from "../../shared/sentry/capture";
 import type { OpenProjectBinding, RemoteOpenProjectBinding } from "../../shared/types";
+import { getHomeSendCover, subscribeHomeSendCover } from "../lib/homePromptHandoff";
 import { useAppStore } from "./appStore";
 import { useActiveRepositoryCopies } from "./repositoryScope";
 import { readAccountProjectList, useAccountProjectList } from "./useRepositoryCopies";
@@ -138,6 +139,10 @@ export function useOneAdeCloudTabPerRepository(): void {
  * tab: ADE Cloud is already the tab's machine. One try per copy while it
  * stays online, so a copy that refuses the open does not loop. A copy that
  * goes offline is forgotten, so its next return tries again.
+ *
+ * A message on its way to this tab (from Home or DAEX Upstream) names the tab
+ * it is for. The tab stays until its chat has the message; a move before that
+ * would lose it.
  */
 export function useAdeCloudTabFollowsCopy(): void {
   const binding = useAppStore((state) => state.projectBinding);
@@ -145,24 +150,36 @@ export function useAdeCloudTabFollowsCopy(): void {
   const onAdeCloud = isAdeCloudBinding(binding);
   const copies = useActiveRepositoryCopies(onAdeCloud);
   const tried = useRef(new Set<string>());
+  const sendingTo = useSyncExternalStore(subscribeHomeSendCover, tabOfMessageOnItsWay, tabOfMessageOnItsWay);
+  const sending = sendingTo != null && sendingTo === binding?.key;
   useEffect(() => {
     const online = new Set(copies.flatMap((entry) => (entry.online && entry.address ? [entry.address.key] : [])));
     for (const key of tried.current) {
       if (!online.has(key)) tried.current.delete(key);
     }
-    if (!onAdeCloud || busy) return;
+    if (!onAdeCloud || busy || sending) return undefined;
     const copy = copies.find((entry) => (
       entry.online && entry.address && !entry.isAdeCloud && !isAdeCloudBinding(entry.address) && !tried.current.has(entry.address.key)
     ));
     const address = copy?.address;
-    if (!address) return;
-    tried.current.add(address.key);
-    const store = useAppStore.getState();
-    const open = address.kind === "local"
-      ? store.switchProjectToPath(address.rootPath, { carryWorkView: true })
-      : store.switchRemoteProject(address.targetId, address.projectId, { carryWorkView: true });
-    void Promise.resolve(open).catch((error: unknown) => {
-      captureError(error, { fingerprint: ["repository-tabs", "ade-cloud-follow-copy"], level: "warning", handled: true });
-    });
-  }, [busy, copies, onAdeCloud]);
+    if (!address) return undefined;
+    // One task later: a tab opened for a message gets it right after it opens.
+    const timer = setTimeout(() => {
+      tried.current.add(address.key);
+      const store = useAppStore.getState();
+      const open = address.kind === "local"
+        ? store.switchProjectToPath(address.rootPath, { carryWorkView: true })
+        : store.switchRemoteProject(address.targetId, address.projectId, { carryWorkView: true });
+      void Promise.resolve(open).catch((error: unknown) => {
+        captureError(error, { fingerprint: ["repository-tabs", "ade-cloud-follow-copy"], level: "warning", handled: true });
+      });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [busy, copies, onAdeCloud, sending]);
+}
+
+/** The tab a message from another page is on its way to, until its chat shows it. */
+function tabOfMessageOnItsWay(): string | null {
+  const target = getHomeSendCover()?.handoff.target;
+  return target?.kind === "project" ? target.bindingKey ?? null : null;
 }

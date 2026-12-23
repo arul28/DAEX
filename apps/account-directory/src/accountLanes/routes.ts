@@ -11,6 +11,7 @@ import {
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, tooManyRequests } from "../cloud/http";
 import { inList, projectKeysOf } from "../cloud/repositoryAddresses";
 import { logCloud, takeRequest } from "../cloud/store";
+import { upstreamLaneStatements } from "../cloud/upstream";
 import { readBoundedBody } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
 
@@ -183,6 +184,7 @@ async function handlePut(request: Request, env: AccountLaneEnv, userId: string, 
     insert into account_lane_index_state (user_id, machine_key, hash, lane_count, updated_at) values (?, ?, ?, ?, ?)
     on conflict (user_id, machine_key) do update set hash = excluded.hash, lane_count = excluded.lane_count, updated_at = excluded.updated_at
   `).bind(userId, machineKey, hash, lanes.length, now));
+  statements.push(...await upstreamLaneStatements(env, userId, lanes));
   await env.DB.batch(statements);
   return json({ changed: true, count: lanes.length } satisfies AccountLaneIndexPutResult);
 }

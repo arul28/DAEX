@@ -641,6 +641,7 @@ import {
   replaceMovedRoots,
 } from "./services/projects/projectMoveController";
 import type { ProjectMoveRecord } from "../shared/types/projectMove";
+import { upstreamChatRouteOf } from "../shared/upstreamRoutes";
 import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/projects/adeDirMigrationGuards";
 // `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
 let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
@@ -13472,6 +13473,15 @@ app.whenReady().then(async () => {
     item: AttentionItem,
     request: AppNavigationRequest,
   ): Promise<void> => {
+    // A donated chat stays in the Upstream tab: its repository is no project of this person.
+    const upstreamRoute = item.destination.kind === "session"
+      ? upstreamChatRouteOf(ipcBridge?.upstream(), { sessionId: item.destination.sessionId, laneId: item.laneId })
+      : null;
+    if (upstreamRoute) {
+      dispatchOrQueueAppNavigationRequest({ ...request, target: { kind: "route", route: upstreamRoute } });
+      return;
+    }
+
     const accountMachineKey = item.machine.accountMachineKey?.trim() ?? "";
     const localMachineKey = ipcBridge?.getLocalMachineIdentity().machineKey ?? "";
     const targetId = accountMachineKey

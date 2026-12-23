@@ -263,6 +263,27 @@ describe("cross-machine refresh scheduling", () => {
     stop();
   });
 
+  it("a page in front keeps its repository when the tab behind it starts later, and gives it back", async () => {
+    window.ade = {} as unknown as typeof window.ade;
+    const scope = (name: string) => ({
+      scopeKey: `remote:${name}`,
+      repoDisplayName: name,
+      repoOriginUrl: `git@github.com:acme/${name}.git`,
+      boundTargetId: null,
+      boundProjectId: null,
+    });
+    const scopeNow = () => useAppStore.getState().crossMachineLaneScopeKey;
+
+    const stopFront = startCrossMachineLaneSync(scope("in-front"), { front: true });
+    const stopTab = startCrossMachineLaneSync(scope("tab-behind"));
+    expect(scopeNow()).toBe("remote:in-front");
+
+    stopFront();
+    await Promise.resolve();
+    expect(scopeNow()).toBe("remote:tab-behind");
+    stopTab();
+  });
+
   // The bug this whole change exists to fix: a foreign machine's PR rows live in
   // ITS database, so they were never fetched and its cards/headers rendered no
   // PR badge until the project tab was rebound to that machine.

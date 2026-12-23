@@ -263,6 +263,8 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   } | null = null;
   /** From the last account read that worked, so a failed read doesn't bring deleted computers' rows back. */
   let lastDeletedInstanceIds: string[] = [];
+  /** The account's DAEX Upstream chats at that read: a click on one opens it there. */
+  let lastUpstream: { accountId: string | null; value: CloudAccountState["upstream"] } | null = null;
   /** The newest account read whose deletions are stored: an older one finishing late must not replace them. */
   let accountReadsStarted = 0;
   let storedAccountRead = 0;
@@ -509,6 +511,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       if (account && accountReadNumber > storedAccountRead) {
         storedAccountRead = accountReadNumber;
         lastDeletedInstanceIds = account.deletedInstanceIds;
+        lastUpstream = { accountId: asked.accountId, value: account.upstream };
       }
       const catalog = cloudCatalogOf(account);
       const live = recordRead(listed.instances, { accountId: asked.accountId, startedAtMs: listed.startedAtMs })
@@ -729,6 +732,9 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       lastRead && isOwnedByCurrentAccount(lastRead.accountId) && now() - lastRead.atMs <= maxAgeMs
         ? lastRead.instances
         : null,
+    /** The DAEX Upstream chats of the current account, from the last good read. */
+    upstream: (): CloudAccountState["upstream"] =>
+      lastUpstream && isOwnedByCurrentAccount(lastUpstream.accountId) ? lastUpstream.value : undefined,
     /** Synchronous in-memory check for whether `machineKey` belongs to a known cloud computer of the current account. */
     isKnownCloudMachineKey: (machineKey: string): boolean =>
       isOwnedByCurrentAccount(knownMachineKeysAccountId) && knownMachineKeys.has(machineKey),

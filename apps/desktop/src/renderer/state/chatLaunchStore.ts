@@ -1152,6 +1152,11 @@ export function useChatLaunchSnapshot(launchId: string | null | undefined): Chat
   return useStore(chatLaunchStore, (state) => (launchId ? state.entries[launchId]?.snapshot ?? null : null));
 }
 
+/** The machine a launch's calls go to: the one it started from, then the lane's own computer. */
+export function useChatLaunchBinding(launchId: string | null | undefined): OpenProjectBinding | null {
+  return useStore(chatLaunchStore, (state) => (launchId ? state.entries[launchId]?.binding ?? null : null));
+}
+
 const EMPTY_LANE_ID_SET: ReadonlySet<string> = new Set();
 let cachedLaneIdEntries: Record<string, ChatLaunchEntry> | null = null;
 let cachedLaneIds: ReadonlySet<string> = EMPTY_LANE_ID_SET;

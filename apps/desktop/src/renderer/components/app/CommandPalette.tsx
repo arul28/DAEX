@@ -167,6 +167,8 @@ import {
   settingsTabLabel,
 } from "../settings/settingsManifest";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { useUpstreamReaches } from "../../state/cloudAccountStore";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { isImeComposing } from "../../lib/imeComposition";
 import { InlineErrorNotice } from "../ui/notice";
@@ -400,9 +402,9 @@ function CommandPaletteBody({
   // also *starts* the cross-machine sync and fires a `project.listRecent` on
   // mount, and the palette is mounted for the whole session. Whatever the Work
   // tab's sync has populated is what we search.
-  const foreignMachines = useRootAppStore(
+  const foreignMachines = useMachinesWithoutUpstream(useRootAppStore(
     (s) => s.crossMachineLanesByMachineId,
-  );
+  ));
   /**
    * Which machine owns the tab's own sessions and lanes. Remote-bound tabs make
    * that another Mac, and without saying so those threads look local: unmarked
@@ -785,6 +787,7 @@ function CommandPaletteBody({
   );
 
   const cloudEnabled = useAdeCloudEnabled();
+  const upstreamReaches = useUpstreamReaches(open);
   const commands: Command[] = useMemo(() => {
     // The palette is mounted for the life of the window; while it is closed
     // nothing reads the list, so a lane or selection change does not rebuild it.
@@ -881,6 +884,18 @@ function CommandPaletteBody({
         group: "Navigation",
         run: () => navigate("/bots?new=1"),
       },
+      ...(upstreamReaches
+        ? [
+            {
+              id: "go-upstream",
+              title: `Go to ${BRAND.UPSTREAM_NAME}`,
+              hint: "Work on open source issues with your own AI plan",
+              keywords: ["upstream", "open source", "oss", "donate", "issues", "contribute"],
+              group: "Navigation" as const,
+              run: () => navigate("/upstream"),
+            },
+          ]
+        : []),
       {
         id: "go-cto",
         title: "Go to CTO",
@@ -1202,6 +1217,7 @@ function CommandPaletteBody({
     startProjectClone,
     startProjectCreate,
     startProjectRemote,
+    upstreamReaches,
     workToolContext,
   ]);
 

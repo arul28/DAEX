@@ -152,15 +152,24 @@ export function cloudConnectionMachineKey(machineId: string): string | null {
 /** `pinKey\0sessionId` → the saved copy, filled by the sidebar's list read. */
 const locations = new Map<string, SavedChatLocation>();
 const locationKey = (pinKey: string, sessionId: string) => `${pinKey}\0${sessionId}`;
+const locationListeners = new Set<() => void>();
+
+/** Calls the listener after each change of where the saved copies are: an open chat can be older than its copy's row. */
+export function subscribeSavedChatLocations(listener: () => void): () => void {
+  locationListeners.add(listener);
+  return () => locationListeners.delete(listener);
+}
 
 export function replaceSavedChatLocations(next: Array<{ pinKey: string; location: SavedChatLocation }>): void {
   locations.clear();
   for (const { pinKey, location } of next) locations.set(locationKey(pinKey, location.chatId), location);
+  for (const listener of locationListeners) listener();
 }
 
 /** Register one saved-copy location on demand (e.g., paginated deeplink recovery beyond page 10 or on a connected machine). */
 export function registerSavedChatLocation(pinKey: string, location: SavedChatLocation): void {
   locations.set(locationKey(pinKey, location.chatId), location);
+  for (const listener of locationListeners) listener();
 }
 
 /** The saved copy for this chat on this pin, while its machine isn't connected. */

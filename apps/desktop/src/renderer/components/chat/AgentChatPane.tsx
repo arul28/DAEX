@@ -1,4 +1,3 @@
-import { base64ToBytes } from "../../lib/base64";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -620,9 +619,6 @@ import { autoLaneMachine, originUrlForBinding } from "../lanes/laneMachines";
 import { draftCloneRowTargetId, useDraftMachineSetup } from "./useDraftMachineSetup";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudComposer, useAdeCloudDraft, type AdeCloudSend } from "./useAdeCloudDraft";
 import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
-import { WebCloudSetupCards } from "./launch/WebCloudSetupCards";
-import { startAccountCloudChat } from "../../state/accountCloudLaunches";
-import { readAccountProjectList } from "../../state/useRepositoryCopies";
 import { useAdeCloudSignInNeed } from "./useAdeCloudSignInNeed";
 import { CloudLaneChatStatus, CloudTierRequestsAboveComposer, useCloudTierRequestCards } from "../cloudLane/CloudLaneChatCards";
 import { CloudLaneComputerDeletedBanner, cloudLaneComputerDeletedFacts } from "../cloudLane/CloudLaneComputerDeletedBanner";
@@ -642,7 +638,6 @@ import { cloudLaneRestartBranchRef, cloudLaneRestartOs, cloudLaneRestartProblem,
 import type { CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { cloudLaneStartBlock, withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
-import { accountProjectForOrigin } from "../projects/useHomeAccountProjects";
 import { resolveAdeCloudLaneBinding } from "./adeCloudLaneBinding";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { autoPickSummary } from "../lanes/machineLoadText";
@@ -712,7 +707,6 @@ import { cursorCloudAgentWebUrl, cursorCloudErrorMessage, resolveCursorCloudPrCr
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import {
   crossMachineSendsElsewhere,
-  normalizeGitRemoteIdentity,
   pickNewerCrossMachineHandoffRecord,
 } from "../../../shared/crossMachineHandoff";
 import { showToast } from "../app/toast/toastStore";
@@ -797,9 +791,9 @@ import {
   isChatLaunchStartingFirstTurn,
   shouldSynthesizeChatLaunchThread,
 } from "./launch/chatLaunchSynthetic";
-import { buildAccountCloudDraftStart, buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
+import { buildNewLaneLaunchArgs } from "./launch/newLaneLaunchArgs";
 import { adeCloudStartBranchReady, startAdeCloudLaunch } from "./launch/adeCloudLaunch";
-import { hasLocalCloudDraftBytes, readCloudDraftAttachmentBytes } from "./launch/cloudLaunchAttachmentSources";
+import { hasLocalCloudDraftBytes } from "./launch/cloudLaunchAttachmentSources";
 import { heldAttachmentGoneMessage } from "../../../shared/cloudLaneLaunch";
 import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
 import { cloudLaunchScope, laneOnLaunchMachine } from "./launch/cloudLaunchScope";
@@ -888,6 +882,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -2873,6 +2868,25 @@ function cloudAttachmentLimitMessage(files: readonly AgentChatFileRef[]): string
     }
   }
   return null;
+}
+
+/**
+ * Why DAEX Web can't send this draft to a new DAEX Cloud lane, checked before
+ * the prompt box clears: a tab has no disk, so it sends only what this window
+ * kept, and images a machine can read back.
+ */
+function webCloudDraftRefusal(kind: DraftLaunchKind, files: readonly AgentChatFileRef[]): string | null {
+  if (kind !== "chat") return `Start a CLI session on ${BRAND.CLOUD_NAME} from the ${BRAND.NAME} desktop app.`;
+  const tooBig = cloudAttachmentLimitMessage(files);
+  if (tooBig) return tooBig;
+  const gone = files.find((file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path));
+  if (gone) return heldAttachmentGoneMessage(gone.path);
+  const elsewhere = files
+    .filter((file) => file.type === "file" && !hasLocalCloudDraftBytes(file))
+    .map((file) => file.path.split(/[\\/]/).pop() || "file");
+  return elsewhere.length
+    ? `A new ${BRAND.CLOUD_NAME} chat from here can carry images or files attached in this window, not other files saved on another machine. Remove ${elsewhere.join(", ")} to start it.`
+    : null;
 }
 
 function subtractSentDraftAttachments(
@@ -5261,23 +5275,6 @@ function takeBackRestoredItems<T>(restored: T[]): (current: T[]) => T[] {
 }
 
 /**
- * A file the composer saved on a machine (its chat attachment store), read
- * back from that machine as bytes (`agentChat.getImageDataUrl`, the call
- * that owns those paths on the desktop and the web).
- */
-async function readMachineFile(filePath: string, pin: OpenProjectBinding | null): Promise<{ bytes: Uint8Array; contentType: string }> {
-  if (!pin) throw new Error("the machine that holds it is not connected");
-  const { dataUrl } = await window.ade.agentChat.getImageDataUrl(filePath, pin);
-  const match = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(dataUrl ?? "");
-  if (!match) throw new Error(`${BRAND.NAME} couldn't read the file on this machine`);
-  const body = match[3] ?? "";
-  const bytes = match[2]
-    ? base64ToBytes(body)
-    : new TextEncoder().encode(decodeURIComponent(body));
-  return { bytes, contentType: match[1] || "application/octet-stream" };
-}
-
-/**
  * A cloud chat's typing signal goes out at most this often while the person
  * types. The computer sleeps three minutes after the last one, so a 30 s
  * spacing survives five missed pings.
@@ -5626,7 +5623,7 @@ function AgentChatPaneContent({
   // unchanged unpinned path.
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot);
   const laneCacheByProject = useAppStore((s) => s.laneCacheByProject);
-  const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId);
+  const crossMachineLanesByMachineId = useMachinesWithoutUpstream(useRootAppStore((s) => s.crossMachineLaneCatalogByMachineId));
   /**
    * The machines the union intends to read. `null` while it has not resolved
    * that set yet; once it has, a machine missing from it will never get a lane
@@ -16833,6 +16830,8 @@ function AgentChatPaneContent({
       restoreDraftLaunchSnapshot(chatLaunchDraftRestore.draftSnapshot);
       return;
     }
+    const { contextAttachments: restoredContext } = chatLaunchDraftRestore.prompt;
+    if (restoredContext?.length) setContextAttachments((current) => mergeChatContextAttachments(current, restoredContext));
     mergeRestoredIntoComposer({
       text: chatLaunchDraftRestore.prompt.text,
       attachments: chatLaunchDraftRestore.prompt.attachments,
@@ -17897,105 +17896,6 @@ function AgentChatPaneContent({
     return built;
   }, [buildChatCreateArgs, constrainedModelSelectionError, initialNativeControls, lastLaunchConfigStorageKey]);
 
-  /**
-   * ADE Web's send to a new ADE Cloud lane: the account server starts it
-   * (`POST /cloud/launches` with the account's project, the model and the
-   * first message), as the project page's composer does. No brain makes this
-   * lane, so the web's setup card is the launch's own (`WebCloudSetupCards`),
-   * not a lane launch card. The same request fields as the desktop's main
-   * process sends for a cloud lane (`cloudLaneComputerStages.ts`).
-   */
-  const launchDraftIntoAccountCloud = useCallback((
-    snapshot: DraftLaunchSnapshot,
-    cloud: { sizeId: string; sizeChoice: "default" | "picked"; os?: "linux" | "mac"; originUrl: string | null },
-    configuredLane: NewLaneDraftConfig | null,
-  ): boolean => {
-    const origin = normalizeGitRemoteIdentity(cloud.originUrl);
-    if (!origin) {
-      setError({ message: `This project has no GitHub repository for ${BRAND.CLOUD_NAME} to clone.`, kind: "status" });
-      return false;
-    }
-    const prepared = prepareDraftLaunch(snapshot);
-    const sizeWarning = cloudAttachmentLimitMessage(prepared.selectedAttachments);
-    if (sizeWarning) {
-      setError({ message: sizeWarning, kind: "status" });
-      return false;
-    }
-    // DAEX Web keeps held attachments only in memory: catch evicted held files before clearing the composer.
-    const missingHeld = prepared.selectedAttachments.find(
-      (file) => file.type !== "image-url" && isHeldAttachmentPath(file.path) && !hasHeldAttachmentBytesInMemory(file.path),
-    );
-    if (missingHeld) {
-      setError({ message: heldAttachmentGoneMessage(missingHeld.path), kind: "status" });
-      return false;
-    }
-    // Files kept on this device (`ade-held:` or in-window bytes) upload directly;
-    // only non-image files stranded on another machine have no remote reader.
-    const notImages = prepared.selectedAttachments
-      .filter((file) => file.type === "file" && !hasLocalCloudDraftBytes(file))
-      .map((file) => file.path.split(/[\\/]/).pop() || "file");
-    if (notImages.length) {
-      setError({ message: `A new ${BRAND.CLOUD_NAME} chat from here can carry images or files attached in this window, not other files saved on another machine. Remove ${notImages.join(", ")} to start it.`, kind: "status" });
-      return false;
-    }
-    let built: ReturnType<typeof buildChatCreateArgs>;
-    try {
-      built = buildDraftChatLaunch(prepared);
-    } catch (buildError) {
-      setError(errorMessage(buildError));
-      return false;
-    }
-    const laneName = configuredLane?.name.trim()
-      || createDeterministicAutoLaneName(buildDraftLaunchNamingSeed(snapshot), { genericSuffix: autoLaneGenericSuffix() });
-    const list = readAccountProjectList();
-    // Held/pasted files read straight from this window; remote images fall back
-    // to the machine that staged them.
-    const filesPin = draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current;
-    const files = prepared.selectedAttachments
-      .filter((file) => file.type !== "image-url")
-      .map((file) => ({
-        name: file.path.split(/[\\/]/).pop() || "file",
-        ...(file.type === "file" && file.intent === "user_prompt" ? { intent: "user_prompt" as const } : {}),
-        read: () => readCloudDraftAttachmentBytes(file, filesPin, readMachineFile),
-        ...(isHeldAttachmentPath(file.path) ? { release: () => releaseHeldAttachments([file.path]) } : {}),
-      }));
-    let start: ReturnType<typeof buildAccountCloudDraftStart>;
-    try {
-      start = buildAccountCloudDraftStart({
-        prepared,
-        chat: { create: built.createArgs, message: buildDraftChatMessageArgs(prepared, built.provider, prepared.interactionMode) },
-        origin: `https://${origin}`,
-        accountProjectId: (list.state === "ready" ? accountProjectForOrigin(list.projects, cloud.originUrl) : null)?.id ?? null,
-        laneName,
-        laneConfig: withCloudLaneColor(configuredLane ? chatLaunchLaneConfigFromDraft(configuredLane) : null, listedProjectLanesNow(lanesRef.current)),
-        sizeId: cloud.sizeId,
-        sizeChoice: cloud.sizeChoice,
-        os: cloud.os,
-      });
-    } catch (startError) {
-      setError({ message: errorMessage(startError), kind: "status" });
-      return false;
-    }
-    void startAccountCloudChat({
-      ...start,
-      ...(files.length ? { files } : {}),
-    })
-      .then(() => sentPromptHistory.record(snapshot.text))
-      .catch((startError: unknown) => setError({ message: errorMessage(startError), kind: "status" }));
-    clearPromptSuggestionForSession(selectedSessionId);
-    setError(null);
-    clearNewLaneConfig();
-    clearDraftLaunchComposer(snapshot);
-    return true;
-  }, [
-    buildDraftChatLaunch,
-    clearDraftLaunchComposer,
-    clearNewLaneConfig,
-    clearPromptSuggestionForSession,
-    selectedSessionId,
-    sentPromptHistory,
-  ]);
-
   const launchDraftIntoNewLane = useCallback((
     kind: DraftLaunchKind,
     mode: DraftLaunchMode,
@@ -18433,18 +18333,12 @@ function AgentChatPaneContent({
           return;
         }
         if (isWebClientMode()) {
-          // ADE Web: the account server starts the lane; its notice keeps a CLI draft off.
-          const started = kind === "chat" && launchDraftIntoAccountCloud(
-            snapshot,
-            { sizeId: cloudSend.tierId, sizeChoice: cloudSend.sizeChoice, os: cloudSend.os, originUrl: cloudSend.originUrl },
-            draftNewLaneConfig,
-          );
-          draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
-          if (started) {
-            adeCloudLastStartRef.current = { key: cloudRequestKey, at: Date.now() };
-            cloudSend.resetTier();
+          const refusal = webCloudDraftRefusal(kind, prepareDraftLaunch(snapshot).selectedAttachments);
+          if (refusal) {
+            draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);
+            setError({ message: refusal, kind: "status" });
+            return;
           }
-          return;
         }
         await ensureHarnessPresetOnBrain(draftLaunchBrainRef.current.presetId, { targetsAnotherMachine: true });
         void copyPromptForLaunch(snapshot.text);
@@ -18639,7 +18533,6 @@ function AgentChatPaneContent({
     harnessPresets,
     isWorkCliLaunchDraft,
     laneId,
-    launchDraftIntoAccountCloud,
     launchDraftIntoNewLane,
     modelId,
     onLaunchCliSession,
@@ -25280,7 +25173,8 @@ function AgentChatPaneContent({
       && draftMachineSelectionReconciled
       && (adeCloudMode || draftExecutionBinding != null)
     ))
-    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
+    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null)
+    && adeCloudNotice?.checking !== true;
   const prevSelectedSessionIdForStashRef = useRef<string | null>(selectedSessionId);
   const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
   const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
@@ -25315,7 +25209,9 @@ function AgentChatPaneContent({
   const homeSendCover = useHomePromptHandoff({
     coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
       || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
-    chatShowing: renderedSessionId != null && (selectedEvents.length > 0 || optimisticOutgoingMessage != null),
+    // A lane still being set up already shows the message in its thread.
+    chatShowing: renderedSessionId != null
+      && (selectedEvents.length > 0 || optimisticOutgoingMessage != null || (launchAwaitingSession && chatLaunch != null)),
     // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
     stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
     coverMatches: (target) => (chatScope?.kind === "personal"
@@ -25375,6 +25271,13 @@ function AgentChatPaneContent({
     },
     applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId, action }) => {
       const chosenLaneId = explicitLaneId?.trim() || null;
+      if (adeCloudMode && (chosenLaneId || launch.laneMode === "new-lane")) {
+        // A draft that just opened puts its saved cloud and lane back in this
+        // same pass (`useDraftCloudPick`), after `prepareDestination` read
+        // them: what the prompt was sent with has the last word.
+        handleDraftShelfMachineChange(ADE_CLOUD_MACHINE_ID);
+        setAdeCloudLaneId(chosenLaneId);
+      }
       const laneReady = chosenLaneId
         ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
         : launch.laneMode !== "primary" || homePrimaryLane != null;
@@ -25569,11 +25472,17 @@ function AgentChatPaneContent({
   // needs no freshness test of its own.
   //
   // The composer model still does — see `composerModelDescribesRenderedChat`.
+  // A lane still being set up has no session yet: its launch names the model.
+  const accentModelDesc = composerModelDescribesRenderedChat
+    ? selectedModelDesc
+    : !renderedSession && chatLaunch?.modelId
+      ? resolveScopedModelDescriptor(chatLaunch.modelId, modelCatalogScopeKey)
+      : null;
   const draftAccent = chatAccentForRenderedChat({
     sessionProvider: renderedSession?.provider ?? null,
     lockSessionProvider,
-    modelFamily: composerModelDescribesRenderedChat ? selectedModelDesc?.family ?? null : null,
-    modelColor: composerModelDescribesRenderedChat ? selectedModelDesc?.color ?? null : null,
+    modelFamily: accentModelDesc?.family ?? null,
+    modelColor: accentModelDesc?.color ?? null,
   });
   const proofArtifactCount = renderedComputerUseSnapshot?.artifacts?.length ?? 0;
   // Always handed to the drawer: the panel is runtime-agnostic (Codex and
@@ -27819,12 +27728,6 @@ function AgentChatPaneContent({
       style={{ ...chatAppearanceRootStyle, paddingRight: "var(--chat-pane-reserve-right, 0px)" }}
       className={cn(compactShell ? "min-w-0 w-full" : undefined, "space-y-2")}
     >
-      {forceDraft && isWebClientMode() ? (
-        <WebCloudSetupCards
-          originUrl={originUrlForBinding(projectBinding)}
-          className={layoutVariant === "grid-tile" ? "mx-auto w-full max-w-[var(--chat-column,52rem)]" : "mx-3 max-w-[var(--chat-column,52rem)]"}
-        />
-      ) : null}
       {visibleDraftLaunchJobs.map((job) => {
         const isFailed = job.status === "failed";
         const isReady = job.status === "ready";

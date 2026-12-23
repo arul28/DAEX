@@ -2640,6 +2640,7 @@ function parseStartCliSessionArgs(value: Record<string, unknown>): SyncStartCliS
   return {
     laneId,
     provider,
+    ...(provider === "shell" ? { chatSessionId: asTrimmedString(value.chatSessionId) } : {}),
     permissionMode: parseCliPermissionMode(value.permissionMode),
     ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
     ...(musePermissionMode ? { musePermissionMode } : {}),
@@ -5407,11 +5408,16 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
 
+    // The Terminal tool of a chat: its shell is a part of that chat, not work of
+    // its own. A chat of another lane does not get it.
+    const owner = parsed.chatSessionId ? args.sessionService.get(parsed.chatSessionId) : null;
+
     launch = resolveLaunch();
     result = await args.ptyService.create({
       ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
       allowNewSessionId: Boolean(preassignedSessionId),
       laneId: parsed.laneId,
+      ...(owner?.laneId === parsed.laneId ? { chatSessionId: owner.id } : {}),
       title,
       tracked: true,
       toolType,
