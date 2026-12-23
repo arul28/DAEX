@@ -213,9 +213,10 @@ const EMPTY_CHECK_MS = 3_000;
  * knowing whether it is empty never stops a start.
  */
 export async function emptyProjectRefusal(env: CloudEnv, userId: string, origin: string, startEmpty: boolean | undefined, now: number): Promise<Response | null> {
+  // A first push that was refused leaves the zero commit behind (`gitProxy.ts`): that says nothing about the project.
   const row = await env.DB.prepare(`select r.slug, p.default_branch from daex_hosted_repos r
     join account_projects p on p.id = r.project_id and p.user_id = r.user_id
-    where r.user_id = ? and r.slug = ? and r.state = 'active' and r.last_known_main_oid is null`)
+    where r.user_id = ? and r.slug = ? and r.state = 'active' and coalesce(ltrim(r.last_known_main_oid, '0'), '') = ''`)
     .bind(userId, GIT_ORIGIN.exec(origin)?.[1] ?? "").first<{ slug: string; default_branch: string }>();
   if (!row) return null;
   const readEmpty = async (): Promise<boolean> => {

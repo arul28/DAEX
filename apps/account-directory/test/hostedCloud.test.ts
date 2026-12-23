@@ -274,7 +274,7 @@ it("counts registration and manual runs once and rechecks soft limits on the una
 });
 
 it("starts a new lane on a DAEX project with no commit only when the person says to start empty", async () => {
-  const { env, project, starts, send } = await setup();
+  const { env, exec, project, starts, send } = await setup();
   env.ARTIFACTS_NAMESPACE = "test";
   const refs: { name: string; hash: string }[] = [];
   const remote = "http://127.0.0.1:9/git/test/" + project.origin.split("/p/")[1] + ".git";
@@ -291,7 +291,9 @@ it("starts a new lane on a DAEX project with no commit only when the person says
   const launch = (startEmpty?: boolean) => send("POST", "/cloud/launches", {
     launchId: crypto.randomUUID(), kind: "lane", os: "linux", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, startEmpty,
   });
-  for (const answer of [undefined, false]) {
+  for (const [answer, lastPush] of [[undefined, null], [false, "0".repeat(40)]] as const) {
+    // The zero commit stays after a first push that was refused.
+    exec("update daex_hosted_repos set last_known_main_oid = ?", lastPush);
     const refused = await launch(answer);
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ error: { code: "project_empty" } });
