@@ -288,6 +288,12 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
     if (!method || BOTS_CALL_NON_WAKING_METHODS.has(method)) return null;
     return "work";
   }
+  // A scout's tool from the phone or the web (`bots.toolCall`): the lane command it carries, by that command's rule.
+  if (domain === "bots" && action === "toolCall") {
+    const call = args && typeof args === "object" ? args as { action?: unknown; args?: unknown } : {};
+    const dot = typeof call.action === "string" ? call.action.indexOf(".") : -1;
+    return dot > 0 ? cloudRemoteUseKind((call.action as string).slice(0, dot), (call.action as string).slice(dot + 1), call.args) : null;
+  }
   // Only active interaction inside a live interactive stream keeps an awake computer awake.
   if (isStillWatchingCall(domain, action)) {
     const tool = args && typeof args === "object" && typeof (args as { tool?: unknown }).tool === "string"

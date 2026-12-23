@@ -1,7 +1,7 @@
 /*
  * The card in the prompt box (`PromptCard.tsx`): solid, in the theme's own
  * colors, with one window onto the sky. The controls inside keep the class
- * names the cards share (`ade-icc-*`, `ade-cap-*`, `ade-acf-*`).
+ * names the cards share (`ade-icc-*`, `ade-acf-*`).
  */
 
 .ade-pc {
@@ -131,9 +131,7 @@
 .ade-pc-row > .ade-pc-chip { margin-bottom: 8px; }
 .ade-pc-push { margin-left: auto; }
 .ade-pc-btn,
-.ade-pc .ade-icc-primary,
-.ade-pc .ade-cap-btn,
-.ade-pc .ade-acf-secondary {
+.ade-pc .ade-icc-primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -153,8 +151,8 @@
   cursor: pointer;
   transition: background 120ms ease, transform 120ms ease;
 }
-.ade-pc :is(.ade-pc-btn, .ade-icc-primary, .ade-cap-btn, .ade-acf-secondary):hover:not(:disabled) { background: var(--pc-sec-hover); filter: none; }
-.ade-pc :is(.ade-pc-btn, .ade-icc-primary, .ade-cap-btn, .ade-acf-secondary):active:not(:disabled) { transform: translateY(1px); }
+.ade-pc :is(.ade-pc-btn, .ade-icc-primary):hover:not(:disabled) { background: var(--pc-sec-hover); filter: none; }
+.ade-pc :is(.ade-pc-btn, .ade-icc-primary):active:not(:disabled) { transform: translateY(1px); }
 .ade-pc .ade-pc-btn[data-kind="primary"],
 .ade-pc .ade-icc-primary { background: var(--pc-accent); box-shadow: none; color: var(--pc-accent-ink); }
 .ade-pc .ade-pc-btn[data-kind="primary"]:hover:not(:disabled),
@@ -163,9 +161,9 @@
 .ade-pc .ade-pc-btn[data-kind="danger"]:hover:not(:disabled) { background: color-mix(in srgb, var(--pc-danger) 86%, #000); }
 .ade-pc .ade-pc-btn[data-kind="quiet"] { padding: 0 8px; background: transparent; box-shadow: none; color: var(--pc-dim); font-weight: 500; }
 .ade-pc .ade-pc-btn[data-kind="quiet"]:hover:not(:disabled) { background: var(--pc-sec); color: var(--pc-ink); }
-.ade-pc :is(.ade-pc-btn, .ade-icc-primary, .ade-cap-btn, .ade-acf-secondary):disabled { cursor: default; opacity: 0.55; }
+.ade-pc :is(.ade-pc-btn, .ade-icc-primary):disabled { cursor: default; opacity: 0.55; }
 .ade-pc .ade-icc-primary-brand:disabled { opacity: 0.8; }
-.ade-pc :is(.ade-pc-btn, .ade-pc-icon, .ade-icc-primary, .ade-icc-tab, .ade-icc-icon-button, .ade-icc-link, .ade-icc-switch, .ade-icc-code-value, .ade-cap-btn, .ade-acf-secondary):focus-visible {
+.ade-pc :is(.ade-pc-btn, .ade-pc-icon, .ade-icc-primary, .ade-icc-tab, .ade-icc-icon-button, .ade-icc-link, .ade-icc-switch, .ade-icc-code-value):focus-visible {
   outline: 2px solid var(--pc-accent);
   outline-offset: 2px;
 }
@@ -175,25 +173,92 @@
 .ade-pc .ade-icc-tab:hover { color: var(--pc-ink); }
 .ade-pc .ade-icc-tab[aria-selected="true"] { background: var(--pc-sec); box-shadow: inset 0 0 0 1px var(--pc-secline); color: var(--pc-ink); }
 
-.ade-pc .ade-icc-fields { flex: 1 1 240px; }
-.ade-pc .ade-icc-fields > .ade-icc-labeled-field { flex: 1 1 128px; }
-.ade-pc .ade-icc-field-label { color: var(--pc-dim); font-size: 12px; font-weight: 500; }
-.ade-pc .ade-icc-input { height: 36px; padding: 0 6px 0 11px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
-.ade-pc .ade-icc-labeled-field > .ade-icc-input { flex: none; }
-.ade-pc .ade-icc-input:focus-within { box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
-.ade-pc .ade-icc-input > input { color: var(--pc-ink); }
-.ade-pc .ade-icc-input > input::placeholder { color: color-mix(in srgb, var(--color-fg) 56%, var(--color-card)); }
-.ade-pc .ade-icc-icon-button { border-radius: 7px; color: var(--pc-dim); }
-.ade-pc .ade-icc-icon-button:hover { background: var(--pc-sec); color: var(--pc-ink); }
+/* Fields. The names are shared with the Add a project secret dialog, where the theme's own tokens stand in. */
+.ade-icc-fields { display: flex; align-items: flex-end; flex: 1 1 240px; gap: 8px; min-width: 0; }
+.ade-icc-labeled-field { display: flex; flex-direction: column; flex: 1 1 128px; gap: 4px; min-width: 0; }
+.ade-icc-field-label { color: var(--pc-dim); font-size: 12px; font-weight: 500; line-height: 1.2; }
+.ade-icc-input {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  gap: 2px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 6px 0 11px;
+  border-radius: 10px;
+  background: var(--pc-field, color-mix(in srgb, var(--color-fg) 4%, transparent));
+  box-shadow: inset 0 0 0 1px var(--pc-line, var(--color-border));
+  transition: box-shadow 140ms ease;
+}
+.ade-icc-labeled-field > .ade-icc-input { flex: none; }
+.ade-icc-input[data-secret="true"],
+.ade-icc-labeled-field[data-secret="true"] { flex-grow: 1.4; }
+.ade-icc-input:focus-within { box-shadow: inset 0 0 0 1.5px var(--color-accent); }
+/* The field rings its frame, so the global input focus ring, whose long
+   :not() chain outranks a class, stays off. */
+.ade-icc-input > input,
+.ade-icc-input > input:focus,
+.ade-icc-input > input:focus-visible {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0 !important;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none !important;
+  color: var(--color-fg);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  outline: none;
+  appearance: none;
+}
+.ade-icc-input > input::placeholder { color: color-mix(in srgb, var(--color-fg) 56%, transparent); font-family: var(--font-sans, inherit); }
+.ade-icc-icon-button { display: inline-grid; place-items: center; flex: none; width: 24px; height: 24px; border: 0; border-radius: 7px; background: transparent; color: color-mix(in srgb, var(--color-fg) 62%, transparent); cursor: pointer; }
+.ade-icc-icon-button:hover:not(:disabled) { background: color-mix(in srgb, var(--color-fg) 9%, transparent); color: var(--color-fg); }
+.ade-icc-icon-button:disabled { opacity: 0.4; cursor: default; }
+/* The card may offer to make the value: the button that does wears the accent. */
+.ade-icc-icon-button[data-suggested] { background: color-mix(in srgb, var(--color-accent) 20%, transparent); color: var(--color-accent-text); }
+
 .ade-pc .ade-icc-link { height: 34px; padding: 0 6px; border-radius: 8px; color: var(--color-accent-text); font-size: 12.5px; }
-.ade-pc .ade-icc-link-dim { color: var(--pc-dim); }
-.ade-pc .ade-icc-code-value { height: 36px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
-.ade-pc .ade-icc-code-value > svg,
-.ade-pc .ade-icc-wait { color: var(--pc-dim); }
-.ade-pc .ade-icc-asc-body { margin-top: 10px; }
-.ade-pc .ade-icc-asc-local { border-top-color: var(--pc-line); }
-.ade-pc .ade-icc-asc-local-text b { font-size: 13px; }
-.ade-pc .ade-icc-asc-local-text span { color: var(--pc-dim); font-size: 12px; }
+.ade-icc-primary-mark { display: inline-flex; line-height: 0; }
+
+/* GitHub's device code, while it waits for the person on github.com. */
+.ade-icc-code { display: inline-flex; align-items: center; flex: 1 1 auto; gap: 10px; min-width: 0; }
+.ade-icc-code-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--pc-field);
+  box-shadow: inset 0 0 0 1px var(--pc-line);
+  color: var(--pc-ink);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+}
+.ade-icc-code-value > svg,
+.ade-icc-wait { color: var(--pc-dim); }
+
+/* App Store Connect: the ways in, then the key already on this computer. */
+.ade-icc-asc-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin-top: 10px; }
+.ade-icc-asc-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.ade-icc-asc-local { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--pc-line); }
+.ade-icc-asc-local-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.ade-icc-asc-local-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ade-icc-asc-local-text b { font-size: 13px; font-weight: 600; }
+.ade-icc-asc-local-text span { color: var(--pc-dim); font-size: 12px; line-height: 1.4; }
+.ade-icc-asc-local-actions { display: flex; justify-content: flex-end; }
+.ade-icc-switch { position: relative; flex: none; width: 34px; height: 19px; padding: 0; border: 0; border-radius: 999px; background: color-mix(in srgb, var(--color-fg) 24%, var(--color-card)); cursor: pointer; transition: background 150ms ease; }
+.ade-icc-switch[aria-checked="true"] { background: var(--pc-accent); }
+.ade-icc-switch:disabled { opacity: 0.5; cursor: default; }
+.ade-icc-switch-thumb { position: absolute; top: 2px; left: 2px; width: 15px; height: 15px; border-radius: 999px; background: #fff; transition: left 150ms ease; }
+.ade-icc-switch[aria-checked="true"] .ade-icc-switch-thumb { left: 17px; }
 .ade-pc [data-testid$="-error"] { margin-top: 10px; }
 
 /* A long label (a site, a provider's own choice) takes a second line instead of leaving the card. */
@@ -259,17 +324,16 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
 .ade-pc-trail { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--pc-dim); font-size: 12px; }
 
 /* The words a card is about, whole: a command, a server's note, a plan. They scroll in place. */
-.ade-pc .ade-acf-detail { margin-top: 5px; color: var(--pc-dim); }
-.ade-pc :is(.ade-acf-subject, .ade-acf-note-input, .ade-mcpc-runs) { margin-top: 10px; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
-.ade-pc .ade-acf-subject { padding: 9px 11px; color: var(--pc-ink); font-size: 12px; }
-.ade-pc .ade-acf-note-input { padding: 8px 11px; color: var(--pc-ink); font-size: 13px; }
-.ade-pc .ade-acf-note-input:focus { box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
+.ade-acf-detail { max-height: 7.5em; margin: 5px 0 0; overflow: auto; color: var(--pc-dim); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ade-pc :is(.ade-acf-subject, .ade-acf-note-input, .ade-mcpc-runs) { margin: 10px 0 0; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); }
+.ade-acf-subject { max-height: 8em; padding: 9px 11px; overflow: auto; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ade-pc .ade-acf-note-input { width: 100%; min-height: 2.6em; max-height: 8em; padding: 8px 11px; border: 0; color: inherit; font: inherit; line-height: 1.45; resize: vertical; }
+.ade-pc .ade-acf-note-input:focus { outline: none; box-shadow: inset 0 0 0 1.5px var(--pc-accent); }
+.ade-acf-url { display: block; max-height: 4.5em; margin-top: 5px; overflow: auto; color: var(--pc-dim); font-size: 12px; overflow-wrap: anywhere; user-select: text; }
+.ade-acf-status:empty { display: none; }
 .ade-pc .ade-mcpc-runs { padding: 8px 11px; }
 .ade-pc .ade-mcpc-runs-label { color: var(--pc-dim); font-size: 12px; font-weight: 500; }
 .ade-pc-plan { max-height: min(48vh, 520px); margin-top: 10px; padding: 10px 13px; overflow-y: auto; overscroll-behavior: contain; border-radius: 10px; background: var(--pc-field); box-shadow: inset 0 0 0 1px var(--pc-line); font-size: 13px; line-height: 1.55; }
-
-/* A card may offer to make the value: the button that does wears the accent. */
-.ade-pc .ade-icc-icon-button[data-suggested] { background: color-mix(in srgb, var(--pc-accent) 20%, var(--color-card)); color: var(--color-accent-text); }
 
 /* The repository fields of Add a project, in this card's colors. */
 .ade-pc-publish { --project-inset: var(--pc-field); --project-edge: var(--pc-line); --project-track: var(--pc-field); display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }

@@ -384,11 +384,6 @@ struct WorkIphoneArt: View {
 /// one page, in a scout's chat (`agent`: another agent's). Names are made up.
 struct WorkPromptCardsFixture: View {
   let set: String
-  @StateObject private var live: CtoLiveModel = {
-    let live = CtoLiveModel()
-    live.name = "Release Scout"
-    return live
-  }()
 
   private func cloud(_ os: String, _ question: String, _ specs: String, _ detail: String?, _ confirm: String, notice: String? = nil) -> WorkPendingQuestionModel {
     let card = WorkCloudLaneApprovalCardModel(
@@ -458,8 +453,7 @@ struct WorkPromptCardsFixture: View {
       .padding(.vertical, 8)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .environment(\.ctoBotAvatar, set == "agent" ? nil : CtoBotAvatarContext(look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
-    .environment(\.ctoLiveModel, live)
+    .environment(\.ctoBotAvatar, set == "agent" ? nil : CtoBotAvatarContext(name: "Release Scout", look: BotLook(animal: .fox, color: .orange, skin: .natural), cloudHome: false, homeOffline: false))
   }
 }
 #endif

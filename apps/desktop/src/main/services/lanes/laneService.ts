@@ -1730,6 +1730,8 @@ export type LaneDeleteTeardownDeps = {
    */
   macDesktopService?: {
     destroyForLane: (laneId: string) => Promise<{ destroyed: boolean }>;
+    /** Deletes what the lane's screen kept on disk, its browser's sign-ins included. */
+    removeLaneData?: (laneId: string) => Promise<void>;
   };
   /**
    * The lane's App Control session: quits the app ADE launched for the lane and
@@ -7136,6 +7138,12 @@ export function createLaneService({
         // simulator it did not create.
         releaseAppleSideOfLane(laneId, { worktreePath: row.worktree_path || null, removeRecordings: true });
         releaseAndroidSideOfLane(laneId);
+        void teardownDeps?.macDesktopService?.removeLaneData?.(laneId).catch((error: unknown) => {
+          logger.warn("lane.delete.screen_data_failed", {
+            laneId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
         if (!laneArtifactFiles.length || removedProofFiles === 0) return undefined;
         return removedProofFiles === laneArtifactFiles.length
           ? { detail: `${removedProofFiles} proof file(s) removed` }

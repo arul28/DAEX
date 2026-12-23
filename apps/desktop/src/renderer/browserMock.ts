@@ -11930,6 +11930,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 : botId === BROWSER_MOCK_BOT_IDS.cto
                   ? [{ tool: "browser", since: minutesAgo(25), lastUsedAt: minutesAgo(3), held: false }]
                   : [],
+              owner: botId === BROWSER_MOCK_BOT_IDS.cto
+                ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project" }
+                : { ownerId: botId, ownerKind: "bot", projectId: "daex-bots-scope" },
+              platform: botId === BROWSER_MOCK_BOT_IDS.release ? "linux" : "darwin",
+              browserRoot: "/mock/bots/state",
               // A CTO's lane screen; Release Scout's own screen on its home (Studio Mac).
               screen: botId === BROWSER_MOCK_BOT_IDS.cto
                 ? { ownerId: "lane-main", ownerKind: "lane", projectId: "mock-project", product: "Mac Desktop", seat: "mac", width: 1440, height: 900, windows: [{ id: 1, title: "Login test - Safari", appName: "Safari", minimized: false }], streaming: false, recording: false }
@@ -11986,6 +11991,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               return typeof fn === "function" ? await fn(args ?? {}) : null;
             }
           }
+        },
+        // The page reads the chat's buffer, as with a home that cannot push.
+        onChatEvent: (_botId: BotId, _target: BotMachineTarget, _cb: unknown, onState?: (state: "unsupported", reason: "older_home") => void) => {
+          onState?.("unsupported", "older_home");
+          return () => {};
         },
         onEvent: (cb: (event: BotEvent) => void) => {
           listeners.add(cb);
@@ -12786,6 +12796,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         skipped: ["title", "laneName", "statusLine"],
         modelId: null,
       }),
+      listEventWaits: resolved([]),
+      createEventWait: async () => { throw new Error("Connect a runtime to wait for events."); },
+      cancelEventWait: async () => { throw new Error("Connect a runtime to manage waits."); },
       createScheduledWork: async () => {
         throw new Error("Scheduled work is unavailable in the browser preview.");
       },

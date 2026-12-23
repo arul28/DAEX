@@ -58,7 +58,7 @@ export type AdeRuntimeKind =
  * MCP-server lines live in the shared `## ADE` block, which every one of these
  * prompts carries.
  */
-const adeScheduledWorkGuidance = "**Scheduled work:** to wake yourself later, run `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. Details: **daex-cli-control-plane**.";
+const adeScheduledWorkGuidance = "**Waking this chat:** for a merge use `daex prs watch 12,13 --on merge --base main` (both), for GitHub, Linear or a private callback use `daex chat wait-event <event>` (see `daex chat events-list`). End the turn after arming. For a time, run `daex chat scheduled-work create --in 12m --prompt \"<task>\" --text`. Details: **daex-cli-control-plane**.";
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
 

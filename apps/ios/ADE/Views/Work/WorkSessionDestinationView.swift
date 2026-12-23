@@ -847,6 +847,9 @@ struct WorkSessionDestinationContent: View {
   @Environment(\.duoWorkFamily) private var duoWorkFamily
   /// Set on the CTO thread only: its calm rendering and its live state.
   @Environment(\.ctoLiveModel) private var ctoLiveModel
+  /// A scout's page opens its tools itself; every other chat uses `heldTools`.
+  @Environment(\.workHeldTools) private var pageHeldTools
+  @State private var heldTools = WorkHeldTools(kinds: ["browser", "screen", "ios", "android"])
   /// This chat's child chats as the Work list holds them. Chat Info lists a
   /// nested subagent only from here, and opens a child through its lane id.
   @Environment(\.workChatChildRoster) var chatChildRoster
@@ -2066,7 +2069,7 @@ struct WorkSessionDestinationContent: View {
       return WorkToolsBrowserPreviewProvider.view(embedded: true)
     }
     #endif
-    return WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
+    return WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true, chatSessionId: sessionId)
   }
 
   /// Builds the source-switching, ask-agent, and full-screen-to-pane docking context
@@ -2127,6 +2130,21 @@ struct WorkSessionDestinationContent: View {
     } else {
       unifiedToolsDrawerRequest = WorkUnifiedToolsDrawerRequest(initialTab: tab)
     }
+  }
+
+  /// Points the hand-off cards at this chat's tools: its lane now, and how a tool opens here.
+  private func setHeldTools() -> WorkHeldTools {
+    heldTools.laneId = { duoToolLaneId }
+    heldTools.open = { facts in
+      switch facts.kind {
+      case "browser": openUnifiedToolsDrawer(initial: .browser)
+      case "ios": openUnifiedToolsDrawer(initial: .ios)
+      case "android": openUnifiedToolsDrawer(initial: .android)
+      default: openUnifiedToolsDrawer(initial: .desktop)
+      }
+      return true
+    }
+    return heldTools
   }
 
   /// A "Watch on this iPhone" card: the simulator of the lane the card names,
@@ -3886,6 +3904,10 @@ struct WorkSessionDestinationContent: View {
         .environment(\.workChatComposerLaneMove, composerLaneMoveAction(for: session))
         // A "Watch on this iPhone" card opens its lane's live simulator.
         .environment(\.workWatchSimulator, canUseWorkTools ? { openWatchedSimulator(laneId: $0) } : nil)
+        // A hand-off card opens the tool it is about.
+        .environment(\.workHeldTools, pageHeldTools ?? (canUseWorkTools ? setHeldTools() : nil))
+        .onAppear { _ = setHeldTools() }
+        .onDisappear { heldTools.clear() }
         .id("main-\(session.id)-\(threadModel.key.description)")
     } else {
       connectingFrame

@@ -5,7 +5,6 @@ import {
   publishToGithubAnswers,
   type PublishToGithubRequestCard,
 } from "../../../shared/publishToGithubRequest";
-import { cardAskerFamily } from "../../../shared/pendingInputLabels";
 import type { AgentChatApprovalDecision, PendingInputRequest } from "../../../shared/types";
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { validateGithubOwner, validateGithubRepoName } from "../../lib/projectActions";
@@ -18,7 +17,7 @@ import {
 import { GithubConnectBox, GithubRepoFields } from "../projects/GithubRepoFields";
 import { GithubRepoApprovalBanner, githubRepoApprovalOf } from "../projects/GithubRepoApprovalBanner";
 import { Banner } from "../ui/notice";
-import { CardError, cardEscapeHandler } from "./composerCardParts";
+import { CardError, cardEscapeHandler, useCardAsker } from "./composerCardParts";
 import { PromptCard, PromptCardFact, usePromptCardAsker } from "./PromptCard";
 import { GithubSignArt } from "./promptCardArt";
 
@@ -159,7 +158,7 @@ export function PublishProjectCard({
   }, [canSubmit, card.currentStorageKind, credentialSource, description, error, isPrivate, onAnswer, resolvedOwner, trimmedName]);
 
   const approval = error ? githubRepoApprovalOf(error, trimmedName || card.suggestedName) : null;
-  const asker = usePromptCardAsker(cardAskerFamily(request.source, chatProvider));
+  const asker = usePromptCardAsker(useCardAsker(request.source, chatProvider).family);
   const onKeyDown = cardEscapeHandler({ responding: busy, onDecline: handleDecline });
 
   const sizeWarningDetail = card.sizeWarning

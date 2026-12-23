@@ -365,6 +365,8 @@ Never poll and never block on a long wait. Match the thing you wait on:
 | Waiting on | Do this, then end your turn or keep working |
 | --- | --- |
 | A subagent chat | Nothing. Its report wakes you. |
+| A specific merge (both by default) | `daex prs watch 3608,3610 --on merge --base main` or MCP `waitForEvent` |
+| GitHub, Linear or a private webhook once | `daex chat wait-event <event>`, see `daex chat events-list` and **daex-webhooks**. End the turn. Inspect or cancel with `daex chat event-waits [--cancel <id>]`. |
 | A PR the user asked you to watch or land | `daex prs watch <pr>` (or `daex prs ship <pr>` to land it) |
 | A dev server, build or log | `daex terminal watch <terminal-id> [--match "ready"]` |
 | A chat that does not report back (`--no-report`) | `daex chat wait <id> --async [--for idle]` |

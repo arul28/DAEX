@@ -24,6 +24,7 @@
  *   GET /rich-dom?seed=<n>
  *   GET /canvas?seed=<n>
  *   GET /auth-gate?seed=<n>
+ *   GET /sign-in?seed=<n>
  *   GET /tabs?seed=<n>&tabName=<name>
  *   GET /multi-form?seed=<n>
  *
@@ -45,6 +46,7 @@ import {
   normalizeSeed,
   richDomScenario,
   scenarioForPage,
+  signInScenario,
   slowScenario,
   tabsScenario,
 } from "./scenarios.mjs";
@@ -832,6 +834,41 @@ function renderAuthGatePage(seed, run) {
   return baseLayout("Sign In — CUA Eval", body, script, { page: "auth-gate", seed: sc.seed, run });
 }
 
+/**
+ * A sign-in page that works as most real ones do: it submits what its `input`
+ * events gave it, not what the fields show. A driver that sets a field's value
+ * without typing shows the text and still submits an empty password.
+ */
+function renderSignInPage(seed, run) {
+  const sc = signInScenario(seed);
+  const body = `
+    <h1>Sign in</h1>
+    <form id="sign-in-form">
+      <div class="field">
+        <label for="si-email">Email</label>
+        <input id="si-email" name="email" type="text" autocomplete="username" />
+      </div>
+      <div class="field">
+        <label for="si-password">Password</label>
+        <input id="si-password" name="password" type="password" autocomplete="current-password" />
+      </div>
+      <button type="submit" id="si-submit" class="primary">Login</button>
+    </form>
+  `;
+  const script = `(() => {
+    const typed = { email: "", password: "" };
+    for (const name of Object.keys(typed)) {
+      document.getElementById("si-" + name).addEventListener("input", (ev) => { typed[name] = ev.target.value; });
+    }
+    document.getElementById("sign-in-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      window.__recordEvent("sign_in_submitted", { ...typed });
+    });
+    window.__recordEvent("sign_in_rendered", {});
+  })();`;
+  return baseLayout("Sign in — CUA Eval", body, script, { page: "sign-in", seed: sc.seed, run });
+}
+
 function renderFadingOverlayPage(seed, run) {
   const sc = fadingOverlayScenario(seed);
   const body = `
@@ -1252,6 +1289,7 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
                    <li><a href="/rich-dom?seed=1">/rich-dom?seed=1</a></li>
                    <li><a href="/canvas?seed=1">/canvas?seed=1</a></li>
                    <li><a href="/auth-gate?seed=1">/auth-gate?seed=1</a></li>
+                   <li><a href="/sign-in?seed=1">/sign-in?seed=1</a></li>
                    <li><a href="/tabs?seed=1">/tabs?seed=1</a></li>
                    <li><a href="/multi-form?seed=1">/multi-form?seed=1</a></li>
                  </ul>`,
@@ -1280,6 +1318,9 @@ export async function startFixtureServer({ host = "127.0.0.1", port = 0 } = {}) 
             return;
           case "/auth-gate":
             sendHtml(res, renderAuthGatePage(seed, run));
+            return;
+          case "/sign-in":
+            sendHtml(res, renderSignInPage(seed, run));
             return;
           case "/tabs":
             sendHtml(res, renderTabsPage(seed, run, url.searchParams));

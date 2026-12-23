@@ -583,7 +583,7 @@ import { cardShowsOwnError, readNativeInputCard } from "../../../shared/nativeIn
 import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
 import { isTransientSignInError } from "../settings/providers/signInTransport";
-import { BrowserHandBackBanner, browserHandBackPrompt } from "./ToolHandoffCard";
+import { BrowserHandBackBanner, browserHandBackPrompt, latestHandoffCards, useHandoffCardFeed } from "./ToolHandoffCard";
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
@@ -13835,7 +13835,7 @@ function AgentChatPaneContent({
           [sessionId]: liveEvents,
         };
         if (sessionId === renderedSessionIdRef.current && sessionQueue.some(({ event }) =>
-          event.type === "user_message" || (event.type === "ade_card" && event.variant === "browser_login_handoff"))) {
+          event.type === "user_message" || (event.type === "ade_card" && event.toolHold != null))) {
           setDetachedHandBackVersion((version) => version + 1);
         }
         const sponsoredTail = detachedSponsoredTailBySessionRef.current[sessionId] ?? [];
@@ -25034,7 +25034,7 @@ function AgentChatPaneContent({
     hasSession: Boolean(selectedSessionId),
     renderedMatchesSelected: renderedSessionId === selectedSessionId,
     subagentView: Boolean(subagentView),
-    turnActive,
+    turnActive: turnActive || chatScope?.busy === true,
     usageLimitLive,
     cloudBackgroundWorking,
     sendStarting,
@@ -25053,6 +25053,7 @@ function AgentChatPaneContent({
     computerResting: chatComputerResting,
     events: selectedEvents,
   }), [
+    chatScope?.busy,
     chatCloudComputer,
     chatCloudInstanceId,
     chatComputerGone,
@@ -25193,13 +25194,15 @@ function AgentChatPaneContent({
   const cloudTierRequestCards = useCloudTierRequestCards(
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
-  const handBackHold = useMemo(() => {
-    if (!selectedSessionId || renderedSessionId !== selectedSessionId) return null;
+  const handoffCards = useMemo(() => {
+    if (!selectedSessionId || renderedSessionId !== selectedSessionId) return [];
     void detachedHandBackVersion;
-    return browserHandBackPrompt(selectedDetachedFromTail
+    return latestHandoffCards(selectedDetachedFromTail
       ? detachedLiveEventsBySessionRef.current[selectedSessionId] ?? EMPTY_CHAT_EVENTS
       : selectedEvents);
   }, [selectedSessionId, renderedSessionId, selectedEvents, selectedDetachedFromTail, detachedHandBackVersion]);
+  useHandoffCardFeed(selectedSessionId, handoffCards);
+  const handBackHold = useMemo(() => browserHandBackPrompt(handoffCards), [handoffCards]);
   const cloudSizeWarning = !selectedSessionId && adeCloudMode
     ? cloudAttachmentLimitMessage(attachments) : null;
   const composerAboveSlot = useMemo(() => {

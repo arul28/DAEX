@@ -369,6 +369,7 @@
 		9C239EB5FE5A4575A87B2540 /* AppControlCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */; };
 		B026A61DA89C2CF96B9C1FA6 /* AppControlInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FD39A10F75A74FED906677B /* AppControlInput.swift */; };
 		E200000000000000000000B4 /* MacDesktopViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B4 /* MacDesktopViewer.swift */; };
+		B07A5C0000000000000000E2 /* MacDesktopViewerStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E1 /* MacDesktopViewerStatus.swift */; };
 		EC789C8AF1802A695EA40BA5 /* MacDesktopInputDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */; };
 		76AF6E3519B04A5E36A96BD1 /* MacDesktopTakeoverStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */; };
 		49DD1E0A2F085CF4845C6256 /* MacDesktopInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B914B94E84F818B801D047FD /* MacDesktopInput.swift */; };
@@ -436,6 +437,7 @@
 		H10000000000000000000005 /* CtoAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = H10000000000000000000014 /* CtoAvatarView.swift */; };
 		B07A00000000000000000001 /* BotAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000002 /* BotAvatarView.swift */; };
 		B07A0000000000000000001B /* SyncService+Bots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001C /* SyncService+Bots.swift */; };
+		B07A5C0000000000000000E6 /* SyncService+BotTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E5 /* SyncService+BotTools.swift */; };
 		B07A00000000000000000019 /* BotsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001A /* BotsPreviews.swift */; };
 		B07A00000000000000000017 /* BotSettingsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000018 /* BotSettingsScreen.swift */; };
 		B07A5C000000000000000001 /* BotLookPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000002 /* BotLookPage.swift */; };
@@ -451,6 +453,7 @@
 		B07A5C00000000000000000D /* BotPageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000E /* BotPageModel.swift */; };
 		B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000010 /* BotProfileSheet.swift */; };
 		B07A00000000000000000015 /* BotScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000016 /* BotScreen.swift */; };
+		B07A5C0000000000000000E4 /* BotScreenModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E3 /* BotScreenModels.swift */; };
 		B07A0000000000000000A015 /* BotAppsPart.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000A016 /* BotAppsPart.swift */; };
 		B07A00000000000000000013 /* NewBotSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000014 /* NewBotSheet.swift */; };
 		B07A00000000000000000011 /* BotsListSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000012 /* BotsListSection.swift */; };
@@ -1052,6 +1055,7 @@
 		BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlCard.swift; path = ADE/Views/Work/AppControlCard.swift; sourceTree = "<group>"; };
 		1FD39A10F75A74FED906677B /* AppControlInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlInput.swift; path = ADE/Views/Work/AppControlInput.swift; sourceTree = "<group>"; };
 		D200000000000000000000B4 /* MacDesktopViewer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewer.swift; path = ADE/Views/Work/MacDesktopViewer.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000E1 /* MacDesktopViewerStatus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewerStatus.swift; path = ADE/Views/Work/MacDesktopViewerStatus.swift; sourceTree = "<group>"; };
 		FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputDeck.swift; path = ADE/Views/Work/MacDesktopInputDeck.swift; sourceTree = "<group>"; };
 		858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopTakeoverStage.swift; path = ADE/Views/Work/MacDesktopTakeoverStage.swift; sourceTree = "<group>"; };
 		B914B94E84F818B801D047FD /* MacDesktopInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInput.swift; path = ADE/Views/Work/MacDesktopInput.swift; sourceTree = "<group>"; };
@@ -1161,6 +1165,7 @@
 		H10000000000000000000011 /* CtoSessionDestinationView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CtoSessionDestinationView.swift; path = ADE/Views/Cto/CtoSessionDestinationView.swift; sourceTree = "<group>"; };
 		B07A00000000000000000002 /* BotAvatarView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAvatarView.swift; path = ADE/Views/Bots/BotAvatarView.swift; sourceTree = "<group>"; };
 		B07A0000000000000000001C /* SyncService+Bots.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Bots.swift"; path = "ADE/Services/SyncService+Bots.swift"; sourceTree = "<group>"; };
+		B07A5C0000000000000000E5 /* SyncService+BotTools.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+BotTools.swift"; path = "ADE/Services/SyncService+BotTools.swift"; sourceTree = "<group>"; };
 		B07A0000000000000000001A /* BotsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsPreviews.swift; path = ADE/Views/Bots/BotsPreviews.swift; sourceTree = "<group>"; };
 		B07A00000000000000000018 /* BotSettingsScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotSettingsScreen.swift; path = ADE/Views/Bots/BotSettingsScreen.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000002 /* BotLookPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotLookPage.swift; path = ADE/Views/Bots/BotLookPage.swift; sourceTree = "<group>"; };
@@ -1176,6 +1181,7 @@
 		B07A5C00000000000000000E /* BotPageModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotPageModel.swift; path = ADE/Views/Bots/BotPageModel.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000010 /* BotProfileSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotProfileSheet.swift; path = ADE/Views/Bots/BotProfileSheet.swift; sourceTree = "<group>"; };
 		B07A00000000000000000016 /* BotScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreen.swift; path = ADE/Views/Bots/BotScreen.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000000E3 /* BotScreenModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreenModels.swift; path = ADE/Views/Bots/BotScreenModels.swift; sourceTree = "<group>"; };
 		B07A0000000000000000A016 /* BotAppsPart.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAppsPart.swift; path = ADE/Views/Bots/BotAppsPart.swift; sourceTree = "<group>"; };
 		B07A00000000000000000014 /* NewBotSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NewBotSheet.swift; path = ADE/Views/Bots/NewBotSheet.swift; sourceTree = "<group>"; };
 		B07A00000000000000000012 /* BotsListSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsListSection.swift; path = ADE/Views/Bots/BotsListSection.swift; sourceTree = "<group>"; };
@@ -1902,6 +1908,7 @@
 				B07A5C00000000000000000E /* BotPageModel.swift */,
 				B07A5C000000000000000010 /* BotProfileSheet.swift */,
 				B07A00000000000000000016 /* BotScreen.swift */,
+				B07A5C0000000000000000E3 /* BotScreenModels.swift */,
 				B07A0000000000000000A016 /* BotAppsPart.swift */,
 				B07A00000000000000000014 /* NewBotSheet.swift */,
 				B07A00000000000000000012 /* BotsListSection.swift */,
@@ -2108,6 +2115,7 @@
 				BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */,
 				1FD39A10F75A74FED906677B /* AppControlInput.swift */,
 				D200000000000000000000B4 /* MacDesktopViewer.swift */,
+				B07A5C0000000000000000E1 /* MacDesktopViewerStatus.swift */,
 				FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */,
 				858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */,
 				B914B94E84F818B801D047FD /* MacDesktopInput.swift */,
@@ -2257,6 +2265,7 @@
 				D2000000000000000000AD03 /* SyncService+AndroidDevice.swift */,
 				D20000000000000000000F33 /* SyncService+CtoHome.swift */,
 				B07A0000000000000000001C /* SyncService+Bots.swift */,
+				B07A5C0000000000000000E5 /* SyncService+BotTools.swift */,
 				B70000000000000000000001 /* SyncRecoveryPolicy.swift */,
 				B7000000000000000000009A /* PendingSessionSettleStates.swift */,
 				B7000000000000000000009E /* PendingAttentionClearStates.swift */,
@@ -2955,6 +2964,7 @@
 				E2000000000000000000AD03 /* SyncService+AndroidDevice.swift in Sources */,
 				E20000000000000000000F33 /* SyncService+CtoHome.swift in Sources */,
 				B07A0000000000000000001B /* SyncService+Bots.swift in Sources */,
+				B07A5C0000000000000000E6 /* SyncService+BotTools.swift in Sources */,
 				F10000000000000000000101 /* ChatToolResultCache.swift in Sources */,
 				C5B000000000000000000001 /* MobileTrustResetPolicy.swift in Sources */,
 				C5B00000000000000000001F /* PairedHostCredentialState.swift in Sources */,
@@ -3403,6 +3413,7 @@
 				9C239EB5FE5A4575A87B2540 /* AppControlCard.swift in Sources */,
 				B026A61DA89C2CF96B9C1FA6 /* AppControlInput.swift in Sources */,
 				E200000000000000000000B4 /* MacDesktopViewer.swift in Sources */,
+				B07A5C0000000000000000E2 /* MacDesktopViewerStatus.swift in Sources */,
 				EC789C8AF1802A695EA40BA5 /* MacDesktopInputDeck.swift in Sources */,
 				76AF6E3519B04A5E36A96BD1 /* MacDesktopTakeoverStage.swift in Sources */,
 				49DD1E0A2F085CF4845C6256 /* MacDesktopInput.swift in Sources */,
@@ -3462,6 +3473,7 @@
 				B07A5C00000000000000000D /* BotPageModel.swift in Sources */,
 				B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */,
 				B07A00000000000000000015 /* BotScreen.swift in Sources */,
+				B07A5C0000000000000000E4 /* BotScreenModels.swift in Sources */,
 				B07A0000000000000000A015 /* BotAppsPart.swift in Sources */,
 				B07A00000000000000000013 /* NewBotSheet.swift in Sources */,
 				B07A00000000000000000011 /* BotsListSection.swift in Sources */,

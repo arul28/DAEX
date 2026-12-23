@@ -71,12 +71,14 @@ export function transcriptEventDrawsNothing(
       if (event.metadata?.pendingInputAnswer) return true;
       // The CTO's child report: its `spawn_completed` line already shows it.
       // The CTO's hidden review after a correction: only its Learned row shows.
+      // A take over or hand back told to the running turn: the hold's card shows it.
       const continuationReason = event.metadata?.hostContinuation?.reason;
       if (
         continuationReason === "cto_child_report"
         || continuationReason === "cto_review"
         || continuationReason === "cto_reaction_action"
         || continuationReason === "cto_reaction_wake"
+        || continuationReason === "tool_hold"
       ) return true;
       // A subagent's or peer's report: the spawn_wake_divider row above it
       // already says who came back and what it said. Same test as the

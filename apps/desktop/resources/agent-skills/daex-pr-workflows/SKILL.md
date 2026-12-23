@@ -161,10 +161,13 @@ it, unless the user asks:
 | The user says | Run |
 | --- | --- |
 | Nothing more | Nothing. Stop. |
+| Wake once both PRs merge into main | `daex prs watch 3608,3610 --on merge --base main` or MCP `waitForEvent` with `{"event":"github.pr_merged","numbers":[3608,3610],"targetBranch":"main"}`. Use `--any` for either or `--on close` for unmerged closure. End the turn. |
 | "Keep an eye on it", "fix CI when it fails" | `daex prs watch <pr>`: DAEX wakes you on a failed check, checks passing, new comments, a conflict, or merge/close |
 | "Land it", "ship it", "get it merged" | `daex prs ship <pr>`: a watch plus standing orders to fix what comes up and merge once CI and review bots pass |
 
-`daex prs unwatch <pr>` stops either; `daex prs watch-status` lists this chat's
+One-shot waits use the project's connected GitHub relay and check current PR state at setup. Inspect or cancel with `daex chat event-waits [--cancel <id>]`. Do not create a cron or saved automation for them.
+
+For ordinary watch and ship, `daex prs unwatch <pr>` stops either; `daex prs watch-status` lists this chat's
 watches. Never sleep and re-check a PR.
 
 `<pr>` is a PR number, URL, or DAEX PR id; the watch is for your own chat. Each

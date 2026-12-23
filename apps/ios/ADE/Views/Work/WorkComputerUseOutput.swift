@@ -237,6 +237,8 @@ private let workUserBrowserShortNames: [String: String] = [
 ]
 private let workUserBrowserAttachedPrefix = "attached:"
 private let workUserBrowserTargetPrefix = "target:"
+/// In place of the machine, for the Chromium on a lane's or a scout's own screen.
+let workUserBrowserPrivateScreen = "the private screen"
 
 /// "Google Chrome" → "Chrome": the short name of the first browser the text names.
 private func cuUserBrowserShortName(_ text: String?) -> String? {

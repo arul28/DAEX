@@ -1364,11 +1364,9 @@ struct WorkStructuredQuestionCard: View {
 
   /// In a scout's chat the card is the scout's: its face and its name.
   @Environment(\.ctoBotAvatar) private var scoutAvatar
-  @Environment(\.ctoLiveModel) private var scoutLive
 
   private var askerLine: String {
-    if scoutAvatar != nil, let name = scoutLive?.name, !name.isEmpty { return "\(name) asks" }
-    return question.providerHeaderVerb(fallbackProvider: fallbackProvider)
+    question.providerHeaderVerb(fallbackProvider: fallbackProvider, scout: scoutAvatar)
   }
 
   /// Resolved asking provider: the parsed question source, else the session

@@ -10,151 +10,9 @@ import SwiftUI
 // - A DAEX Cloud home that is not connected rests. Its chat is the account's
 //   saved copy, a send goes to the account's queue and shows as on its way,
 //   and nothing says asleep or offline. Opening it wakes nothing.
-// - One of the person's own computers that can't be reached: "Machine
-//   offline", and nothing is called until it is back.
-
-/// What `bots.call` `computerView` answers. `screen` is its own screen (or a
-/// project CTO's lane screen) from homes that know it; `resting` is the
-/// answer for a DAEX Cloud home that was not woken to answer.
-/// One PR of a scout's chat or a chat it started (`chat.listOutputs`, the desktop's `PrSummary`).
-struct BotOutputPr: Decodable, Identifiable, Equatable {
-  var id: String
-  var title: String?
-  var githubPrNumber: Int?
-  var githubUrl: String?
-  var state: String?
-  var updatedAt: String?
-}
-
-/// One proof item it filed (`chat.listOutputs`, the desktop's `ComputerUseArtifactView`).
-struct BotOutputProof: Decodable, Identifiable, Equatable {
-  var id: String
-  var title: String?
-  var kind: String?
-  var uri: String?
-  var storageKind: String?
-  var description: String?
-  var createdAt: String?
-
-  var kindWord: String {
-    switch kind {
-    case "screenshot": return "Screenshot"
-    case "video_recording": return "Recording"
-    case "browser_trace": return "Browser trace"
-    case "browser_verification": return "Browser check"
-    case "console_logs": return "Console log"
-    default: return "Proof"
-    }
-  }
-  var symbol: String {
-    switch kind {
-    case "screenshot": return "photo"
-    case "video_recording": return "video"
-    default: return "doc.text"
-    }
-  }
-  /// A picture the home can send back (`chat.getImageDataUrl`).
-  var isPicture: Bool { kind == "screenshot" && storageKind == "file" && (uri?.isEmpty == false) }
-}
-
-/// What `chat.listOutputs` answers: the PRs and proof of the scout's chat and the chats it started.
-struct BotOutputs: Decodable, Equatable {
-  var prs: [BotOutputPr]
-  var proof: [BotOutputProof]
-
-  init(prs: [BotOutputPr] = [], proof: [BotOutputProof] = []) {
-    self.prs = prs
-    self.proof = proof
-  }
-
-  private enum CodingKeys: String, CodingKey { case prs, proof }
-
-  init(from decoder: Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    prs = (try? container.decodeIfPresent([BotOutputPr].self, forKey: .prs)) ?? []
-    proof = (try? container.decodeIfPresent([BotOutputProof].self, forKey: .proof)) ?? []
-  }
-
-  /// Open and draft PRs, as the desktop's Activity lists them.
-  var openPrs: [BotOutputPr] { prs.filter { $0.state == "open" || $0.state == "draft" } }
-}
-
-struct BotComputerSnapshot: Decodable, Equatable {
-  var botId: String
-  var sessionId: String?
-  var laneId: String?
-  var toolUse: [SessionToolUse]
-  var screen: BotComputerScreen?
-  /// The home names its screen (null or not); an older home leaves it out.
-  var knowsScreen: Bool
-  var resting: Bool
-
-  private enum CodingKeys: String, CodingKey { case botId, sessionId, laneId, toolUse, screen, resting }
-
-  init(botId: String, sessionId: String?, laneId: String?, toolUse: [SessionToolUse], screen: BotComputerScreen? = nil, knowsScreen: Bool = false, resting: Bool = false) {
-    self.botId = botId
-    self.sessionId = sessionId
-    self.laneId = laneId
-    self.toolUse = toolUse
-    self.screen = screen
-    self.knowsScreen = knowsScreen || screen != nil
-    self.resting = resting
-  }
-
-  init(from decoder: Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    botId = (try? container.decode(String.self, forKey: .botId)) ?? ""
-    sessionId = try? container.decodeIfPresent(String.self, forKey: .sessionId)
-    laneId = try? container.decodeIfPresent(String.self, forKey: .laneId)
-    toolUse = (try? container.decodeIfPresent([SessionToolUse].self, forKey: .toolUse)) ?? []
-    knowsScreen = container.contains(.screen)
-    screen = try? container.decodeIfPresent(BotComputerScreen.self, forKey: .screen)
-    resting = (try? container.decodeIfPresent(Bool.self, forKey: .resting)) ?? false
-  }
-
-  /// The tools open now, less its own screen when that has a section of its own.
-  var listedUses: [SessionToolUse] {
-    guard knowsScreen else { return toolUse }
-    return toolUse.filter { !($0.tool == "desktop" && nonEmptyTrimmed($0.machineKey) == nil) }
-  }
-}
-
-/// The chat summary from the home's `ensureSession` answer (a summary, or the
-/// session itself), with the fields the chat views need filled in.
-func botSessionSummary(from raw: Any, bot: BotSummary) -> AgentChatSessionSummary? {
-  guard var object = raw as? [String: Any] else { return nil }
-  let sessionId = (object["sessionId"] as? String) ?? (object["id"] as? String)
-  guard let sessionId = nonEmptyTrimmed(sessionId) else { return nil }
-  object["sessionId"] = sessionId
-  if !(object["laneId"] is String) { object["laneId"] = "" }
-  if !(object["provider"] is String) { object["provider"] = "claude" }
-  if !(object["model"] is String) { object["model"] = bot.brain?.modelId ?? "" }
-  if !(object["status"] is String) { object["status"] = "idle" }
-  if !(object["startedAt"] is String) { object["startedAt"] = (object["createdAt"] as? String) ?? bot.record.createdAt }
-  if !(object["lastActivityAt"] is String) { object["lastActivityAt"] = bot.record.createdAt }
-  object["botId"] = bot.id
-  guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
-  return try? JSONDecoder().decode(AgentChatSessionSummary.self, from: data)
-}
-
-/// The chat a scout's account status names, without asking its home: what a
-/// resting home shows, and a live one until it answers.
-func botRegistrySummary(_ bot: BotSummary, sessionId: String) -> AgentChatSessionSummary {
-  AgentChatSessionSummary(
-    sessionId: sessionId,
-    laneId: "",
-    provider: chatLaunchInferredProvider(modelId: bot.brain?.modelId),
-    model: bot.brain?.modelId ?? "",
-    modelId: bot.brain?.modelId,
-    title: bot.name,
-    goal: nil,
-    reasoningEffort: bot.brain?.reasoningEffort,
-    botId: bot.id,
-    status: bot.status?.working == true ? "active" : "idle",
-    startedAt: bot.record.createdAt,
-    lastActivityAt: bot.status?.lastReplyAt ?? bot.record.createdAt
-  )
-}
+// - One of the person's own computers that isn't connected: the page connects
+//   it. Until then "Not connected" when the account has it online, "Machine
+//   offline" when not, and nothing is called.
 
 /// A read of the scout's home that failed: says which one, and reads it again.
 /// An empty list shows only after a read that worked.
@@ -231,7 +89,12 @@ struct BotScreen: View {
   /// The scout's own computer this page is dialing (`MachineFleet.ensureLive`):
   /// "Connecting…" until it is live, "offline" once the wait is over.
   @State private var connectingHome: String?
+  /// Why the last try to reach that computer failed.
+  @State private var connectFailure: String?
   @State private var profileOpen = false
+  /// A tool a hand-off card in the chat opened.
+  @State private var openedTool: OpenedBotTool?
+  @State private var heldTools = WorkHeldTools(kinds: ["browser", "screen"])
   @State private var settingsOpen = false
   /// Why "Set it up" (texting) couldn't reach the scout.
   @State private var textingAskError: String?
@@ -317,8 +180,12 @@ struct BotScreen: View {
         onProfile: { profileOpen = true },
         onSettings: { settingsOpen = true }
       ))
-      .environment(\.ctoBotAvatar, CtoBotAvatarContext(look: bot.look, cloudHome: view.kind == .cloud, homeOffline: view.offline))
+      .environment(\.ctoBotAvatar, CtoBotAvatarContext(name: bot.name, look: bot.look, cloudHome: view.kind == .cloud, homeOffline: view.offline))
       .environment(\.ctoLiveModel, live)
+      .environment(\.workHeldTools, heldTools)
+      .modifier(BotToolPresenter(opened: $openedTool))
+      .onAppear { setHeldTools(bot) }
+      .onDisappear { heldTools.clear() }
       .task(id: loadKey(bot, view: view)) {
         wireLive(bot)
         await load(bot, view: view)
@@ -374,6 +241,28 @@ struct BotScreen: View {
       }
   }
 
+  // MARK: Tools
+
+  private func toolLaneId(_ bot: BotSummary) -> String? {
+    model.computer?.owner.flatMap { syncService.botToolLaneId(bot, seat: $0) }
+  }
+
+  /// What the chat's hand-off cards open: the same live views as the Computer tab.
+  private func setHeldTools(_ bot: BotSummary) {
+    heldTools.laneId = {
+      // The page reads the computer only when its Computer tab opens.
+      if toolLaneId(bot) == nil { await model.loadComputer(bot, sync: syncService) }
+      return toolLaneId(bot)
+    }
+    heldTools.open = { facts in
+      openedTool = OpenedBotTool(
+        facts.kind == "browser" ? .browser : .screen,
+        laneId: await heldTools.laneId(), home: homeView(bot), snapshot: model.computer
+      )
+      return openedTool != nil
+    }
+  }
+
   // MARK: Stage
 
   @ViewBuilder
@@ -402,9 +291,11 @@ struct BotScreen: View {
         look: legacy,
         name: bot.name,
         state: .asleep,
-        line: "Machine offline",
-        message: "\(bot.name) lives on \(view.label). It answers once that computer is back.",
-        actionTitle: "Try again",
+        line: view.offlineLine,
+        message: connectFailure ?? (view.awake
+          ? "\(bot.name) lives on \(view.label). That computer is on, but it isn't connected to this iPhone."
+          : "\(bot.name) lives on \(view.label). It answers once that computer is back."),
+        actionTitle: view.awake ? "Connect" : "Try again",
         action: { attempt += 1 }
       )
     } else {
@@ -639,13 +530,22 @@ struct BotScreen: View {
     }
   }
 
-  /// Dials the scout's own computer when it is paired but not connected (it
-  /// is not in the person's connected set). The page's load runs again once
+  /// Dials the scout's own computer when it is not connected (it is not in
+  /// the person's connected set, or this phone never connected to it: then
+  /// the account pairs it first). The page's load runs again once
   /// the link is up (its key holds `live`); a dial that has not answered by
   /// then shows "offline" with Try again.
   @MainActor
   private func connectHome(_ fleetKey: String) async {
     connectingHome = fleetKey
+    connectFailure = nil
+    let failure = await syncService.pairBotHomeIfNew(fleetKey: fleetKey)
+    guard !Task.isCancelled, connectingHome == fleetKey else { return }
+    if let failure {
+      connectFailure = failure
+      connectingHome = nil
+      return
+    }
     machineFleet.ensureLive(machineKey: fleetKey)
     try? await Task.sleep(nanoseconds: Self.connectWaitNanoseconds)
     guard !Task.isCancelled, connectingHome == fleetKey else { return }
@@ -783,7 +683,7 @@ struct BotScreen: View {
   // MARK: Header
 
   private func statusPhrase(_ bot: BotSummary, view: BotHomeView) -> String? {
-    if view.offline { return isConnecting(view) ? "Connecting…" : "Machine offline" }
+    if view.offline { return isConnecting(view) ? "Connecting…" : view.offlineLine }
     if view.kind == .none { return "No home yet" }
     if live.awaitingInput || bot.status?.needsYou == true { return "Needs you" }
     if live.turnActive || (view.resting && bot.status?.working == true) { return live.liveStep ?? "Working" }

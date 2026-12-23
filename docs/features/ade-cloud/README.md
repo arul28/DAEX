@@ -210,8 +210,13 @@ swap (zram) stay there: `/proc/self/pagemap` is read first (`swappedMb`,
 `pagemap`, `pagemapMisses` in the log). With it
 the stand-in was fast from 70 s on and half its clicks waited under 24 s
 (53 s without); three readers finished no sooner than one. Code is left out
-(it grew the RSS by 64 MB), and a page never written reads as the shared zero
-page, so the brain's memory does not grow.
+(it grew the RSS by 64 MB). On Linux a page never written reads as the shared
+zero page, so the brain's memory does not grow. gVisor (a Small computer) has no
+such page and no pagemap: a read gives the page real memory, and V8's reserved
+code space alone is 512 MB for each isolate. There only a mapping at least half
+in memory is read (`Rss` in `/proc/self/smaps`, `skippedMb` in the log). Reading
+all of it took 1.6 GB of a 4 GB computer after each wake, and the memory guard
+then killed the agents.
 
 ### The DAEX Cloud Mac (behind a switch)
 
@@ -2250,15 +2255,18 @@ started). A brain that started before the computer woke kept its memory
 (**resumed**); one that started after booted **cold** (5 s clock slack). It
 exits 0 and is allowed on read-only DAEX MCP connections. `daex doctor
 --machine <name>` is the same read for any machine, cloud or paired (no
-provider part for a paired one), and exits 1 when the brain doesn't answer.
+provider part for a paired one), and exits 1 when the computer is not ready for work.
 `machine.bootIdentity` carries no path or project, so the agent allowlists
 (`agentRemoteRpc.ts`, `agentMachineBridge.ts`) pass it.
 
 `daex cloud wake <machine> --wait [--timeout 5m]` asks for the wake (which may
-wait for the person's card), then reads every 3 s until the brain answers;
-the timeout (default 5 min, at most 30) starts after the wake. It prints short
+wait for the person's card), then checks every 3 s until the computer is running and the
+brain accepts work. The identity read includes the same sleep or deletion
+refusal that protects new work. It cannot lift that freeze. Older brains
+without this field can only report that they answer. The
+timeout (default 5 min, at most 30) starts after the wake. It prints short
 phase lines on stderr, reports the brain before and after, maps a refused wake
-into the report, and exits 1 when the brain doesn't answer in time. Without
+into the report, and exits 1 if the computer is still unavailable at the deadline. Without
 `--wait` it is the plain `cloud.wake`.
 
 ### A new lane

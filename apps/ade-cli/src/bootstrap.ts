@@ -224,7 +224,6 @@ import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
-import { buildLinearAutomationDispatches } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 import { createCursorCloudIngressService } from "../../desktop/src/main/services/automations/cursorCloudIngressService";
 import { createCursorCloudFleetService } from "../../desktop/src/main/services/chat/cursorCloudFleetService";
 import { createCloudAgentsServiceFromHost, type CloudAgentsService } from "../../desktop/src/main/services/chat/cloudAgentsService";
@@ -320,6 +319,7 @@ import { buildCloudUnsignedIpaForRuntime } from "../../desktop/src/main/services
 import type { AppControlService } from "../../desktop/src/main/services/appControl/appControlService";
 import { resolveSessionLaneId } from "../../desktop/src/main/services/lanes/resolveSessionLaneId";
 import type { MacDesktopService } from "../../desktop/src/main/services/macDesktop/macDesktopService";
+import { removeLaneScreenData } from "../../desktop/src/main/services/macDesktop/laneScreenData";
 import { createMacDesktopLogger } from "../../desktop/src/main/services/macDesktop/macDesktopLogger";
 import type { BotSeatOwners } from "./services/bots/botsScopeRouting";
 import {
@@ -1179,6 +1179,8 @@ export async function createAdeRuntime(args: {
   syncRuntime?: AdeRuntimeSyncOptions;
   /** The account settings of a runtime that does not sync (personal chats, scouts): it follows this computer's turned-off providers and the account-wide switches. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
+  computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
   crossMachineHandoffTransport?: () => CrossMachineHandoffTransport | null;
   /** The brain's way to let go of what a chat holds on other machines when its turn ends. */
@@ -1946,8 +1948,9 @@ export async function createAdeRuntime(args: {
     const {
       accountSettingsStore,
       accountVaultStore,
-      passwordService,
+      passwordService: accountPasswordService,
     } = accountRuntimeLifecycle;
+    const passwordService = accountPasswordService ?? (embeddedRuntime ? null : resolvedArgs.computerPasswords?.() ?? null);
     const computerSettings = accountSettingsStore || embeddedRuntime ? null : resolvedArgs.computerSettings?.() ?? null;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
@@ -2012,7 +2015,7 @@ export async function createAdeRuntime(args: {
     // per-project store move in on their own (again on each account sync, a
     // no-op once nothing old is left).
     const projectSecretService = createProjectSecretService(projectRoot, {
-      getPasswordService: () => passwordService ?? null,
+      getPasswordService: () => accountPasswordService ?? null,
       getAccountVault: accountRuntimeLifecycle.getAccountVault,
       logger,
     });
@@ -3329,14 +3332,17 @@ export async function createAdeRuntime(args: {
           noDesktopNextStep: (url) => (macDesktopService?.supportsLaneDisplaySync()
             ? scoutSeats
               ? `No ${BRAND.NAME} Desktop is attached to this computer. Open the page on your own screen instead: daex screen start --text, then daex screen open ${url} --text (then daex screen observe --text).`
-              : `Or open the page on this lane's own screen: daex screen open ${url} --text (then daex screen observe --text).`
+              : `Open the page on this lane's own screen instead: daex screen open ${url} --text (then daex screen observe --text).`
             : null),
           // A machine driven from the web or the phone has no desktop to take
-          // an agent's page; its lane screen does. A scout's screen is the
-          // scout's own to start, so it keeps the next step instead. The
-          // forwarder calls this only for a chat with its own lane.
-          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
+          // an agent's page; its lane screen does, and so does a scout's own.
+          // The forwarder calls this only for a chat with its own lane. Every
+          // scout's chat has the scope's one lane, so a scout's screen goes by
+          // the scout: two scouts never share a browser profile.
+          openOnOwnScreen: async ({ url, laneId: chatLaneId, chatSessionId }) => {
             if (!macDesktopService?.supportsLaneDisplaySync()) return null;
+            const laneId = scoutSeats ? scoutSeats.ownerOfChat(chatSessionId) : chatLaneId;
+            if (!laneId) return null;
             const startedAtMs = Date.now();
             // A DAEX Cloud Linux computer is the account's alone, so its lane
             // Chromium may listen on a loopback DevTools port; the chat is
@@ -3366,7 +3372,7 @@ export async function createAdeRuntime(args: {
             // Null: a Windows private screen that would wait for a sign-in at
             // the PC. The main desktop is the person's to give, on a card.
             return opened ?? {
-              nextStep: `This lane's own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
+              nextStep: `${scoutSeats ? "Your" : "This lane's"} own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
                 + `Ask the user for the main desktop instead, with a card in this chat: ${BRAND.CLI} screen start --shared --reason "<what for>" --text, `
                 + `then ${BRAND.CLI} screen open ${url} --text (then ${BRAND.CLI} screen observe --text).`,
             };
@@ -3404,6 +3410,15 @@ export async function createAdeRuntime(args: {
             analytics: productAnalyticsService,
             properties: { action: "user_browser", outcome: "started" },
           }),
+          passwords: passwordService
+            ? {
+              loginsForPage: (pageUrl, options) => passwordService.loginsForPage(pageUrl, options),
+              resolveForFill: (input) => passwordService.resolveForFill(input),
+              sync: async () => { await passwordService.sync(); },
+              enabled: async () => (await passwordService.status()).enabled,
+              saveLogin: (input) => passwordService.saveLogin(input),
+            }
+            : null,
           // A person who took control of a lane screen holds its Chromium too.
           laneScreenHeldBy: (laneId) => macDesktopService?.personControlling(laneId) ?? null,
           // A chat attaching by directory to a lane screen's Chromium gets the
@@ -3584,6 +3599,7 @@ export async function createAdeRuntime(args: {
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
       toolHolds,
+      seatOwnerOfChat: scoutSeats ? (chatSessionId) => scoutSeats.ownerOfChat(chatSessionId) : null,
       // A hand-off names a tool the chat has open: the lane's screen, or a
       // screen or device lease it holds. A host without the service can't tell.
       toolOpenForHandoff: async ({ kind, chatSessionId, laneId }) => {
@@ -3749,6 +3765,7 @@ export async function createAdeRuntime(args: {
       // teardown step never has to know what host it is on.
       laneTeardownDeps.macDesktopService = {
         destroyForLane: (laneId: string) => macDesktopService.destroyForLane(laneId),
+        removeLaneData: (laneId: string) => removeLaneScreenData(laneId, resolveMachineAdeLayout().adeDir),
       };
     }
     if (androidEmulatorService) {
@@ -3770,6 +3787,7 @@ export async function createAdeRuntime(args: {
       void linearOAuthService.dispose().catch(() => {});
     });
 
+    let automationPlannerRef: ReturnType<typeof createAutomationPlannerService> | null = null;
     let automationServiceRef: ReturnType<typeof createAutomationService> | null = null;
     // Built after the chat service; smart balance and the usage-limit account
     // switch read it through this late binding.
@@ -4140,6 +4158,7 @@ export async function createAdeRuntime(args: {
           }
         },
         ptyService,
+        getAutomationPlannerService: () => automationPlannerRef,
         getAutomationService: () => automationServiceRef,
         getGitService: () => gitService,
         getAccountUsage: () => usageTrackingServiceRef,
@@ -5310,6 +5329,7 @@ export async function createAdeRuntime(args: {
         getAccountAccessToken,
         cursorStore: createKvIngressCursorStore(db),
         hasEnabledLinearRules: () => automationService?.hasEnabledLinearRules() ?? false,
+        eventWaits: automationService.eventWaits,
         getAgentSubscribeTarget: () => linearAgentRuntime?.relay.subscribeTarget() ?? Promise.resolve(null),
         // Linear-linked lanes stay in step with Linear even with no rules.
         wantsLinearEvents: () => {
@@ -5324,7 +5344,7 @@ export async function createAdeRuntime(args: {
           return credentials.getStatus().authMode === "oauth"
             && credentials.getOAuthClientSource() === "ade-app";
         },
-        dispatch: async (record) => {
+        dispatch: async (record, dispatches) => {
           const issuePatch = linearIssuePatchFromEvent(record);
           if (issuePatch) {
             try {
@@ -5338,7 +5358,7 @@ export async function createAdeRuntime(args: {
           // Rule dispatch is awaited so the relay cursor only advances once
           // every trigger for the delivery has been handed to the engine; a
           // failing rule logs and never wedges polling.
-          await Promise.all(buildLinearAutomationDispatches(record).map((dispatch) =>
+          await Promise.all(dispatches.map((dispatch) =>
             automationService!.dispatchIngressTrigger(dispatch).catch((error) => {
               logger.warn("automations.linear_relay_dispatch_failed", {
                 eventId: record.eventId,
@@ -5473,7 +5493,7 @@ export async function createAdeRuntime(args: {
         error: error instanceof Error ? error.message : String(error),
       });
     });
-    const automationPlannerService = automationFeatureEnabled && automationService
+    const automationPlannerService = automationPlannerRef = automationFeatureEnabled && automationService
       ? createAutomationPlannerService({
         logger,
         projectRoot,
@@ -6125,21 +6145,7 @@ export async function createAdeRuntime(args: {
         ctoMemoryService,
         ctoAccountCopyService: () => ctoAccountCopyRef.current,
         // DAEX Scouts for the phone and the web client: the brain's host, read at each call.
-        bots: scoutsArgs
-          ? () => {
-              const link = readScoutsLink();
-              return link
-                ? {
-                    list: () => link.registry.read(),
-                    available: () => link.registry.available(),
-                    call: link.call,
-                    writeRegistry: (writes) => link.registry.write(writes),
-                    subscribe: link.subscribe,
-                    chatTarget: link.chatTarget,
-                  }
-                : null;
-            }
-          : null,
+        bots: scoutsArgs ? () => readScoutsLink()?.syncHost() ?? null : null,
         linearCredentialService: headlessLinearServices.linearCredentialService,
         linearOAuthService,
         getLinearIssueTracker: () => headlessLinearServices.linearIssueTracker,

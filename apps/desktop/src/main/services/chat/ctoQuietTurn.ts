@@ -27,8 +27,20 @@ export type CtoQuietTurnState = {
   /**
    * Set by `noReply` or `react` (not 👀): this turn's later text is dropped.
    * `review`: ADE's hidden review turn, whose reasoning is dropped too.
+   * `reaction`: the reaction is the whole answer, so nothing reopens the turn.
    */
-  quiet: { turnId: string | null; review?: true } | null;
+  quiet: { turnId: string | null; review?: true; reaction?: true } | null;
+  /**
+   * Commands and helpers this turn started that still run. Some providers keep
+   * one turn open until they end, so a result can arrive after `noReply`: it
+   * is news the CTO may answer, and it reopens the turn.
+   */
+  runningWork: Set<string>;
+  /**
+   * Such a result reopened the turn. A lone "." (what a harness that refuses
+   * an empty final message makes the CTO write) still never becomes a bubble.
+   */
+  reopenedByResult: boolean;
   /**
    * The `userMessageReactionKey` of the person's newest message the running
    * turn has read, for `react`. In memory only: after a brain restart `react`
@@ -71,6 +83,8 @@ export type CtoQuietTurnState = {
 export function newCtoQuietTurnState(): CtoQuietTurnState {
   return {
     quiet: null,
+    runningWork: new Set(),
+    reopenedByResult: false,
     reactTarget: null,
     correction: null,
     reviewPending: false,
@@ -300,6 +314,31 @@ export function ctoNoReplyRefusal(state: CtoQuietTurnState | undefined): string 
   return null;
 }
 
+/** What `noReply` answers while work of this turn still runs; null when nothing does. */
+export function ctoNoReplyRunningNote(state: CtoQuietTurnState | undefined): string | null {
+  if (!state || state.quiet?.review || state.runningWork.size === 0) return null;
+  return "Quiet for now: write nothing yet. Something you started in this turn still runs. When it ends, tell the person what came of it if they wait for it; if your harness refuses an empty final message, write only \".\"; it is not shown.";
+}
+
+/** A command or a helper starts or ends; its end reopens a turn `noReply` closed. */
+function noteCtoRunningWork(state: CtoQuietTurnState, event: AgentChatEvent): void {
+  const key = event.type === "command"
+    ? event.logicalItemId ?? event.itemId
+    : event.type === "subagent_started" || event.type === "subagent_result"
+      ? event.taskId
+      : null;
+  if (!key) return;
+  if (event.type === "subagent_started" || (event.type === "command" && event.status === "running")) {
+    state.runningWork.add(key);
+    return;
+  }
+  if (!state.runningWork.delete(key)) return;
+  if (state.quiet && !state.quiet.review && !state.quiet.reaction) {
+    state.quiet = null;
+    state.reopenedByResult = true;
+  }
+}
+
 export type CtoSilentPersonTurnFallback =
   | { kind: "reaction"; targetKey: string; emoji: "👀" | "👍" }
   | { kind: "text"; text: string };
@@ -341,7 +380,7 @@ export function ctoSilentPersonTurnFallback(
  * the same match it clears on.
  */
 export function ctoTurnEndsQuiet(state: CtoQuietTurnState | undefined, turnId: string): boolean {
-  if (state?.silentWake) return true;
+  if (state?.silentWake || state?.reopenedByResult) return true;
   const quiet = state?.quiet;
   return Boolean(quiet && (!quiet.turnId || quiet.turnId === turnId));
 }
@@ -352,6 +391,7 @@ export function ctoTurnEndsQuiet(state: CtoQuietTurnState | undefined, turnId: s
  * anything it wrote or thought in the hidden review turn.
  */
 export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent, provider: AgentChatProvider): boolean {
+  noteCtoRunningWork(state, event);
   if (event.type === "done") {
     state.reactTarget = null;
     state.reviewPending = false;
@@ -367,6 +407,8 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     state.personRespondedInTurn = false;
     state.delegatedInTurn = false;
     state.dispatchedCtoTools.clear();
+    state.runningWork.clear();
+    state.reopenedByResult = false;
     // A turn the person stopped starts no hidden review.
     if (event.status === "interrupted") state.correction = null;
     if (state.quiet && (!state.quiet.turnId || event.turnId === state.quiet.turnId)) state.quiet = null;
@@ -473,6 +515,10 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   if ((event.type === "text" || (event.type === "reasoning" && state.quiet?.review)) && state.quiet) {
     const eventTurnId = event.turnId?.trim() || null;
     if (!state.quiet.turnId || !eventTurnId || eventTurnId === state.quiet.turnId) return true;
+  }
+  if (event.type === "text" && state.reopenedByResult) {
+    if (/^[\s.]*$/.test(event.text)) return true;
+    state.reopenedByResult = false;
   }
   if (event.type === "text" && event.text.trim().length > 0) {
     state.silentWake = false;

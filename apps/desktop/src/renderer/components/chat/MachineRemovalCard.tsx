@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { SpinnerGap, Trash, Warning } from "@phosphor-icons/react";
-import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
+import { SpinnerGap, Warning } from "@phosphor-icons/react";
+import { MachinePlatformLogo, machinePlatform } from "../remoteTargets/MachineIdentity";
 import type { PendingInputRequest } from "../../../shared/types";
 import {
   MACHINE_REMOVAL_EFFECT,
@@ -9,10 +9,10 @@ import {
   machineRemovalRemoveAnswers,
   type MachineRemovalRequestCard,
 } from "../../../shared/machineRemovalRequest";
-import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { relativeWhen } from "../../lib/format";
-import { CardError, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
-import "./machineRemovalCard.css";
+import { CardError, CardReceipt, cardEscapeHandler, useCardAsker } from "./composerCardParts";
+import { PromptCard, PromptCardChip, PromptCardFact, PromptCardReceiptMark, usePromptCardAsker } from "./PromptCard";
+import { MovingBoxArt } from "./promptCardArt";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -61,8 +61,8 @@ export function MachineRemovalComposer({
   chatProvider?: string | null;
 }) {
   const [armed, setArmed] = useState(false);
-  const askerFamily = cardAskerFamily(request.source, chatProvider);
-  const asker = providerDisplayName(askerFamily);
+  const { family, name: asker } = useCardAsker(request.source, chatProvider);
+  const promptAsker = usePromptCardAsker(family);
   const keep = () => {
     if (!responding) onAnswer(machineRemovalKeepAnswers());
   };
@@ -80,77 +80,65 @@ export function MachineRemovalComposer({
     onDecline: () => (armed ? setArmed(false) : keep()),
   });
 
+  const platform = machinePlatform(card.platform);
+  const facts = [card.platform, card.install].filter(Boolean).join(", ");
+
   return (
-    <div
-      role="group"
-      aria-label={`${asker} asks to remove the computer ${card.name} from your ${BRAND.NAME} account`}
-      data-testid="machine-removal-composer"
-      data-machine={card.machineKey}
-      data-armed={armed ? "true" : undefined}
-      className="ade-icc ade-mrc"
-      onKeyDown={onKeyDown}
-      tabIndex={-1}
-    >
-      <div className="ade-icc-banner ade-mrc-banner">
-        <span className="ade-icc-logo">
-          <span className="ade-mrc-tile" aria-hidden><MachinePlatformLogo platform={card.platform} size={17} fallback /></span>
-        </span>
-        <CardHeading askerFamily={askerFamily} asker={asker} verb="asks to remove" title={card.name} />
-        <span className="ade-icc-banner-tools">
-          {card.isThisComputer ? (
-            <span className="ade-icc-chip" data-tone="warn" data-testid="machine-removal-this-computer">This computer</span>
-          ) : null}
-          <span className="ade-icc-chip ade-mrc-presence" data-online={card.online ? "true" : "false"} data-testid="machine-removal-presence">
-            <span className="ade-mrc-dot" aria-hidden />
+    <PromptCard
+      testId="machine-removal-composer"
+      label={`${asker} asks to remove the computer ${card.name} from your ${BRAND.NAME} account`}
+      asker={promptAsker}
+      question={armed ? `Remove ${card.name} anyway?` : `Remove ${card.name} from your account?`}
+      art={<MovingBoxArt name={card.name} os={platform === "mac" ? "apple" : platform === "windows" || platform === "linux" ? platform : null} />}
+      sky="88% 60%"
+      chips={(
+        <>
+          {card.isThisComputer ? <PromptCardChip tone="warn" testId="machine-removal-this-computer">This computer</PromptCardChip> : null}
+          <PromptCardChip testId="machine-removal-presence">
+            <span className="ade-pc-dot" data-on={card.online ? "true" : undefined} aria-hidden />
             {card.online ? "Online" : "Offline"}
-          </span>
-        </span>
-      </div>
-
-      <div className="ade-icc-body">
-        <p className="ade-mrc-facts" data-testid="machine-removal-facts">
-          {card.platform ? <span>{card.platform}</span> : null}
-          {card.install ? <span>{card.install}</span> : null}
-          <span>{lastSeenText(card)}</span>
+          </PromptCardChip>
+        </>
+      )}
+      rootProps={{ "data-machine": card.machineKey, "data-armed": armed ? "true" : undefined }}
+      onKeyDown={onKeyDown}
+    >
+      <PromptCardFact testId="machine-removal-facts">
+        {facts ? `${facts}. ` : null}<b>{lastSeenText(card)}</b>
+      </PromptCardFact>
+      {armed ? (
+        <p className="ade-pc-note" data-tone="danger" role="alert" data-testid="machine-removal-warning">
+          <Warning size={15} weight="fill" aria-hidden />
+          <span>{armedWarning(card)}</span>
         </p>
-        <p className="ade-icc-reason">{MACHINE_REMOVAL_EFFECT}</p>
-
-        <div className="ade-icc-row ade-mrc-row">
-          {armed ? (
-            <span className="ade-mrc-warning" role="alert" data-testid="machine-removal-warning">
-              <Warning size={13} weight="fill" aria-hidden />
-              {armedWarning(card)}
-            </span>
-          ) : (
-            <span className="ade-mrc-spacer" />
-          )}
-          <button
-            type="button"
-            className="ade-icc-link ade-icc-link-dim ade-mrc-keep"
-            disabled={responding}
-            autoFocus
-            data-testid="machine-removal-keep"
-            onClick={armed ? () => setArmed(false) : keep}
-          >
-            {armed ? "Cancel" : "Keep"}
-          </button>
-          <button
-            type="button"
-            className="ade-icc-primary ade-mrc-remove"
-            data-armed={armed ? "true" : undefined}
-            disabled={responding}
-            autoFocus={armed}
-            data-testid="machine-removal-remove"
-            onClick={remove}
-          >
-            {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : <Trash size={12} weight="bold" />}
-            {responding ? "Removing…" : armed ? "Remove anyway" : "Remove"}
-          </button>
-        </div>
-
-        {error ? <CardError id="machine-removal-error" message={error} /> : null}
+      ) : (
+        <PromptCardFact>{MACHINE_REMOVAL_EFFECT}</PromptCardFact>
+      )}
+      <div className="ade-pc-actions">
+        <button
+          type="button"
+          className="ade-pc-btn"
+          disabled={responding}
+          autoFocus
+          data-testid="machine-removal-keep"
+          onClick={armed ? () => setArmed(false) : keep}
+        >
+          {armed ? "Cancel" : "Keep"}
+        </button>
+        <button
+          type="button"
+          className="ade-pc-btn"
+          data-kind="danger"
+          disabled={responding}
+          data-testid="machine-removal-remove"
+          onClick={remove}
+        >
+          {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+          {responding ? "Removing…" : armed ? "Remove anyway" : "Remove"}
+        </button>
       </div>
-    </div>
+      {error ? <CardError id="machine-removal-error" message={error} /> : null}
+    </PromptCard>
   );
 }
 
@@ -165,9 +153,7 @@ export function MachineRemovalReceipt({
   answers?: Record<string, string | string[]> | undefined;
 }) {
   const logo = (
-    <span className="ade-icc-receipt-logo ade-mrc-receipt-logo" aria-hidden>
-      <MachinePlatformLogo platform={card.platform} size={17} fallback />
-    </span>
+    <PromptCardReceiptMark><MachinePlatformLogo platform={card.platform} size={12} fallback /></PromptCardReceiptMark>
   );
   if (resolution === null) {
     return <CardReceipt testId="machine-removal-receipt-open" logo={logo} state="open" before="Remove computer " name={card.name} />;

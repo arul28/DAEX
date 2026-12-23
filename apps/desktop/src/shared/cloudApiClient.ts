@@ -1098,11 +1098,23 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     jiraIssue: (issue: CloudJiraIssueRequest) =>
       orNullOn404(() => request<CloudJiraIssueResult>("POST", CLOUD_EDGE_PATHS.jiraIssue, { body: issue })),
     /** From the computer, at rest: the event topics and optional per-topic filters that wake it (the whole list; `[]` removes it). */
-    putEventWakes: (instanceId: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) =>
-      orNullOn404(() => request<CloudEventWakesResult>("PUT", cloudInstanceEventWakesPath(instanceId), {
-        body: { topics, ...(filters && Object.keys(filters).length > 0 ? { filters } : {}) } satisfies CloudEventWakesRequest,
+    putEventWakes: (instanceId: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) => {
+      // A pre-waits directory ignores unknown fields. Never let it install a
+      // wait-only topic as unfiltered or strip conditions off a shared topic.
+      const body: CloudEventWakesRequest = { topics: [] };
+      for (const topic of topics) {
+        const entries = filters?.[topic] ?? [];
+        const waits = entries.filter(filter => filter.waitUntil !== undefined);
+        if (waits.length) (body.waitFilters ??= {})[topic] = waits;
+        if (waits.length && waits.length === entries.length) continue;
+        body.topics.push(topic);
+        if (entries.length) (body.filters ??= {})[topic] = entries.filter(filter => filter.waitUntil === undefined);
+      }
+      return orNullOn404(() => request<CloudEventWakesResult>("PUT", cloudInstanceEventWakesPath(instanceId), {
+        body,
         headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
-      })),
+      }));
+    },
     /**
      * From the computer, at rest: the open pull requests the server watches
      * for it (the whole list; `[]` removes it). `serverWatched: false` means

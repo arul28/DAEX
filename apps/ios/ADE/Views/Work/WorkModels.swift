@@ -566,6 +566,12 @@ func workChatSurfaceProviderName(_ source: String?) -> String {
   }
 }
 
+/// Who a card says asks: in a scout's chat the scout by its name, else the provider.
+func workCardAskerName(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
+  if let name = scout?.name, !name.isEmpty { return name }
+  return workChatSurfaceProviderName(provider)
+}
+
 func workModelHandoffNoticeMessage(fromProvider: String, toProvider: String) -> String {
   let from = workChatSurfaceProviderName(fromProvider)
   let to = workChatSurfaceProviderName(toProvider)
@@ -597,9 +603,10 @@ func workChatPendingInputHeaderVerb(
   source: String?,
   fallbackProvider: String?,
   kind: String,
-  blocking: Bool = true
+  blocking: Bool = true,
+  scout: CtoBotAvatarContext? = nil
 ) -> String {
-  let name = workChatSurfaceProviderName(workCardAskerProvider(source: source, fallbackProvider: fallbackProvider))
+  let name = workCardAskerName(scout, provider: workCardAskerProvider(source: source, fallbackProvider: fallbackProvider))
   if kind == "plan_approval" { return "\(name) · \(WorkAgentCardLabels.planHeadline)" }
   if !blocking { return "\(name) has a question" }
   return "\(name) asks"
@@ -618,12 +625,13 @@ extension WorkPendingQuestionModel {
     workChatPendingInputHeaderVerb(source: source, fallbackProvider: nil, kind: "question", blocking: blocking)
   }
 
-  func providerHeaderVerb(fallbackProvider: String?) -> String {
+  func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
     workChatPendingInputHeaderVerb(
       source: source,
       fallbackProvider: fallbackProvider,
       kind: "question",
-      blocking: blocking
+      blocking: blocking,
+      scout: scout
     )
   }
 }
@@ -632,8 +640,8 @@ extension WorkPendingPlanApprovalModel {
   /// Header verb shown beside the provider logo: "{Provider} · Plan ready for review".
   var providerHeaderVerb: String { "\(workChatSurfaceProviderName(source)) · \(WorkAgentCardLabels.planHeadline)" }
 
-  func providerHeaderVerb(fallbackProvider: String?) -> String {
-    workChatPendingInputHeaderVerb(source: source, fallbackProvider: fallbackProvider, kind: "plan_approval")
+  func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
+    workChatPendingInputHeaderVerb(source: source, fallbackProvider: fallbackProvider, kind: "plan_approval", scout: scout)
   }
 }
 

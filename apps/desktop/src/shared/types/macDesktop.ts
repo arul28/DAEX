@@ -28,6 +28,7 @@ import type {
   CuaWatchInfo,
   CuaWatchPredicate,
 } from "./cuaFrameRing";
+import { PURCHASE_CARD_METADATA_KEY, type PurchaseGuard } from "../purchaseGuard";
 import { PROJECT_SECRET_REQUEST_METADATA_KEY } from "../projectSecretRequest";
 import { PASSWORD_LOGIN_REQUEST_METADATA_KEY } from "../passwordLoginRequest";
 import { MESSAGES_SEND_APPROVAL_METADATA_KEY } from "../messagesSendApproval";
@@ -677,6 +678,8 @@ export const MAC_DESKTOP_USER_CLI_HOLDER_ID = "ade-cli-user";
 export type MacDesktopSilentArgs = {
   /** Skip the post-action observation and emit no `observation` event. */
   silent?: boolean | null;
+  /** Set by the brain on a scout's press (`shared/purchaseGuard.ts`), never by a caller. */
+  purchaseGuard?: PurchaseGuard;
 };
 
 export type MacDesktopClickArgs = MacDesktopTarget & MacDesktopControllerArgs & MacDesktopSilentArgs & {
@@ -2206,7 +2209,7 @@ export const MAC_DESKTOP_INPUT_LEASE_METADATA_KEY = "macDesktopInputLease" as co
  * True for a pending-input card only the user may answer: the shared-seat
  * consent, the real-input lease, the private secret card, the connect card,
  * the MCP server cards (add and remove), an MCP App's tool call, every
- * ADE Cloud approval, the computer removal card, the texting setup card, and a settings change. The answer IS the permission (or the secret), so an
+ * ADE Cloud approval, the computer removal card, the texting setup card, a scout's purchase, and a settings change. The answer IS the permission (or the secret), so an
  * agent caller (session-bound, unbound, or the CTO's tools) is refused.
  */
 export function isUserOnlyConsentCard(providerMetadata: Record<string, unknown> | null | undefined): boolean {
@@ -2214,6 +2217,7 @@ export function isUserOnlyConsentCard(providerMetadata: Record<string, unknown> 
     || providerMetadata?.[MAC_DESKTOP_INPUT_LEASE_METADATA_KEY] === true
     || providerMetadata?.[MCP_APP_TOOL_CALL_METADATA_KEY] === true
     || providerMetadata?.[ADE_CLOUD_APPROVAL_METADATA_KEY] === true
+    || providerMetadata?.[PURCHASE_CARD_METADATA_KEY] === true
     || isNonNullRecord(providerMetadata?.[PROJECT_SECRET_REQUEST_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[PASSWORD_LOGIN_REQUEST_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[MESSAGES_SEND_APPROVAL_METADATA_KEY])

@@ -100,11 +100,12 @@ function replaceChatToolHolds(chatSessionId: string, holds: readonly ToolHold[],
 /** What a chat's hand-off card says about its hold. */
 export function noteToolHoldCard(chatSessionId: string, card: AdeCardToolHold): void {
   if (card.phase === "ended") {
+    if (card.tabId != null) endBrowserSignIn(chatSessionId, card.holdId);
     noteToolHoldEnded(chatSessionId, card.kind, card.holdId);
     return;
   }
   // A browser sign-in hand-off lives on the desktop's tab, not in the brain's table.
-  if (card.tabId != null) return;
+  if (card.tabId != null) return noteBrowserSignIn(chatSessionId, card);
   noteToolHold({
     holdId: card.holdId,
     kind: card.kind,
@@ -117,6 +118,25 @@ export function noteToolHoldCard(chatSessionId: string, card: AdeCardToolHold): 
     takenAt: card.takenAt,
     expiresAt: card.expiresAt,
   });
+}
+
+/** Chats whose browser tab the agent handed over for a sign-in, from that hand-off's card. */
+let signInsByChat: ReadonlyMap<string, { holdId: string; expiresAt: string }> = new Map();
+
+function noteBrowserSignIn(chatSessionId: string, card: AdeCardToolHold): void {
+  // A card can stay live when the desktop quit before it could end it.
+  if (endedHoldIds.has(card.holdId) || Date.parse(card.expiresAt) <= Date.now()) return;
+  if (signInsByChat.get(chatSessionId)?.holdId === card.holdId) return;
+  signInsByChat = new Map(signInsByChat).set(chatSessionId, { holdId: card.holdId, expiresAt: card.expiresAt });
+  emit();
+}
+
+function endBrowserSignIn(chatSessionId: string, holdId: string): void {
+  if (signInsByChat.get(chatSessionId)?.holdId !== holdId) return;
+  const next = new Map(signInsByChat);
+  next.delete(chatSessionId);
+  signInsByChat = next;
+  emit();
 }
 
 function subscribe(listener: () => void): () => void {
@@ -152,6 +172,59 @@ export function useChatToolHolds(chatSessionId: string | null, laneId: string | 
 }
 
 /**
+ * The holds this window took (`takeOverChatTool`), with the brain each is on.
+ * Only the window that took a tool drives its picture at once: another device
+ * showing the same tool must not take the pointer from it.
+ */
+let takenHere: ReadonlyMap<string, OpenProjectBinding | null> = new Map();
+
+export function noteToolHoldTakenHere(holdId: string, pin: OpenProjectBinding | null): void {
+  const kept = [...takenHere].filter(([id]) => !endedHoldIds.has(id));
+  takenHere = new Map([...kept, [holdId, pin]]);
+  emit();
+}
+
+/** The person's hold on this tool of the chat, when this window took it. */
+export function useToolHoldTakenHere(
+  chatSessionId: string | null,
+  laneId: string | null,
+  kind: ToolHoldKind,
+): { hold: ToolHold; pin: OpenProjectBinding | null } | null {
+  const hold = useChatToolHolds(chatSessionId, laneId).get(kind);
+  const taken = useSyncExternalStore(subscribe, () => takenHere, () => takenHere);
+  return useMemo(
+    () => (hold?.phase === "held" && taken.has(hold.holdId) ? { hold, pin: taken.get(hold.holdId) ?? null } : null),
+    [hold, taken],
+  );
+}
+
+/** The brain each chat's holds were last read from. Absent until something that shows its tools opened. */
+let brainPinByChat: ReadonlyMap<string, OpenProjectBinding | null> = new Map();
+
+/** The agent's open request for a person on this tool of the chat, with the brain it is on. */
+export function useToolHoldWaiting(
+  chatSessionId: string | null,
+  laneId: string | null,
+  kind: ToolHoldKind,
+): { hold: ToolHold; pin: OpenProjectBinding | null } | null {
+  const hold = useChatToolHolds(chatSessionId, laneId).get(kind);
+  const pins = useSyncExternalStore(subscribe, () => brainPinByChat, () => brainPinByChat);
+  return useMemo(
+    () => (chatSessionId && hold?.phase === "waiting" && pins.has(chatSessionId)
+      ? { hold, pin: pins.get(chatSessionId) ?? null }
+      : null),
+    [chatSessionId, hold, pins],
+  );
+}
+
+/** Whether the chat's agent waits for a sign-in in the browser tab it handed over. */
+export function useBrowserSignInWaiting(chatSessionId: string | null): boolean {
+  const waiting = useSyncExternalStore(subscribe, () => signInsByChat, () => signInsByChat);
+  const entry = chatSessionId ? waiting.get(chatSessionId) : undefined;
+  return entry != null && Date.parse(entry.expiresAt) > Date.now();
+}
+
+/**
  * Keep one chat's holds current while a surface that shows its tools is open:
  * one read, then the brain's events (`pin` null: this window's own brain). `enabled` false reads nothing, so a
  * resting cloud computer is never asked (its card still carries any hold).
@@ -170,6 +243,10 @@ export function useToolHoldFeed(
     // No pin: the chat runs on this window's own brain.
     if (!enabled || !chatSessionId) return undefined;
     const pin = pinRef.current;
+    if (!brainPinByChat.has(chatSessionId) || brainPinByChat.get(chatSessionId)?.key !== pin?.key) {
+      brainPinByChat = new Map(brainPinByChat).set(chatSessionId, pin);
+      emit();
+    }
     const api = window.ade?.workTools;
     if (!api?.listHolds) return undefined;
     let cancelled = false;

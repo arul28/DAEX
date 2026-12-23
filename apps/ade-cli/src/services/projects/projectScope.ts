@@ -301,7 +301,7 @@ export class ProjectScopeRegistry {
       terminalInputDedupeLedger?: TerminalInputDedupeLedger;
       onDisposeProject?: (projectId: ProjectId) => void;
       /** A project's scope opened (its first open, or a re-open after a dispose). Never awaited; must not throw. */
-      onProjectOpened?: (projectRoot: string) => void;
+      onProjectOpened?: (projectRoot: string, runtime: AdeRuntime) => void;
       /**
        * Stops the devices a removed project's earlier teardown handed off:
        * one that a removal joined while it ran, or a brain exit's, when the
@@ -730,7 +730,7 @@ export class ProjectScopeRegistry {
         this.options.openStrikes?.clear(projectId, "opened");
         this.notifySyncScopeReady();
         try {
-          this.options.onProjectOpened?.(record.rootPath);
+          this.options.onProjectOpened?.(record.rootPath, scope.runtime);
         } catch (hookError) {
           // A hook never fails an open.
           this.options.logger?.warn("project_scope.open_hook_failed", {

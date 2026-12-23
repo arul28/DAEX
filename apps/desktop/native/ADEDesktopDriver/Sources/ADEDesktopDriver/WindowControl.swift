@@ -198,6 +198,8 @@ final class WindowControl {
     /// Each app's sheet map, kept until the app's window set changes. See
     /// `sheetParents(pid:windowIds:candidate:)`.
     private var sheetMaps: [pid_t: SheetMap] = [:]
+    /// The user's apps that were asked for their page; see `PageContents.swift`.
+    var pageRequests: [pid_t: String] = [:]
 
     /// Apps that stopped answering the Accessibility API recently. Shared with
     /// the observation walk, so a stall one of them sees is skipped by the

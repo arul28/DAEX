@@ -252,7 +252,7 @@ struct BotSettingsScreen: View {
     let view = fixture?.home ?? syncService.botHomeView(bot)
     let tint = bot.look.tintColor
     let statusLabel = view.offline
-      ? "\(view.label) · Offline"
+      ? "\(view.label) · \(view.awake ? "Not connected" : "Offline")"
       : view.kind == .cloud
         ? (view.resting ? "\(Brand.cloudName) · Resting" : Brand.cloudName)
         : view.kind == .none

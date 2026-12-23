@@ -165,7 +165,6 @@ struct WorkApplePlanCard: View {
   private let pickKey: String
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
-  @Environment(\.ctoLiveModel) private var scoutLive
   @Environment(\.horizontalSizeClass) private var sizeClass
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -270,7 +269,7 @@ struct WorkApplePlanCard: View {
   private var mainInk: (fill: Color, label: Color) { WorkPromptCard.mainInk(colorScheme) }
   /// A scout asks by name; any other agent's card says what it asks.
   private var askerLine: String? {
-    guard scoutAvatar != nil, let name = scoutLive?.name, !name.isEmpty else { return nil }
+    guard let name = scoutAvatar?.name, !name.isEmpty else { return nil }
     return "\(name) asks"
   }
   /// The picture never costs a choice its place: it shows only when the whole
