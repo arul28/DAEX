@@ -18871,10 +18871,11 @@ export function createAgentChatService(args: {
     })();
   };
   /**
-   * Claude Code gives up on a hook after 60 seconds, and one with
-   * `onFailure: "block"` then blocks its tool. So a hook waits less than that.
+   * Claude Code gives up on most hooks after 600 seconds, and on these after 30
+   * (Agent SDK docs, "Hook timeout"). A hook waits less than that.
    */
-  const CLAUDE_HOOK_STORAGE_WAIT_MS = 45_000;
+  const CLAUDE_SHORT_HOOKS = new Set(["UserPromptSubmit", "Interrupt", "PreModelSwitch", "PostModelSwitch"]);
+  const CLAUDE_SHORT_HOOK_WAIT_MS = 20_000;
   /** Makes each callback that Claude waits on wait for the drive first. */
   const holdClaudeCallbacks = (managed: ManagedChatSession, opts: ClaudeSDKOptions): void => {
     const held = <A extends unknown[], R>(callback: (...args: A) => Promise<R>, limitMs = STORAGE_ANSWER_LIMIT_MS) =>
@@ -18885,9 +18886,10 @@ export function createAgentChatService(args: {
     if (opts.canUseTool) opts.canUseTool = held(opts.canUseTool);
     if (opts.onElicitation) opts.onElicitation = held(opts.onElicitation);
     if (opts.onUserDialog) opts.onUserDialog = held(opts.onUserDialog);
-    for (const matchers of Object.values(opts.hooks ?? {})) {
+    for (const [event, matchers] of Object.entries(opts.hooks ?? {})) {
+      const limitMs = CLAUDE_SHORT_HOOKS.has(event) ? CLAUDE_SHORT_HOOK_WAIT_MS : STORAGE_ANSWER_LIMIT_MS;
       for (const matcher of matchers ?? []) {
-        matcher.hooks = matcher.hooks.map((hook) => held(hook, CLAUDE_HOOK_STORAGE_WAIT_MS));
+        matcher.hooks = matcher.hooks.map((hook) => held(hook, limitMs));
       }
     }
   };

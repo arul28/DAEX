@@ -872,8 +872,8 @@ fails at once (see
   for the chat (`storageEventGate.ts`) and is handled once and in order when the
   drive answers, before any waiting message. Codex's notifications, answers,
   request timeouts and process end share the line. Claude's reader takes its next
-  message only after the held one, and its callbacks wait too (a hook for 45 s,
-  because Claude Code gives up on it after 60 s). With no mark, each event passes
+  message only after the held one, and its callbacks wait too (a model-switch hook
+  for 20 s, because Claude Code gives up on it after 30 s). With no mark, each event passes
   in the same call.
 - **A Stop during that wait** is sent to the agent and answered to the person at
   once. The turn's end shows behind the held events.
