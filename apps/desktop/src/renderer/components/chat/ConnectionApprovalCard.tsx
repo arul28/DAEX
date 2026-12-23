@@ -32,8 +32,9 @@ import { PromptCard, PromptCardChip, PromptCardFact, usePromptCardAsker } from "
 import { EnvelopeArt, PlugArt, SlipArt } from "./promptCardArt";
 
 const BATCH_COLLAPSE_PREVIEW = 3;
-/** Past this a value is cut to two lines until the person reads it all. */
+/** A value past this, or on several lines, shows two lines until the person reads it all. Shorter ones always show whole. */
 const LONG_VALUE = 120;
+const isLongValue = (value: string) => value.length > LONG_VALUE || value.includes("\n");
 const MAIL_APPS = new Set(["gmail", "outlook", "mail"]);
 
 function resolveAppVisual(slug: string, source: "composio" | "mac_app"): { name: string; macId: MacAppId | null } {
@@ -65,7 +66,7 @@ function AppCardLogo({
 function formatCountdown(expiresAt: number, now: number): string {
   const remainingSec = Math.max(0, Math.ceil((expiresAt - now) / 1000));
   if (remainingSec <= 0) return "Expired";
-  return remainingSec > 60 ? `${Math.ceil(remainingSec / 60)} min left` : `${remainingSec} s left`;
+  return `${Math.floor(remainingSec / 60)}:${String(remainingSec % 60).padStart(2, "0")} left`;
 }
 
 function triggerLabel(trigger: ConnectionApprovalCardMetadata["trigger"]): string | null {
@@ -87,7 +88,7 @@ function ActionFields({ action, full }: { action: ComposioApprovalActionItem; fu
     <dl className="ade-pc-fields" data-full={full ? "true" : undefined}>
       <div><dt>Account</dt><dd>{action.accountLabel}</dd></div>
       {action.fields.map((field) => (
-        <div key={`${field.label}-${field.value}`}><dt>{field.label}</dt><dd>{field.value}</dd></div>
+        <div key={`${field.label}-${field.value}`}><dt>{field.label}</dt><dd data-long={isLongValue(field.value) ? "true" : undefined}>{field.value}</dd></div>
       ))}
     </dl>
   );
@@ -128,7 +129,7 @@ export function ConnectionApprovalComposer({
   const paneAsker = usePromptCardAsker(family);
   const asker = { ...paneAsker, name: card.askedBy?.trim() || paneAsker.name };
   const bgBadge = triggerLabel(card.trigger);
-  const hasLongValue = visibleActions.some((action) => action.fields.some((field) => field.value.length > LONG_VALUE || field.value.includes("\n")));
+  const hasLongValue = visibleActions.some((action) => action.fields.some((field) => isLongValue(field.value)));
   const logo = (size: number) => <AppCardLogo slug={first?.toolkitSlug ?? ""} source={card.source} size={size} />;
   const isMail = isSingle && MAIL_APPS.has((first?.toolkitSlug ?? "").toLowerCase()) && !hasDelete;
 
@@ -161,7 +162,8 @@ export function ConnectionApprovalComposer({
       sky="90% 62%"
       chips={(
         <>
-          {isSingle && first ? <TierChip tier={first.tier} /> : null}
+          {/* A batch says it deletes up here too: that action may be folded away below. */}
+          {isSingle && first ? <TierChip tier={first.tier} /> : hasDelete ? <TierChip tier="delete" /> : null}
           {bgBadge ? <PromptCardChip>{bgBadge}</PromptCardChip> : null}
           {expiresAt != null ? <PromptCardChip tone={isExpired ? "warn" : undefined}>{formatCountdown(expiresAt, now)}</PromptCardChip> : null}
         </>

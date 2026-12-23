@@ -182,6 +182,15 @@ export function CloudLaneApprovalComposer({
       closeDisabled={responding}
       onKeyDown={handleKeyDown}
     >
+      {/* What it starts and costs stays on show with the choices: "Just this once" starts it from there too. */}
+      {card.specsLine ? <PromptCardFact>{card.specsLine}</PromptCardFact> : null}
+      {card.detailLine ? <PromptCardFact>{card.detailLine}</PromptCardFact> : null}
+      {card.limitNotice ? (
+        <p className="ade-pc-note" data-tone="warn" role="status" data-testid="cloud-lane-approval-limit-notice">
+          <WarningCircle size={15} weight="fill" aria-hidden />
+          <span>{card.limitNotice}</span>
+        </p>
+      ) : null}
       {showsOptions ? (
         <>
           <div ref={optionsRef} className="ade-pc-options" role="group" aria-label={alwaysHeadingFor(card.os)} data-testid="cloud-lane-approval-always-menu">
@@ -216,42 +225,32 @@ export function CloudLaneApprovalComposer({
           </div>
         </>
       ) : (
-        <>
-          {card.specsLine ? <PromptCardFact>{card.specsLine}</PromptCardFact> : null}
-          {card.detailLine ? <PromptCardFact>{card.detailLine}</PromptCardFact> : null}
-          {card.limitNotice ? (
-            <p className="ade-pc-note" data-tone="warn" role="status" data-testid="cloud-lane-approval-limit-notice">
-              <WarningCircle size={15} weight="fill" aria-hidden />
-              <span>{card.limitNotice}</span>
-            </p>
-          ) : null}
-          <div className="ade-pc-actions">
-            <span className="ade-pc-split">
-              <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding} data-testid="cloud-lane-approval-confirm" onClick={() => choose("yes")}>
-                {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
-                {card.confirmLabel}
+        <div className="ade-pc-actions">
+          <span className="ade-pc-split">
+            <button type="button" className="ade-pc-btn" data-kind="primary" disabled={responding} data-testid="cloud-lane-approval-confirm" onClick={() => choose("yes")}>
+              {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
+              {card.confirmLabel}
+            </button>
+            {hasAlwaysOptions ? (
+              <button
+                ref={moreRef}
+                type="button"
+                className="ade-pc-btn"
+                data-kind="primary"
+                disabled={responding}
+                aria-expanded={false}
+                aria-label="Always allow options"
+                title="Always allow options"
+                data-testid="cloud-lane-approval-more"
+                onClick={() => setChoosing(true)}
+              >
+                <CaretDown size={13} weight="bold" aria-hidden />
               </button>
-              {hasAlwaysOptions ? (
-                <button
-                  ref={moreRef}
-                  type="button"
-                  className="ade-pc-btn"
-                  data-kind="primary"
-                  disabled={responding}
-                  aria-expanded={false}
-                  aria-label="Always allow options"
-                  title="Always allow options"
-                  data-testid="cloud-lane-approval-more"
-                  onClick={() => setChoosing(true)}
-                >
-                  <CaretDown size={13} weight="bold" aria-hidden />
-                </button>
-              ) : null}
-            </span>
-            <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-lane-approval-decline" onClick={onDecline}>Not now</button>
-            {limitsLink}
-          </div>
-        </>
+            ) : null}
+          </span>
+          <button type="button" className="ade-pc-btn" disabled={responding} data-testid="cloud-lane-approval-decline" onClick={onDecline}>Not now</button>
+          {limitsLink}
+        </div>
       )}
       {error ? <CardError id="cloud-lane-approval-error" message={error} /> : null}
     </PromptCard>

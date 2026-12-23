@@ -126,16 +126,19 @@ struct WorkPromptButtonStyle: ButtonStyle {
 
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   func makeBody(configuration: Configuration) -> some View {
     let main = WorkPromptCard.mainInk(colorScheme)
     let ink = kind == .primary ? main.label : kind == .danger ? ADEColor.danger : ADEColor.textPrimary
     return configuration.label
       .font(.subheadline.weight(.semibold))
-      .lineLimit(1)
+      .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+      .multilineTextAlignment(.center)
       .foregroundStyle(isEnabled ? ink : WorkApplePlanInk.offInk)
       .frame(maxWidth: wide ? .infinity : nil)
       .padding(.horizontal, 17)
+      .padding(.vertical, 6)
       .frame(minHeight: 44)
       .background(kind != .primary ? .clear : isEnabled ? main.fill : WorkApplePlanInk.offFill, in: Capsule())
       .overlay { if kind != .primary { Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1) } }
@@ -551,6 +554,13 @@ struct WorkPromptCardsFixture: View {
         cloud("iphone", "Start the \(Brand.cloudName) iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", nil, "Start the iPhone",
               notice: "Your agents reached today's limit of 20 new computers a day."),
       ]
+    case "delete":
+      return [WorkPendingQuestionModel(id: "fixture-delete", questions: [
+        WorkPendingQuestion(questionId: "q", question: "Delete 3 messages in Gmail?", options: [
+          option("Allow once", value: "allow_once"), option("Always allow this action", value: "always_allow_action"),
+          option("Deny", value: "deny", recommended: true),
+        ], allowsFreeform: false, impact: "Account: sam@acme.com"),
+      ], source: "claude")]
     case "multi":
       return [WorkPendingQuestionModel(id: "fixture-multi", questions: [
         WorkPendingQuestion(questionId: "a", question: "Which release goes out first?", options: [

@@ -34,9 +34,9 @@ export function usePromptCardAsker(family: string | null): PromptCardAsker {
   return { name: "Your agent", face: <Robot size={15} weight="duotone" aria-hidden /> };
 }
 
-/** A short fact beside who asks: a state, a limit, where it came from. */
+/** A short fact beside who asks: a state, a limit, where it came from. A long name is cut, so the close button keeps its place. */
 export function PromptCardChip({ tone, title, testId, children }: { tone?: "warn" | "danger"; title?: string; testId?: string; children: ReactNode }) {
-  return <span className="ade-pc-chip" data-tone={tone} title={title} data-testid={testId}>{children}</span>;
+  return <span className="ade-pc-chip" data-tone={tone} title={title} data-testid={testId}>{typeof children === "string" ? <span className="ade-pc-chip-text">{children}</span> : children}</span>;
 }
 
 export function PromptCard({

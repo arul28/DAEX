@@ -31,6 +31,11 @@ import {
  * receipt carries on from there; a failed answer reopens the card with the
  * reason on it (`CardError`).
  */
+/** The words of a name or a sentence, spaced, so one can be looked up in the other whole. */
+function asWords(text: string): string {
+  return ` ${text.toLowerCase().replace(/[^\p{L}\p{N}_]+/gu, " ").trim()} `;
+}
+
 export function AgentCardComposer(props: {
   request: PendingInputRequest;
   card: AgentCardV1;
@@ -132,8 +137,8 @@ function AgentCardComposerBody({
   const { family } = useCardAsker(request.source, chatProvider);
   const asker = usePromptCardAsker(family);
   const serverName = card.asker?.serverName ?? null;
-  // The headline often names the server already.
-  const namesServer = serverName != null && card.headline.toLowerCase().includes(serverName.toLowerCase());
+  // The headline often names the server already, as a word of its own ("mail" is not in "send_gmail").
+  const namesServer = serverName != null && asWords(card.headline).includes(asWords(serverName));
   const via = [request.subagent?.name, namesServer ? null : serverName].filter((name): name is string => Boolean(name));
   // An MCP server's sign-in plugs that app in. A command or a tool comes up
   // all day, so it has no picture.

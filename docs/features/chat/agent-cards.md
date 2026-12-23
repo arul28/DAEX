@@ -46,7 +46,9 @@ with the thing it is about.
   logo, from the assets already in the app; with none, the object stays plain.
 - **No picture** on commands and plans, which people see all day, or on
   settings.
-- **Every option stays.** A new look never drops a control.
+- **Every option stays.** A new look never drops a control. Where the host
+  recommends Deny (the action deletes), the filled button is never the one that
+  allows it.
 
 ## Data: `providerMetadata.agentCard`
 
@@ -108,7 +110,7 @@ type AgentCardBody =
 
 ## Clients: which card draws what
 
-- **Desktop** (`AgentCardComposer.tsx` on the frame in `composerCardParts.tsx`):
+- **Desktop** (`AgentCardComposer.tsx` on the frame in `PromptCard.tsx`):
   every provider's tool, command and file approval (`approve`), every MCP
   sign-in link (`link`), and an ask whose fields did not parse (`answer`,
   with only Not now). The old generic approval block is gone.
@@ -127,8 +129,8 @@ type AgentCardBody =
     a second card that takes focus while a click is on its way is never the
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
-    the frame's header: the provider, the subagent and the MCP server, then
-    the headline. Every ACP agent's question arrives here: an
+    the same card: who asks, with the subagent and the MCP server as chips,
+    then the question. Every ACP agent's question arrives here: an
     `elicitation/create` form (Devin, Antigravity), or Grok's own
     `_x.ai/ask_user_question`, which the host turns into the same form
     (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves
@@ -136,8 +138,8 @@ type AgentCardBody =
   - The plan card (`ChatProposedPlanCard`) is the `plan` body: **Implement**,
     **Keep planning**, **Implement in a new chat** when offered, and Copy
     plan; the plan scrolls in place.
-  - DAEX's secret card uses the same `ade-icc` frame as the other native
-    cards and shows its own error (`cardShowsOwnError`).
+  - DAEX's secret card is a `PromptCard` like the other native cards and
+    shows its own error (`cardShowsOwnError`).
 - **Transcript:** one row per card (`AgentCardReceipt` in
   `CardAnswerReceipt.tsx`), in the line look of `CardReceipt`: the asker's
   logo, the headline, and the live state. Approvals, plans and open

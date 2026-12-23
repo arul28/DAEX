@@ -109,7 +109,6 @@
 .ade-pq-field > :is(textarea, input)::placeholder { color: color-mix(in srgb, var(--color-fg) 56%, var(--color-card)); }
 
 .ade-pq-impact { white-space: pre-line; }
-.ade-pq-via { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 .ade-pq-dots { display: inline-flex; align-items: center; color: var(--pc-dim); font-size: 11.5px; font-weight: 500; }
 .ade-pq-dots > span { margin-left: 5px; white-space: nowrap; }
 .ade-pq-dots > button { position: relative; width: 13px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: transparent; cursor: pointer; }

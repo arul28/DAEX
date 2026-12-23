@@ -86,6 +86,7 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   "app-slack": appAction([action("slack", "Send message", "write", { Channel: "#launch", Message: "The new checkout is live for 10% of people." })]),
   "app-delete": appAction([action("googlecalendar", "Delete event", "delete", { Event: "Launch review", When: "Thursday, 10:00" })]),
   "app-batch": appAction(["Dana", "Sam", "Priya", "Lee"].map((name) => action("gmail", "Send email", "write", { To: `${name.toLowerCase()}@example.com`, Subject: "Launch is Thursday" }))),
+  "app-batch-delete": appAction([...["Dana", "Sam", "Priya"].map((name) => action("gmail", "Send email", "write", { To: `${name.toLowerCase()}@acme.com`, Subject: "Launch" })), action("gmail", "Delete email", "delete", { Subject: "Old launch plan" })]),
   "secret-stripe": secret("STRIPE_SECRET_KEY"),
   "secret-made": secret("SESSION_SECRET", { generate: true, reason: "To sign people in on the preview site." }),
   "secret-replace": secret("OPENAI_API_KEY", { exists: true }),

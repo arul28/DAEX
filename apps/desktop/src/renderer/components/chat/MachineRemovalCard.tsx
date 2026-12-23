@@ -106,14 +106,13 @@ export function MachineRemovalComposer({
       <PromptCardFact testId="machine-removal-facts">
         {facts ? `${facts}. ` : null}<b>{lastSeenText(card)}</b>
       </PromptCardFact>
+      <PromptCardFact>{MACHINE_REMOVAL_EFFECT}</PromptCardFact>
       {armed ? (
         <p className="ade-pc-note" data-tone="danger" role="alert" data-testid="machine-removal-warning">
           <Warning size={15} weight="fill" aria-hidden />
           <span>{armedWarning(card)}</span>
         </p>
-      ) : (
-        <PromptCardFact>{MACHINE_REMOVAL_EFFECT}</PromptCardFact>
-      )}
+      ) : null}
       <div className="ade-pc-actions">
         <button
           type="button"

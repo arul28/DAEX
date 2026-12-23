@@ -1791,13 +1791,20 @@ struct WorkStructuredQuestionCard: View {
   @ViewBuilder
   private func questionPage(_ q: WorkPendingQuestion) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if let impact = q.impact, !impact.isEmpty {
+      if let impact = q.impact, !impact.isEmpty, scoutAvatar != nil || answersByTap {
         // Where it runs, quiet, as on the desktop.
         Text(impact)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .frame(maxWidth: .infinity, alignment: .leading)
           .fixedSize(horizontal: false, vertical: true)
+      } else if let impact = q.impact, !impact.isEmpty {
+        WorkStructuredQuestionMetaRow(
+          icon: "exclamationmark.triangle",
+          label: "Impact",
+          value: impact,
+          tint: ADEColor.warning
+        )
       }
 
       if let assumption = q.defaultAssumption, !assumption.isEmpty {
@@ -1832,11 +1839,17 @@ struct WorkStructuredQuestionCard: View {
     .padding(.top, 2)
   }
 
+  /// The filled button is the answer the host recommends, else the first one.
+  /// Where it recommends Deny (the action deletes), the ways to allow it are red.
   @ViewBuilder
   private func decisionButtonList(_ q: WorkPendingQuestion) -> some View {
+    let advised = q.options.firstIndex { $0.recommended }
+    let warns = advised.map { q.options[$0].value == "deny" } ?? false
     ForEach(Array(q.options.enumerated()), id: \.offset) { index, option in
+      let isMain = advised.map { $0 == index } ?? (index == 0 && option.value != "deny")
       Button(option.label) { tapOption(option, in: q) }
-        .buttonStyle(WorkPromptButtonStyle(kind: index == 0 && option.value != "deny" ? .primary : .secondary, wide: true))
+        .buttonStyle(WorkPromptButtonStyle(kind: isMain ? .primary : warns ? .danger : .secondary, wide: true))
+        .accessibilityLabel(option.recommended ? "\(option.label), recommended" : option.label)
     }
   }
 
@@ -1863,12 +1876,7 @@ struct WorkStructuredQuestionCard: View {
   private func questionTabChip(index: Int, question q: WorkPendingQuestion) -> some View {
     let isSelected = index == currentPage
     let answered = isQuestionAnswered(q)
-    let chipLabel: String = {
-      if let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
-        return header
-      }
-      return "Q\(index + 1)"
-    }()
+    let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     Button {
       withAnimation(.easeInOut(duration: 0.18)) { currentPage = index }
     } label: {
@@ -1878,7 +1886,7 @@ struct WorkStructuredQuestionCard: View {
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.success)
         }
-        Text(chipLabel)
+        Text(header.isEmpty ? "Q\(index + 1)" : header)
           .font(.caption.weight(isSelected ? .semibold : .regular))
           .lineLimit(1)
       }
@@ -1896,7 +1904,7 @@ struct WorkStructuredQuestionCard: View {
     }
     .buttonStyle(.plain)
     .disabled(busy)
-    .accessibilityLabel("Question \(index + 1) of \(question.questions.count)\(answered ? ", answered" : "")")
+    .accessibilityLabel("\(header.isEmpty ? "" : "\(header), ")Question \(index + 1) of \(question.questions.count)\(answered ? ", answered" : "")")
   }
 
   private func isQuestionAnswered(_ q: WorkPendingQuestion) -> Bool {
@@ -1947,50 +1955,66 @@ struct WorkStructuredQuestionCard: View {
     }
   }
 
-  @ViewBuilder
+  /// One row, or the main button on a row of its own where the words are too long.
   private var footerRow: some View {
-    HStack(spacing: 10) {
-      // Second, always-visible way down from the keyboard — the footer is now
-      // pinned, so this stays reachable even with a long answer typed.
-      if freeformFocused {
-        Button {
-          freeformFocused = false
-        } label: {
-          Image(systemName: "keyboard.chevron.compact.down")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 32, height: 32)
-            .background(ADEColor.surfaceBackground.opacity(0.6), in: Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Dismiss keyboard")
-        .transition(.opacity)
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 10) {
+        footerSideButtons
+        Spacer(minLength: 0)
+        submitButton(wide: false)
       }
+      VStack(spacing: 8) {
+        submitButton(wide: true)
+        HStack(spacing: 10) {
+          footerSideButtons
+          Spacer(minLength: 0)
+        }
+      }
+    }
+    .animation(.smooth(duration: 0.18), value: freeformFocused)
+  }
 
-      Button(WorkAgentCardLabels.notNow) {
-        Task { await declineQuestion() }
+  private func submitButton(wide: Bool) -> some View {
+    Button(submitLabel) {
+      Task { await submitAll() }
+    }
+    .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
+    .disabled(busy || !canSubmit)
+  }
+
+  @ViewBuilder
+  private var footerSideButtons: some View {
+    // Second, always-visible way down from the keyboard — the footer is now
+    // pinned, so this stays reachable even with a long answer typed.
+    if freeformFocused {
+      Button {
+        freeformFocused = false
+      } label: {
+        Image(systemName: "keyboard.chevron.compact.down")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 32, height: 32)
+          .background(ADEColor.surfaceBackground.opacity(0.6), in: Circle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Dismiss keyboard")
+      .transition(.opacity)
+    }
+
+    Button(WorkAgentCardLabels.notNow) {
+      Task { await declineQuestion() }
+    }
+    .buttonStyle(WorkPromptButtonStyle())
+    .disabled(busy)
+
+    if onDismiss != nil {
+      Button("Dismiss") {
+        Task { await dismissQuestion() }
       }
       .buttonStyle(WorkPromptButtonStyle())
       .disabled(busy)
-
-      if onDismiss != nil {
-        Button("Dismiss") {
-          Task { await dismissQuestion() }
-        }
-        .buttonStyle(WorkPromptButtonStyle())
-        .disabled(busy)
-        .accessibilityHint("Closes the question without answering it.")
-      }
-
-      Spacer(minLength: 8)
-
-      Button(submitLabel) {
-        Task { await submitAll() }
-      }
-      .buttonStyle(WorkPromptButtonStyle(kind: .primary))
-      .disabled(busy || !canSubmit)
+      .accessibilityHint("Closes the question without answering it.")
     }
-    .animation(.smooth(duration: 0.18), value: freeformFocused)
   }
 
   private var submitLabel: String {
@@ -2593,11 +2617,19 @@ struct WorkCloudLaneApprovalCard: View {
   let onOpenLimits: () -> Void
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
-
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private func decline() {
     ADEHaptics.light()
     Task { await onDecline() }
+  }
+
+  private var confirmButton: some View {
+    Button(card.confirmLabel) {
+      ADEHaptics.light()
+      Task { await onPick("yes") }
+    }
+    .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: true))
   }
 
   private var alwaysMenuHeading: String {
@@ -2616,8 +2648,12 @@ struct WorkCloudLaneApprovalCard: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      WorkPromptScene(asker: askerLine, provider: resolvedProvider, busy: busy, onClose: decline) {
-        WorkCloudComputerArt(os: card.os, price: .read(card.specsLine))
+      if dynamicTypeSize.isAccessibilitySize {
+        WorkPromptAsker(line: askerLine, provider: resolvedProvider)
+      } else {
+        WorkPromptScene(asker: askerLine, provider: resolvedProvider, busy: busy, onClose: decline) {
+          WorkCloudComputerArt(os: card.os, price: .read(card.specsLine))
+        }
       }
 
       VStack(alignment: .leading, spacing: 4) {
@@ -2656,14 +2692,17 @@ struct WorkCloudLaneApprovalCard: View {
         .background(ADEColor.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
       }
 
-      HStack(spacing: 8) {
-        Button("Not now", action: decline)
-          .buttonStyle(WorkPromptButtonStyle())
-        Button(card.confirmLabel) {
-          ADEHaptics.light()
-          Task { await onPick("yes") }
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          Button("Not now", action: decline)
+            .buttonStyle(WorkPromptButtonStyle())
+          confirmButton
         }
-        .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: true))
+        VStack(spacing: 8) {
+          confirmButton
+          Button("Not now", action: decline)
+            .buttonStyle(WorkPromptButtonStyle(wide: true))
+        }
       }
       .disabled(busy)
 

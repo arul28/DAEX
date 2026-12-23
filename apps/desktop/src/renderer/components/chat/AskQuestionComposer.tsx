@@ -591,8 +591,8 @@ export function AskQuestionComposer({
       }}
       chips={
         <>
-          {via.map(({ role, name }) => <PromptCardChip key={role} title={name}><span className="ade-pq-via">{name}</span></PromptCardChip>)}
-          {question.header && !(answerButtons && scoutName) ? <PromptCardChip title={question.header}><span className="ade-pq-via">{question.header}</span></PromptCardChip> : null}
+          {via.map(({ role, name }) => <PromptCardChip key={role} title={name}>{name}</PromptCardChip>)}
+          {question.header && !(answerButtons && scoutName) ? <PromptCardChip title={question.header}>{question.header}</PromptCardChip> : null}
           {questions.length > 1 ? (
             <span role="tablist" aria-label="Questions" className="ade-pq-dots">
               {questions.map((entry, index) => (
@@ -902,11 +902,10 @@ export function AskQuestionComposer({
                 {comparing ? "Stop comparing" : "Compare"}
               </button>
             ) : null}
-            {cloudLimits ?? (
-              <span className="ade-pq-keys ade-pc-push" aria-hidden>
-                {options.length > 0 ? <><kbd>1-9</kbd> pick, </> : null}<kbd>↵</kbd> {isLast ? "send" : "next"}
-              </span>
-            )}
+            <span className="ade-pq-keys ade-pc-push" aria-hidden>
+              {options.length > 0 ? <><kbd>1-9</kbd> pick, </> : null}<kbd>↵</kbd> {isLast ? "send" : "next"}, <kbd>esc</kbd> not now
+            </span>
+            {cloudLimits}
           </div>
         </>
       )}
