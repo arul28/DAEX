@@ -87,6 +87,7 @@ export type QuietTurnSession = {
   session: {
     id: string;
     provider: string;
+    model?: string | null;
     threadId?: string | null;
     orchestrationParentSessionId?: string | null;
   };
@@ -95,6 +96,26 @@ export type QuietTurnSession = {
   /** Running commands or tools with buffered output: work, not silence. */
   turnOpenWork?: Set<string>;
 };
+
+/** What an agent's own records say about a silence DAEX was told nothing about. */
+export type QuietTurnEvidence = {
+  /** The newest thing a helper did (ms), or null when no helper did anything since the silence began. */
+  helperActiveAt: number | null;
+  /** The agent is retrying its model request. Null without a record of one: nothing is guessed. */
+  retry: NonNullable<TurnHealthEvent["providerRetry"]> | null;
+};
+
+/** While a card is up, how often the agent's records are read for helper work no event reports. */
+const CARD_EVIDENCE_POLL_MS = 15_000;
+
+/** Whose model stopped answering, for a provider that runs other makers' models. */
+function modelMakerName(model: string | null | undefined): string {
+  const id = (model ?? "").toLowerCase();
+  if (id.includes("gemini")) return "Gemini";
+  if (id.includes("claude")) return "Claude";
+  if (id.includes("gpt")) return "GPT";
+  return "The model";
+}
 
 export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
   logger: Pick<Logger, "info" | "warn">;
@@ -123,6 +144,11 @@ export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
    * Returns true when it handled the silence itself.
    */
   handleProviderQuiet?: (managed: TManaged, info: QuietInfo) => boolean;
+  /**
+   * The agent's own records about a silence that began at `sinceMs`. Null for
+   * an agent that keeps none DAEX can read.
+   */
+  quietEvidence?: (managed: TManaged, sinceMs: number) => QuietTurnEvidence | null;
   /** Codex keeps its own restart (`recoverCodexTurn`, the legacy wire call). */
   recoverCodexTurn: (args: AgentChatRecoverCodexTurnArgs) => Promise<AgentChatRecoverCodexTurnResult>;
   /**
@@ -159,6 +185,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
    * refused as busy never touches the click that is running.
    */
   const clicksInFlight = new Map<string, Array<{ reported: boolean }>>();
+  /** One per chat whose card is up and whose agent keeps records (`watchEvidenceBehindCard`). */
+  const evidencePolls = new Map<string, ReturnType<typeof setInterval>>();
 
   /** A person's click the host refused before it ran: one `failed` outcome. */
   const noteRefusedClick = (managed: TManaged, action: AgentChatTurnRecoveryAction): void => {
@@ -315,6 +343,8 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       turnStartedAt: number;
       lastProgressAt: number;
       silentMs: number;
+      /** Only from the agent's own record of it. DAEX never retries here itself. */
+      providerRetry?: QuietTurnEvidence["retry"];
     },
   ): void => {
     const sessionId = managed.session.id;
@@ -323,7 +353,9 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     const name = providerDisplayLabel(provider, "The agent");
     const message = args.reason === "waiting_on_approval" || args.reason === "waiting_on_input"
       ? `${name} says it's waiting for ${args.reason === "waiting_on_approval" ? "an approval" : "your answer"}, but no card reached ${BRAND.NAME} in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`
-      : `${name} hasn't answered in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`;
+      : args.providerRetry
+        ? `${modelMakerName(managed.session.model)} ${args.providerRetry.cause === "silent" ? "stopped responding" : "could not answer"}. ${name} is retrying. Restart ${name}, or keep waiting.`
+        : `${name} hasn't answered in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`;
     const detectedAt = nowIso();
     const turnStartedAt = new Date(args.turnStartedAt).toISOString();
     const lastProgressAt = new Date(args.lastProgressAt).toISOString();
@@ -334,6 +366,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       turnId: args.turnId,
       reason: args.reason,
       silentMs: args.silentMs,
+      ...(args.providerRetry ? { providerRetryAttempt: args.providerRetry.attempt, providerRetryCause: args.providerRetry.cause } : {}),
     });
     const health: TurnHealthEvent = {
       type: "turn_health",
@@ -349,6 +382,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       supportedActions: quietCardActions(provider),
       // Kept on the wire for older clients; ADE never restarts on its own.
       automaticRecoveryAttempted: false,
+      ...(args.providerRetry ? { providerRetry: args.providerRetry } : {}),
       sourceSessionId: sessionId,
     };
     // Older Codex iPhones draw only the Codex-specific card.
@@ -376,10 +410,33 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     deps.persistChatState(managed);
   };
 
+  const stopEvidencePoll = (sessionId: string): void => {
+    const poll = evidencePolls.get(sessionId);
+    if (poll) clearInterval(poll);
+    evidencePolls.delete(sessionId);
+  };
+
+  /** The card comes down as soon as a helper works again, also when only the agent's own log shows it. */
+  const watchEvidenceBehindCard = (sessionId: string, turnId: string, sinceMs: number): void => {
+    stopEvidencePoll(sessionId);
+    const poll = setInterval(() => {
+      const managed = deps.getManaged(sessionId);
+      if (!managed || managed.deleted || !cardTurnIds.get(sessionId)?.has(turnId)) {
+        stopEvidencePoll(sessionId);
+        return;
+      }
+      const at = deps.quietEvidence?.(managed, sinceMs)?.helperActiveAt;
+      if (at) watchdog.helperActivity(sessionId, at);
+    }, CARD_EVIDENCE_POLL_MS);
+    (poll as { unref?: () => void }).unref?.();
+    evidencePolls.set(sessionId, poll);
+  };
+
   /**
    * The watchdog fired. A silence the chat can explain (the user owes an
-   * answer, a command is still running, a provider's own reading shows the
-   * turn moved on) is watched again; anything else posts the card.
+   * answer, a command is still running, a helper is at work, a provider's own
+   * reading shows the turn moved on) is watched again; anything else posts the
+   * card.
    */
   const handleQuiet = (info: QuietInfo): void => {
     const managed = deps.getManaged(info.sessionId);
@@ -407,21 +464,29 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
         pendingItemId,
         silentMs: info.silentMs,
       });
-      watchdog.keepWaiting(info.sessionId, info.turnId);
+      watchdog.keepWaiting(info.sessionId, info.turnId, { explained: true });
       return;
     }
     if (info.phase === "mid_turn" && (managed.turnOpenWork?.size ?? 0) > 0) {
       logger.info("agent_chat.quiet_watch_suspended", { sessionId: info.sessionId, turnId: info.turnId, reason: "open_work" });
-      watchdog.keepWaiting(info.sessionId, info.turnId);
+      watchdog.keepWaiting(info.sessionId, info.turnId, { explained: true });
+      return;
+    }
+    const evidence = deps.quietEvidence?.(managed, info.lastActivityAt) ?? null;
+    if (evidence?.helperActiveAt && evidence.helperActiveAt > info.lastActivityAt) {
+      logger.info("agent_chat.quiet_watch_suspended", { sessionId: info.sessionId, turnId: info.turnId, reason: "helper_active" });
+      watchdog.helperActivity(info.sessionId, evidence.helperActiveAt);
       return;
     }
     postCard(managed, {
       turnId: info.turnId,
       reason: info.phase === "first_event" ? "no_output" : "no_progress",
       turnStartedAt: info.startedAt,
-      lastProgressAt: info.lastActivityAt,
+      lastProgressAt: info.silentSince,
       silentMs: info.silentMs,
+      providerRetry: evidence?.retry ?? null,
     });
+    if (evidence) watchEvidenceBehindCard(info.sessionId, info.turnId, Date.now());
   };
 
   /**
@@ -630,10 +695,12 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     /** The chat is gone: drop its watch and its card bookkeeping. */
     forget: (sessionId: string): void => {
       watchdog.clear(sessionId);
+      stopEvidencePoll(sessionId);
       cardTurnIds.delete(sessionId);
     },
     dispose: (): void => {
       watchdog.dispose();
+      for (const sessionId of [...evidencePolls.keys()]) stopEvidencePoll(sessionId);
       cardTurnIds.clear();
       recoveriesInFlight.clear();
       clicksInFlight.clear();

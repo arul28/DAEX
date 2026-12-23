@@ -189,6 +189,15 @@ function collectStaleRows(envelopes: AgentChatEventEnvelope[]): StaleRows {
   };
 }
 
+/**
+ * A helper chat on another machine does not run in this brain, so nothing that
+ * happens to this process ends it, and there is no row here to ask. Its own
+ * machine reports its end.
+ */
+function livesOnAnotherMachine(snapshot: SubagentSnapshot): boolean {
+  return Boolean(snapshot.childMachineName);
+}
+
 const EMPTY_OUTCOME: StaleRunSweepOutcome = {
   backgroundStopped: 0,
   subagentsTerminalized: 0,
@@ -282,7 +291,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
       return {
         snapshot,
         childSessionId: child?.childSessionId ?? null,
-        terminal: decideOrphanSubagentTerminal({
+        terminal: livesOnAnotherMachine(snapshot) ? null : decideOrphanSubagentTerminal({
           row: snapshot,
           childState: child?.state ?? null,
           childReport: child?.report ?? null,
@@ -554,7 +563,8 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
 
   const liveDelegateRowIds = (sessionId: string, envelopes: AgentChatEventEnvelope[]): string[] =>
     collectStaleRows(envelopes).subagents
-      .filter((snapshot) => resolveOrphanChildChat(sessionId, snapshot.id)?.state === "active")
+      .filter((snapshot) => livesOnAnotherMachine(snapshot)
+        || resolveOrphanChildChat(sessionId, snapshot.id)?.state === "active")
       .map((snapshot) => snapshot.id);
 
   return {

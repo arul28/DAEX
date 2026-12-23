@@ -214,6 +214,7 @@ import {
   type CursorResumableOffer,
 } from "./cursorResumableTurn";
 import {
+  isAgentActivityEvent,
   quietThresholdsFor,
   type QuietInfo,
 } from "./chatQuietWatchdog";
@@ -2529,6 +2530,7 @@ import {
 import { createCliChildReports, type ChildCompletionDelivery } from "./cliChildReports";
 import { createAgentShellOutputObserver } from "../devServers/agentShellOutput";
 import { killDescendantsOrphanedSince, snapshotProcessDescendants } from "../devServers/devServerStop";
+import { createChatProcessRows } from "./chatProcessRows";
 import {
   createStaleRunSweep,
   STALE_RUN_EVENT_TYPES,
@@ -8423,6 +8425,7 @@ const DRAFT_WARMUP_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 /** How long a retried send is recognized (a wake and reconnect take seconds; this is wide). */
 const CLIENT_SEND_DEDUPE_MS = 10 * 60_000;
 const SESSION_CLEANUP_INTERVAL_MS = 15 * 1000; // check every 15 seconds
+const COMPUTER_SLEPT_MS = 60 * 1000; // a check this late did not run: the computer slept
 /** Longest a fresh Codex runtime's first turn waits for its skill list. */
 const CODEX_SKILL_CATALOG_SETTLE_MS = 1_500;
 const CODEX_SKILL_CATALOG_POLL_MS = 100;
@@ -18767,6 +18770,9 @@ export function createAgentChatService(args: {
       }
     },
     handleProviderQuiet: (managed, info) => handleCodexQuietTurn(managed, info),
+    quietEvidence: (managed, sinceMs) => managed.runtime?.kind === "acp"
+      ? managed.runtime.backgroundWork?.quietEvidence?.(sinceMs) ?? null
+      : null,
     recoverCodexTurn: (args) => recoverCodexTurn(args),
     resumeTurn: (managed, args) => resumeInterruptedCursorTurn(managed, args),
     restart: {
@@ -30478,6 +30484,13 @@ export function createAgentChatService(args: {
       for (const work of cancelled) if (work.id) reported.add(work.id);
       managed.reportedRestartLossIds = [...reported].slice(-REPORTED_RESTART_LOSS_IDS_LIMIT);
     }
+    // With the notice below, not at the sweep's next pass: a chat must not say
+    // its work was stopped while the rows of that work still count up.
+    staleRunSweep.terminalizeStaleRowsForSession(
+      managed,
+      getRestartRecoveryStopAttribution(readPersistedState(managed.session.id)),
+      chatEvents,
+    );
     // Why the previous brain ended, when this start could tell (null in a
     // process that is not the brain, or with nothing to name), and only when
     // that restart is the one that cut this chat off: the chat has an event
@@ -33872,6 +33885,9 @@ export function createAgentChatService(args: {
     await Promise.all(Array.from({ length: Math.min(3, eligible.length) }, () => worker()));
   };
 
+  /** The helper and background rows each chat's agent process has open. */
+  const processRows = createChatProcessRows<ManagedChatSession>();
+
   /** Held Antigravity text let out as is (`antigravityGoalMarkerCarry`): not read for markers again. */
   const antigravityReleasedText = new WeakSet<AgentChatEvent>();
   const emitChatEvent = (
@@ -33926,6 +33942,17 @@ export function createAgentChatService(args: {
           },
         };
       }
+    }
+    // A helper that ended and starts again went back to work. Said here for every
+    // provider: the iPhone keeps a finished card finished without it. A `/swarm`
+    // worker says it itself, since its roster is also read again on a reopen.
+    if (
+      event.type === "subagent_started"
+      && !event.resumed
+      && event.agentType !== "swarm"
+      && processRows.hasEnded(managed, event)
+    ) {
+      event = { ...event, resumed: true };
     }
     if (managed.runtime?.kind === "claude") {
       const spawnNames = managed.runtime.subagentSpawnNameById;
@@ -34227,8 +34254,13 @@ export function createAgentChatService(args: {
       managed.turnOpenWork ??= new Set<string>();
       trackTurnInFlight(managed.turnOpenWork, normalizedEvent);
     }
+    processRows.observe(managed, normalizedEvent);
     // Every provider's turn feeds the shared quiet watchdog the same way.
     quietTurns.observe(managed.session.id, managed.session.provider, normalizedEvent);
+    // A chat this one's parent started is the parent's helper: while it works,
+    // the parent is not quiet.
+    const helperOf = managed.session.orchestrationParentSessionId?.trim();
+    if (helperOf && isAgentActivityEvent(normalizedEvent)) quietTurns.helperActivity(helperOf);
     turnUsageLedger?.observe(managed.session.id, normalizedEvent, managed.session.modelId ?? managed.session.model);
     modelRouter?.observe(managed.session.id, normalizedEvent, managed.session);
     observeSessionActivity(managed, normalizedEvent);
@@ -38784,6 +38816,55 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * This chat's agent process is gone, and every helper and background command
+   * it ran went with it: close their rows now, so no screen goes on saying they
+   * run. Returns what was closed. Spawned DAEX chats are never among them.
+   */
+  const closeOpenProcessRows = (managed: ManagedChatSession): AgentChatEventEnvelope[] => {
+    if (managed.deleted) return [];
+    const open = processRows.takeOpen(managed);
+    if (open.length) {
+      staleRunSweep.terminalizeStaleRowsForSession(
+        managed,
+        { stopSource: "system", stopReason: CHAT_STOP_REASON_RUNTIME_EXITED },
+        open,
+      );
+    }
+    return open;
+  };
+
+  /**
+   * `closeOpenProcessRows` for a provider that reports no loss of its own. A
+   * chat at rest also says what it lost, and the agent is told on its next
+   * turn; nothing starts by itself. A turn that was cut off says so already.
+   */
+  const closeRowsOfEndedProcess = (
+    managed: ManagedChatSession,
+    args: { cause: BackgroundLossCause; atRest: boolean },
+  ): void => {
+    const closed = closeOpenProcessRows(managed);
+    if (!args.atRest) return;
+    reportLostBackgroundWork(managed, collectRestartCancelledWork(closed), { cause: args.cause, waiting: false });
+  };
+
+  /** An ACP agent's own background work, ended with its process: rows closed, loss reported. */
+  const endAcpBackgroundWork = (
+    managed: ManagedChatSession,
+    runtime: AcpRuntime,
+    args: { cause: BackgroundLossCause; waiting: boolean },
+  ): void => {
+    runtime.backgroundWork?.dispose();
+    runtime.backgroundWork = null;
+    // Commands the agent moved to the background (Grok, Qwen) report to
+    // this session only. Left "running", the stale-run sweep would later
+    // close them as a restart's loss and wake the chat to re-run them.
+    const lost = acpRunningBackgroundWork(runtime);
+    if (!lost.length) return;
+    settleAcpBackgroundTaskRows(managed, runtime, runningAcpBackgroundTaskIds(runtime), "runtime_exit");
+    reportLostBackgroundWork(managed, lost, args);
+  };
+
   /** Tear down the active runtime, releasing all resources and cancelling pending approvals. */
   // Bumped by every teardown, so a runtime start that began before one is not
   // joined by a send after it (`joinRuntimeStart`).
@@ -38908,6 +38989,13 @@ export function createAgentChatService(args: {
     // its steers), so the save at the end knows what this teardown cancelled.
     const tornDown = managed.runtime;
     const tombstonedBefore = new Set(cancelledPersistedSteerIds.get(managed) ?? []);
+    const atRest = !runtimeMidTurn(managed) && managed.session.status !== "active";
+    // An idle cleanup that reaches live work only through the silence backstop
+    // says so itself; any other one found a chat that claimed no work.
+    const lossCause: BackgroundLossCause = options?.backgroundLossCause
+      ?? ((openCodeReason === "idle_ttl" || openCodeReason === "budget_eviction") && !hasRuntimeActiveWorkload(tornDown)
+        ? "idle"
+        : backgroundLossCauseForTeardown(openCodeReason));
 
     const preserveProviderResumeState =
       (managed.runtime.kind === "claude" || managed.runtime.kind === "cursor" || managed.runtime.kind === "pi" || managed.runtime.kind === "copilot"
@@ -39056,7 +39144,7 @@ export function createAgentChatService(args: {
       runtime.interrupted = true;
       if (preserveProviderResumeState) persistChatState(managed);
       reportLostBackgroundWork(managed, lostBackgroundWork, {
-        cause: options?.backgroundLossCause ?? backgroundLossCauseForTeardown(openCodeReason),
+        cause: lossCause,
         waiting: waitingOnBackgroundWork && options?.backgroundLossTurnImminent !== true,
       });
       cancelClaudeWarmup(managed, runtime, "teardown");
@@ -39216,19 +39304,10 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "acp") {
       const rt = managed.runtime;
       rt.interrupted = true;
-      rt.backgroundWork?.dispose();
-      rt.backgroundWork = null;
-      // Commands the agent moved to the background (Grok, Qwen) report to
-      // this session only. Left "running", the stale-run sweep would later
-      // close them as a restart's loss and wake the chat to re-run them.
-      const lostBackground = acpRunningBackgroundWork(rt);
-      if (lostBackground.length) {
-        settleAcpBackgroundTaskRows(managed, rt, runningAcpBackgroundTaskIds(rt), "runtime_exit");
-        reportLostBackgroundWork(managed, lostBackground, {
-          cause: options?.backgroundLossCause ?? backgroundLossCauseForTeardown(openCodeReason),
-          waiting: !rt.busy && options?.backgroundLossTurnImminent !== true,
-        });
-      }
+      endAcpBackgroundWork(managed, rt, {
+        cause: lossCause,
+        waiting: !rt.busy && options?.backgroundLossTurnImminent !== true,
+      });
       // A shutdown keeps the queue (saved below), as Pi's does.
       if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
@@ -39271,6 +39350,15 @@ export function createAgentChatService(args: {
         });
       }
       managed.runtime = null;
+    }
+    // Rows still open went with the process. Not after a shutdown: the next
+    // start's restart recovery closes those and tells the agent. Not for a run
+    // on the provider's own computers, which goes on without this process.
+    // Claude closes its own once its tasks settle (`stopActiveClaudeSubagents`).
+    const runsElsewhere = (tornDown.kind === "cursor" && (Boolean(tornDown.activeCloudRunId) || tornDown.cloudRuns.size > 0))
+      || (tornDown.kind === "acp" && isDevinCloudAcpSession(managed.session));
+    if (tornDown.kind !== "claude" && openCodeReason !== "shutdown" && !runsElsewhere) {
+      closeRowsOfEndedProcess(managed, { cause: lossCause, atRest });
     }
     // A saved queue this teardown cancelled leaves the file now. The last
     // save ran while the runtime still held it, and a closing chat may never
@@ -39348,7 +39436,7 @@ export function createAgentChatService(args: {
     }
 
     setSessionIdle(managed);
-    teardownRuntime(managed, "handle_close");
+    teardownRuntime(managed, "handle_close", { backgroundLossCause: "runtime_exit" });
     managed.closed = false;
     managed.endedNotified = false;
     sessionService.reopen(managed.session.id);
@@ -47613,8 +47701,10 @@ export function createAgentChatService(args: {
           runtime.interrupted = true;
           // The agent's subagents and background tools died with it: settle
           // their cards, and stop counting them as work that keeps the chat open.
-          runtime.backgroundWork?.dispose();
-          runtime.backgroundWork = null;
+          endAcpBackgroundWork(managed, runtime, { cause: "runtime_exit", waiting: false });
+          if (!isDevinCloudAcpSession(managed.session)) {
+            closeRowsOfEndedProcess(managed, { cause: "runtime_exit", atRest: !runtime.busy });
+          }
           managed.runtimeInvalidated = true;
           managed.acpReasoningEffortInvalidated = false;
           settleOpenCards(managed, { reason: "worker_exit", runtime });
@@ -49737,6 +49827,10 @@ export function createAgentChatService(args: {
           persistChatState(managed);
         }
         settleOpenCards(managed, { reason: "worker_exit", runtime });
+        // Its background tools and subagents died with it, and no longer count as work.
+        runtime.runningBackgroundItems.clear();
+        for (const item of runtime.subagentItems.values()) item.running = false;
+        closeRowsOfEndedProcess(managed, { cause: "runtime_exit", atRest: !runtime.busy });
         if (!runtime.busy && exit.kind !== "clean") {
           emitChatEvent(managed, {
             type: "system_notice",
@@ -53624,6 +53718,7 @@ export function createAgentChatService(args: {
     const activeSubagents = [...runtime.activeSubagents.values()];
     if (activeSubagents.length === 0) {
       syncClaudeBackgroundWorkAnchor(runtime);
+      if (!runtime.query) closeOpenProcessRows(managed);
       return;
     }
 
@@ -53689,6 +53784,9 @@ export function createAgentChatService(args: {
         turnId,
       });
     }));
+    // With its query gone the process is too: what no map above named (a task
+    // known only from the background level) ends here as well.
+    if (!runtime.query) closeOpenProcessRows(managed);
   };
 
   /** Stop one OpenCode background shell or running child session by its id. */
@@ -54945,10 +55043,11 @@ export function createAgentChatService(args: {
           parentToolUseId: state.parentToolUseId,
         });
         emitChatEvent(managed, {
-          type: "subagent_progress",
+          type: "subagent_started",
           ...codexSubagentEventBase(state),
           description: state.prompt ?? state.label,
-          summary: "Agent resumed",
+          background: state.background,
+          resumed: true,
         });
       }
       return true;
@@ -57181,7 +57280,7 @@ export function createAgentChatService(args: {
       info.turnId,
       info.phase === "first_event" ? "no_output" : "no_progress",
       info.startedAt,
-      info.lastActivityAt,
+      info.silentSince,
     ).catch((error) => {
       logger.warn("agent_chat.codex_stall_reconcile_failed", {
         sessionId: managed.session.id,
@@ -57192,8 +57291,8 @@ export function createAgentChatService(args: {
         turnId: info.turnId,
         reason: "runtime_state_unknown",
         turnStartedAt: info.startedAt,
-        lastProgressAt: info.lastActivityAt,
-        silentMs: Date.now() - info.lastActivityAt,
+        lastProgressAt: info.silentSince,
+        silentMs: Date.now() - info.silentSince,
       });
     });
     return true;
@@ -57464,7 +57563,7 @@ export function createAgentChatService(args: {
         });
         // Watched again: once the card is answered, a silence after it still
         // gets the quiet card.
-        quietTurns.keepWaiting(managed.session.id, turnId);
+        quietTurns.keepWaiting(managed.session.id, turnId, { explained: true });
         return;
       }
       const threadId = managed.session.threadId?.trim();
@@ -57576,7 +57675,7 @@ export function createAgentChatService(args: {
       // output still held in the short output buffer counts too.
       if (unansweredProbes >= 2) flushBufferedCommandOutput(managed);
       const watchNow = quietTurns.get(managed.session.id);
-      if (watchNow?.turnId === turnId && watchNow.lastActivityAt > lastProgressAt) return;
+      if (watchNow?.turnId === turnId && watchNow.silentSince > lastProgressAt) return;
       const appServerSilent = unansweredProbes >= 2;
       const hasOpenWork = currentTurn ? openWorkItem != null : !appServerSilent && (managed.turnOpenWork?.size ?? 0) > 0;
       if (stallReason === "no_progress" && hasOpenWork) {
@@ -57587,7 +57686,7 @@ export function createAgentChatService(args: {
           openWorkCount: managed.turnOpenWork?.size ?? 0,
           openItemType: openWorkItem ? stringOrNull(openWorkItem.type) : null,
         });
-        quietTurns.keepWaiting(managed.session.id, turnId);
+        quietTurns.keepWaiting(managed.session.id, turnId, { explained: true });
         return;
       }
 
@@ -59487,6 +59586,7 @@ export function createAgentChatService(args: {
       teardownRuntime(
         managed,
         managed.session.status === "ended" ? "ended_session" : managed.closed ? "handle_close" : "idle_ttl",
+        { backgroundLossCause: "runtime_exit" },
       );
     };
 
@@ -62880,7 +62980,11 @@ export function createAgentChatService(args: {
    */
   const reconcileClaudeSessionAfterRestart = (managed: ManagedChatSession): void => {
     try {
-      const envelopes = readFullTranscriptEnvelopesForSessionId(managed.session.id);
+      // With what this process just wrote: restart recovery may have closed these rows a moment ago.
+      const envelopes = mergeEnvelopeStreams(
+        readFullTranscriptEnvelopesForSessionId(managed.session.id),
+        eventHistoryBySession.get(managed.session.id) ?? [],
+      );
       if (envelopes.length === 0) return;
 
       const orphanParentTurn = findUnsettledParentTurn(managed, envelopes);
@@ -68274,7 +68378,9 @@ export function createAgentChatService(args: {
     const orphanSubagents = subagentSnapshotsFromEvents(wedgeEnvelopes).filter(
       (snapshot) => snapshot.kind === "subagent"
         && snapshot.status === "running"
-        && snapshot.background !== true,
+        && snapshot.background !== true
+        // A spawned chat is not Claude's: it goes on, and reports its own end.
+        && !snapshot.childSessionId,
     );
     for (const snapshot of orphanBackground) {
       emitChatEvent(managed, {
@@ -79157,6 +79263,9 @@ export function createAgentChatService(args: {
         const resumableReason = runtime.interrupted
           ? "stopped" as const
           : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" as const : "failed" as const;
+        if (resumableReason === "worker_exit" && !runtime.activeCloudRunId && runtime.cloudRuns.size === 0) {
+          closeRowsOfEndedProcess(managed, { cause: "runtime_exit", atRest: false });
+        }
         if (classified) holdQueueIfUsageLimitFailure(managed, classified);
         cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
         // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
@@ -81737,6 +81846,7 @@ export function createAgentChatService(args: {
         if (!target || current?.kind !== "copilot" || current.sdk !== acquired.pooled) return;
         settleOpenCards(target, { reason: "worker_exit", runtime: current });
         cancelCopilotShellAuthPrompts(target, current);
+        closeRowsOfEndedProcess(target, { cause: "runtime_exit", atRest: !current.busy });
         current.interrupted = true;
         current.turnSettled?.(true);
         closeOpenCopilotCompactions(target);
@@ -82668,6 +82778,7 @@ export function createAgentChatService(args: {
           runtime: existing,
           providerReason: "Droid tool approval was cancelled because the runtime restarted.",
         });
+        closeRowsOfEndedProcess(managed, { cause: workerAlive ? "reconfigure" : "runtime_exit", atRest: !existing.busy });
         releaseDroidSdkConnection(existing.poolKey, existing.poolGeneration);
         managed.runtime = null;
       } else {
@@ -101113,8 +101224,24 @@ export function createAgentChatService(args: {
   };
 
   // --- Session inactivity cleanup ---
+  /**
+   * The cleanup clock ticks every 15 seconds, so a much longer gap is this
+   * computer asleep. Nothing could report then, so it is no chat's silence:
+   * without this, the first look after a night asleep counted hours of it and
+   * stopped background helpers that had just woken with the computer.
+   */
+  let lastIdleLookAt = Date.now();
+  const discountComputerSleep = (now: number): void => {
+    const sleptMs = now - lastIdleLookAt - SESSION_CLEANUP_INTERVAL_MS;
+    lastIdleLookAt = now;
+    if (sleptMs < COMPUTER_SLEPT_MS) return;
+    for (const managed of managedSessions.values()) {
+      if (managed.runtime) managed.lastActivityTimestamp = Math.min(now, managed.lastActivityTimestamp + sleptMs);
+    }
+  };
   const sessionCleanupTimer = setInterval(() => {
     const now = Date.now();
+    discountComputerSleep(now);
     releaseIdleChatHistory(now);
     const idleCandidates: Array<{
       managed: ManagedChatSession;
@@ -101529,6 +101656,7 @@ export function createAgentChatService(args: {
    */
   const listEvictableRuntimes = (excludeSessionId: string): EvictableRuntime[] => {
     const now = Date.now();
+    discountComputerSleep(now);
     const evictable: EvictableRuntime[] = [];
     for (const [id, managed] of managedSessions) {
       if (id === excludeSessionId) continue;
@@ -105168,7 +105296,14 @@ export function createAgentChatService(args: {
     const boardCursor = decodeTeamBoardCursor(cursor);
     if (provider === "antigravity") {
       const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
-      return coordinatorId ? readAntigravitySwarmBoard({ coordinatorId, cursor: boardCursor }) : null;
+      if (!coordinatorId) return null;
+      // Workers live in the agent's process: what an earlier one wrote is history.
+      const openedAt = managed?.runtime?.kind === "acp" ? managed.runtime.backgroundWork?.openedAt : undefined;
+      return readAntigravitySwarmBoard({
+        coordinatorId,
+        cursor: boardCursor,
+        activeSince: openedAt ?? (Date.parse(processRegistry?.startedAt ?? "") || serviceStartedAtMs),
+      });
     }
     if (provider !== "claude") return null;
     const pointer = getClaudeSessionPointerForChat(normalizedSessionId);

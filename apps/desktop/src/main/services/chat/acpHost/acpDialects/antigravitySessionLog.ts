@@ -134,11 +134,19 @@ const MAX_SWARM_ROSTER_BYTES = 1024 * 1024;
 
 export type AntigravitySwarmMemberState = "working" | "parked" | "stopped" | "killed";
 
+/** What `members.json` says about one worker. Never says "working" by itself: see `antigravitySwarmWorkerState`. */
+export type AntigravitySwarmMemberRecord = {
+  /** The coordinator took it off the swarm, or its run was stopped. */
+  removed: "killed" | "stopped" | null;
+  /** It waits for a board message (used only while its own log cannot be read). */
+  waits: boolean;
+};
+
 export type AntigravitySwarmMember = {
   name: string;
   conversationId: string;
   role: string;
-  state: AntigravitySwarmMemberState;
+  record: AntigravitySwarmMemberRecord;
 };
 
 export type AntigravitySwarmRoster = {
@@ -161,17 +169,45 @@ export function antigravitySwarmMembersFile(sessionId: string, cliDir = antigrav
   return path.join(cliDir, "brain", sessionId, ".system_generated", "swarm", "members.json");
 }
 
-function classifySwarmMemberState(member: Record<string, unknown>): AntigravitySwarmMemberState {
-  const desired = typeof member.desired_state === "string" ? member.desired_state.trim().toUpperCase() : "";
-  const phase = typeof member.phase === "string" ? member.phase.trim().toUpperCase() : "";
-  const wakeMode = typeof member.wake_mode === "string" ? member.wake_mode.trim().toLowerCase() : "";
-  if (member.killed === true || desired === "KILLED" || phase === "KILLED") return "killed";
-  if (desired === "STOPPED" || phase === "STOPPED") return "stopped";
-  // An explicit active phase overrides a persisted wake policy (a worker
-  // parked with `wake_mode: "mentions"` keeps that policy when woken).
-  if (phase === "WORKING" || phase === "RUNNING" || phase === "ACTIVE") return "working";
-  if (phase === "WAITING" || wakeMode === "mentions" || wakeMode === "anything") return "parked";
-  return "working";
+export function antigravitySwarmMemberRecord(member: Record<string, unknown>): AntigravitySwarmMemberRecord {
+  const word = (value: unknown) => (typeof value === "string" ? value.trim().toUpperCase() : "");
+  const desired = word(member.desired_state);
+  const phase = word(member.phase);
+  const wake = word(member.wake_mode);
+  return {
+    removed: member.killed === true || desired === "KILLED" || phase === "KILLED"
+      ? "killed"
+      : desired === "STOPPED" || phase === "STOPPED" ? "stopped" : null,
+    waits: phase === "WAITING" || wake === "MENTIONS" || wake === "ANYTHING",
+  };
+}
+
+/** A worker with no new step for this long is not counted as working. */
+export const ANTIGRAVITY_HELPER_SILENCE_MS = 30 * 60_000;
+
+/**
+ * The one answer to "is this swarm worker really working", for the chat's
+ * cards, the counts, keep-awake and the Team panel.
+ *
+ * `phase: "RUNNING"` in the roster does not mean working: agy keeps it on a
+ * worker parked in `swarm_wait` (seen 1.5.32: six parked workers, all RUNNING).
+ * So the worker's own log decides (`readAntigravityRunState`), and the roster
+ * only while there is no log. A log that ends mid-work also needs a step newer
+ * than `since`, when the process that would run the worker opened: a worker
+ * cut off by a restart ends its log that way for good.
+ */
+export function antigravitySwarmWorkerState(
+  record: AntigravitySwarmMemberRecord,
+  run: AntigravityRunState | null,
+  activity: { at: number | null; since: number; now: number },
+): AntigravitySwarmMemberState {
+  if (record.removed) return record.removed;
+  if (run ? run.state === "waiting" : record.waits) return "parked";
+  // Step times are whole seconds.
+  const fresh = activity.at !== null
+    && activity.at >= activity.since - 1_000
+    && activity.now - activity.at <= ANTIGRAVITY_HELPER_SILENCE_MS;
+  return fresh ? "working" : "parked";
 }
 
 /**
@@ -214,7 +250,7 @@ export function readAntigravitySwarmRoster(sessionId: string, cliDir?: string): 
       name: name.trim().replace(/^@/, "") || conversationId.slice(0, 8),
       conversationId,
       role,
-      state: classifySwarmMemberState(item),
+      record: antigravitySwarmMemberRecord(item),
     });
   }
   return { title, members };
@@ -500,6 +536,86 @@ export function readAntigravitySteps(file: string, afterIdx: number, limit = 200
       .all<StepRow>(MAX_PAYLOAD_BYTES, afterIdx, limit)
       .flatMap(stepFromRow);
   });
+}
+
+/** Whether a conversation's run goes on or has stopped, from the newest steps of its log. */
+export type AntigravityRunState = {
+  state: "working" | "waiting";
+  /** The newest step's own time; null when none of the steps read carries one. */
+  atMs: number | null;
+};
+
+/** The newest steps read to judge whether a run stopped. */
+const RUN_STATE_STEPS = 6;
+/** agy's last word on a run it gave up. Its other error steps are tries it repeats by itself. */
+const RUN_ENDED_ERROR = /Agent execution terminated/;
+
+/** The step's own time; null for the kinds that carry none. */
+export function antigravityStepAtMs(step: AntigravityStep): number | null {
+  return "atMs" in step ? step.atMs : null;
+}
+
+/** Null when the log cannot be read or is empty. */
+export function readAntigravityRunState(file: string): AntigravityRunState | null {
+  const last = antigravityLastStepIndex(file);
+  if (last === undefined || last < 0) return null;
+  const steps = readAntigravitySteps(file, last - RUN_STATE_STEPS, RUN_STATE_STEPS);
+  if (!steps?.length) return null;
+  const atMs = steps.reduce<number | null>((newest, step) => {
+    const at = antigravityStepAtMs(step);
+    return at != null && (newest == null || at > newest) ? at : newest;
+  }, null);
+  const newest = steps.at(-1)!;
+  if (newest.kind === "reply") {
+    const closed = newest.status === "done" && !newest.toolCalls.length && Boolean(newest.text.trim());
+    return { state: closed ? "waiting" : "working", atMs };
+  }
+  if (newest.kind === "tool") {
+    // The results of the turn's last tool batch: a turn that parked in
+    // `swarm_wait` waits; a tool left running in the background does not hold it.
+    let parked = false;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i]!;
+      if (step.kind !== "tool") break;
+      if (step.toolCall.name === "swarm_wait" && (step.status === "done" || step.status === "running")) parked = true;
+    }
+    return { state: parked ? "waiting" : "working", atMs };
+  }
+  if (newest.kind === "error" && RUN_ENDED_ERROR.test(newest.text)) return { state: "waiting", atMs };
+  return { state: "working", atMs };
+}
+
+/** agy's own retry of a model request, as its log records each failed try. */
+export type AntigravityRetry = { attempt: number; cause: "silent" | "error" };
+
+// No word boundary before it: the length byte in front can read as a letter.
+const RETRY_ERROR = /API error \(attempt (\d+)\): ([^\n]*)/;
+const RETRY_LOOKBACK_STEPS = 12;
+
+/**
+ * The retry agy is in the middle of, or null. Each failed try is an error step
+ * ("API error (attempt 1): request failed: stream idle timeout (5m0s)…", seen
+ * 1.5.32) in this conversation's own log, so it is never another chat's. Only
+ * a try with nothing finished after it counts: an answer or a tool ends it, a
+ * user message starts a request of its own, and any other error ("Agent
+ * execution terminated…") is agy giving up.
+ */
+export function readAntigravityRetry(file: string): AntigravityRetry | null {
+  const last = antigravityLastStepIndex(file);
+  if (last === undefined || last < 0) return null;
+  const steps = readAntigravitySteps(file, last - RETRY_LOOKBACK_STEPS, RETRY_LOOKBACK_STEPS) ?? [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if (step.kind === "error") {
+      const match = RETRY_ERROR.exec(step.text);
+      return match ? { attempt: Number(match[1]), cause: /\bidle timeout\b/i.test(match[2]!) ? "silent" : "error" } : null;
+    }
+    // The next try, still being written.
+    if (step.kind === "reply" && step.status === "running") continue;
+    if (step.kind === "message" || step.kind === "other") continue;
+    return null;
+  }
+  return null;
 }
 
 /**

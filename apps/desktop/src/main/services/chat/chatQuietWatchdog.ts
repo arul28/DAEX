@@ -39,10 +39,18 @@ export type QuietThresholds = {
   compactionMs: number;
 };
 
-/** Every provider's budget unless it has a genuine reason for its own. */
+/**
+ * Every provider's budget unless it has a genuine reason for its own.
+ *
+ * Mid-turn: agents give up on a silent model stream after 5 minutes and try
+ * again within seconds by themselves (agy 1.5.32 logs it; Codex has the same
+ * default). A card at 5 minutes came up just as that retry worked: of 24 in one
+ * chat, 15 were gone within 35 seconds. One minute more lets the retry answer
+ * first, so a card means that it did not.
+ */
 export const DEFAULT_QUIET_THRESHOLDS: QuietThresholds = {
   firstEventMs: 120_000,
-  midTurnMs: 5 * 60_000,
+  midTurnMs: 6 * 60_000,
   compactionMs: 10 * 60_000,
 };
 
@@ -51,10 +59,13 @@ export const DEFAULT_QUIET_THRESHOLDS: QuietThresholds = {
  * - Codex fails a compaction that has been silent for 3 minutes (its
  *   app-server can drop the compaction's end).
  * - Cursor's SDK either streams within 90 s or has wedged its thread.
+ * - Antigravity says nothing until its first model answer, so its first event
+ *   is under the same 5 minute stream limit as the rest of the turn.
  */
 export const PROVIDER_QUIET_THRESHOLDS: Readonly<Record<string, Partial<QuietThresholds>>> = {
   codex: { compactionMs: CODEX_COMPACTION_STALL_MS },
   cursor: { firstEventMs: 90_000 },
+  antigravity: { firstEventMs: 6 * 60_000 },
 };
 
 export function quietThresholdsFor(provider: string | null | undefined): QuietThresholds {
@@ -71,6 +82,8 @@ export type QuietWatch = {
   startedAt: number;
   /** Start of the current wait: the last activity, arm, Keep waiting, or a wake. */
   lastActivityAt: number;
+  /** Start of the silence itself: a person's Keep waiting starts a new wait, not a new silence. */
+  silentSince: number;
   /** True once the agent produced anything this turn. */
   sawActivity: boolean;
   /** Open compactions (item ids, or "compaction" when the provider names none). */
@@ -129,6 +142,13 @@ const AGENT_ACTIVITY: ReadonlySet<string> = new Set([
   "cloud_artifact",
   "api_retry",
 ]);
+
+/** The agent (or one of its helpers) at work, as opposed to DAEX's own rows. */
+export function isAgentActivityEvent(event: QuietObservedEvent): boolean {
+  // ADE posts `activity: thinking/working` itself the moment a turn starts,
+  // so it is not the agent answering. A provider retry or reconnect is.
+  return AGENT_ACTIVITY.has(event.type) || (event.type === "activity" && event.providerRetry === true);
+}
 
 const COMPACTION_EVENTS: ReadonlySet<string> = new Set(["context_compact", "codex_context_compaction"]);
 
@@ -205,6 +225,7 @@ export function createChatQuietWatchdog(options: {
     if (at - watch.dueAt > SUSPENDED_LATENESS_MS) {
       const lateMs = at - watch.dueAt;
       watch.lastActivityAt = at;
+      watch.silentSince = at;
       schedule(sessionId);
       options.onSleptThrough?.(sessionId, watch.turnId, lateMs);
       return;
@@ -215,16 +236,22 @@ export function createChatQuietWatchdog(options: {
 
   const snapshotOf = (watch: Watch, at: number): QuietInfo => {
     const { openCompactions: _open, timer: _timer, dueAt: _due, quiet: _quiet, ...rest } = watch;
-    return { ...rest, phase: phaseOf(watch), silentMs: at - watch.lastActivityAt, thresholdMs: thresholdOf(watch) };
+    return { ...rest, phase: phaseOf(watch), silentMs: at - watch.silentSince, thresholdMs: thresholdOf(watch) };
   };
 
-  /** Agent activity on the watch: it counts, and ends a silence `onQuiet` reported. */
-  const touch = (watch: Watch): void => {
-    watch.sawActivity = true;
-    watch.lastActivityAt = now();
+  /** Something happened at `at`: the wait starts there, and a silence `onQuiet` reported is over. */
+  const restartWait = (watch: Watch, at: number): void => {
+    watch.lastActivityAt = at;
+    watch.silentSince = at;
     if (!watch.quiet) return;
     watch.quiet = false;
     options.onQuietResolved?.(watch.sessionId, watch.turnId, "activity");
+  };
+
+  /** Activity of the watched turn's own agent. */
+  const touch = (watch: Watch): void => {
+    watch.sawActivity = true;
+    restartWait(watch, now());
   };
 
   const arm = (args: { sessionId: string; provider: string; turnId: string; startedAt?: number }): void => {
@@ -241,6 +268,7 @@ export function createChatQuietWatchdog(options: {
       phase: "first_event",
       startedAt: at,
       lastActivityAt: at,
+      silentSince: at,
       sawActivity: false,
       openCompactions: new Set(),
       timer: null,
@@ -255,6 +283,18 @@ export function createChatQuietWatchdog(options: {
     const watch = watches.get(sessionId);
     if (!watch || (turnId && turnId !== watch.turnId)) return;
     touch(watch);
+    schedule(sessionId);
+  };
+
+  /**
+   * A helper of this chat did something at `at`: a subagent of an earlier turn,
+   * a chat this one started, or work only the provider's own log shows. The
+   * chat is not quiet, though its main agent has still not answered.
+   */
+  const helperActivity = (sessionId: string, at: number = now()): void => {
+    const watch = watches.get(sessionId);
+    if (!watch || at <= watch.silentSince) return;
+    restartWait(watch, Math.min(at, now()));
     schedule(sessionId);
   };
 
@@ -284,13 +324,15 @@ export function createChatQuietWatchdog(options: {
   };
 
   /**
-   * "Keep waiting", or a silence the provider explained (an open command, a
-   * pending approval): watch the same turn again from now, same phase.
+   * "Keep waiting": watch the same turn again from now, same phase. The silence
+   * goes on, so a next card tells its whole length. `explained` when something
+   * accounts for it (an open command, a pending approval): then it was none.
    */
-  const keepWaiting = (sessionId: string, turnId: string): boolean => {
+  const keepWaiting = (sessionId: string, turnId: string, options?: { explained?: boolean }): boolean => {
     const watch = watches.get(sessionId);
     if (!watch || watch.turnId !== turnId) return false;
     watch.lastActivityAt = now();
+    if (options?.explained) watch.silentSince = watch.lastActivityAt;
     watch.quiet = false;
     if (watch.timer) clearTimeout(watch.timer);
     watch.timer = null;
@@ -329,16 +371,16 @@ export function createChatQuietWatchdog(options: {
       else activity(sessionId, turnId);
       return;
     }
-    // ADE posts `activity: thinking/working` itself the moment a turn starts,
-    // so it is not the agent answering. A provider retry or reconnect is.
-    const agentWorking = AGENT_ACTIVITY.has(event.type)
-      || (event.type === "activity" && event.providerRetry === true);
-    if (agentWorking) activity(sessionId, turnId);
+    if (!isAgentActivityEvent(event)) return;
+    // A helper started in an earlier turn reports under that turn.
+    if (turnId && event.type.startsWith("subagent") && watches.get(sessionId)?.turnId !== turnId) helperActivity(sessionId);
+    else activity(sessionId, turnId);
   };
 
   return {
     arm,
     activity,
+    helperActivity,
     compaction,
     clear,
     end,

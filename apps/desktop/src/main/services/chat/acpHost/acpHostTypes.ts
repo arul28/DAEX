@@ -486,6 +486,8 @@ export type AcpBackgroundItem =
   | { kind: "waiting"; toolCallId: string; name: string; title: string };
 
 export type AcpBackgroundWork = {
+  /** When this agent process opened the conversation (ms). What was written before is history. */
+  openedAt?: number;
   /** A prompt is about to start: report what was written while idle. */
   turnStarting(): void;
   /** The prompt answered: report the turn's launches, then watch them. */
@@ -500,8 +502,21 @@ export type AcpBackgroundWork = {
   hasOpenWork(): boolean;
   /** Work still running in the background: open subagents and tools (a held tool is not running). */
   runningCount(): number;
+  /**
+   * What the agent's own records say about a turn that has shown nothing since
+   * `sinceMs`. Read when the quiet watch fires, and while its card is up.
+   * Never throws.
+   */
+  quietEvidence?(sinceMs: number): AcpQuietEvidence;
   /** The runtime is going away. Open work is reported stopped. */
   dispose(): void;
+};
+
+export type AcpQuietEvidence = {
+  /** The newest thing a helper did after that (ms): the turn is not quiet. Null when none did. */
+  helperActiveAt: number | null;
+  /** The agent is retrying its model request, by its own record. Null when no record says so. */
+  retry: { attempt: number; cause: "silent" | "error" } | null;
 };
 
 /** One question an agent's question tool asks; its answer is the next message. */

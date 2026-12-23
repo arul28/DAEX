@@ -3065,6 +3065,12 @@ export type AgentChatEvent =
       recoveryCount: number;
       supportedActions: AgentChatTurnRecoveryAction[];
       automaticRecoveryAttempted: boolean;
+      /**
+       * The provider's own record shows it is retrying the model request:
+       * `silent` when the model stopped sending, `error` when the request
+       * failed. Absent when nothing shows a retry. DAEX itself retries nothing.
+       */
+      providerRetry?: { attempt: number; cause: "silent" | "error" };
       /** Owning child chat when this health event is mirrored into a parent. */
       sourceSessionId?: string;
       /**

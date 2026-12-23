@@ -1137,6 +1137,12 @@ decides for every restart kind.
   when it was not idle (`cliRestartMessage`): a continue when its turn or its
   background agents ran, a "what happened" note when it waited on the person
   or only its output looked like a turn. An idle CLI reopens silently.
+- The rows of the work a restart stopped close in the same step as the notice
+  that says so. When only an agent's process ends (idle cleanup, a crash, a
+  model switch), `closeOpenProcessRows` closes the rows that process had open,
+  for every provider (`chatProcessRows.ts`); the agent is told with its next
+  turn. A helper chat on another machine is never closed by either: its own
+  machine reports its end.
 - Entry points all go through `runRestartRecoveryIfPending`: the stale-run sweep
   (5 s after start, then every minute), load/startup for `detached` rows, and a
   turn start.
@@ -2079,9 +2085,16 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
   provider. One card draws all of it; see
   [agent-cards.md](agent-cards.md#turn-health).
 - **The shared quiet watchdog** (`chatQuietWatchdog.ts`) covers every provider:
-  2 min to first event, 5 min mid-turn (Cursor first event 90 s). Explainable
-  silences (pending approval, open tool) are watched again; anything else posts
-  one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**. It
+  2 min to first event, 6 min mid-turn (Cursor first event 90 s, Antigravity
+  6 min). Agents drop a silent model stream after 5 min and retry by themselves
+  within seconds, so 6 min lets that retry answer before a card goes up.
+  Explainable silences (pending approval, open tool, a helper at work: a
+  subagent of any turn, a chat this one started, or one only Antigravity's own
+  log shows) are watched again; anything else posts
+  one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**.
+  With a record of the provider's own retry (`turn_health.providerRetry`) the
+  card says so instead. After Keep waiting, the next card counts the whole
+  silence. It
   never restarts or re-sends by itself; restart is the user's, sent with the
   chat's pin. Before a Codex card, DAEX reads the turn back
   (`thread/turns/list`); an item the live stream already showed in the same

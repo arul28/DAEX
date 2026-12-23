@@ -23,7 +23,8 @@ import {
   subagentAgentKey,
   SUBAGENT_PLACEHOLDER_SUMMARY,
   isSubagentPlaceholderSummary,
-  isSubagentStandbySummary,
+  isSubagentStandbyProgress,
+  isUntrueSubagentEvent,
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
 import { backgroundCommandLabel } from "../../../shared/chatScheduledWork";
@@ -3312,6 +3313,9 @@ function handleSubagentLifecycleEvent(
     if (bareChatKey) anchors.set(bareChatKey, state);
   }
 
+  const settled = state.endedAt != null && state.status !== "running";
+  if (isUntrueSubagentEvent(event, { settled, agentType: state.agentType, childMachineName: state.childMachineName })) return true;
+
   enrichSubagentStateFromEvent(state, event);
   const backgroundShell = state.backgroundLineOpened
     || isBackgroundShellCommand(classificationInput(state));
@@ -3363,10 +3367,10 @@ function handleSubagentLifecycleEvent(
       }
       return true;
     }
-    if (event.type === "subagent_started" && event.resumed === true) {
-      // A tracked CLI child can be resumed after its earlier result settled
-      // the card. Reuse the same anchor and row key, but clear run-specific
-      // state so the new invocation reads as running on every client.
+    if (event.type === "subagent_started" && (event.resumed === true || settled)) {
+      // A helper can be given more work after its earlier result settled the
+      // card. Reuse the same anchor and row key, but clear run-specific state
+      // so the new run reads as running on every client.
       state.status = "running";
       state.standby = false;
       state.startedAt = timestamp;
@@ -3382,11 +3386,6 @@ function handleSubagentLifecycleEvent(
       state.toolUseCount = null;
       state.worktreeBranch = null;
       state.worktreePath = null;
-    }
-    // A settled agent keeps its result card only. A late progress tick must not
-    // turn the settled card back into a running one, nor mint a second card.
-    if (state.status !== "running" || state.endedAt != null) {
-      return true;
     }
     if (state.cardKey == null) {
       // First lifecycle → push the spawn anchor and record its index.
@@ -3407,7 +3406,7 @@ function handleSubagentLifecycleEvent(
       const lastToolName = subagentText(event.lastToolName);
       if (lastToolName) state.lastToolName = lastToolName;
       if (typeof event.usage?.toolUses === "number") state.toolCount = event.usage.toolUses;
-      state.standby = event.standby === true || isSubagentStandbySummary(event.summary);
+      state.standby = isSubagentStandbyProgress(event);
       state.updatedAt = timestamp;
       if (state.status === "running") state.status = "running";
     } else {
@@ -3447,16 +3446,6 @@ function handleSubagentLifecycleEvent(
     });
     return true;
   }
-
-  // A restart or takeover sweep ("system" / "foreign-brain") only ever closes
-  // rows it believes are still open. When the agent already settled — its
-  // completed, failed, or stopped card is in the stream — that stop is a stale
-  // verdict: it must not turn a finished card into "stopped · the ADE brain
-  // restarted", nor stretch the card's duration to the sweep's clock.
-  const sweepStop = terminalStatus === "stopped"
-    && event.type === "subagent_result"
-    && (event.stopSource === "system" || event.stopSource === "foreign-brain");
-  if (sweepStop && state.endedAt != null && state.status !== "running") return true;
 
   // Real subagent terminal: the agent's card settles in place.
   const previousStatus = state.status;

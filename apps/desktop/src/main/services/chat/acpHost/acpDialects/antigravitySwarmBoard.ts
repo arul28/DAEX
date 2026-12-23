@@ -15,10 +15,8 @@
  *     plan.json     optional `{goal: {title, line}, tasks: {name: text},
  *                   threads: [{id, title, goal, tasks: [name]}]}`
  *
- * A member's state follows the sidecar: killed is retired; otherwise its own
- * conversation log says whether its run stopped (a closing reply, or a turn
- * that ended in `swarm_wait`), else `wake_mode` (`mentions`/`anything` =
- * parked) when no log can be read.
+ * A member's state is `antigravitySwarmWorkerState`, the same answer the chat's
+ * cards and counts use.
  *
  * Every read is read-only and bounded. This module never touches the chat's
  * subagent cards (`antigravityChildWork.ts`).
@@ -50,10 +48,11 @@ import {
 } from "../../teamBoard/teamBoardTail";
 import {
   antigravityConversationFile,
-  antigravityLastStepIndex,
   antigravityLogSignature,
-  readAntigravitySteps,
-  type AntigravityStep,
+  antigravitySwarmMemberRecord,
+  antigravitySwarmWorkerState,
+  readAntigravityRunState,
+  type AntigravityRunState,
 } from "./antigravitySessionLog";
 
 const BOARD_FILE = "board.jsonl";
@@ -66,8 +65,6 @@ const PLAN_MAX_BYTES = 64 * 1024;
 const POST_TEXT_LIMIT = 16_000;
 const SHORT_TEXT_LIMIT = 400;
 const MAX_MEMBERS = 200;
-/** The newest steps read to judge whether a member's run stopped. */
-const STATE_STEPS = 6;
 
 function antigravitySwarmDir(coordinatorId: string, cliDir: string): string | null {
   if (!isAgentConversationId(coordinatorId)) return null;
@@ -82,15 +79,6 @@ function rosterOf(members: Record<string, unknown> | null): Array<[string, RawMe
   return Object.entries(raw as Record<string, unknown>)
     .filter((entry): entry is [string, RawMember] => Boolean(entry[0]) && Boolean(entry[1]) && typeof entry[1] === "object" && !Array.isArray(entry[1]))
     .slice(0, MAX_MEMBERS);
-}
-
-/** members.json `killed`, or a remote board's `desired_state`/`phase` (as the sidecar reads them). */
-function isKilled(member: RawMember): boolean {
-  const stopped = (value: unknown) => {
-    const text = str(value).toUpperCase();
-    return text === "KILLED" || text === "STOPPED";
-  };
-  return member.killed === true || stopped(member.desired_state) || stopped(member.phase);
 }
 
 /** agy writes local wall-clock times with a space; null when unreadable. */
@@ -147,65 +135,28 @@ function boardPost(line: string, names: readonly string[]): TeamBoardPost | null
   };
 }
 
-type RunState = { state: "working" | "waiting"; atMs: number | null };
-
 /**
  * Each member's run state by log and WAL (`antigravityLogSignature`), so a
  * 2 s poll opens a member's log only after agy wrote to it.
  */
-const runStateCache = createFileCache<RunState | null>({ limit: 256, signature: antigravityLogSignature });
+const runStateCache = createFileCache<AntigravityRunState | null>({ limit: 256, signature: antigravityLogSignature });
 
-function runState(conversationId: string, cliDir: string): Promise<RunState | null> {
+function runState(conversationId: string, cliDir: string): Promise<AntigravityRunState | null> {
   const file = antigravityConversationFile(conversationId, cliDir);
   if (!file) return Promise.resolve(null);
-  return runStateCache(file, async () => readRunState(file), null);
+  return runStateCache(file, async () => readAntigravityRunState(file), null);
 }
 
-/** Whether a member's run stopped, from the newest steps of its own log; null when the log cannot be read. */
-function readRunState(file: string): RunState | null {
-  const last = antigravityLastStepIndex(file);
-  if (last === undefined || last < 0) return null;
-  const steps = readAntigravitySteps(file, last - STATE_STEPS, STATE_STEPS);
-  if (!steps?.length) return null;
-  const atMs = steps.reduce<number | null>((newest, step) => {
-    const at = "atMs" in step ? step.atMs : null;
-    return at != null && (newest == null || at > newest) ? at : newest;
-  }, null);
-  const newest = steps.at(-1) as AntigravityStep;
-  if (newest.kind === "reply") {
-    const closed = newest.status === "done" && !newest.toolCalls.length && Boolean(newest.text.trim());
-    return { state: closed ? "waiting" : "working", atMs };
-  }
-  if (newest.kind === "tool") {
-    // The results of the turn's last tool batch: a turn that parked in
-    // `swarm_wait` waits; a tool left running in the background does not hold it.
-    const batch: AntigravityStep[] = [];
-    for (let i = steps.length - 1; i >= 0 && steps[i]!.kind === "tool"; i--) batch.push(steps[i]!);
-    const parked = batch.some((step) => step.kind === "tool" && step.toolCall.name === "swarm_wait" && step.status === "done");
-    return { state: parked ? "waiting" : "working", atMs };
-  }
-  return { state: "working", atMs };
-}
-
-async function memberOf(name: string, raw: RawMember, coordinatorId: string, cliDir: string): Promise<TeamBoardMember> {
+async function memberOf(name: string, raw: RawMember, args: { coordinatorId: string; cliDir: string; activeSince: number }): Promise<TeamBoardMember> {
   const role = str(raw.role) || null;
   const conversationId = str(raw.conversation_id);
-  const lead = role === "coordinator" || conversationId === coordinatorId;
-  let state: TeamBoardMemberState;
-  let atMs: number | null = null;
-  if (isKilled(raw)) {
-    state = "retired";
-  } else {
-    // `antigravityConversationFile` refuses an id that is not one.
-    const run = conversationId ? await runState(conversationId, cliDir) : null;
-    if (run) {
-      state = run.state;
-      atMs = run.atMs;
-    } else {
-      const wake = str(raw.wake_mode);
-      state = wake === "mentions" || wake === "anything" ? "waiting" : "working";
-    }
-  }
+  const lead = role === "coordinator" || conversationId === args.coordinatorId;
+  const record = antigravitySwarmMemberRecord(raw);
+  // `antigravityConversationFile` refuses an id that is not one.
+  const run = conversationId && !record.removed ? await runState(conversationId, args.cliDir) : null;
+  const atMs = run?.atMs ?? null;
+  const worker = antigravitySwarmWorkerState(record, run, { at: atMs, since: args.activeSince, now: Date.now() });
+  const state: TeamBoardMemberState = worker === "working" ? "working" : worker === "parked" ? "waiting" : "retired";
   const readable = Boolean(conversationId) && isAgentConversationId(conversationId) && !lead;
   return {
     name,
@@ -328,6 +279,11 @@ export async function antigravitySwarmMemberIds(coordinatorId: string): Promise<
 export async function readAntigravitySwarmBoard(args: {
   coordinatorId: string;
   cursor: TeamBoardCursor | null;
+  /**
+   * When the process that runs these workers opened. A worker with no step
+   * since then is not working, whatever its log ends on.
+   */
+  activeSince: number;
   cliDir?: string;
 }): Promise<TeamBoardSnapshot | null> {
   const cliDir = args.cliDir ?? antigravityCliDir();
@@ -343,7 +299,7 @@ export async function readAntigravitySwarmBoard(args: {
   ]);
   const roster = rosterOf(membersFile);
   if (!roster.length && !board) return null;
-  const members = (await Promise.all(roster.map(([name, raw]) => memberOf(name, raw, args.coordinatorId, cliDir))))
+  const members = (await Promise.all(roster.map(([name, raw]) => memberOf(name, raw, { coordinatorId: args.coordinatorId, cliDir, activeSince: args.activeSince }))))
     .sort((a, b) => Number(b.lead) - Number(a.lead));
   const names = members.map((member) => member.name);
   const posts = (board?.lines ?? [])
