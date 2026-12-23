@@ -3803,14 +3803,12 @@ describe("AccountAuthService when the credential store cannot be written", () =>
     const getOAuthConfig = () => ({ issuer: "https://clerk.example.test", clientId: "client-public" });
     const startProcess = () => {
       const unsavedSessionSpare = createUnsavedSessionSpare(spareStore);
-      const service = createAccountAuthService({ credentialStore: store, unsavedSessionSpare, getOAuthConfig, fetchImpl, refreshRotationWaitMs: 0, now: () => nowMs });
-      activeServices.push(service);
-      return service;
+      activeServices.push(createAccountAuthService({ credentialStore: store, unsavedSessionSpare, getOAuthConfig, fetchImpl, refreshRotationWaitMs: 0, now: () => nowMs }));
+      return activeServices.at(-1)!;
     };
 
-    const token = await startProcess().getAccessToken();
-    // The process ends here, with the new session still not saved.
-    await expect(startProcess().getAccessToken()).resolves.toBe(token);
+    // The first process ends with its new session still not saved.
+    expect(await startProcess().getAccessToken()).toBe(await startProcess().getAccessToken());
     nowMs += 3_600_000;
     refusing.on = false;
     await startProcess().getAccessToken();
@@ -3824,9 +3822,8 @@ describe("AccountAuthService when the credential store cannot be written", () =>
     store.setSync(ACCOUNT_SESSION_CREDENTIAL_KEY, JSON.stringify(storedSession({ accessToken: jwt({ sub: "user_old", exp: 1 }) })));
     const fetchImpl = vi.fn(async () => jsonResponse({}));
     const getOAuthConfig = () => ({ issuer: "https://clerk.example.test", clientId: "client-public" });
-    const service = createAccountAuthService({ credentialStore: store, getOAuthConfig, fetchImpl });
-    activeServices.push(service);
-    await expect(service.getAccessToken()).rejects.toBeInstanceOf(AccountRefreshUnavailableError);
+    activeServices.push(createAccountAuthService({ credentialStore: store, getOAuthConfig, fetchImpl }));
+    await expect(activeServices.at(-1)!.getAccessToken()).rejects.toBeInstanceOf(AccountRefreshUnavailableError);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
