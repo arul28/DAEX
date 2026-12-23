@@ -68,6 +68,26 @@ export function cloudReleaseHoldCommand(reason: string): string {
   return `rm -f "$ADE_HOME/cloud/holds/${reason}.json"`;
 }
 
+/* ---- Its DAEX sign-in ---- */
+
+/** Whether its brain is signed in. Only a running brain answers. */
+export const SIGN_IN_STATUS_COMMAND = 'export PATH="$ADE_HOME/bin:$PATH"; cd "$HOME" && ade auth status --json 2>/dev/null';
+
+/**
+ * `SIGN_IN_STATUS_COMMAND`'s output read; null when no brain answered, or it
+ * can't read its saved sign-in: that one may still be good, and a new version
+ * that can't read it is a reason to go back.
+ */
+export function isSignedOutAnswer(stdout: string): boolean | null {
+  try {
+    const status = JSON.parse(stdout.trim()) as { signedIn?: unknown; sessionState?: unknown } | null;
+    if (typeof status?.signedIn !== "boolean" || status.sessionState === "unreadable") return null;
+    return !status.signedIn;
+  } catch {
+    return null;
+  }
+}
+
 /* ---- The agent's work and the chats' saved copy ---- */
 
 /** The computer's own note of what keeps it busy (`cloudKeepAwake.ts`). */

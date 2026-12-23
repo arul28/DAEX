@@ -150,6 +150,8 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   let unsupported: [String]
   /// The server can't wake or send to it now (`statusReason` `computer_unavailable`): its sentence.
   let unavailable: String?
+  /// It lost its DAEX sign-in, so nothing reaches it until it signs in again (`CloudMachine.signedOut`).
+  let signedOut: Bool
   /// What it used this billing period (`usedMilli`), in thousandths of a credit. Nil from an older server.
   let usedMilli: Int?
   /// True while the computer is updating its image (including on wake).
@@ -158,7 +160,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   private enum CodingKeys: String, CodingKey {
     case instanceId, name, machineKey, state, type, size, shape, shapeId, hoursRate, sleep, pastDue
     case resources, lane, lastActiveAtMs, createdAtMs, diskUsage, laneWork, diskFull
-    case os, mac, unsupported, unavailable, usedMilli, updating
+    case os, mac, unsupported, unavailable, signedOut, usedMilli, updating
   }
 
   init(from decoder: Decoder) throws {
@@ -186,6 +188,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     unsupported = c.lenient([String].self, forKey: .unsupported) ?? []
     unavailable = c.lenient(String.self, forKey: .unavailable).flatMap { nonEmptyTrimmed($0) }
+    signedOut = c.lenient(Bool.self, forKey: .signedOut) ?? false
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
     updating = c.lenient(Bool.self, forKey: .updating) ?? false
   }
@@ -213,6 +216,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
 
   var stateLabel: String {
     if unavailable != nil, !isAwake { return CloudMacWords.unavailableLabel }
+    if signedOut { return CloudMacWords.signedOutLabel }
     if let macPhase { return macPhase.label }
     if updating && !isAwake { return "Updating" }
     switch state {
@@ -229,6 +233,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
       && lhs.resources == rhs.resources && lhs.lane == rhs.lane && lhs.lastActiveAtMs == rhs.lastActiveAtMs
       && lhs.diskUsage == rhs.diskUsage && lhs.laneWork == rhs.laneWork
       && lhs.os == rhs.os && lhs.mac == rhs.mac && lhs.unsupported == rhs.unsupported && lhs.unavailable == rhs.unavailable
+      && lhs.signedOut == rhs.signedOut
       && lhs.usedMilli == rhs.usedMilli && lhs.updating == rhs.updating
   }
 

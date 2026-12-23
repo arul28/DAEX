@@ -392,13 +392,20 @@ struct CloudMachineControls: View {
           }
           // A Mac starts and stops (its stop keeps only the drive); one the server
           // can't wake now, or whose drive is gone, offers no start.
+          if machine.signedOut, machine.unavailable == nil, machine.macPhase != .driveLost {
+            Button { ADEHaptics.light(); Task { await store.signIn(machine) } } label: {
+              Label(computerActions.isRunning(machine.instanceId) ? "Signing in…" : CloudMacWords.signInLabel, systemImage: "person.crop.circle.badge.checkmark")
+            }
+              .buttonStyle(ADEKitButtonStyle(prominent: true))
+              .disabled(busy)
+          }
           if machine.isAwake {
             Button { ADEHaptics.light(); Task { await askSleep() } } label: {
               Label(machine.isMac ? "Stop now" : "Sleep now", systemImage: machine.isMac ? "stop.circle" : "moon")
             }
               .buttonStyle(ADEKitButtonStyle())
               .disabled(busy || checkingSleep)
-          } else if machine.isAsleep, machine.unavailable == nil, machine.macPhase != .driveLost, machine.macPhase != .stopping {
+          } else if machine.isAsleep, !machine.signedOut, machine.unavailable == nil, machine.macPhase != .driveLost, machine.macPhase != .stopping {
             Button { ADEHaptics.light(); Task { await store.wake(machine) } } label: {
               Label(machine.isMac ? "Start" : "Wake", systemImage: machine.isMac ? "play.circle" : "sun.max")
             }

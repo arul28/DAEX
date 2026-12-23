@@ -686,6 +686,11 @@ export type CloudMachine = {
    * longer reaches). It reads as stopped; every wake and send is refused.
    */
   unavailable?: string;
+  /**
+   * It runs, but lost its DAEX sign-in (`CloudInstance.signedOut`), so nothing
+   * reaches it: the `sign-in` action signs it in again.
+   */
+  signedOut?: true;
   /** The box's ADE machine (account row), when ADE recorded it on the box. */
   machineKey: string | null;
   /**
@@ -1536,7 +1541,7 @@ export type CloudMachinesResult = {
   computersUnread?: boolean;
 };
 
-export type CloudMachineActionKind = "sleep" | "wake" | "resize" | "backup" | "delete" | "update";
+export type CloudMachineActionKind = "sleep" | "wake" | "resize" | "backup" | "delete" | "update" | "sign-in";
 
 export type CloudMachineActionArgs = {
   instanceId: string;
@@ -1593,6 +1598,8 @@ export type CloudMachineActionResult = {
    * saving its drive): a notice to wait, not a failure to report.
    */
   retryLater?: boolean;
+  /** For `sign-in`: the page where the person approves the computer's sign-in. It signs in on its own after that. */
+  approvalUrl?: string;
 };
 
 /**

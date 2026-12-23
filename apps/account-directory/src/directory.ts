@@ -25,7 +25,7 @@ import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedO
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "./accountProjects/contract";
 import { deleteMachineCopies, readAccountProjectsCursor } from "./accountProjects/store";
 import { dropAccountLanes } from "./accountLanes/routes";
-import { logCloud, reportCloudFailure } from "./cloud/store";
+import { logCloud, reportCloudFailure, SIGNED_OUT_AT_SQL } from "./cloud/store";
 import { jsonWithEtag } from "./cloud/http";
 import { computerStateOf } from "./cloud/projectOverview";
 import type { CloudComputerState, CloudUpdateChannel } from "./cloud/contract";
@@ -2071,7 +2071,7 @@ async function handleRename(
   }, await cloudComputerTruth(env, userId)));
 }
 
-export type CloudTruthRow = { machine_key: string; status: string; status_changed_at: number; idle_deleting_at: number | null };
+export type CloudTruthRow = { machine_key: string; status: string; status_changed_at: number; idle_deleting_at: number | null; signed_out_at?: number | null };
 
 /** Build the cloud-computer truth map synchronously from already-loaded live `cloud_computers` rows. */
 export function cloudComputerTruthFromRows(
@@ -2080,6 +2080,7 @@ export function cloudComputerTruthFromRows(
     status: string;
     status_changed_at: number;
     idle_deleting_at?: number | null;
+    signed_out_at?: number | null;
     created_at: number;
     deleted_at: number | null;
   }>,
@@ -2095,6 +2096,7 @@ export function cloudComputerTruthFromRows(
         status: row.status,
         status_changed_at: row.status_changed_at,
         idle_deleting_at: row.idle_deleting_at ?? null,
+        signed_out_at: row.signed_out_at ?? null,
       },
     ]),
   );
@@ -2109,9 +2111,9 @@ export function cloudComputerTruthFromRows(
 async function cloudComputerTruth(env: Pick<Env, "DB">, userId: string): Promise<Map<string, CloudTruthRow>> {
   try {
     const rows = (await env.DB.prepare(`
-      select machine_key, status, status_changed_at, idle_deleting_at from cloud_computers
-       where user_id = ? and deleted_at is null and machine_key is not null
-       order by created_at
+      select c.machine_key, c.status, c.status_changed_at, c.idle_deleting_at, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c
+       where c.user_id = ? and c.deleted_at is null and c.machine_key is not null
+       order by c.created_at
     `).bind(userId).all<CloudTruthRow>()).results ?? [];
     return new Map(rows.map((row) => [row.machine_key.toLowerCase(), row]));
   } catch (error) {
@@ -2126,7 +2128,7 @@ async function cloudComputerTruth(env: Pick<Env, "DB">, userId: string): Promise
  * which every released client already reads as "asleep, wake to reach it".
  * `cloud.state` is additive, for clients that know it.
  */
-function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: T, cloud: Map<string, CloudTruthRow>): T & { cloud?: { state: CloudComputerState; stateAt: number } } {
+function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: T, cloud: Map<string, CloudTruthRow>): T & { cloud?: { state: CloudComputerState; stateAt: number; signedOut?: true } } {
   const row = cloud.get(machine.machineKey.toLowerCase());
   if (!row) return machine;
   const state = computerStateOf(row);
@@ -2144,7 +2146,7 @@ function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: 
         updateStateAt: null,
       }
       : {}),
-    cloud: { state, stateAt: row.status_changed_at },
+    cloud: { state, stateAt: row.status_changed_at, ...(row.signed_out_at != null ? { signedOut: true as const } : {}) },
   };
 }
 

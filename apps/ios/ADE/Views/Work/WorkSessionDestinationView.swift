@@ -3858,6 +3858,8 @@ struct WorkSessionDestinationContent: View {
           title: "Can't start computer",
           message: message
         )
+      case .signedOut(let signingIn):
+        CloudComputerSignedOutEmptyState(signingIn: signingIn, signIn: sessionCloudWakeAction)
       case .deleted:
         ADEEmptyStateView(
           symbol: "icloud.slash",

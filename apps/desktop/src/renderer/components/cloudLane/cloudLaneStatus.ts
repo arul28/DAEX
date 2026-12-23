@@ -18,6 +18,7 @@ import {
 } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
+  CLOUD_COMPUTER_SIGNED_OUT_SENTENCE,
   CLOUD_MAC_DRIVE_FILLING_NEXT,
   CLOUD_MAC_PHASE_LABEL,
   CLOUD_MAC_START_WORDS,
@@ -32,6 +33,7 @@ import {
   type CloudMacPhase,
 } from "../../../shared/cloudMac";
 import { cloudTierOfMachine, cloudTiers } from "../../../shared/cloudTiers";
+import { BRAND } from "../../../shared/brand";
 import { formatAgo } from "../../lib/format";
 import { usageLeftLevel } from "../usage/usageDesign";
 import { cloudLaneJobPresentation } from "./cloudLaneJobPresentation";
@@ -221,6 +223,7 @@ export function cloudLaneStatusModel(input: {
   const alerts: CloudLaneStatusLine[] = [];
   // The server's sentence for a computer it can't wake now; nothing here can start it.
   if (box?.unavailable) alerts.push({ key: "unavailable", text: box.unavailable, tone: "warn" });
+  else if (box?.signedOut) alerts.push({ key: "signed-out", text: `Signed out of ${BRAND.NAME}`, tone: "warn", hint: CLOUD_COMPUTER_SIGNED_OUT_SENTENCE });
   if (mac && macPhase && macPhase !== "running" && macPhase !== "stopped") {
     // Where the Mac is (waiting, starting, saving its drive), or why its start failed: the server's sentence.
     const sentence = cloudMacSentence(mac.mac);
@@ -275,12 +278,13 @@ export function cloudLaneStatusModel(input: {
         text: !isMac ? "Its disk and files are kept." : driveGb ? `Its ${driveGb} GB drive is kept: the lane, its chats and build caches.` : "Its drive is kept: the lane, its chats and build caches.",
         tone: null,
       },
-      {
+      // A signed-out computer takes no message: its alert says what to do.
+      ...(box?.signedOut ? [] : [{
         key: "start",
         text: isMac ? `Your next message starts it ${CLOUD_MAC_START_WORDS}.` : "Your next message wakes it.",
         detail: rateWhenOn ? whenOnText(rateWhenOn) : null,
         tone: null,
-      },
+      }]),
     ];
     const unpushed = alerts.findIndex((line) => line.key === "work");
     if (unpushed >= 0) restingLines.push(alerts.splice(unpushed, 1)[0]!);

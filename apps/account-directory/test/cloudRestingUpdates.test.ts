@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { statusChangeStatements, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { statusChangeStatements, withBotLinks, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import {
   automaticUpdateTarget,
   needsFailedUpdateRollbackOnWake,
@@ -110,6 +110,23 @@ describe("a wake update whose computer went to rest", () => {
     expect(updates).toEqual(["ade@70", "ade@70", "ade@60"]);
     expect(await computer()).toMatchObject({ template_version: "ade@60", update_state: "failed", update_reason: "rollback", update_failed_template: "ade@70" });
     expect(said("cloud.update_failed_rolling_back")).toBe(true);
+  });
+
+  it.each([
+    ["signed out: it started, so nothing is rolled back", { signedIn: false, sessionState: "signed_out" }, { template: "ade@70", state: null, signedOut: true }],
+    ["unable to read its sign-in: the version before may read it", { signedIn: false, sessionState: "unreadable" }, { template: "ade@60", state: "failed", signedOut: false }],
+    ["silent", null, { template: "ade@60", state: "failed", signedOut: false }],
+  ])("an updated computer that can't report is asked why, and is %s", async (_label, answer, expected) => {
+    await wake(NOW);
+    await setStatus("running", NOW + MINUTE, "seen_by_tick");
+    const asked = { ...provider, exec: async () => ({ exitCode: answer ? 0 : 1, stdout: answer ? JSON.stringify(answer) : "", stderr: "" }) };
+    await runCloudAutoUpdates(env, asked, [await computer()], NOW + UPDATE_BOOT_REPORT_MS);
+
+    expect(updates).toEqual(expected.template === "ade@60" ? ["ade@70", "ade@60"] : ["ade@70"]);
+    expect(await computer()).toMatchObject({ template_version: expected.template, update_state: expected.state });
+    expect(said("cloud.update_failed")).toBe(expected.state === "failed");
+    const listed = await withBotLinks(env, [await computer()]);
+    expect(listed[0]!.signed_out_at != null).toBe(expected.signedOut);
   });
 
   it("stops putting off an image that three wakes in a row never heard from", async () => {

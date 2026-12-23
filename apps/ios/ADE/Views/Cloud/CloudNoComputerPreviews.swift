@@ -18,6 +18,10 @@ enum CloudNoComputerPreviews {
       return AnyView(CloudChatFixture(state: .asleep))
     case "duo-cloud-chat-waking":
       return AnyView(CloudChatFixture(state: .waking))
+    case "duo-cloud-chat-signed-out":
+      return AnyView(CloudChatFixture(state: .signedOut(signingIn: false)))
+    case "duo-cloud-chat-signing-in":
+      return AnyView(CloudChatFixture(state: .signedOut(signingIn: true)))
     case "duo-cloud-chat-deleted":
       return AnyView(CloudChatFixture(state: .deleted))
     case "duo-cloud-chat-deleted-kept":
@@ -105,6 +109,8 @@ enum CloudNoComputerPreviews {
       return AnyView(CloudLaneStatusFixture(kind: .awake))
     case "duo-cloud-status-asleep":
       return AnyView(CloudLaneStatusFixture(kind: .asleep))
+    case "duo-cloud-status-signed-out":
+      return AnyView(CloudLaneStatusFixture(kind: .signedOut))
     case "duo-cloud-status-stopping":
       return AnyView(CloudLaneStatusFixture(kind: .stopping))
     case "duo-cloud-status-mac":
@@ -421,7 +427,7 @@ private struct CloudChatFixture: View {
         .padding(16)
       }
       .safeAreaInset(edge: .top, spacing: 0) {
-        CloudLaneStateLinesContent(state: state, deletingDays: deletingDays, deletingSizeLabel: cloudQueueSizeLabel(account: nil), deleted: shownDeleted, sizePick: sizePick)
+        CloudLaneStateLinesContent(state: state, deletingDays: deletingDays, deletingSizeLabel: cloudQueueSizeLabel(account: nil), deleted: shownDeleted, sizePick: sizePick, onRetryWake: {})
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
         composer
@@ -770,7 +776,7 @@ private struct CloudLaunchRowsFixture: View {
 /// sleep (no Wake) and a Mac. The account, the computer and its status read
 /// are seeded; nothing reaches an account server.
 private struct CloudLaneStatusFixture: View {
-  enum Kind { case awake, asleep, stopping, mac, held }
+  enum Kind { case awake, asleep, stopping, mac, held, signedOut }
   let kind: Kind
 
   @EnvironmentObject private var syncService: SyncService
@@ -830,6 +836,9 @@ private struct CloudLaneStatusFixture: View {
     switch kind {
     case .awake: status = "running"
     case .asleep, .held: status = "asleep"
+    case .signedOut:
+      status = "running"
+      extra = #","signedOut":true"#
     case .stopping: status = "stopping"
     case .mac:
       status = "running"

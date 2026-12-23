@@ -46,6 +46,7 @@ import {
   type CloudSurveyRewardRequest,
   type CloudSurveyRewardResult,
   type CloudSurveyRewardStatus,
+  type CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
 import {
   CLOUD_ACCESS_REFUSED,
@@ -472,6 +473,16 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         ...(options?.cause ? { cause: options.cause } : {}),
       };
       return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "running");
+    },
+
+    async signInInstance(id: string): Promise<CloudComputerSignInAnswer> {
+      const body = record(await request("POST", instancePath(id, "sign-in"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }));
+      const state = body?.state;
+      return {
+        // A state from a newer server is one to wait on.
+        state: state === "done" || state === "needs_approval" || state === "signing_in" ? state : "waking",
+        ...(typeof body?.approvalUrl === "string" ? { approvalUrl: body.approvalUrl } : {}),
+      };
     },
 
     async stopInstance(id: string): Promise<string> {

@@ -1033,12 +1033,86 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     return result;
   };
 
+  /**
+   * The approval of a wake. Waking an asleep computer uses credits like
+   * starting a lane, so an agent's approval, limits and saved always-allow
+   * rules come first. A computer already running or starting skips the card
+   * (plan mode is still declined).
+   */
+  const approveWake = async (
+    approval: ReturnType<typeof readApproval>,
+    { box, all }: Awaited<ReturnType<typeof resolveMachine>>,
+  ): Promise<void> => {
+    await outsideAgentCheck(approval, all.account);
+    const name = box.name ?? box.instanceId;
+    if (box.state === "running" || box.state === "starting") {
+      if (approval.by === "agent" && !approval.viaAdeMcp && approval.chatSessionId && deps.approvals) {
+        if ((await deps.approvals.permissionLevel(approval.chatSessionId)) === "plan") {
+          deps.approvals.notice(approval.chatSessionId, `${BRAND.NAME} said no to "Wake "${name}"" for this chat: plan mode changes nothing.`);
+          throw new CloudDeclined(`Wake "${name}": declined, because this chat is in plan mode.`);
+        }
+      }
+    } else {
+      const isMac = isCloudMacMachine(box);
+      const catalog = cloudCatalogOf(all.account);
+      const words = cloudUnitWords(all.account);
+      const kind = cloudMachineKindOf(box.type);
+      const free = !isMac && (box.shapeId ? cloudHoursRate(kind, box.shapeId, catalog) === 0 : box.hoursRate === 0);
+      if (approval.by === "agent" && !free && cloudOutOfHours(all.account)) {
+        throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
+      }
+      const offer = isMac ? cloudMacOfferOf(all.account) : null;
+      const macRate = offer
+        ? cloudMacRateText(offer, words, cloudAdsViewOf(all.account))
+        : "5 credits a minute · 4 with ads";
+      const specsLine = isMac
+        ? offer
+          ? `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}`
+          : `${CLOUD_MAC_NAME} · ${macRate}`
+        : [
+            describeCloudMachineSize(box, catalog),
+            box.shapeId
+              ? describeCloudHoursUse(kind, box.shapeId, catalog, words)
+              : box.hoursRate != null
+                ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.`
+                : "",
+          ].filter(Boolean).join(". ");
+      const boxLane = (box as CloudLaneMachine).lane ?? null;
+      await approve(approval, {
+        action: "spend",
+        title: isMac ? `Wake "${name}" (${CLOUD_MAC_NAME})` : `Wake "${name}" on ${BRAND.CLOUD_NAME}`,
+        question: `Wake "${name}"?`,
+        body: isMac
+          ? `${BRAND.NAME} wakes "${name}" (${CLOUD_MAC_NAME}). It uses ${macRate} while it runs.`
+          : `${BRAND.NAME} wakes "${name}" (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`,
+        confirm: isMac ? "Wake the Mac" : "Wake it",
+        ...(isMac ? { macStart: true } : { shape: box.shapeId ?? null }),
+        ...(free ? { usesHours: false as const } : {}),
+        personPlace: `Run it from a ${BRAND.NAME} chat, or wake it from Settings › ${BRAND.CLOUD_NAME}.`,
+        ...(boxLane
+          ? {
+              laneStart: {
+                os: isMac ? "mac" : "linux",
+                // Match project always-allow rules against the lane's own repository,
+                // never the calling brain's project (a scout may wake another repo's lane).
+                projectOrigin: boxLane.projectOrigin ?? null,
+                specsLine,
+                detailLine: null,
+                macOffered: Boolean(cloudMacOfferOf(all.account)),
+              },
+            }
+          : {}),
+      });
+    }
+  };
+
   const summary = (box: CloudMachine, catalog: CloudCatalog) => ({
     instanceId: box.instanceId,
     name: box.name,
     machineKey: box.machineKey,
     os: box.os ?? "linux",
     state: box.state,
+    ...(box.signedOut ? { signedOut: true as const } : {}),
     type: box.type,
     size: describeCloudMachineSize(box, catalog),
     shape: box.shapeId,
@@ -1163,6 +1237,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return {
         machine: { name: box.name, instanceId: box.instanceId, machineKey: box.machineKey },
         state: box.state,
+        ...(box.signedOut ? { signedOut: true as const } : {}),
         computer: status
           ? {
               status: status.status,
@@ -1182,80 +1257,36 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       return await runAction(box, { instanceId: box.instanceId, action: "sleep" });
     },
 
-    /**
-     * Waking an asleep computer uses credits like starting a lane (and the
-     * server refuses it at 0 credits), so agents check approval, limits and
-     * saved always-allow rules first. A computer already running or starting
-     * skips the card (plan mode is still declined).
-     */
+    /** The server refuses a wake at 0 credits; the approval is `approveWake`'s. */
     async wake(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box, all } = await resolveMachine(text(args, "machine"));
       const approval = readApproval(args);
-      await outsideAgentCheck(approval, all.account);
-      const name = box.name ?? box.instanceId;
-      if (box.state === "running" || box.state === "starting") {
-        if (approval.by === "agent" && !approval.viaAdeMcp && approval.chatSessionId && deps.approvals) {
-          if ((await deps.approvals.permissionLevel(approval.chatSessionId)) === "plan") {
-            deps.approvals.notice(approval.chatSessionId, `${BRAND.NAME} said no to "Wake "${name}"" for this chat: plan mode changes nothing.`);
-            throw new CloudDeclined(`Wake "${name}": declined, because this chat is in plan mode.`);
-          }
-        }
-      } else {
-        const isMac = isCloudMacMachine(box);
-        const catalog = cloudCatalogOf(all.account);
-        const words = cloudUnitWords(all.account);
-        const kind = cloudMachineKindOf(box.type);
-        const free = !isMac && (box.shapeId ? cloudHoursRate(kind, box.shapeId, catalog) === 0 : box.hoursRate === 0);
-        if (approval.by === "agent" && !free && cloudOutOfHours(all.account)) {
-          throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
-        }
-        const offer = isMac ? cloudMacOfferOf(all.account) : null;
-        const macRate = offer
-          ? cloudMacRateText(offer, words, cloudAdsViewOf(all.account))
-          : "5 credits a minute · 4 with ads";
-        const specsLine = isMac
-          ? offer
-            ? `${offer.cpu} CPU, ${offer.memoryGb} GB, ${offer.driveGb} GB drive · ${macRate}`
-            : `${CLOUD_MAC_NAME} · ${macRate}`
-          : [
-              describeCloudMachineSize(box, catalog),
-              box.shapeId
-                ? describeCloudHoursUse(kind, box.shapeId, catalog, words)
-                : box.hoursRate != null
-                  ? `Uses ${formatCloudHoursRate(box.hoursRate, words)} while awake.`
-                  : "",
-            ].filter(Boolean).join(". ");
-        const boxLane = (box as CloudLaneMachine).lane ?? null;
-        await approve(approval, {
-          action: "spend",
-          title: isMac ? `Wake "${name}" (${CLOUD_MAC_NAME})` : `Wake "${name}" on ${BRAND.CLOUD_NAME}`,
-          question: `Wake "${name}"?`,
-          body: isMac
-            ? `${BRAND.NAME} wakes "${name}" (${CLOUD_MAC_NAME}). It uses ${macRate} while it runs.`
-            : `${BRAND.NAME} wakes "${name}" (${specsLine || `${BRAND.CLOUD_NAME} computer`}).`,
-          confirm: isMac ? "Wake the Mac" : "Wake it",
-          ...(isMac ? { macStart: true } : { shape: box.shapeId ?? null }),
-          ...(free ? { usesHours: false as const } : {}),
-          personPlace: `Run it from a ${BRAND.NAME} chat, or wake it from Settings › ${BRAND.CLOUD_NAME}.`,
-          ...(boxLane
-            ? {
-                laneStart: {
-                  os: isMac ? "mac" : "linux",
-                  // Match project always-allow rules against the lane's own repository,
-                  // never the calling brain's project (a scout may wake another repo's lane).
-                  projectOrigin: boxLane.projectOrigin ?? null,
-                  specsLine,
-                  detailLine: null,
-                  macOffered: Boolean(cloudMacOfferOf(all.account)),
-                },
-              }
-            : {}),
-        });
-      }
+      await approveWake(approval, { box, all });
       // An outside agent's wake says so, and the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
       return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+    },
+
+    /**
+     * `daex cloud sign-in <machine>`: a computer that lost its DAEX sign-in
+     * gets a new one. It wakes a computer at rest first (the same approval as
+     * a wake) and restarts DAEX there, so it is refused for a computer that
+     * DAEX Cloud did not find signed out.
+     */
+    async computer_sign_in(rawArgs?: unknown) {
+      const args = record(rawArgs);
+      const { box, all } = await resolveMachine(text(args, "machine"));
+      if (!box.signedOut) {
+        throw new AdeExpectedError(`${BRAND.CLOUD_NAME} didn't find "${box.name ?? box.instanceId}" signed out, so there is nothing to sign in again. It checks a running computer that doesn't answer about every 10 minutes.`, "user");
+      }
+      const approval = readApproval(args);
+      await approveWake(approval, { box, all });
+      // An outside agent wakes it through the wake itself, which the server refuses on the free plan.
+      if (approval.by === "agent" && approval.viaAdeMcp && box.state !== "running" && box.state !== "starting") {
+        await runAction(box, { instanceId: box.instanceId, action: "wake", origin: "mcp" });
+      }
+      return await runAction(box, { instanceId: box.instanceId, action: "sign-in" });
     },
 
     async resize(rawArgs?: unknown) {

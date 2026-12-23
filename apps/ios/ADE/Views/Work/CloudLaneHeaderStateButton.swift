@@ -23,6 +23,7 @@ struct CloudLaneHeaderStateButton: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
   @State private var open = false
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -85,6 +86,8 @@ struct CloudLaneHeaderStateButton: View {
       word = "Reconnecting…"
     } else if isAwakeOffline {
       word = "Offline"
+    } else if case .signedOut(let signingIn)? = state {
+      word = signingIn ? "Signing in" : CloudMacWords.signedOutLabel
     } else if computer.unavailable != nil && power == .trouble {
       word = CloudMacWords.unavailableLabel
     } else {

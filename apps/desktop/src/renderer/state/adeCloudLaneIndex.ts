@@ -43,7 +43,7 @@ const LEGACY_CLOUD_COMPUTERS_STORAGE_KEY = "ade.cloudComputerIds.v1";
  * index puts that lane on another computer (a move's new computer, the
  * computer of an older launch).
  */
-export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true };
+export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true };
 
 /** A borrowed DAEX Cloud runner computer owned by a local chat (`runnerChatId`). */
 export type AdeCloudRunnerComputer = {
@@ -57,6 +57,7 @@ export type AdeCloudRunnerComputer = {
   macPhase?: CloudMacPhase;
   unsupported?: CloudComputerAction[];
   unavailable?: true;
+  signedOut?: true;
   updating?: true;
 };
 
@@ -174,9 +175,9 @@ function signature(
   runners: readonly AdeCloudRunnerComputer[],
 ): string {
   return [
-    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.updating ? 1 : 0].join("\u0001")),
-    ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}`),
-    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.updating ? 1 : 0}`),
+    ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.signedOut ? 1 : 0, computer.updating ? 1 : 0].join("\u0001")),
+    ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}`),
+    ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.state}\u0001${runner.os ?? ""}\u0001${runner.macPhase ?? ""}\u0001${runner.unsupported?.join(",") ?? ""}\u0001${runner.unavailable ? 1 : 0}\u0001${runner.signedOut ? 1 : 0}\u0001${runner.updating ? 1 : 0}`),
   ].join("\u0002");
 }
 
@@ -191,6 +192,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
       instanceId: machine.instanceId,
       machineKey: machine.machineKey?.trim() || null,
       ...((machine as CloudLaneMachine).lane ? { hasLane: true as const } : {}),
+      ...(machine.signedOut ? { signedOut: true as const } : {}),
     }))
     .sort((a, b) => a.instanceId.localeCompare(b.instanceId));
   const runners: AdeCloudRunnerComputer[] = machines
@@ -208,6 +210,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
         ...(macPhase ? { macPhase } : {}),
         ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
         ...(machine.unavailable ? { unavailable: true as const } : {}),
+        ...(machine.signedOut ? { signedOut: true as const } : {}),
         ...(machine.update?.state === "updating" || machine.status === "updating" ? { updating: true as const } : {}),
       };
     })

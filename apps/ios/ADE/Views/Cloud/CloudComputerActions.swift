@@ -55,6 +55,25 @@ final class CloudComputerActions: ObservableObject {
   }
 }
 
+/// "Sign in again" on a computer that lost its DAEX sign-in, from any screen:
+/// it wakes if it rests, takes a new sign-in, and its DAEX restarts. Takes up
+/// to a few minutes; a toast says how it went. `name` is the lane's or the
+/// computer's.
+@MainActor
+func signInCloudComputerAgain(instanceId: String, name: String, sync: SyncService) async {
+  guard !CloudComputerActions.shared.isRunning(instanceId) else { return }
+  await cloudNotePersonStart(instanceId: instanceId)
+  guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { try await $0.signInComputer(instanceId: instanceId) }) else { return }
+  if outcome.ok { ADEHaptics.success() } else { ADEHaptics.error() }
+  if let url = outcome.approvalUrl { _ = await UIApplication.shared.open(url) }
+  CloudLaneActions.shared.toast = ADEToastMessage(
+    text: outcome.approvalUrl != nil ? "Approve the sign-in of \(name)" : outcome.ok ? "\(name) is signed in" : "Couldn't sign in \(name)",
+    kind: outcome.ok ? .success : .failure,
+    detail: cloudPhoneWords(outcome.message)
+  )
+  await sync.refreshCloudServerInstances()
+}
+
 /// What the Clear caches and Free computer confirms say, on every screen.
 enum CloudComputerActionWords {
   static func clearTitle(_ name: String) -> String { "Clear caches on \(name)?" }

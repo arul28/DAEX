@@ -282,8 +282,9 @@ struct CloudSessionCopyScreen: View {
     let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
     let onMac = instance?.isMac == true
     return VStack(spacing: 6) {
-      if let unavailable = instance?.unavailable ?? (instance?.macDriveLost == true ? CloudMacWords.sentence(instance?.mac) : nil) {
-        Text(unavailable)
+      let signedOut = instance?.signedOut == true
+      if let blocked = instance?.unavailable ?? (instance?.macDriveLost == true ? CloudMacWords.sentence(instance?.mac) : signedOut ? CloudMacWords.signedOutSentence : nil) {
+        Text(blocked)
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -299,7 +300,7 @@ struct CloudSessionCopyScreen: View {
       } label: {
         HStack(spacing: 6) {
           if waking { ProgressView().controlSize(.small).tint(.white) }
-          Text(instance?.macStopping == true ? "Stopping the Mac…" : waking ? (onMac ? "Starting the lane's Mac…" : "Waking the lane's computer…") : (onMac ? "Start to use it" : "Wake to use it"))
+          Text(signedOut ? (waking ? "Signing in the computer…" : CloudMacWords.signInLabel) : instance?.macStopping == true ? "Stopping the Mac…" : waking ? (onMac ? "Starting the lane's Mac…" : "Waking the lane's computer…") : (onMac ? "Start to use it" : "Wake to use it"))
         }
         .frame(maxWidth: .infinity)
       }
@@ -338,6 +339,11 @@ struct CloudSessionCopyScreen: View {
     guard let fleetKey, !waking else { return }
     waking = true
     wakeError = nil
+    if let box = syncService.cloudServerInstance(fleetKey: fleetKey), box.signedOut {
+      await signInCloudComputerAgain(instanceId: box.id, name: box.laneName ?? "The computer", sync: syncService)
+      waking = false
+      return
+    }
     let up = await syncService.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
     waking = false
     if up {
@@ -398,7 +404,7 @@ func workCloudRestingMoveTarget(session: TerminalSessionSummary, title: String, 
     return WorkCloudRestingMoveTarget(sessionId: session.id, title: title, fleetKey: fleetKey, deleted: false)
   case .deleted?:
     return WorkCloudRestingMoveTarget(sessionId: session.id, title: title, fleetKey: fleetKey, deleted: true)
-  case .awake?, .waking?, .refused?, nil:
+  case .awake?, .waking?, .refused?, .signedOut?, nil:
     return nil
   }
 }

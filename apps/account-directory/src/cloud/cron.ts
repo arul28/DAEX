@@ -30,6 +30,7 @@ import { runPlanLimitChecks } from "./planCleanup";
 import { enforceBlocksInTick } from "./safety";
 import { computersJoiningLaunches } from "./launches";
 import { computersInJobs } from "./jobs";
+import { isSignedOut } from "./computerSignIn";
 import { runCloudAutoUpdates, updateBootStatements } from "./updates";
 import {
   withBotLinks,
@@ -582,6 +583,8 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
     && (joining ? !joining.has(computer.instance_id) : computer.last_seen_at != null);
   await runWithConcurrency(unseen.filter(sleeps), 4, async (computer) => {
     try {
+      // It may run and only be signed out: asked while it is awake, so its person reads that and not "offline".
+      await isSignedOut(env, provider, computer, now);
       const status = await provider.sleepInstance(computer.instance_id, "no_check_in");
       const statements = statusChangeStatements(env, computer, status, now, "no_check_in");
       if (statements.length) await env.DB.batch(statements);

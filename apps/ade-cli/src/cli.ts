@@ -6090,6 +6090,8 @@ ${ASC_HELP}`,
     $ daex cloud wake <machine> --wait [--timeout 5m]
                                                     Wake and wait until the computer accepts work. Shows
                                                     resumed memory or cold boot. Exit 1 if it doesn't in time
+    $ daex cloud sign-in <machine>                For a computer that shows "signed out": sign it in to ${BRAND.NAME}
+                                                    again. Wakes it if it rests; ${BRAND.NAME} there restarts
     $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
                                                     answer, resumed or cold boot. Wakes nothing (agents may run it)
     $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
@@ -6116,7 +6118,7 @@ ${ASC_HELP}`,
     $ daex lanes create --machine cloud --name <n>  The lane alone on its own new computer, no chat
 
   daex cloud alone is daex cloud status. status, list, hours, limits (reading
-  them), invite, sleep, wake, the reads of lanes, chats, sessions, backups,
+  them), invite, sleep, wake, sign-in, the reads of lanes, chats, sessions, backups,
   jobs and project, and lanes keep are the account's and work from any folder;
   the rest run in this folder's project. A new lane is refused at
   once when status says no new lane can start, with the same sentence.
@@ -26001,6 +26003,10 @@ function buildCloudPlan(args: string[]): CliPlan {
       if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
       return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
     }
+    // A computer that lost its DAEX sign-in: a new one, asked for until it is in (a few minutes).
+    case "sign-in":
+    case "signin":
+      return cloudStep("sign-in", "computer_sign_in", { machine: target() }, "cloud-result", true);
     case "health":
     case "doctor":
       return machineHealthPlan(target(), "cloud-health");

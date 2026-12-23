@@ -32,11 +32,12 @@ import { cloudLaneJobFor, openCloudLaneJobBar, useCloudLaneJobs } from "./cloudL
 import { cloudLanePower, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
 import { cloudLaneJobGrowsDiskOnly, cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import { useLaneSetupStatusLine } from "../../state/chatLaunchStore";
-import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction } from "../../../shared/cloudMac";
+import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction } from "../../../shared/cloudMac";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
 import { forgetCloudComputerStatus, useCloudComputerStatus, useOpenOnlyLivePoll } from "./useCloudComputerStatus";
 import { cloudLanePendingPower, holdCloudLanePendingPower, useCloudLanePendingPower } from "./cloudLanePendingPower";
+import { signInCloudComputerAgain } from "./cloudSignInAgain";
 import { useCloudLaneAwakeWatch } from "./cloudLaneAwakeWatch";
 import { CloudMachineCard, useCardClock, type CloudMachineCardActions } from "./machineCard/CloudMachineCard";
 import { CardItemRole, DuskPill } from "./machineCard/CloudMachineCardParts";
@@ -53,7 +54,7 @@ type CloudPillSubject =
 
 function subjectComputer(subject: CloudPillSubject): Pick<
   AdeCloudLaneComputer,
-  "instanceId" | "machineKey" | "state" | "os" | "macPhase" | "unsupported" | "unavailable" | "updating"
+  "instanceId" | "machineKey" | "state" | "os" | "macPhase" | "unsupported" | "unavailable" | "signedOut" | "updating"
 > {
   return subject.kind === "lane" ? subject.computer : subject.runner;
 }
@@ -136,6 +137,8 @@ function CloudComputerHeaderPill({
     : `${subject.displayName}'s ${os === "mac" ? "Mac" : "computer"}`;
   const idle = account?.dueForDeletion?.find((entry) => entry.instanceId === computer.instanceId) ?? null;
   const held = heldIdleEntry(idle);
+  // A chat on it that is online now is newer than the list read that said so.
+  const signedOut = computer.signedOut === true && (isRunner || !(scope.isRemote && scope.online));
   const basePower: CloudLanePower = deletingRunner
     ? "stopping"
     : (pendingPower ?? cloudLanePower({
@@ -151,7 +154,7 @@ function CloudComputerHeaderPill({
   const settling = power === "waking" || power === "stopping";
   const baseStateWord = deletingRunner
     ? "Deleting…"
-    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true });
+    : cloudPillStateWord({ os, power: basePower, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true, signedOut });
   const stateWord = !deletingRunner && jobTransitioning && activeJob
     ? activeJob.phase === "waiting"
       ? "Changes when idle"
@@ -166,9 +169,10 @@ function CloudComputerHeaderPill({
       ? `${baseStateWord} · ${jobToLabel}`
       : baseStateWord;
   const noun = os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
-  const alert = idle ? (held ? "crit" : "warn") : undefined;
+  const alert = idle ? (held ? "crit" : "warn") : signedOut ? "warn" : undefined;
   const title = [
     `${noun} · ${stateWord}`,
+    signedOut ? CLOUD_COMPUTER_SIGNED_OUT_SENTENCE.replace(/\.$/, "") : null,
     idle ? (held ? heldIdleSentences(held, Date.now()) : `It will be ${idleCleanupWhen(idle.deletesAt, Date.now())} because it isn't used`) : null,
   ].filter(Boolean).join(". ");
 
@@ -205,8 +209,8 @@ function CloudComputerHeaderPill({
         power={power}
         alert={alert}
         label={isRunner
-          ? `${BRAND.CLOUD_NAME} ${os === "mac" ? "Mac " : ""}runner: ${stateWord}${idle ? ". Needs a look" : ""}`
-          : `${noun} of ${subject.displayName}: ${stateWord}${idle ? ". Needs a look" : ""}`}
+          ? `${BRAND.CLOUD_NAME} ${os === "mac" ? "Mac " : ""}runner: ${stateWord}${alert ? ". Needs a look" : ""}`
+          : `${noun} of ${subject.displayName}: ${stateWord}${alert ? ". Needs a look" : ""}`}
         title={title}
       />
       {menu.open ? (
@@ -324,7 +328,8 @@ function CloudLaneStatusMenu({
   const life = cloudLaneChangesAvailable();
   const held = heldIdleEntry(idle);
   const allows = (action: CloudComputerAction) => cloudMachineAllows(box ?? computer, action);
-  const startable = !deletingRunner && (mac
+  const signedOut = model.alerts.some((line) => line.key === "signed-out");
+  const startable = !deletingRunner && !signedOut && (mac
     ? (power === "asleep" || (macPhase === "start_failed" && power === "trouble")) && !box?.unavailable && !computer.unavailable
     : power === "asleep");
   const updating = box?.update?.state === "updating" || box?.status === "updating" || computer.updating === true;
@@ -403,6 +408,9 @@ function CloudLaneStatusMenu({
 
   const actions: CloudMachineCardActions = {
     onWake: startable ? run(onWake) : undefined,
+    onSignIn: signedOut && !deletingRunner && power !== "waking" && power !== "stopping"
+      ? run(() => void signInCloudComputerAgain(computer.instanceId, targetPhrase))
+      : undefined,
     onSleep: !deletingRunner && power === "awake" && !model.changing ? run(sleepNow) : undefined,
     onResize: !deletingRunner && (life || cloudLaneMovesAvailable()) && !model.changing && allows("resize") ? run(onSize) : undefined,
     onGrowDisk: !deletingRunner && cloudLaneGrowDiskOffered({ machine: box, mac, ready: power !== "trouble" && box?.state !== "deleting", changing: model.changing }) ? run(onGrowDisk) : undefined,
@@ -465,6 +473,7 @@ function CloudLaneStatusMenu({
               account,
               updating,
               unavailable: box?.unavailable != null || computer.unavailable === true,
+              signedOut,
             }}
             model={model}
             idle={idle}

@@ -31,6 +31,8 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
+import { computersInJobs } from "./jobs";
+import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots, touchSnapshotUsedStatement } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
@@ -90,6 +92,7 @@ import {
   CLOUD_MAC_START_FAILED_SENTENCES,
   CLOUD_MAC_UNSUPPORTED_SENTENCES,
   type CloudComputerAction,
+  type CloudComputerSignInAnswer,
   cloudAutoSizeRefusalSentence,
   computerLimitSentence,
   overPlanLimitsMoveSentence,
@@ -737,7 +740,7 @@ const MAC_REFUSED_ROUTES: Readonly<Record<string, CloudComputerAction>> = {
 };
 
 /** The instance actions that start, restart or wake the computer. */
-const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST update", "POST resize", "POST move", "POST free"]);
+const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST sign-in", "POST update", "POST resize", "POST move", "POST free"]);
 
 /**
  * Writes the status from a provider answer, on change only. A wake (a person's
@@ -2078,6 +2081,29 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   return json({ status });
 }
 
+/**
+ * "Sign in again" on a computer that lost its DAEX sign-in (`computerSignIn.ts`),
+ * one step for each request: the client asks again until `done`. A resting
+ * computer wakes first, by the rules of a person's start.
+ */
+async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext): Promise<Response> {
+  if (!isMeteredStatus(computer.status)) {
+    const started = await handleStart(request, env, computer, provider, ctx);
+    return started.ok ? json({ state: "waking" } satisfies CloudComputerSignInAnswer) : started;
+  }
+  const refused = await idleUseRefusal(env, computer, ctx.now);
+  if (refused) return refused;
+  // Its launch, move or copy signs it in: a second code would end the first.
+  const settingUp = await env.DB.prepare("select 1 as busy from cloud_launches where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'retrying') limit 1")
+    .bind(computer.instance_id).first();
+  if (settingUp || (await computersInJobs(env)).has(computer.instance_id)) {
+    return fail("computer_busy", "This computer is still being set up, moved or copied. Try again when that is done.", 409);
+  }
+  if (computer.status !== "running") return json({ state: "waking" } satisfies CloudComputerSignInAnswer);
+  const answer = await signInComputer(env, provider, computer, ctx.now);
+  return answer.state === "failed" ? fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503) : json(answer satisfies CloudComputerSignInAnswer);
+}
+
 async function handleStop(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<Response> {
   const status = await provider.stopInstance(computer.instance_id, "user");
   await recordStatus(env, computer, status, now, "user");
@@ -2653,6 +2679,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     return slept;
   },
   "POST start": handleStart,
+  "POST sign-in": handleSignIn,
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
   // The computer asks whether it should update itself (its idle step), and reports in after each brain start.

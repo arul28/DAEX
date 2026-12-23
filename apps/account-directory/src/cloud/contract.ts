@@ -559,6 +559,12 @@ export type CloudInstance = {
   updatedAt?: number | null;
   /** Why the last update failed, one plain sentence; null unless `updateState` is `failed`. */
   updateError?: string | null;
+  /**
+   * It runs, but lost its DAEX sign-in, so it can't check in and reads as
+   * offline: `POST /cloud/instances/:id/sign-in` signs it in again. Only ever
+   * `true`; absent otherwise, and from an older server.
+   */
+  signedOut?: true;
   /*
    * ADE's own use facts (`diskUsage.ts`), from the computer's own reports and
    * the meter. Servers before them leave them out.
@@ -1054,6 +1060,18 @@ export type CloudUpdateChannel = "stable" | "beta";
 export type CloudUpdateState = "updating" | "failed";
 /** Why an update started: a person, the idle computer itself, a wake of a resting computer, the cron while it slept, or the rollback. */
 export type CloudUpdateReason = "manual" | "idle" | "asleep" | "wake" | "rollback" | "wake_rollback";
+
+/**
+ * `POST /cloud/instances/:id/sign-in`: one step of signing a computer in
+ * again. Ask again every few seconds until `done`: the same request wakes the
+ * computer, hands it its sign-in once, and reads how far it is.
+ */
+export type CloudComputerSignInState = "waking" | "signing_in" | "needs_approval" | "done";
+export type CloudComputerSignInAnswer = {
+  state: CloudComputerSignInState;
+  /** With `needs_approval`: the page where the person approves the sign-in. */
+  approvalUrl?: string;
+};
 
 /** `GET /cloud/instances/:id/update-check`: whether the computer should update itself now. */
 export type CloudUpdateCheck = {

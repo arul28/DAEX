@@ -266,6 +266,11 @@ export type ComputerRow = {
    */
   runner_chat_id?: string | null;
   runner_project_origin?: string | null;
+  /**
+   * When it was found signed out of DAEX, null once it checked in after that (migration 0146, `computerSignIn.ts`).
+   * Kept in `cloud_computer_sign_ins`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   */
+  signed_out_at?: number | null;
   /** `freed`, `inactive`, `idle_cleanup` or `plan_limit` while a delete that keeps the lane runs: closing the row writes the lane's row. */
   lane_keep_reason?: string | null;
   /** Use facts (migration 0022, `diskUsage.ts`): the last disk measure, as JSON, and when it was taken. */
@@ -858,20 +863,28 @@ export async function claimEvery(env: CloudDb, key: string, everyMs: number, now
 
 /* ---- Computers ---- */
 
+/** SQL: when the computer `c` was found signed out (`computerSignIn.ts`); null once it checked in after that. */
+export const SIGNED_OUT_AT_SQL = `(
+  select s.signed_out_at from cloud_computer_sign_ins s
+  where s.instance_id = c.instance_id and not exists (
+    select 1 from machines m where m.user_id = c.user_id and m.machine_key = c.machine_key and m.last_seen_at > s.signed_out_at
+  )
+)`;
+
 /**
  * Puts each computer's bot link (`cloud_bot_computers`, migration 0096, `botComputers.ts`) on its row as
  * `bot_id` / `bot_project_origin`, in one read. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at">>,
 >(
   env: CloudDb,
   rows: T[],
 ): Promise<T[]> {
   if (rows.length === 0) return rows;
   const idsJson = JSON.stringify([...new Set(rows.map((row) => row.instance_id))]);
-  const [botRes, runnerRes] = await Promise.all([
+  const [botRes, runnerRes, signedOutRes] = await Promise.all([
     env.DB.prepare("select instance_id, bot_id, bot_project_origin from cloud_bot_computers where instance_id in (select value from json_each(?))")
       .bind(idsJson).all<{ instance_id: string; bot_id: string; bot_project_origin: string | null }>(),
     env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
@@ -884,9 +897,17 @@ export async function withBotLinks<
         reportCloudFailure("cloud.runner_links_read_failed", { message });
         throw error;
       }),
+    // A fact to show, so a failed read never fails the caller's.
+    env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`)
+      .bind(idsJson).all<{ instance_id: string; signed_out_at: number | null }>()
+      .catch((error: unknown) => {
+        reportCloudFailure("cloud.signed_out_read_failed", { message: error instanceof Error ? error.message : String(error) });
+        return { results: [] as Array<{ instance_id: string; signed_out_at: number | null }> };
+      }),
   ]);
   const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
   const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
+  const signedOutById = new Map((signedOutRes.results ?? []).map((row) => [row.instance_id, row.signed_out_at]));
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
@@ -894,13 +915,14 @@ export async function withBotLinks<
     const runner = runnerById.get(row.instance_id);
     row.runner_chat_id = runner?.chat_id ?? null;
     row.runner_project_origin = runner?.project_origin ?? null;
+    row.signed_out_at = signedOutById.get(row.instance_id) ?? null;
   }
   return rows;
 }
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "bot_id" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1413,6 +1435,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_instance_events where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id),
   ];
 }
 

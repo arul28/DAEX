@@ -37,7 +37,7 @@ export type BootIdentity = {
 
 export type BootKind = "resumed" | "cold" | "unknown";
 
-export type MachineHealthPhase = "ready" | "asleep" | "starting" | "running" | "unreachable" | "refused" | "timed_out";
+export type MachineHealthPhase = "ready" | "asleep" | "starting" | "running" | "signed_out" | "unreachable" | "refused" | "timed_out";
 
 export type MachineHealthReport = {
   machine: { name: string | null; instanceId: string | null; machineKey: string | null; selector: string };
@@ -138,11 +138,12 @@ function readState(value: unknown): CloudMachineState | null {
 
 /**
  * Where a computer that has not answered yet stands: a cloud computer by its
- * state (one this command woke reads as starting until it answers), a paired
- * machine as unreachable.
+ * state (one this command woke reads as starting until it answers), one that
+ * lost its DAEX sign-in as signed out, a paired machine as unreachable.
  */
 function phaseOf(cloud: Record<string, unknown> | null, state: CloudMachineState | null, source: MachineHealthSource): MachineHealthPhase {
   if (!cloud) return "unreachable";
+  if (cloud.signedOut === true) return "signed_out";
   if (state === "running") return "running";
   if (state === "starting" || source === "cloud-wake") return "starting";
   return "asleep";
@@ -271,6 +272,8 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
       return done;
     }
     const phase = phaseOf(cloud, state, plan.source);
+    // It can't answer until it signs in again, so a wait would only run out.
+    if (phase === "signed_out") return report({ phase, route: { ready: false, error: probed.error }, current: null });
     if (now() >= deadline) {
       return report({ phase: plan.waitMs > 0 ? "timed_out" : phase, route: { ready: probed.ready, error: probed.error }, current: probed.identity });
     }
@@ -332,6 +335,7 @@ export function formatMachineHealth(report: MachineHealthReport, nowMs = Date.no
     rows.push(`  before    ${[previous.version ? `v${previous.version}` : null, previous.pid != null ? `pid ${previous.pid}` : null].filter(Boolean).join(" · ")}`);
   }
   rows.push(`  sync      ${report.route.ready ? "answers" : report.route.error ? `no answer: ${report.route.error}` : "not asked (not running)"}`);
+  if (report.phase === "signed_out") rows.push(`  sign-in   lost. Run \`daex cloud sign-in ${report.machine.instanceId ?? report.machine.selector}\`.`);
   if (report.wake?.message && !report.ready) rows.push(`  wake      ${report.wake.message}`);
   return rows.join("\n");
 }

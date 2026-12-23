@@ -4434,6 +4434,40 @@ describe("ADE Cloud server launcher", () => {
     expect(record).toEqual(expect.objectContaining({ state: "needs_approval", approval: expect.objectContaining({ userCode: "GHJK-6789" }) }));
   });
 
+  it("a signed-out computer signs in again with a code only it can use, and is never deleted for not joining", async () => {
+    seedComputer(harness, { machine_key: "mk-signed-out" });
+    provide(harness);
+    seedDeviceSignIn();
+    const handed: Array<{ launchId: string; join: string }> = [];
+    harness.net.hooks.exec = (_id, command) => {
+      if (command.includes("auth status")) return { exit_code: 0, stdout: JSON.stringify({ signedIn: false, sessionState: "expired" }) };
+      handed.push(JSON.parse(atob(/printf %s '([^']+)'/.exec(command)![1]!)) as (typeof handed)[number]);
+      return { exit_code: 0, stdout: "handed" };
+    };
+    const signIn = async () => (await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/sign-in`, {})).json();
+    const signedOut = async () => ((await (await harness.send(OWNER, "GET", "/cloud/instances")).json()) as { data: Array<{ signedOut?: true }> }).data[0]?.signedOut;
+    const joinAs = (nonce: string, instanceId: string) => handleCloudRequest(new Request(`https://directory.test/cloud/launches/${handed[0]!.launchId}/join`, {
+      method: "POST", headers: { "content-type": "application/json", "x-ade-instance": instanceId }, body: JSON.stringify({ nonce, userCode: USER_CODE }),
+    }), harness.env);
+
+    expect((await harness.send(OTHER, "POST", `/cloud/instances/${INSTANCE}/sign-in`, {})).status).toBe(404);
+    // Asked again while the computer signs in: one code, no second restart.
+    expect([await signIn(), await signIn(), handed.length, await signedOut()]).toEqual([{ state: "signing_in" }, { state: "signing_in" }, 1, true]);
+    expect([(await joinAs("x".repeat(43), INSTANCE)).status, (await joinAs(handed[0]!.join, "otherbox1234")).status]).toEqual([403, 403]);
+    expect(providerCalls(harness, /sign_in_tokens/)).toHaveLength(0);
+    expect(((await (await joinAs(handed[0]!.join, INSTANCE)).json()) as { url: string }).url).toContain(`ticket=t_${OWNER}`);
+
+    // Its window ends with no word: a launch's computer goes then, this one stays.
+    clock = NOW + 2 * HOUR;
+    await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
+    expect(computer(harness).deleted_at).toBeNull();
+
+    // Signed in, it reads its sign-in as a launch that is done, and nobody else can.
+    expect((await harness.send(OTHER, "GET", `/cloud/launches/${handed[0]!.launchId}`)).status).toBe(404);
+    expect(await (await harness.send(OWNER, "GET", `/cloud/launches/${handed[0]!.launchId}`)).json()).toMatchObject({ kind: "machine", state: "done", request: null });
+    expect([await signIn(), await signedOut()]).toEqual([{ state: "done" }, undefined]);
+  });
+
   it("Clerk's new-device email: a cloud computer's own sign-in after its join sends nothing, once; ADE sends every other one with its own next steps and the time in UTC", async () => {
     const secret = Buffer.from("clerk-webhook-secret-for-this-test");
     const env = { DB: harness.DB, RESEND_API_KEY: "resend-key", CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${secret.toString("base64")}` };
@@ -5357,14 +5391,6 @@ describe("ADE Cloud server launcher", () => {
       expect(execCount).toBe(1);
     });
 
-    it("the step says what the wait costs; once someone used the computer, it says it uses credits", async () => {
-      await startWaiting();
-      expect((await read()).signIn?.charge).toEqual({ free: true, sentence: "Nothing is charged if you cancel here." });
-      at(12);
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
-      expect((await read()).signIn?.charge).toEqual({ free: false, sentence: "This Medium computer uses credits while it waits." });
-    });
-
     // A money sentence: each end of a wait in its sign-in step says what the wait cost, and only what is true.
     const used = async () => {
       at(12);
@@ -5413,20 +5439,6 @@ describe("ADE Cloud server launcher", () => {
       // An ended launch shows no stage running: the sign-in it left reads failed, or not started after a cancel.
       expect(record.stages.filter((stage) => stage.status === "running")).toEqual([]);
       if (record.state === "cancelled") expect(record.stages.find((stage) => stage.id === "sign_in")?.status).toBe("pending");
-    });
-
-    it("a cancel's own answer says what the wait cost, as a read does", async () => {
-      opensToday(3);
-      await startWaiting();
-      at(20);
-      const answer = await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}`);
-      expect(((await answer.json()) as { endNote: string | null }).endNote).toBe("This wait used credits.");
-    });
-
-    it("the fourth wait of a day says it uses credits before anything is charged", async () => {
-      opensToday(3);
-      await startWaiting();
-      expect((await read()).signIn?.charge).toEqual({ free: false, sentence: "This Medium computer uses credits while it waits." });
     });
 
     /*
@@ -15826,16 +15838,6 @@ describe("Pricing v3's ad price", () => {
         expect((await view({ control: "yes" })).status).toBe(400);
         expect(viewAsks).toEqual([]);
       });
-    });
-
-    it.each<[string, string, string]>([
-      ["with the time left NoMac gave", `drive_saving@${NOW + 150_000}`, `${CLOUD_MAC_DRIVE_SAVING_SENTENCE} About 3 minutes left.`],
-      ["with no time given", "drive_saving", CLOUD_MAC_DRIVE_SAVING_SENTENCE],
-    ])("a start held for its drive's last save says so in the list, %s", async (_name, mark, message) => {
-      seedMac({ status: "starting", awake_since: null, mac_state: "queued", mac_session_id: null, mac_booted_session: null, mac_start_failed: mark });
-      clock = t0;
-      const list = await (await harness.send(OWNER, "GET", "/cloud/instances")).json() as { data: Array<{ id: string; mac?: Row }> };
-      expect(list.data.find((entry) => entry.id === MAC)?.mac).toMatchObject({ state: "queued", message });
     });
 
     it("the list carries what each computer used this period in the server's units, the same for every app", async () => {

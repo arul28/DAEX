@@ -189,6 +189,13 @@ export function cloudMacIdlePriceText(phase: CloudMacPhase | null | undefined): 
 /** The state word for a computer the server can't wake or send to now (`CloudMachine.unavailable`). */
 export const CLOUD_COMPUTER_UNAVAILABLE_LABEL = "Not available";
 
+/** The state word, the reason and the way out for a computer that lost its DAEX sign-in (`CloudMachine.signedOut`). */
+export const CLOUD_COMPUTER_SIGNED_OUT_LABEL = "Signed out";
+export const CLOUD_COMPUTER_SIGNED_OUT_SENTENCE = `It can't run chats until it signs in to ${BRAND.NAME} again. Its files are safe.`;
+export const CLOUD_COMPUTER_SIGN_IN_LABEL = "Sign in again";
+/** Why a connect to a signed-out cloud computer fails. */
+export const CLOUD_COMPUTER_SIGNED_OUT_CONNECT = `This computer is signed out of ${BRAND.NAME}. Choose "${CLOUD_COMPUTER_SIGN_IN_LABEL}" in its menu.`;
+
 /** The short word for each phase: the state column, the header's mark, the phone's row. */
 export const CLOUD_MAC_PHASE_LABEL: Readonly<Record<CloudMacPhase, string>> = {
   queued: "Waiting for a Mac",

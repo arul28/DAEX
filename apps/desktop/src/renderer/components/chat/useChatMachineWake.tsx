@@ -12,6 +12,9 @@ import { Banner } from "../ui/notice";
 import { ipcErrorMessage } from "../../lib/format";
 import { BRAND } from "../../../shared/brand";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
+import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_COMPUTER_SIGN_IN_LABEL } from "../../../shared/cloudMac";
+import { useCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
+import { signInCloudComputerAgain } from "../cloudLane/cloudSignInAgain";
 
 export type ChatMachineWake = {
   /** The chat's machine is an ADE Cloud computer that is asleep, stopped, or coming up. */
@@ -26,6 +29,8 @@ export type ChatMachineWake = {
   cloud?: boolean;
   /** That computer's account key, when `cloud`; null when not known. */
   cloudMachineKey?: string | null;
+  /** The chat's cloud computer lost its DAEX sign-in and is out of reach: its id, for "Sign in again". */
+  signedOutInstanceId?: string | null;
   /** The chat's machine is a DAEX Cloud Mac: it stops and starts, never sleeps or wakes. */
   mac?: boolean;
   /** A wake from here is under way: the connect, then the wait to read online. */
@@ -227,12 +232,13 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   }, [wake]);
 
   const mac = box?.os === "mac";
+  const signedOutInstanceId = offline && !gone && box?.signedOut ? box.instanceId : null;
   const cloudMachineKey = !cloud || !targetId
     ? null
     : cloudConnectionMachineKey(targetId) ?? savedChatsMachineKey(targetId) ?? machineKey;
   const value = useMemo<ChatMachineWake>(
-    () => ({ resting, gone, cloud, cloudMachineKey, mac, waking, error, wake, wakeThen }),
-    [cloud, cloudMachineKey, error, gone, mac, resting, wake, wakeThen, waking],
+    () => ({ resting, gone, cloud, cloudMachineKey, signedOutInstanceId, mac, waking, error, wake, wakeThen }),
+    [cloud, cloudMachineKey, error, gone, mac, resting, signedOutInstanceId, wake, wakeThen, waking],
   );
   return <ChatMachineWakeContext.Provider value={value}>{children}</ChatMachineWakeContext.Provider>;
 }
@@ -261,7 +267,8 @@ export function useChatMachineWake(): ChatMachineWake {
 
 /**
  * The opened chat's line for a failed wake of its ADE Cloud computer (with
- * Try again). Asleep and waking states live in the top-right cloud indicator
+ * Try again), or for one that lost its DAEX sign-in (with Sign in again).
+ * Asleep and waking states live in the top-right cloud indicator
  * (`CloudLaneHeaderButton`), never as blocking banners over the chat
  * transcript, so cloud chats feel active at all times unless a wake actually
  * fails.
@@ -272,6 +279,27 @@ export function ChatMachineWakeBanner({ style }: {
   headerLaneId?: string | null;
 }) {
   const machine = useChatMachineWake();
+  const signedOutId = machine.signedOutInstanceId ?? null;
+  const signingIn = useCloudLanePendingPower(signedOutId) === "waking";
+  if (signedOutId) {
+    return (
+      <Banner
+        layout="inline"
+        style={style}
+        model={{
+          id: "chat-machine-signed-out",
+          tone: signingIn ? "info" : "warning",
+          busy: signingIn,
+          title: signingIn ? "Signing in this chat's computer…" : `This chat's computer is signed out of ${BRAND.NAME}`,
+          detail: signingIn ? "This takes a few minutes. You can leave this chat." : CLOUD_COMPUTER_SIGNED_OUT_SENTENCE,
+          report: false,
+          actions: signingIn
+            ? undefined
+            : [{ label: CLOUD_COMPUTER_SIGN_IN_LABEL, variant: "solid", onClick: () => void signInCloudComputerAgain(signedOutId, "this chat's computer") }],
+        }}
+      />
+    );
+  }
   if (machine.gone || !machine.resting || !machine.error) return null;
   return (
     <Banner

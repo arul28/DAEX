@@ -677,6 +677,11 @@ struct CloudLaneStatusSheet: View {
 
   private func powerAction(_ model: CloudLaneStatusModel, power: CloudLanePower, instance: CloudServerInstance, macPhase: CloudMacPhase?) -> PowerAction? {
     let mac = instance.isMac
+    // It lost its DAEX sign-in: that comes first, awake or not.
+    if instance.signedOut, instance.unavailable == nil, !instance.macDriveLost {
+      let signingIn = computerActions.isRunning(instance.id)
+      return PowerAction(title: signingIn ? "Signing in…" : CloudMacWords.signInLabel, symbol: "person.crop.circle.badge.checkmark", busy: signingIn) { wake() }
+    }
     // A Mac starts again with its drive; a lost drive can't, and one the server can't start now offers no start.
     let startable = mac
       ? (power == .asleep || (macPhase == .startFailed && power == .trouble)) && instance.unavailable == nil
