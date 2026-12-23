@@ -647,18 +647,6 @@
   color: #fff;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 22px 44px -26px rgba(255, 120, 90, 0.75);
 }
-.ade-bot-lock-close {
-  position: absolute;
-  top: 9px;
-  right: 9px;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  color: rgba(255, 255, 255, 0.72);
-}
-.ade-bot-lock-close:hover { color: #fff; background: rgba(255, 255, 255, 0.16); }
 .ade-bot-lock-clock {
   font: 600 54px/1 -apple-system, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
   letter-spacing: -0.035em;

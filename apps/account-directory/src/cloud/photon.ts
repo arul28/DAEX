@@ -148,6 +148,8 @@ export type PhotonMessage = {
   id: string;
   transport: string | null;
   spaceId: string;
+  /** Not a chat with one person. */
+  group: boolean;
   from: PhotonUser;
   /** The project's own line on a received message. */
   lineId: string | null;
@@ -206,6 +208,7 @@ export function photonEventOf(raw: unknown): PhotonEvent | null {
       id: text(message.id),
       transport: text(record(message.metadata).transport) || null,
       spaceId: text(record(message.space).id),
+      group: (text(record(message.space).kind) || "direct") !== "direct",
       from: { id: text(from.id), handle: text(from.handle), kind: text(from.kind) },
       lineId: text(record(message.receivedBy).id) || null,
       at: text(message.createdAt),

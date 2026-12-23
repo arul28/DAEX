@@ -206,14 +206,14 @@ enum BotsPreviewData {
     case "pending": return .pending(line)
     case "on": return .on(line)
     case "other": return .on(.init(botId: docsId, number: line.number, phoneLast4: line.phoneLast4, link: line.link))
-    default: return .off
+    default: return .off(nil)
     }
   }
 
   static func model(_ id: String) -> BotPageModel {
     let model = BotPageModel(botId: id)
     model.isFixture = true
-    if UserDefaults.standard.string(forKey: "scoutTexts") != nil { model.texts = texts }
+    if UserDefaults.standard.string(forKey: "scoutTexts") != nil { model.texting.texts = texts }
     model.identity = CtoPreviewData.snapshot.identity
     model.memory = CtoPreviewData.memory
     model.routines = CtoPreviewData.routines
@@ -395,14 +395,19 @@ struct BotSettingsPreviewScreen: View {
     )
     .onAppear {
       BotsPreviewData.loadStore()
-      model.texts = texts
+      model.texting.texts = texts
     }
   }
 }
 /// `-adePreviewScreen scout-texting-card -scoutTexts <off|pending|problem|on|other|flow>`:
 /// the texting setup card as the chat shows it. `flow` plays the whole setup.
 struct ScoutTextingCardPreview: View {
-  @State private var texts = BotsPreviewData.texts
+  @StateObject private var texting: ScoutTextsModel = {
+    let model = ScoutTextsModel()
+    model.isFixture = true
+    model.texts = BotsPreviewData.texts
+    return model
+  }()
 
   var body: some View {
     let bot = BotsPreviewData.bot(BotsPreviewData.releaseId)
@@ -412,7 +417,7 @@ struct ScoutTextingCardPreview: View {
         card: WorkScoutTextingCardModel(botId: bot.id, name: bot.name),
         busy: false,
         onDecline: {},
-        fixture: texts,
+        texting: texting,
         fixtureLook: bot.look
       )
       .padding(.horizontal, 14)
@@ -423,7 +428,7 @@ struct ScoutTextingCardPreview: View {
       guard UserDefaults.standard.string(forKey: "scoutTexts") == "flow" else { return }
       for (wait, kind) in [(16.0, "pending"), (5.0, "on")] {
         try? await Task.sleep(for: .seconds(wait))
-        texts = BotsPreviewData.texts(kind)
+        texting.texts = BotsPreviewData.texts(kind)
       }
     }
   }

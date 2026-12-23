@@ -39,10 +39,13 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     });
   }) as typeof fetch;
   let row: { botId: BotId; at: string } | null = { botId: SCOUT, at: "1" };
+  /** What the account says, before this computer has heard it. */
+  let news: typeof row = null;
   const start = () => {
     const texting = createBotTexting({
       texting: () => row,
-      isHere: () => true,
+      pull: async () => { if (news) row = news; return true; },
+      isHere: (botId) => botId === SCOUT,
       isDeleted: () => false,
       host: async () => ({ chat: chat as never, sessionId: CHAT, attachmentsDir: stateDir }),
       api: async () => ({
@@ -74,10 +77,19 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     words: () => sent.map((body) => ("text" in body ? body.text : body.kind)),
     /** A text or tap arrives; the row changes stamp, which reconnects and drains. */
     async arrive(event: Partial<CloudScoutTextEvent> & { id: string }) {
-      held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], at: "", ...event } as CloudScoutTextEvent);
+      held.set(`d-${event.id}`, { v: 1, type: "text", botId: SCOUT, text: "", files: [], ...event } as CloudScoutTextEvent);
       row = { botId: SCOUT, at: String(at += 1) };
       texting.refresh();
       await vi.waitFor(() => expect(held.size).toBe(0));
+    },
+    /** Texting moved to `botId`, and its first text beat the news to this computer. */
+    async moved(botId: BotId, event: { id: string; text: string }) {
+      news = { botId, at: "moved" };
+      held.set(`d-${event.id}`, { v: 1, type: "text", botId, files: [], ...event });
+      row = { botId: SCOUT, at: String(at += 1) };
+      texting.refresh();
+      await vi.waitFor(() => expect(row).toBe(news));
+      await new Promise((resolve) => setImmediate(resolve));
     },
     emit: (...events: Array<Record<string, unknown>>) => {
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
@@ -117,8 +129,17 @@ describe("texting a scout from its home computer", () => {
     scout.emit(read("t1"));
     scout.restart();
     await new Promise((resolve) => setImmediate(resolve));
+    // A restart before the answer left this computer still sends it.
     scout.emit(text("About an hour.", "m1"), done("turn-1"));
+    scout.restart();
     await vi.waitFor(() => expect(scout.words()).toEqual(["About an hour."]));
+  });
+
+  it("leaves a text for the scout that has just moved to another computer on the relay", async () => {
+    const scout = setup();
+    await scout.moved("bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" as BotId, { id: "t9", text: "hi, new scout" });
+    expect(scout.held.has("d-t9")).toBe(true);
+    expect(scout.chat.sendMessage).not.toHaveBeenCalled();
   });
 
   it("never asks or answers a card that only the person may answer by text", async () => {

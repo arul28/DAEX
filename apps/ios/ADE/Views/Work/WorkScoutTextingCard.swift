@@ -25,21 +25,24 @@ struct WorkScoutTextingCard: View {
   let card: WorkScoutTextingCardModel
   let busy: Bool
   let onDecline: @MainActor () async -> Void
-  /// Previews only: shown as it is, nothing is read or sent.
-  var fixture: ScoutTexts? = nil
-  var fixtureLook: BotLook? = nil
+  /// Previews only: the scout isn't in the store.
+  private let fixtureLook: BotLook?
 
+  @StateObject private var texting: ScoutTextsModel
   @ObservedObject private var store = BotsStore.shared
   @Environment(\.openURL) private var openURL
-  @Environment(\.scenePhase) private var scenePhase
-  @State private var texts: ScoutTexts?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var phone = ""
   @State private var changingNumber = false
-  @State private var working = false
-  @State private var error: String?
   @FocusState private var phoneFocused: Bool
 
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  init(card: WorkScoutTextingCardModel, busy: Bool, onDecline: @escaping @MainActor () async -> Void, texting: ScoutTextsModel? = nil, fixtureLook: BotLook? = nil) {
+    self.card = card
+    self.busy = busy
+    self.onDecline = onDecline
+    self.fixtureLook = fixtureLook
+    _texting = StateObject(wrappedValue: texting ?? ScoutTextsModel())
+  }
 
   private var bot: BotSummary? { store.bot(card.botId) }
   private var look: BotLook? { fixtureLook ?? bot?.look }
@@ -53,7 +56,7 @@ struct WorkScoutTextingCard: View {
   }
 
   private var step: Step {
-    switch fixture ?? texts {
+    switch texting.texts {
     case nil: return .loading
     case .hidden: return .closed
     case .off: return .number
@@ -64,25 +67,36 @@ struct WorkScoutTextingCard: View {
     }
   }
 
+  /// Why the last try didn't work, until they start another.
+  private var problem: ScoutTexts.Problem? {
+    switch step {
+    case .firstText(let line): return line.problem
+    case .number:
+      if phone.isEmpty, case .off(let problem) = texting.texts { return problem }
+      return nil
+    default: return nil
+    }
+  }
+
   /// What the scout says now. Nil: typing.
   private var words: String? {
-    if let error { return error }
-    if working { return nil }
+    if let error = texting.error { return error }
+    if texting.busy { return nil }
+    if let problem { return problem.line }
     switch step {
     case .loading: return nil
     case .closed: return "Texting isn't open to new people right now."
     case .on: return "There you are! Text me any time."
     case .number: return "What's your number? I'll only answer you."
-    case .firstText(let line): return line.problem?.line ?? "Now hit send in Messages."
+    case .firstText: return "Now hit send in Messages."
     case .elsewhere(let line): return "You're texting \(store.bot(line.botId)?.name ?? "another \(Brand.botNoun)"). Want me instead?"
     }
   }
 
   private var mood: BotAvatarState {
     if step == .on { return .done }
-    if error != nil { return .failed }
-    if case .firstText(let line) = step, line.problem != nil { return .failed }
-    return working ? .thinking : .idle
+    if texting.error != nil || problem != nil { return .failed }
+    return texting.busy ? .thinking : .idle
   }
 
   var body: some View {
@@ -112,7 +126,7 @@ struct WorkScoutTextingCard: View {
       TextingCloseButton(label: "Not now") { Task { await onDecline() } }.disabled(busy).padding(4)
     }
     .sensoryFeedback(.success, trigger: step == .on) { _, on in on }
-    .task(id: scenePhase) { await watch() }
+    .watchesTexting(texting)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Text \(name) from iMessage")
   }
@@ -128,12 +142,12 @@ struct WorkScoutTextingCard: View {
           .textContentType(.telephoneNumber)
           .focused($phoneFocused)
           .tint(.white)
-          .disabled(working)
+          .disabled(texting.busy)
           .accessibilityLabel("Your iPhone's number")
           .onChange(of: phone) { before, next in
             let shaped = workTypedPhoneNumber(before: before, next: next)
             if shaped != next { phone = shaped }
-            error = nil
+            texting.changeError = nil
           }
         Button {
           phoneFocused = false
@@ -172,12 +186,12 @@ struct WorkScoutTextingCard: View {
     return false
   }
 
-  private var canSend: Bool { !working && !phone.trimmingCharacters(in: .whitespaces).isEmpty }
+  private var canSend: Bool { !texting.busy && !phone.trimmingCharacters(in: .whitespaces).isEmpty }
 
   private func sentNumber(_ line: ScoutTexts.Line) -> some View {
     HStack(spacing: 10) {
       Button("Change") {
-        error = nil
+        texting.changeError = nil
         changingNumber = true
       }
       .buttonStyle(.plain)
@@ -194,67 +208,16 @@ struct WorkScoutTextingCard: View {
   private func bubbleButton(_ title: String, action: @escaping () -> Void) -> some View {
     Button(action: action) { Text(title).textBubble(mine: true) }
       .buttonStyle(.plain)
-      .disabled(working)
+      .disabled(texting.busy)
       .textBubbleArrival(mine: true, reduceMotion: reduceMotion)
-  }
-
-  /// Reads when the card shows or the app comes back, and every 3 s while the first text is awaited.
-  private func watch() async {
-    guard fixture == nil, scenePhase == .active else { return }
-    await read()
-    while !Task.isCancelled, case .pending = texts {
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
-      if !Task.isCancelled { await read() }
-    }
-  }
-
-  private func read() async {
-    do {
-      guard let client = await SyncService.shared?.cloudServerClient() else {
-        error = "Sign in to \(Brand.name) first."
-        return
-      }
-      guard let answer = try await client.scoutTexts() else {
-        error = "Update \(Brand.name) to text a \(Brand.botNoun)."
-        return
-      }
-      if !working { texts = answer }
-      error = nil
-    } catch is CancellationError {
-      return
-    } catch let failure {
-      // A failed re-read keeps the step on screen.
-      if texts == nil, !Task.isCancelled { error = Self.sentence(failure) }
-    }
   }
 
   /// One tap: sets it up, then opens Messages with the first text typed.
   private func setUp(phone: String?) {
-    guard !working, fixture == nil else { return }
-    working = true
-    error = nil
-    let photo = look.flatMap { ScoutContact.photo($0) }
-    Task { @MainActor in
-      defer { working = false }
-      do {
-        guard let client = await SyncService.shared?.cloudServerClient() else {
-          error = "Sign in to \(Brand.name) first."
-          return
-        }
-        let answer = try await client.setUpScoutTexts(botId: card.botId, name: name, phone: phone, photo: photo)
-        texts = answer
-        changingNumber = false
-        if case .pending(let line) = answer, let link = line.link {
-          openURL(link)
-          Task { await watch() }
-        }
-      } catch let failure {
-        error = Self.sentence(failure)
-      }
+    Task {
+      guard let answer = await texting.setUp(botId: card.botId, name: name, look: look, phone: phone) else { return }
+      changingNumber = false
+      if case .pending(let line) = answer, let link = line.link { openURL(link) }
     }
-  }
-
-  private static func sentence(_ error: Error) -> String {
-    (error as? CloudServerClient.Failure)?.scoutTextsSentence ?? error.localizedDescription
   }
 }

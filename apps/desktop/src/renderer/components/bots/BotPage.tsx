@@ -22,7 +22,7 @@ import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin } from "./useBotHomeProjectPin";
 import { useBotHome, type BotHomeView } from "./botHome";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
-import { askScoutForTexting, ScoutTextingAskContext } from "./BotTexting";
+import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
 import { BotSettings } from "./BotSettings";
 import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
@@ -508,20 +508,8 @@ function BotPageBody({
   })();
 
   // Texting is set up in the chat: the panel's note and Settings both ask there.
-  const askForTexting = useCallback(async () => {
-    if (!sessionId) return;
-    await askScoutForTexting(agentChat, sessionId);
-    navigate(botPath(botId));
-  }, [agentChat, botId, navigate, sessionId]);
-  // Not before its first chat, and not on a computer whose DAEX is too old to text.
-  const textingBlocked = home.offline
-    ? `${home.label} is off`
-    : !sessionId || (home.kind === "cloud" && !bot.status?.texts)
-      ? `Say hi to ${bot.name} first`
-      : home.kind === "machine" && !bot.status?.texts
-        ? `Update ${BRAND.NAME} on ${home.label} first`
-        : null;
-  const textingAsk = useMemo(() => ({ run: textingBlocked ? null : askForTexting, blocked: textingBlocked }), [askForTexting, textingBlocked]);
+  const openChat = useCallback(() => navigate(botPath(botId)), [botId, navigate]);
+  const textingAsk = useScoutTextingAsk(bot, home, sessionId, agentChat.send, openChat);
 
   const panel = (sheet: boolean) => (
     <BotSidePanel

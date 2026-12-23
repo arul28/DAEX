@@ -43,7 +43,7 @@ enum ScoutTexts: Equatable, Decodable {
   static let ask = "Set up texting so I can message you from iMessage."
 
   case hidden
-  case off
+  case off(Problem?)
   case pending(Line)
   case on(Line)
 
@@ -53,17 +53,18 @@ enum ScoutTexts: Equatable, Decodable {
   /// A state this app doesn't know shows nothing.
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
+    let problem = (try? c.decodeIfPresent(RawProblem.self, forKey: .problem)).flatMap { Problem(rawValue: $0.kind) }
     func line() throws -> Line {
       Line(
         botId: try c.decode(String.self, forKey: .botId),
         number: try c.decode(String.self, forKey: .number),
         phoneLast4: try c.decode(String.self, forKey: .phoneLast4),
         link: URL(string: try c.decode(String.self, forKey: .link)),
-        problem: (try? c.decodeIfPresent(RawProblem.self, forKey: .problem)).flatMap { Problem(rawValue: $0.kind) }
+        problem: problem
       )
     }
     switch try c.decode(String.self, forKey: .state) {
-    case "off": self = .off
+    case "off": self = .off(problem)
     case "pending": self = .pending(try line())
     case "on": self = .on(try line())
     default: self = .hidden
@@ -76,6 +77,9 @@ enum ScoutTexts: Equatable, Decodable {
     default: return nil
     }
   }
+
+  var isOff: Bool { if case .off = self { return true } else { return false } }
+  var awaitsFirstText: Bool { if case .pending = self { return true } else { return false } }
 
   /// The settings row's value for one scout.
   func rowValue(botId: String) -> String {
@@ -109,6 +113,120 @@ extension CloudServerClient {
   func turnOffScoutTexts() async throws -> ScoutTexts {
     try decode(ScoutTexts.self, from: try await send("DELETE", "cloud/scout-texts", timeout: 30))
   }
+}
+
+// MARK: - Reading and changing it
+
+/// Texting as the account server answers it: read, watched while the first
+/// text is awaited, and changed. Account data: no computer is asked or woken.
+@MainActor
+final class ScoutTextsModel: ObservableObject {
+  /// Nil until read.
+  @Published var texts: ScoutTexts?
+  /// A change (set up, switch, turn off) is on its way.
+  @Published private(set) var busy = false
+  /// Why the last change was refused, until the next one.
+  @Published var changeError: String?
+  /// Why there is nothing to show yet.
+  @Published private var readError: String?
+  /// The preview screens: nothing is read or sent.
+  var isFixture = false
+  /// Changes begun, so a read that started before one can't undo its answer.
+  private var changes = 0
+
+  var error: String? { changeError ?? (texts == nil ? readError : nil) }
+
+  /// A failed read keeps what was known.
+  func read() async {
+    guard !isFixture, !busy else { return }
+    let before = changes
+    do {
+      let client = try await accountClient()
+      let answer = try await client.scoutTexts()
+      guard before == changes else { return }
+      if let answer {
+        if answer != texts { texts = answer }
+      } else {
+        readError = "Update \(Brand.name) to text a \(Brand.botNoun)."
+      }
+    } catch {
+      if !Task.isCancelled, texts == nil { readError = Self.sentence(error) }
+    }
+  }
+
+  /// Reads now, then every 3 s while the first text is awaited.
+  func watch() async {
+    await read()
+    while !isFixture, texts?.awaitsFirstText == true {
+      try? await Task.sleep(for: .seconds(3))
+      if Task.isCancelled { return }
+      await read()
+    }
+  }
+
+  /// `phone` nil moves texting to this scout and keeps the number. Nil when it was refused (`changeError`).
+  @discardableResult
+  func setUp(botId: String, name: String, look: BotLook?, phone: String?) async -> ScoutTexts? {
+    let photo = look.flatMap { ScoutContact.photo($0) }
+    return await change { try await $0.setUpScoutTexts(botId: botId, name: name, phone: phone, photo: photo) }
+  }
+
+  func turnOff() async {
+    await change { try await $0.turnOffScoutTexts() }
+  }
+
+  @discardableResult
+  private func change(_ call: (CloudServerClient) async throws -> ScoutTexts) async -> ScoutTexts? {
+    guard !isFixture, !busy else { return nil }
+    changes += 1
+    busy = true
+    changeError = nil
+    defer { busy = false }
+    do {
+      let answer = try await call(try await accountClient())
+      texts = answer
+      return answer
+    } catch {
+      changeError = Self.sentence(error)
+      return nil
+    }
+  }
+
+  private struct SignedOut: Error {}
+
+  private func accountClient() async throws -> CloudServerClient {
+    guard let client = await SyncService.shared?.cloudServerClient() else { throw SignedOut() }
+    return client
+  }
+
+  /// The server's own sentence, or what to do without one.
+  private static func sentence(_ error: Error) -> String {
+    switch error {
+    case is SignedOut: return "Sign in to \(Brand.name) first."
+    case CloudServerClient.Failure.refused(_, let message, _): return message
+    case CloudServerClient.Failure.server(_, let message?): return message
+    case CloudServerClient.Failure.unauthorized: return "Sign in to \(Brand.name) again."
+    default: return "Couldn't reach your \(Brand.name) account. Try again."
+    }
+  }
+}
+
+private struct TextingWatch: ViewModifier {
+  @ObservedObject var model: ScoutTextsModel
+  @Environment(\.scenePhase) private var scenePhase
+
+  private struct Key: Hashable { let active: Bool; let awaiting: Bool }
+
+  func body(content: Content) -> some View {
+    content.task(id: Key(active: scenePhase == .active, awaiting: model.texts?.awaitsFirstText == true)) {
+      if scenePhase == .active { await model.watch() }
+    }
+  }
+}
+
+extension View {
+  /// Reads texting when this shows or the app comes back, and every 3 s while the first text is awaited.
+  func watchesTexting(_ model: ScoutTextsModel) -> some View { modifier(TextingWatch(model: model)) }
 }
 
 // MARK: - The contact
@@ -175,17 +293,11 @@ private struct NewContactSheet: UIViewControllerRepresentable {
 
 struct BotTextingPage: View {
   let bot: BotSummary
-  @ObservedObject var model: BotPageModel
-  /// Asks the scout in its chat, and shows the chat.
-  @Environment(\.askScoutForTexting) private var ask
-  @Environment(\.scoutTextingBlocked) private var blocked
+  @ObservedObject var model: ScoutTextsModel
+  @Environment(\.scoutTextingAsk) private var ask
 
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = BotsStore.shared
   @Environment(\.openURL) private var openURL
-  @Environment(\.scenePhase) private var scenePhase
-  @State private var busy = false
-  @State private var error: String?
   @State private var confirmingOff = false
   @State private var addingContact = false
 
@@ -198,9 +310,9 @@ struct BotTextingPage: View {
       case .pending(let line), .on(let line): otherScout(line)
       case .hidden, nil: EmptyView()
       }
-      if let error { ADESettingsNotice(message: error, tone: .crit) }
+      if let error = model.error { ADESettingsNotice(message: error, tone: .crit) }
     }
-    .task(id: scenePhase) { await watch() }
+    .watchesTexting(model)
     .sheet(isPresented: $addingContact) {
       if let line = model.texts?.line {
         NewContactSheet(contact: ScoutContact.contact(bot, number: line.number)) { addingContact = false }
@@ -209,15 +321,15 @@ struct BotTextingPage: View {
     }
     .alert("Turn off texting?", isPresented: $confirmingOff) {
       Button("Cancel", role: .cancel) {}
-      Button("Turn off", role: .destructive) { run { try await $0.turnOffScoutTexts() } }
+      Button("Turn off", role: .destructive) { Task { await model.turnOff() } }
     } message: {
       Text("This number stops working. You can set it up again.")
     }
   }
 
   private func inChat(_ title: String) -> some View {
-    ADESettingsSection("Text \(bot.name) from iMessage", hint: blocked ?? "\(bot.name) sets it up with you in the chat.") {
-      wideButton(title, symbol: "message.fill", disabled: ask == nil) { ask?() }
+    ADESettingsSection("Text \(bot.name) from iMessage", hint: ask.blocked ?? "\(bot.name) sets it up with you in the chat.") {
+      wideButton(title, symbol: "message.fill", disabled: ask.run == nil) { ask.run?() }
     }
   }
 
@@ -225,123 +337,111 @@ struct BotTextingPage: View {
     VStack(alignment: .leading, spacing: 20) {
       wideButton("Text \(bot.name)", symbol: "message.fill") { if let link = line.link { openURL(link) } }
       ADESettingsRows {
-        ADESettingsValueRow(title: "Number", value: Self.shown(line.number), hint: "Works from your number ending in \(line.phoneLast4)")
+        ADESettingsValueRow(title: "Number", value: Self.shown(line.number), hint: line.problem?.line ?? "Works from your number ending in \(line.phoneLast4)")
         ADESettingsActionRow(title: "Add to Contacts", symbol: "person.crop.circle.badge.plus") { addingContact = true }
-        ADESettingsActionRow(title: busy ? "Turning off…" : "Turn off", symbol: "xmark.circle", destructive: true, disabled: busy) { confirmingOff = true }
+        ADESettingsActionRow(title: model.busy ? "Turning off…" : "Turn off", symbol: "xmark.circle", destructive: true, disabled: model.busy) { confirmingOff = true }
       }
     }
   }
 
   private func otherScout(_ line: ScoutTexts.Line) -> some View {
     let name = store.bot(line.botId)?.name ?? "another \(Brand.botNoun)"
-    return ADESettingsSection("You text \(name)", hint: blocked ?? "One \(Brand.botNoun) at a time. The number stays the same.") {
-      wideButton(busy ? "Switching…" : "Text \(bot.name) instead", disabled: blocked != nil) { moveHere() }
+    return ADESettingsSection("You text \(name)", hint: ask.blocked ?? "One \(Brand.botNoun) at a time. The number stays the same.") {
+      wideButton(model.busy ? "Switching…" : "Text \(bot.name) instead", disabled: ask.blocked != nil) {
+        Task { await model.setUp(botId: bot.id, name: bot.name, look: bot.look, phone: nil) }
+      }
     }
   }
 
   private func wideButton(_ title: String, symbol: String? = nil, disabled: Bool = false, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       HStack(spacing: 8) {
-        if busy { ProgressView().controlSize(.small).tint(.white) } else if let symbol { Image(systemName: symbol) }
+        if model.busy { ProgressView().controlSize(.small).tint(.white) } else if let symbol { Image(systemName: symbol) }
         Text(title)
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: bot.look.tintColor))
-    .disabled(disabled || busy)
-  }
-
-  /// Reads when the page opens or the app comes back, and every 3 s while the first text is awaited.
-  private func watch() async {
-    guard scenePhase == .active, !model.isFixture else { return }
-    await model.loadTexts(sync: syncPublishes.service)
-    while !Task.isCancelled, case .pending = model.texts {
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
-      if !Task.isCancelled { await model.loadTexts(sync: syncPublishes.service) }
-    }
-  }
-
-  private func moveHere() {
-    let photo = ScoutContact.photo(bot.look)
-    run { try await $0.setUpScoutTexts(botId: bot.id, name: bot.name, phone: nil, photo: photo) }
-  }
-
-  private func run(_ call: @escaping (CloudServerClient) async throws -> ScoutTexts) {
-    guard !busy, !model.isFixture else { return }
-    busy = true
-    error = nil
-    Task { @MainActor in
-      defer { busy = false }
-      do {
-        guard let client = await syncPublishes.service.cloudServerClient() else {
-          error = "Sign in to \(Brand.name) first."
-          return
-        }
-        model.texts = try await call(client)
-        if case .pending = model.texts { await watch() }
-      } catch let failure as CloudServerClient.Failure {
-        error = failure.scoutTextsSentence
-      } catch let failure {
-        error = failure.localizedDescription
-      }
-    }
+    .disabled(disabled || model.busy)
   }
 
   /// `+14155550142` as `+1 (415) 555-0142`; any other country as it is.
-  static func shown(_ number: String) -> String {
+  private static func shown(_ number: String) -> String {
     let digits = Array(number.dropFirst(2))
     guard number.hasPrefix("+1"), digits.count == 10 else { return number }
     return "+1 (\(String(digits[0..<3]))) \(String(digits[3..<6]))-\(String(digits[6...]))"
   }
 }
 
-extension CloudServerClient.Failure {
-  /// The server's own sentence, or what to do without one.
-  var scoutTextsSentence: String {
-    switch self {
-    case .refused(_, let message, _): return message
-    case .server(_, let message): return message ?? "Couldn't reach your \(Brand.name) account. Try again."
-    case .unauthorized: return "Sign in to \(Brand.name) again."
-    default: return "Couldn't reach your \(Brand.name) account. Try again."
+// MARK: - Asking the scout
+
+/// Asking the scout, in its chat, to set texting up: its card comes there.
+struct ScoutTextingAsk {
+  /// Nil while it can't be asked.
+  var run: (@MainActor () -> Void)?
+  /// Why not, in a few words.
+  var blocked: String?
+}
+
+extension ScoutTextingAsk {
+  /// `sessionId`: the scout's open chat. Not before its first chat, and not on
+  /// a computer whose DAEX is too old to text. Desktop twin: `useScoutTextingAsk`.
+  init(bot: BotSummary, home: BotHomeView, sessionId: String?, send: @escaping @MainActor (String) -> Void) {
+    let texts = bot.status?.texts == true
+    if home.offline {
+      blocked = "\(home.label) is off"
+    } else if sessionId == nil || (home.kind == .cloud && !texts) {
+      blocked = "Say hi to \(bot.name) first"
+    } else if !texts {
+      blocked = "Update \(Brand.name) on \(home.label) first"
+    } else if let sessionId {
+      run = { send(sessionId) }
+    }
+  }
+
+  /// Sends it as the person. The sentence to show when that didn't work.
+  @MainActor
+  static func send(_ sessionId: String, sync: SyncService) async -> String? {
+    do {
+      do {
+        try await sync.sendChatMessage(sessionId: sessionId, text: ScoutTexts.ask)
+      } catch where workChatErrorIndicatesActiveTurn(error) {
+        try await sync.steerChatSession(sessionId: sessionId, text: ScoutTexts.ask)
+      }
+      ADEHaptics.success()
+      return nil
+    } catch {
+      ADEHaptics.error()
+      return error.localizedDescription
     }
   }
 }
 
-// MARK: - Asking the scout
-
-private struct AskScoutForTextingKey: EnvironmentKey {
-  static let defaultValue: (@MainActor () -> Void)? = nil
-}
-
-private struct ScoutTextingBlockedKey: EnvironmentKey {
-  static let defaultValue: String? = nil
+private struct ScoutTextingAskKey: EnvironmentKey {
+  static let defaultValue = ScoutTextingAsk()
 }
 
 extension EnvironmentValues {
-  /// Why texting can't be set up here now, in a few words. Nil when it can.
-  var scoutTextingBlocked: String? {
-    get { self[ScoutTextingBlockedKey.self] }
-    set { self[ScoutTextingBlockedKey.self] = newValue }
-  }
-
-  /// Sends the scout "Set up texting…" as the person and shows its chat. Nil where its chat can't take it.
-  var askScoutForTexting: (@MainActor () -> Void)? {
-    get { self[AskScoutForTextingKey.self] }
-    set { self[AskScoutForTextingKey.self] = newValue }
+  var scoutTextingAsk: ScoutTextingAsk {
+    get { self[ScoutTextingAskKey.self] }
+    set { self[ScoutTextingAskKey.self] = newValue }
   }
 }
 
 /// The one-time note at the top of a scout's profile, until texting is on or it
 /// is closed: a lock screen with the scout's first text on it.
 struct BotTextingNote: View {
+  /// Set once it is closed: then nothing is read for it either.
+  static let dismissedKey = "ade.scouts.textingNote.dismissed"
+
   let bot: BotSummary
   let texts: ScoutTexts?
-  @Environment(\.askScoutForTexting) private var ask
+  @Environment(\.scoutTextingAsk) private var ask
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @AppStorage("ade.scouts.textingNote.dismissed") private var dismissed = false
+  @AppStorage(Self.dismissedKey) private var dismissed = false
   @State private var arrived = false
 
   var body: some View {
-    if let ask, !dismissed, texts == .off {
+    if let run = ask.run, !dismissed, texts?.isOff == true {
       VStack(spacing: 10) {
         TimelineView(.everyMinute) { timeline in
           Text(timeline.date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
@@ -349,7 +449,7 @@ struct BotTextingNote: View {
             .foregroundStyle(.white)
             .accessibilityHidden(true)
         }
-        Button(action: ask) {
+        Button(action: run) {
           VStack(alignment: .trailing, spacing: 10) {
             push
             Text("Set it up").textBubble(mine: true).padding(.trailing, 8)

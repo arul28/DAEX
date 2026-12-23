@@ -524,8 +524,9 @@ No notes, emails, or free-form strings are ever sent.
 
 **Texting a scout.** The account server sends `ade_scout_texts` with a closed
 `step`: `set_up`, `on`, `active_day` (a day with at least one text, so weekly
-use and spots in use can be read), `offline`, `warned` or `off` (with a closed
-`reason`). Never a phone number, a name or a word of a text.
+use and spots in use can be read), `offline`, `warned`, `off` (with a closed
+`reason`), `seats` (spots ran low or out) or `missed` (a day someone was not offered
+it because every spot was taken). Never a phone number, a name or a word of a text.
 
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`

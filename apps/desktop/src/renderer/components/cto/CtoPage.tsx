@@ -37,6 +37,7 @@ import { resolveCtoAvatarLook } from "./avatar/ctoAvatarLook";
 import { CtoLookProvider, ctoLookAccent, rememberCtoLook, type CtoDrawnLook } from "./ctoLook";
 import { updateBotRecord, useCtoBot } from "../bots/avatar/botLookRegistry";
 import { useScoutWorkspaceSettings } from "../bots/botSettingsSections";
+import { ScoutTextingAskContext } from "../bots/scoutTexts";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import { ProjectScoutSetup } from "../bots/ProjectScoutSetup";
 import { useBotsLoad } from "../../state/botsStore";
@@ -1146,6 +1147,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   };
 
   return (
+    <ScoutTextingAskContext.Provider value={ctoScoutSettings.textingAsk}>
     <CtoLookProvider look={look} botLook={botLook} cloudHome={homeOnCloud} homeOffline={offline}>
     <div
       ref={pageRootRef}
@@ -1246,6 +1248,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       ) : null}
     </div>
     </CtoLookProvider>
+    </ScoutTextingAskContext.Provider>
   );
 }
 

@@ -7,6 +7,7 @@ import { callerRelayFetch, type RelayEnv } from "./accountVault";
 import { captureScoutTexts, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_EDGE_PATHS,
+  CLOUD_SCOUT_TEXT_CHOICES,
   CLOUD_SCOUT_TEXT_FILE_MAX_BYTES,
   CLOUD_SCOUT_TEXT_MAX_CHARS,
   CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES,
@@ -33,7 +34,8 @@ import {
   type PhotonLine,
   type PhotonMessage,
 } from "./photon";
-import { keyedHash, openJson, sealJson, toBase64, userKeys } from "./seal";
+import { randomHex } from "../githubApp/seal";
+import { keyedHash, openJson, sealJson, userKeys } from "./seal";
 import { claimEvery, logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
 
 /**
@@ -77,7 +79,12 @@ const SETUP_MAX_BYTES = Math.ceil(CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES * 4 / 3) + 8_
 const OFFLINE_AFTER_MS = 3 * MINUTE_MS;
 /** The person hears "your computer is off" at most this often. */
 const OFFLINE_REPEAT_MS = 6 * 60 * MINUTE_MS;
-const CARD_MAX_TRIES = 4;
+/** The first tries are a minute apart; then one each half hour, for about half a day. */
+const CARD_QUICK_TRIES = 4;
+const CARD_MAX_TRIES = 30;
+const CARD_SLOW_RETRY_MS = 30 * MINUTE_MS;
+/** A setup still going after this died; the next one may start. */
+const SETUP_MAX_MS = 2 * MINUTE_MS;
 const MARK_KEEP_MS = 7 * DAY_MS;
 const ROWS_PER_TICK = 20;
 /** Matches the hook ids the relay and the apps make (`wh-` and 18 hex digits). */
@@ -101,8 +108,11 @@ type Row = {
   person_id: string | null;
   code: string | null;
   code_expires_at: number | null;
+  /** Set while a setup runs. */
+  setup_at: number | null;
   hook_id: string | null;
   sealed_hook: string | null;
+  /** When the hello and contact card fell due; 0 once they went. */
   card_due: number;
   card_tries: number;
   turned_on_at: number | null;
@@ -117,7 +127,7 @@ type Row = {
   updated_at: number;
 };
 type Person = { phone: string; name: string };
-type OffReason = "person" | "stop_text" | "quiet" | "unverified";
+type OffReason = "person" | "scout_deleted" | "stop_text" | "quiet" | "unverified";
 
 const personAad = (userId: string): string => `ade.cloud.scout-texts.person.v1\0${userId}`;
 const hookAad = (userId: string): string => `ade.cloud.scout-texts.hook.v1\0${userId}`;
@@ -154,23 +164,33 @@ async function seatsTaken(env: CloudEnv): Promise<number> {
 }
 
 /**
- * Holds a seat for this account before anything else is asked for. The count
+ * Starts one setup for this account, holding a seat when it has none. The count
  * and the claim are one statement, so the last seat goes to one person however
- * many ask at once. A setup that dies here is freed by the cron, like an unused code.
+ * many ask at once, and an account's second try waits for its first.
  */
-async function takeSeat(env: CloudEnv, userId: string, now: number): Promise<boolean> {
-  const taken = await env.DB.prepare(`
-    insert into scout_texts (user_id, state, code_expires_at, created_at, updated_at)
-    select ?1, 'pending', ?2, ?3, ?3
+async function startSetup(env: CloudEnv, userId: string, now: number): Promise<boolean> {
+  const started = await env.DB.prepare(`
+    insert into scout_texts (user_id, state, code_expires_at, setup_at, created_at, updated_at)
+    select ?1, 'pending', ?2, ?3, ?3, ?3
     where (select count(*) from scout_texts where state <> 'off' and user_id <> ?1) < ?4
-    on conflict (user_id) do update set state = 'pending', code = null, code_expires_at = excluded.code_expires_at, updated_at = excluded.updated_at
-  `).bind(userId, now + CODE_TTL_MS, now, seatsOf(env)).run();
-  return Boolean(taken.meta?.changes);
+      or exists (select 1 from scout_texts where user_id = ?1 and state <> 'off')
+    on conflict (user_id) do update set setup_at = excluded.setup_at,
+      state = case scout_texts.state when 'off' then 'pending' else scout_texts.state end,
+      code = case scout_texts.state when 'off' then null else scout_texts.code end,
+      code_expires_at = case scout_texts.state when 'off' then excluded.code_expires_at else scout_texts.code_expires_at end
+    where scout_texts.setup_at is null or scout_texts.setup_at < ?5
+  `).bind(userId, now + CODE_TTL_MS, now, seatsOf(env), now - SETUP_MAX_MS).run();
+  return Boolean(started.meta?.changes);
 }
 
-/** Gives back a seat `takeSeat` held for a setup that got no code. */
-const returnSeat = (env: CloudEnv, userId: string, now: number): Promise<unknown> =>
-  env.DB.prepare("update scout_texts set state = 'off', code_expires_at = null where user_id = ? and state = 'pending' and code is null and updated_at = ?").bind(userId, now).run();
+/** Ends it. A seat held for a setup that got no code goes back. */
+const endSetup = (env: CloudEnv, userId: string, now: number): Promise<unknown> =>
+  env.DB.prepare(`
+    update scout_texts set setup_at = null,
+      state = case when state = 'pending' and code is null then 'off' else state end,
+      code_expires_at = case when code is null then null else code_expires_at end
+    where user_id = ? and setup_at = ?
+  `).bind(userId, now).run();
 
 const lineOf = (row: Row): PhotonLine | null => (row.space_id && row.sender_id ? { spaceId: row.space_id, senderId: row.sender_id } : null);
 /** `sms:` with a body, the way Messages on iPhone and Mac reads it. */
@@ -195,11 +215,10 @@ async function stateOf(env: CloudEnv, userId: string, now: number, row: Row | nu
   const problem = row?.problem ? { problem: { kind: row.problem, at: row.problem_at ?? row.updated_at } } : {};
   if (row && row.bot_id && row.number && row.phone_last4) {
     if (row.state === "on") {
-      return { state: "on", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number), since: row.turned_on_at ?? row.updated_at, lastTextAt: row.last_text_at, ...problem };
+      return { state: "on", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number), lastTextAt: row.last_text_at, ...problem };
     }
     if (row.state === "pending" && row.code && (row.code_expires_at ?? 0) > now) {
-      const firstText = firstTextOf(row.code);
-      return { state: "pending", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, firstText, link: messagesLink(row.number, firstText), expiresAt: row.code_expires_at!, ...problem };
+      return { state: "pending", botId: row.bot_id, number: row.number, phoneLast4: row.phone_last4, link: messagesLink(row.number, firstTextOf(row.code)), ...problem };
     }
   }
   if (await seatsTaken(env) >= seatsOf(env)) {
@@ -231,7 +250,6 @@ function photoOf(raw: unknown): string | null {
 }
 
 const oneLine = (value: string, max: number): string => value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
-const randomHex = (bytes: number): string => [...crypto.getRandomValues(new Uint8Array(bytes))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 const randomCode = (): string => String(crypto.getRandomValues(new Uint32Array(1))[0]! % 1_000_000).padStart(6, "0");
 
 /** Registers the account's hook at the webhook relay with the caller's own token. The same hook each time. */
@@ -278,17 +296,17 @@ async function writeSetting(env: RelayEnv, authorization: string, botId: string 
 
 /**
  * Frees the seat and forgets the phone. The relay hook stays for next time.
- * `asRead` (the cron's) only acts on the row as it was read, so a setup made
- * meanwhile wins. A seat Photon didn't free is tried again by the cron.
+ * `asRead` (the cron's) only acts on the row as it was read, so a setup or a
+ * text made meanwhile wins. A seat Photon didn't free is tried again by the cron.
  */
 async function turnOff(env: CloudEnv, row: Row, reason: OffReason, now: number, waitUntil?: CloudWaitUntil, asRead = false): Promise<void> {
   const claimed = await env.DB.prepare(`
-    update scout_texts set state = 'off', bot_id = null, sealed = null, photo = null, space_id = null, sender_id = null, person_id = null,
+    update scout_texts set state = 'off', setup_at = null, bot_id = null, sealed = null, photo = null, space_id = null, sender_id = null, person_id = null,
       code = null, code_expires_at = null, card_due = 0, card_tries = 0, turned_on_at = null, last_text_at = null, taken_at = null,
       told_offline_at = null, warned_first_at = null, warned_last_at = null, updated_at = ?1,
-      problem = case when ?4 then coalesce(problem, 'expired') end, problem_at = case when ?4 then coalesce(problem_at, ?1) end
-    where user_id = ?2 ${asRead ? "and updated_at = ?3" : "and ?3 is not null"}
-  `).bind(now, row.user_id, row.updated_at, reason === "unverified" ? 1 : 0).run();
+      problem = case when ?3 then coalesce(problem, 'expired') end, problem_at = case when ?3 then coalesce(problem_at, ?1) end
+    where user_id = ?2 ${asRead ? "and setup_at is null and updated_at = ?4 and last_text_at is ?5" : ""}
+  `).bind(now, row.user_id, reason === "unverified" ? 1 : 0, ...(asRead ? [row.updated_at, row.last_text_at] : [])).run();
   if (!claimed.meta?.changes) return;
   await env.DB.prepare("delete from scout_text_marks where user_id = ? and kind in ('poll', 'file')").bind(row.user_id).run();
   if (row.state !== "off") {
@@ -304,6 +322,23 @@ async function freeSeat(env: CloudEnv, row: Row): Promise<void> {
     .bind(row.user_id, row.assignment_id).run();
 }
 
+/** Another account texts from this phone: its owner proved it with the code. */
+const heldElsewhere = async (env: CloudEnv, userId: string, phoneHash: string): Promise<boolean> =>
+  Boolean(await env.DB.prepare("select 1 as one from scout_texts where phone_hash = ? and user_id <> ? and state = 'on'").bind(phoneHash, userId).first());
+const phoneTaken = () => fail("phone_taken", `That number already texts a ${BRAND.BOT_NOUN} on another account.`, 409);
+
+/** Ends another account's setup with this phone that no text ever confirmed. Otherwise anyone could hold up a number that isn't theirs. */
+async function endOthersSetup(env: CloudEnv, userId: string, phoneHash: string, now: number): Promise<void> {
+  const other = await env.DB.prepare("select * from scout_texts where phone_hash = ? and user_id <> ? and state <> 'on'").bind(phoneHash, userId).first<Row>();
+  if (!other) return;
+  const ended = await env.DB.prepare(`
+    update scout_texts set state = 'off', code = null, code_expires_at = null, setup_at = null, phone_hash = null, phone_last4 = null, assignment_id = null, number = null,
+      problem = 'expired', problem_at = ?1, updated_at = ?1 where user_id = ?2 and phone_hash = ?3 and state <> 'on'
+  `).bind(now, other.user_id, phoneHash).run();
+  // Its seat is this phone's own: one Photon doesn't free now is the one it gives this setup.
+  if (ended.meta?.changes && other.assignment_id) await releaseAssignment(env, other.assignment_id).catch(() => logCloud("scout_texts.seat_kept"));
+}
+
 const setupFailed = () => fail("unavailable", "Texting couldn't be set up right now. Try again soon.", 503);
 
 async function setUp(request: Request, env: RelayEnv, userId: string, authorization: string, now: number, waitUntil: CloudWaitUntil): Promise<Response> {
@@ -311,7 +346,7 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
   const botId = body?.botId;
   const name = typeof body?.name === "string" ? oneLine(body.name, BOT_NAME_MAX_CHARS) : "";
   if (!isBotId(botId) || !name) return fail("bad_request", `Pick a ${BRAND.BOT_NOUN} to text.`, 400);
-  if (!offeredTo(env, userId)) return fail("not_found", "Texting isn't available right now.", 404);
+  if (!offeredTo(env, userId)) return fail("texting_unavailable", "Texting isn't available right now.", 409);
   const row = await readRow(env, userId);
   const known = row ? await personOf(env, row, now) : null;
   const typed = typeof body?.phone === "string" && body.phone.trim() ? phoneOf(body.phone) : null;
@@ -324,25 +359,28 @@ async function setUp(request: Request, env: RelayEnv, userId: string, authorizat
   const sealed = await sealJson(keys, personAad(userId), { phone, name } satisfies Person);
   const photo = photoOf(body?.photo);
 
+  if (!await takeRequest(env, userId, "scout_texts_setup", now)) return fail("rate_limited", "That's a lot of tries. Wait an hour, then try again.", 429);
   // The same phone, already texting: the number stays, and the new scout sends its own contact card.
   if (row?.state === "on" && row.phone_hash === phoneHash) {
     if (row.bot_id !== botId && !await writeSetting(env, authorization, botId, now)) return setupFailed();
-    await env.DB.prepare("update scout_texts set bot_id = ?, sealed = ?, photo = ?, card_due = 1, card_tries = 0, updated_at = ? where user_id = ? and state = 'on'")
-      .bind(botId, sealed, photo ?? (row.bot_id === botId ? row.photo : null), now, userId).run();
+    await env.DB.prepare("update scout_texts set bot_id = ?, sealed = ?, photo = ?, card_due = ?, card_tries = 0, updated_at = ? where user_id = ? and state = 'on'")
+      .bind(botId, sealed, photo ?? (row.bot_id === botId ? row.photo : null), now, now, userId).run();
     const next = await readRow(env, userId);
     if (next) hold(waitUntil, sendCard(env, next, now));
     return json(await stateOf(env, userId, now, next));
   }
 
-  if (!await takeRequest(env, userId, "scout_texts_setup", now)) return fail("rate_limited", "That's a lot of tries. Wait an hour, then try again.", 429);
-  const other = await env.DB.prepare("select user_id from scout_texts where phone_hash = ? and user_id <> ?").bind(phoneHash, userId).first<{ user_id: string }>();
-  if (other) return fail("phone_taken", `That number already texts a ${BRAND.BOT_NOUN} on another account.`, 409);
-  const holding = row?.state === "pending" || row?.state === "on";
-  if (!holding && !await takeSeat(env, userId, now)) return fail("not_found", "Texting isn't available right now.", 404);
+  if (await heldElsewhere(env, userId, phoneHash)) return phoneTaken();
+  if (!await startSetup(env, userId, now)) {
+    const running = await readRow(env, userId);
+    if (running?.setup_at && running.setup_at >= now - SETUP_MAX_MS) return fail("busy", "That's already being set up. Give it a moment.", 409);
+    return fail("texting_unavailable", "Texting isn't available right now.", 409);
+  }
   try {
-    return await giveNumber(env, { userId, authorization, now, waitUntil, row, botId, sealed, photo, phone, phoneHash });
+    // Read again: the row may have changed before this setup held it.
+    return await giveNumber(env, { userId, authorization, now, waitUntil, row: await readRow(env, userId), botId, sealed, photo, phone, phoneHash });
   } finally {
-    if (!holding) await returnSeat(env, userId, now).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
+    await endSetup(env, userId, now).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
   }
 }
 
@@ -354,15 +392,20 @@ async function giveNumber(env: RelayEnv, setup: {
   const { userId, authorization, now, waitUntil, row, botId, sealed, photo, phone, phoneHash } = setup;
   const hook = await registerHook(env, authorization, row, userId, now);
   if (!hook) return setupFailed();
-  // A different phone gives its seat back first, so one person never holds two.
-  if (row?.assignment_id && row.phone_hash !== phoneHash) {
+  // A different phone gives its seat back first, so one person never holds two. So does an old seat still
+  // being freed, even for the same phone: that late release would take the new one with it.
+  if (row?.assignment_id && (row.phone_hash !== phoneHash || !row.code && row.state !== "on")) {
     try {
       await releaseAssignment(env, row.assignment_id);
     } catch (error) {
       reportCloudFailure("scout_texts.seat_not_freed", { status: error instanceof PhotonError ? error.status : 0 });
       return setupFailed();
     }
+    // The old number is gone whatever happens next, so nothing still shows it.
+    await env.DB.prepare("update scout_texts set state = 'pending', code = null, code_expires_at = null, phone_hash = null, phone_last4 = null, assignment_id = null, number = null where user_id = ? and setup_at = ?")
+      .bind(userId, now).run();
   }
+  await endOthersSetup(env, userId, phoneHash, now);
   let assignment;
   try {
     assignment = await assignPhone(env, phone);
@@ -373,24 +416,30 @@ async function giveNumber(env: RelayEnv, setup: {
     reportCloudFailure("scout_texts.assign_failed", refusal);
     return setupFailed();
   }
+  // The setting first: a code the person can use means their scout's computer was told.
+  if (!await writeSetting(env, authorization, botId, now)) {
+    if (assignment.id !== row?.assignment_id) await releaseAssignment(env, assignment.id).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
+    return setupFailed();
+  }
   const code = randomCode();
   try {
-    await env.DB.prepare(`
-      insert into scout_texts (user_id, state, bot_id, sealed, phone_hash, phone_last4, photo, assignment_id, number, code, code_expires_at, hook_id, sealed_hook, created_at, updated_at)
-      values (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      on conflict (user_id) do update set state = 'pending', bot_id = excluded.bot_id, sealed = excluded.sealed, phone_hash = excluded.phone_hash,
-        phone_last4 = excluded.phone_last4, photo = excluded.photo, assignment_id = excluded.assignment_id, number = excluded.number, code = excluded.code,
-        code_expires_at = excluded.code_expires_at, hook_id = excluded.hook_id, sealed_hook = excluded.sealed_hook, space_id = null, sender_id = null,
-        person_id = null, card_due = 0, card_tries = 0, turned_on_at = null, last_text_at = null, taken_at = null, told_offline_at = null,
-        warned_first_at = null, warned_last_at = null, problem = null, problem_at = null, updated_at = excluded.updated_at
-    `).bind(userId, botId, sealed, phoneHash, phone.slice(-4), photo, assignment.id, assignment.assignedPhoneNumber, code, now + CODE_TTL_MS, hook.hookId, hook.sealedHook, now, now).run();
+    const saved = await env.DB.prepare(`
+      update scout_texts set state = 'pending', bot_id = ?, sealed = ?, phone_hash = ?, phone_last4 = ?, photo = ?, assignment_id = ?, number = ?,
+        code = ?, code_expires_at = ?, hook_id = ?, sealed_hook = ?, space_id = null, sender_id = null, person_id = null, card_due = 0, card_tries = 0,
+        turned_on_at = null, last_text_at = null, taken_at = null, told_offline_at = null, warned_first_at = null, warned_last_at = null,
+        problem = null, problem_at = null, updated_at = ?
+      where user_id = ? and setup_at = ?
+    `).bind(botId, sealed, phoneHash, phone.slice(-4), photo, assignment.id, assignment.assignedPhoneNumber, code, now + CODE_TTL_MS, hook.hookId, hook.sealedHook, now, userId, now).run();
+    if (!saved.meta?.changes) {
+      // Turned off, or deleted, while this ran.
+      await releaseAssignment(env, assignment.id).catch(() => reportCloudFailure("scout_texts.seat_not_freed", { status: 0 }));
+      return setupFailed();
+    }
   } catch (error) {
     // Two accounts gave the same phone at once: the seat is the other one's.
-    const winner = await env.DB.prepare("select user_id from scout_texts where phone_hash = ? and user_id <> ?").bind(phoneHash, userId).first<{ user_id: string }>();
-    if (winner) return fail("phone_taken", `That number already texts a ${BRAND.BOT_NOUN} on another account.`, 409);
+    if (await env.DB.prepare("select 1 as one from scout_texts where phone_hash = ? and user_id <> ?").bind(phoneHash, userId).first()) return phoneTaken();
     throw error;
   }
-  if (!await writeSetting(env, authorization, botId, now)) return setupFailed();
   logCloud("scout_texts.set_up", { photo: photo != null });
   captureScoutTexts(env, waitUntil, userId, { step: "set_up" }, String(now), now);
   hold(waitUntil, noteSeats(env, userId, now, waitUntil));
@@ -426,13 +475,13 @@ export function contactCard(name: string, number: string, photo: string | null):
 async function sendCard(env: CloudEnv, row: Row, now: number): Promise<void> {
   const line = lineOf(row);
   const person = await personOf(env, row, now);
-  if (!line || !person || !row.number) return;
+  if (!row.card_due || !line || !person || !row.number) return;
   // One try at a time: the claim moves the count, and the minute cron waits a minute before it takes a try.
-  const claimed = await env.DB.prepare("update scout_texts set card_tries = card_tries + 1, updated_at = ? where user_id = ? and card_due = 1 and card_tries = ? and updated_at = ?")
-    .bind(Math.max(now, row.updated_at + 1), row.user_id, row.card_tries, row.updated_at).run();
+  const claimed = await env.DB.prepare("update scout_texts set card_tries = card_tries + 1, updated_at = ? where user_id = ? and card_due = ? and card_tries = ? and updated_at = ?")
+    .bind(Math.max(now, row.updated_at + 1), row.user_id, row.card_due, row.card_tries, row.updated_at).run();
   if (!claimed.meta?.changes) return;
   // The same key on every try: a step that already landed is not sent twice.
-  const key = await keyedHash(env, "scout-texts.card", `${row.assignment_id}:${row.bot_id}:${row.turned_on_at}:${person.name}:${row.photo?.length ?? 0}`) ?? crypto.randomUUID();
+  const key = await keyedHash(env, "scout-texts.card", `${row.assignment_id}:${row.bot_id}:${row.card_due}`) ?? crypto.randomUUID();
   await say(env, line, `Hey, it's ${person.name}, your ${BRAND.NAME} ${BRAND.BOT_NOUN}. I'm an AI agent. Text me anything, any time.`, `${key}:hello`);
   const attachmentId = await uploadFile(env, {
     bytes: new TextEncoder().encode(contactCard(person.name, row.number, row.photo)),
@@ -441,7 +490,7 @@ async function sendCard(env: CloudEnv, row: Row, now: number): Promise<void> {
   }, `${key}:upload`);
   await sendPhoton(env, line, { type: "attachment", attachmentId }, `${key}:card`);
   await say(env, line, "Save my contact card to see my name and face here. Text STOP in capitals to turn this off.", `${key}:save`);
-  await env.DB.prepare("update scout_texts set card_due = 0 where user_id = ? and bot_id is ?").bind(row.user_id, row.bot_id).run();
+  await env.DB.prepare("update scout_texts set card_due = 0 where user_id = ? and card_due = ?").bind(row.user_id, row.card_due).run();
   logCloud("scout_texts.card_sent", { tries: row.card_tries + 1 });
 }
 
@@ -451,6 +500,12 @@ async function sendCard(env: CloudEnv, row: Row, now: number): Promise<void> {
 async function mark(env: CloudEnv, id: string, userId: string, kind: "text" | "vote" | "poll" | "file" | "limit", now: number): Promise<boolean> {
   const result = await env.DB.prepare("insert or ignore into scout_text_marks (id, user_id, kind, at) values (?, ?, ?, ?)").bind(id, userId, kind, now).run();
   return (result.meta?.changes ?? 0) > 0;
+}
+/** Counts one text against the day. A retry of the same text is not a second one. */
+async function countOnce(env: CloudEnv, id: string, userId: string, bucket: "scout_texts_in" | "scout_texts_out", amount: number, now: number): Promise<boolean> {
+  if (!await mark(env, id, userId, "limit", now) || await takeRequest(env, userId, bucket, now, amount)) return true;
+  await unmark(env, id);
+  return false;
 }
 const unmark = (env: CloudEnv, id: string): Promise<unknown> => env.DB.prepare("delete from scout_text_marks where id = ?").bind(id).run();
 
@@ -473,9 +528,10 @@ async function deliver(env: CloudEnv, row: Row, event: CloudScoutTextEvent, now:
     body: JSON.stringify(event),
     signal: AbortSignal.timeout(10_000),
   });
-  await response.body?.cancel().catch(() => {});
-  if (response.ok) return;
-  const refused = response.status >= 400 && response.status < 500 && response.status !== 429;
+  if (response.ok) return void await response.body?.cancel().catch(() => {});
+  // `inbox_full`: this account's computer has been off for a day's texts.
+  const problem = await response.json().catch(() => null) as { error?: unknown } | null;
+  const refused = problem?.error === "inbox_full" || (response.status >= 400 && response.status < 500 && response.status !== 429);
   throw new (refused ? LineRefused : Error)(`relay answered ${response.status}`);
 }
 
@@ -488,15 +544,15 @@ async function verify(env: CloudEnv, row: Row, message: PhotonMessage, text: str
     await noteProblem(env, row.user_id, "wrong_code", now);
     // Said once per setup.
     if (await mark(env, `code:${row.user_id}:${row.updated_at}`, row.user_id, "limit", now)) {
-      await say(env, line, `I need the code first. Open ${BRAND.NAME}, tap the text button again and send that message as it is.`, `code:${row.assignment_id}:${row.updated_at}`);
+      await say(env, line, `I need the code first. Go back to the card in ${BRAND.NAME} and send that text as it is.`, `code:${row.assignment_id}:${row.updated_at}`);
     }
     return;
   }
   const turnedOn = await env.DB.prepare(`
-    update scout_texts set state = 'on', space_id = ?, sender_id = ?, person_id = ?, code = null, code_expires_at = null, card_due = 1, card_tries = 0,
+    update scout_texts set state = 'on', space_id = ?, sender_id = ?, person_id = ?, code = null, code_expires_at = null, card_due = ?, card_tries = 0,
       turned_on_at = ?, last_text_at = ?, taken_at = ?, problem = null, problem_at = null, updated_at = ?
     where user_id = ? and state = 'pending' and code = ?
-  `).bind(line.spaceId, line.senderId, message.from.id, now, now, now, now, row.user_id, row.code).run();
+  `).bind(line.spaceId, line.senderId, message.from.id, now, now, now, now, now, row.user_id, row.code).run();
   if (!turnedOn.meta?.changes) return;
   logCloud("scout_texts.on", { minutesToText: Math.round((now - row.updated_at) / MINUTE_MS) });
   captureScoutTexts(env, waitUntil, row.user_id, { step: "on" }, String(now), now);
@@ -510,18 +566,19 @@ async function onText(env: CloudEnv, row: Row, message: PhotonMessage, content: 
   const line: PhotonLine = { spaceId: message.spaceId, senderId: message.lineId ?? row.sender_id! };
   // Capitals only: "stop" to a scout means "stop what you're doing".
   if (text === "STOP" || /^unsubscribe$/i.test(text)) {
-    await say(env, line, `Done, texting is off. You can turn it on again in ${BRAND.NAME}.`, `stop:${message.id}`);
+    await say(env, line, `Done, texting is off. You can turn it on again in ${BRAND.NAME}.`, `stop:${message.id}`)
+      .catch((error: unknown) => reportCloudFailure("scout_texts.goodbye_failed", { status: error instanceof PhotonError ? error.status : 0 }));
     await turnOff(env, row, "stop_text", now, waitUntil);
     return;
   }
-  if (!await takeRequest(env, row.user_id, "scout_texts_in", now)) return await sayLimit(env, row, line, now);
+  if (!await countOnce(env, `in:${message.id}`, row.user_id, "scout_texts_in", 1, now)) return await sayLimit(env, row, line, now);
   // A conversation can move to a new thread (another device, a new contact): answers follow the newest one.
   await env.DB.prepare(`
     update scout_texts set space_id = ?, sender_id = ?, last_text_at = ?, warned_first_at = null, warned_last_at = null, problem = null, problem_at = null
       where user_id = ? and state = 'on'
   `).bind(line.spaceId, line.senderId, now, row.user_id).run();
   for (const file of content.files) await mark(env, file, row.user_id, "file", now);
-  await deliver(env, row, { v: 1, type: "text", id: message.id, botId: row.bot_id!, text, files: content.files.map((id) => ({ id })), at: message.at }, now);
+  await deliver(env, row, { v: 1, type: "text", id: message.id, botId: row.bot_id!, text, files: content.files.map((id) => ({ id })) }, now);
   hold(waitUntil, sendPhoton(env, line, { type: "typing", active: true }));
   captureScoutTexts(env, waitUntil, row.user_id, { step: "active_day" }, String(Math.floor(now / DAY_MS)), now);
 }
@@ -544,7 +601,7 @@ async function onVote(env: CloudEnv, message: PhotonMessage, content: Extract<Ph
   const id = `vote:${message.id}`;
   if (!await mark(env, id, row.user_id, "vote", now)) return;
   try {
-    await deliver(env, row, { v: 1, type: "choice", id, botId: row.bot_id, messageId: message.id, choice: choice.slice(0, 400), at: new Date(now).toISOString() }, now);
+    await deliver(env, row, { v: 1, type: "choice", id, botId: row.bot_id, messageId: message.id, choice: choice.slice(0, 400) }, now);
   } catch (error) {
     await unmark(env, id);
     throw error;
@@ -586,6 +643,8 @@ export async function handleScoutTextsWebhook(request: Request, env: CloudEnv, n
       return json({ ok: true });
     }
     if (event.type !== "message.received" || message.from.kind !== "human") return json({ ok: true, ignored: true });
+    // A group's other people must never read or steer a person's scout.
+    if (message.group) return json({ ok: true, ignored: true });
     // The person's typing dots come as messages too.
     if (message.content.type === "other" && message.content.name === "typing") return json({ ok: true, ignored: true });
     const phoneHash = await keyedHash(env, "scout-texts.phone", message.from.handle);
@@ -640,7 +699,7 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
   if (body.kind === "typing") {
     // The home's first sign that it took the newest text.
     await env.DB.prepare("update scout_texts set taken_at = ? where user_id = ?").bind(now, userId).run();
-    hold(waitUntil, sendPhoton(env, line, { type: "typing", active: body.active === true }));
+    hold(waitUntil, sendPhoton(env, line, { type: "typing", active: true }));
     return sent(null);
   }
   const key = keyOf(body.key);
@@ -653,8 +712,8 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
     if (!text || text.length > CLOUD_SCOUT_TEXT_MAX_CHARS) return fail("bad_request", "That text is empty or too long.", 400);
     contents.push({ type: "text", format: "plain", text });
     if (body.kind === "choices") {
-      const options = (Array.isArray(body.options) ? body.options : []).flatMap((option) => (typeof option === "string" && oneLine(option, 100) ? [{ text: oneLine(option, 100) }] : []));
-      if (options.length < 2 || options.length > 12 || new Set(options.map((option) => option.text)).size !== options.length) return fail("bad_request", "A question needs 2 to 12 different choices.", 400);
+      const options = (Array.isArray(body.options) ? body.options : []).flatMap((option) => (typeof option === "string" && oneLine(option, CLOUD_SCOUT_TEXT_CHOICES.labelChars) ? [{ text: oneLine(option, CLOUD_SCOUT_TEXT_CHOICES.labelChars) }] : []));
+      if (options.length < CLOUD_SCOUT_TEXT_CHOICES.min || options.length > CLOUD_SCOUT_TEXT_CHOICES.max || new Set(options.map((option) => option.text)).size !== options.length) return fail("bad_request", `A question needs ${CLOUD_SCOUT_TEXT_CHOICES.min} to ${CLOUD_SCOUT_TEXT_CHOICES.max} different choices.`, 400);
       contents.push({ type: "poll", options });
     }
   } else if (body.kind === "file") {
@@ -667,7 +726,7 @@ async function send(request: Request, env: CloudEnv, userId: string, now: number
   } else {
     return fail("bad_request", "That isn't something a text can carry.", 400);
   }
-  if (!await takeRequest(env, userId, "scout_texts_out", now, bytes ? 1 : contents.length)) {
+  if (!await countOnce(env, `out:${photonKey}`, userId, "scout_texts_out", bytes ? 1 : contents.length, now)) {
     await sayLimit(env, row, line, now);
     return fail("rate_limited", "That's all the texts for today.", 429);
   }
@@ -729,9 +788,12 @@ export async function routeScoutTexts(request: Request, path: string, env: Relay
     if (request.method === "POST") return setUp(request, env, userId, authorization, now, waitUntil);
     if (request.method !== "DELETE") return notFound();
     const row = await readRow(env, userId);
+    // A computer that saw a scout deleted names it: texting may have moved to another one since.
+    const gone = new URL(request.url).searchParams.get("bot");
+    if (gone && row && row.state !== "off" && row.bot_id !== gone) return json(await stateOf(env, userId, now, row));
     if (row && row.state !== "off") {
       try {
-        await turnOff(env, row, "person", now, waitUntil);
+        await turnOff(env, row, gone ? "scout_deleted" : "person", now, waitUntil);
       } catch (error) {
         // Off for the person already; the cron frees the seat.
         reportCloudFailure("scout_texts.seat_not_freed", { status: error instanceof PhotonError ? error.status : 0 });
@@ -763,10 +825,10 @@ export async function runScoutTextsCron(env: CloudEnv, now: number, waitUntil?: 
   const quiet = CLOUD_SCOUT_TEXTS_QUIET_DAYS;
   const rows = (await env.DB.prepare(`
     select * from scout_texts where
-      (state = 'pending' and code_expires_at < ?1)
+      (state = 'pending' and code_expires_at < ?1 and (setup_at is null or setup_at < ?10))
       or (state = 'off' and assignment_id is not null)
       or (state = 'on' and (
-        (card_due = 1 and card_tries < ?2 and updated_at < ?3)
+        (card_due > 0 and card_tries < ?2 and updated_at < case when card_tries < ?11 then ?3 else ?12 end)
         or (last_text_at < ?4 and last_text_at > coalesce(taken_at, 0) and coalesce(told_offline_at, 0) < ?5)
         or (last_text_at < ?6 and warned_first_at is null)
         or (last_text_at < ?7 and warned_last_at is null)
@@ -775,6 +837,7 @@ export async function runScoutTextsCron(env: CloudEnv, now: number, waitUntil?: 
   `).bind(
     now, CARD_MAX_TRIES, now - MINUTE_MS, now - OFFLINE_AFTER_MS, now - OFFLINE_REPEAT_MS,
     now - quiet.firstWarning * DAY_MS, now - quiet.lastWarning * DAY_MS, now - quiet.release * DAY_MS, ROWS_PER_TICK,
+    now - SETUP_MAX_MS, CARD_QUICK_TRIES, now - CARD_SLOW_RETRY_MS,
   ).all<Row>()).results ?? [];
   for (const row of rows) {
     try {
@@ -787,6 +850,34 @@ export async function runScoutTextsCron(env: CloudEnv, now: number, waitUntil?: 
   if (new Date(now).getUTCMinutes() === 17) await env.DB.prepare("delete from scout_text_marks where at < ?").bind(now - MARK_KEEP_MS).run();
 }
 
+/** The day-10 or day-14 email. It counts once it went; a failed one is tried again each hour. True when this row is done for now. */
+async function warnQuiet(env: CloudEnv, row: Row, last: boolean, quietDays: number, now: number, waitUntil: CloudWaitUntil): Promise<boolean> {
+  const { firstWarning, lastWarning, release } = CLOUD_SCOUT_TEXTS_QUIET_DAYS;
+  const warning = `${last ? "last" : "quiet"}-${row.user_id}-${row.last_text_at}`;
+  if (!await mark(env, `warn:${warning}:${Math.floor(now / (60 * MINUTE_MS))}`, row.user_id, "limit", now)) return false;
+  const person = await personOf(env, row, now);
+  const name = person?.name ?? `your ${BRAND.BOT_NOUN}`;
+  const freedAt = Math.max((row.last_text_at ?? now) + release * DAY_MS, last ? now + (release - lastWarning) * DAY_MS : 0);
+  const sent = await sendCloudEmail(env, {
+    userId: row.user_id,
+    kind: last ? "scout_texts_last" : "scout_texts_quiet",
+    subject: last ? `Texting ${name} turns off tomorrow` : `You haven't texted ${name} in a while`,
+    text: [
+      `You haven't texted ${name} in ${last ? lastWarning : firstWarning} days. Its number goes away on ${dayWords(freedAt)}.`,
+      "To keep it, send any text.",
+      `You can set texting up again later in ${BRAND.NAME}.`,
+    ].join("\n"),
+    idempotencyKey: `scout-texts-${warning}`,
+  });
+  // An address that never takes mail can't hold a seat forever.
+  if (sent === "failed" && quietDays < release + 2) return false;
+  // A text that came meanwhile starts the days over.
+  await env.DB.prepare(`update scout_texts set ${last ? "warned_last_at = ?1, warned_first_at = coalesce(warned_first_at, ?1)" : "warned_first_at = ?1"} where user_id = ?2 and state = 'on' and last_text_at is ?3`)
+    .bind(now, row.user_id, row.last_text_at).run();
+  captureScoutTexts(env, waitUntil, row.user_id, { step: "warned", reason: last ? "day_14" : "day_10" }, String(row.last_text_at), now);
+  return true;
+}
+
 async function tend(env: CloudEnv, row: Row, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   if (row.state === "off") return await freeSeat(env, row);
   if (row.state === "pending") return await turnOff(env, row, "unverified", now, waitUntil, true);
@@ -797,26 +888,8 @@ async function tend(env: CloudEnv, row: Row, now: number, waitUntil: CloudWaitUn
     return await turnOff(env, row, "quiet", now, waitUntil, true);
   }
   const last = quietDays >= lastWarning;
-  if (quietDays >= firstWarning && !(last ? row.warned_last_at : row.warned_first_at)) {
-    const person = await personOf(env, row, now);
-    const name = person?.name ?? `your ${BRAND.BOT_NOUN}`;
-    const freedAt = Math.max((row.last_text_at ?? now) + release * DAY_MS, last ? now + (release - lastWarning) * DAY_MS : 0);
-    await env.DB.prepare(`update scout_texts set ${last ? "warned_last_at = ?1, warned_first_at = coalesce(warned_first_at, ?1)" : "warned_first_at = ?1"} where user_id = ?2`).bind(now, row.user_id).run();
-    await sendCloudEmail(env, {
-      userId: row.user_id,
-      kind: last ? "scout_texts_last" : "scout_texts_quiet",
-      subject: last ? `Texting ${name} turns off tomorrow` : `You haven't texted ${name} in a while`,
-      text: [
-        `You haven't texted ${name} in ${last ? lastWarning : firstWarning} days. Its number goes away on ${dayWords(freedAt)}.`,
-        "To keep it, send any text.",
-        `You can set texting up again later in ${BRAND.NAME}.`,
-      ].join("\n"),
-      idempotencyKey: `scout-texts-${last ? "last" : "quiet"}-${row.user_id}-${row.last_text_at}`,
-    });
-    captureScoutTexts(env, waitUntil, row.user_id, { step: "warned", reason: last ? "day_14" : "day_10" }, String(row.last_text_at), now);
-    return;
-  }
-  if (row.card_due && row.card_tries < CARD_MAX_TRIES && row.updated_at < now - MINUTE_MS) await sendCard(env, row, now);
+  if (quietDays >= firstWarning && !(last ? row.warned_last_at : row.warned_first_at) && await warnQuiet(env, row, last, quietDays, now, waitUntil)) return;
+  if (row.card_due && row.card_tries < CARD_MAX_TRIES && row.updated_at < now - (row.card_tries < CARD_QUICK_TRIES ? MINUTE_MS : CARD_SLOW_RETRY_MS)) await sendCard(env, row, now);
   const line = lineOf(row);
   const waiting = (row.last_text_at ?? 0) > (row.taken_at ?? 0) && (row.last_text_at ?? 0) < now - OFFLINE_AFTER_MS;
   if (line && waiting && (row.told_offline_at ?? 0) < now - OFFLINE_REPEAT_MS) {

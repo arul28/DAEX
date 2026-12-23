@@ -4659,6 +4659,9 @@ export const CLOUD_SCOUT_TEXT_PHOTO_MAX_BYTES = 96 * 1024;
 /** The largest file a scout may text (bytes, before base64). */
 export const CLOUD_SCOUT_TEXT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
+/** A question's choices to tap: how many, and the longest one. */
+export const CLOUD_SCOUT_TEXT_CHOICES = { min: 2, max: 12, labelChars: 100 } as const;
+
 /**
  * `GET /cloud/scout-texts`: what this account sees.
  * - `hidden`: texting isn't offered (switched off, or every spot is taken). Show nothing.
@@ -4674,11 +4677,8 @@ export type CloudScoutTexts =
     botId: string;
     number: string;
     phoneLast4: string;
-    /** The text the person sends first; it carries the code that proves the phone is theirs. */
-    firstText: string;
-    /** Opens Messages with `firstText` typed (`sms:`). */
+    /** Opens Messages with the first text typed (`sms:`): it carries the code that proves the phone is theirs. */
     link: string;
-    expiresAt: number;
     problem?: CloudScoutTextsProblem;
   }
   | {
@@ -4688,7 +4688,6 @@ export type CloudScoutTexts =
     phoneLast4: string;
     /** Opens the chat in Messages. */
     link: string;
-    since: number;
     lastTextAt: number | null;
     problem?: CloudScoutTextsProblem;
   };
@@ -4703,6 +4702,9 @@ export type CloudScoutTexts =
  * - `limit`: the day's texts are used up.
  */
 export type CloudScoutTextsProblem = { kind: "not_imessage" | "wrong_code" | "wrong_sender" | "expired" | "limit"; at: number };
+
+/** `DELETE /cloud/scout-texts`. `bot`: only while that scout is still the one texted. */
+export const cloudScoutTextsOffPath = (bot?: string): string => `${CLOUD_EDGE_PATHS.scoutTexts}${bot ? `?bot=${encodeURIComponent(bot)}` : ""}`;
 
 /** `POST /cloud/scout-texts`: set up texting, or move it to another scout. */
 export type CloudScoutTextsSetup = {
@@ -4720,7 +4722,7 @@ export type CloudScoutTextsConnected = { hookId: string | null };
 
 /** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
 export type CloudScoutTextSend =
-  | { botId: string; kind: "typing"; active: boolean }
+  | { botId: string; kind: "typing" }
   | { botId: string; kind: "text"; text: string; key: string }
   /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
   | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
@@ -4738,7 +4740,6 @@ export type CloudScoutTextEvent =
     botId: string;
     text: string;
     files: Array<{ id: string }>;
-    at: string;
   }
   | {
     v: 1;
@@ -4748,7 +4749,6 @@ export type CloudScoutTextEvent =
     /** The `choices` message that was answered. */
     messageId: string;
     choice: string;
-    at: string;
   };
 
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */

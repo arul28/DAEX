@@ -41,7 +41,7 @@ export const SCOUT_TEXTING_PROBLEM_LINES: Record<CloudScoutTextsProblem["kind"],
 /** What the scout is told, so it can walk the person through it. */
 const SCOUT_TEXTING_PROBLEM_HELP: Record<CloudScoutTextsProblem["kind"], string> = {
   not_imessage: "Their last text came as a green SMS. Only blue iMessages are taken, since an SMS sender can be faked. On the iPhone: Settings > Apps > Messages, turn on iMessage, wait until it shows as on, then text again.",
-  wrong_code: "Their first text didn't carry the code. They tap the button on the setup card again and send the message exactly as it is typed.",
+  wrong_code: "Their first text didn't carry the code. They open that text again from the setup card (the button on an iPhone, the QR code elsewhere) and send it exactly as it is typed.",
   wrong_sender: "Their first text came from an email address or a different number than the one they entered. On the iPhone: Settings > Apps > Messages > Send & Receive, choose the phone number under \"Start New Conversations From\", then send the first text again.",
   expired: "Nobody sent the first text within 20 minutes, so that setup ended. Run setup again.",
   limit: "They used up today's 200 texts. It starts over at midnight UTC; the chat in the app keeps working.",
@@ -96,7 +96,7 @@ export function scoutTextingReport(args: {
     ...(here.waitingOnAnswer ? { waitingOnAnswer: true } : {}),
     ...problem,
     next: !here.pickingUp
-      ? "This computer isn't picking texts up yet; it tries again by itself within 15 minutes. If it stays this way, check it is signed in and online."
+      ? "This computer isn't picking texts up; it is connecting again now. Run this again in a minute. If it stays this way, check it is signed in and online."
       : here.waitingOnAnswer
         ? "You have an open question, so new texts wait behind it. They answer it by text or in the app."
         : here.sendFailed

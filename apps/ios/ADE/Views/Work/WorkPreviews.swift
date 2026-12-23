@@ -2317,10 +2317,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleNoMac = "cloud-iphone-idle-nomac"
   case cloudIphoneIdleRevyl = "cloud-iphone-idle-revyl"
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
-  /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
-  /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   /// A scout's texting setup card; `-scoutTexts` picks the step (`BotsPreviews`).
   case scoutTextingCard = "scout-texting-card"
+  /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
+  /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
   case applePlanPreview = "apple-plan-preview"
   case applePlanTest = "apple-plan-test"
   case applePlanNamed = "apple-plan-named"

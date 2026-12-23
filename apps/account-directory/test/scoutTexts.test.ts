@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLOUD_EDGE_PATHS, CLOUD_SCOUT_TEXTS_PER_DAY, cloudScoutTextFilePath, type CloudScoutTexts } from "../src/cloud/contract";
+import { CLOUD_EDGE_PATHS, CLOUD_SCOUT_TEXTS_PER_DAY, cloudScoutTextsOffPath, cloudScoutTextFilePath, type CloudScoutTexts } from "../src/cloud/contract";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { runScoutTextsCron } from "../src/cloud/scoutTexts";
 import { type CloudEnv } from "../src/cloud/store";
@@ -23,6 +23,8 @@ const BOT = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_BOT = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PHONE = "+14155550101";
 const SHARED = "+16285550199";
+/** The text the link types: it carries the code. */
+const firstText = (link: string): string => decodeURIComponent(link.split("body=")[1]!);
 const LINE = "pho_usr_line";
 const ME = "pho_usr_me";
 
@@ -121,7 +123,7 @@ function world(seats = "25") {
   const setUp = (user = "user_a", body: Record<string, unknown> = {}, now = NOW) => call(user, "POST", CLOUD_EDGE_PATHS.scoutTexts, { botId: BOT, name: "Rex", phone: "415 555 0101", ...body }, now);
   const turnOn = async (user = "user_a", from = PHONE, body: Record<string, unknown> = {}) => {
     const pending = (await setUp(user, body)).body as Extract<CloudScoutTexts, { state: "pending" }>;
-    await text(pending.firstText, { from });
+    await text(firstText(pending.link), { from });
   };
   const said = () => photon.sent.filter((entry) => entry.content.type === "text").map((entry) => entry.content.text as string);
   return { env, db, photon, relay, settings, emails, call, event, text, setUp, turnOn, said, status: (user = "user_a", now = NOW) => call(user, "GET", CLOUD_EDGE_PATHS.scoutTexts, undefined, now), cron: (now: number) => runScoutTextsCron(env, now) };
@@ -137,7 +139,7 @@ describe("texting a scout", () => {
     await w.setUp();
     expect((await w.status("user_b")).body).toEqual({ state: "hidden" });
     expect(reported.mock.calls.flat().join(" ")).toContain("scout_texts.seats_full");
-    expect((await w.setUp("user_b", { phone: "+14155550102" })).status).toBe(404);
+    expect((await w.setUp("user_b", { phone: "+14155550102" })).status).toBe(409);
     w.env.SCOUT_TEXTS = "off";
     expect((await w.status()).body).toEqual({ state: "hidden" });
   });
@@ -145,7 +147,7 @@ describe("texting a scout", () => {
   it("gives the last spot to one person when two take it at the same moment", async () => {
     const w = world("1");
     const answers = await Promise.all([w.setUp("user_a"), w.setUp("user_b", { phone: "+14155550102" })]);
-    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 404]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
     expect(w.photon.seats.size).toBe(1);
   });
 
@@ -155,18 +157,18 @@ describe("texting a scout", () => {
     expect(pending).toMatchObject({ state: "pending", botId: BOT, number: SHARED, phoneLast4: "0101" });
     expect(w.settings.at(-1)).toMatchObject({ key: "bots.texting", value: { v: 1, botId: BOT } });
 
-    await w.text(pending.firstText, { from: "me@icloud.example" });
+    await w.text(firstText(pending.link), { from: "me@icloud.example" });
     expect((await w.status()).body).toMatchObject({ state: "pending", problem: { kind: "wrong_sender" } });
-    await w.text(pending.firstText, { transport: "sms" });
+    await w.text(firstText(pending.link), { transport: "sms" });
     expect((await w.status()).body).toMatchObject({ state: "pending", problem: { kind: "not_imessage" } });
     await w.text("hello there");
     expect((await w.status()).body).toMatchObject({ state: "pending", problem: { kind: "wrong_code" } });
     expect(w.said()).toEqual([expect.stringContaining("the blue ones"), expect.stringContaining("I need the code first")]);
 
-    expect(await w.text(pending.firstText, { secret: `whsec_${Buffer.from("someone else's secret").toString("base64")}` })).toBe(401);
+    expect(await w.text(firstText(pending.link), { secret: `whsec_${Buffer.from("someone else's secret").toString("base64")}` })).toBe(401);
     expect((await w.status()).body.state).toBe("pending");
 
-    await w.text(pending.firstText);
+    await w.text(firstText(pending.link));
     const on = (await w.status()).body;
     expect(on).toMatchObject({ state: "on", botId: BOT, number: SHARED });
     expect(on.problem).toBeUndefined();
@@ -238,6 +240,8 @@ describe("texting a scout", () => {
     const w = world();
     await w.turnOn();
     expect((await w.setUp("user_b")).status).toBe(409);
+    // A computer that only now sees another scout deleted must not turn this one off.
+    expect((await w.call("user_a", "DELETE", cloudScoutTextsOffPath(OTHER_BOT))).body.state).toBe("on");
     await w.text("STOP");
     expect(w.photon.seats.size).toBe(0);
     expect((await w.status()).body).toEqual({ state: "off" });
@@ -249,6 +253,17 @@ describe("texting a scout", () => {
     // The same relay hook serves the next setup.
     await w.setUp("user_a");
     expect(new Set(w.relay.registered.filter((_, index) => index !== 1).map((hook) => hook.hookId)).size).toBe(1);
+  });
+
+  it("doesn't let someone hold a phone they never proved is theirs", async () => {
+    const w = world();
+    const stranger = (await w.setUp("user_b")).body;
+    await w.turnOn("user_a");
+    expect((await w.status("user_a")).body.state).toBe("on");
+    await w.text(firstText(stranger.link));
+    expect((await w.status("user_b")).body.state).toBe("off");
+    await w.cron(NOW + 61 * MINUTE);
+    expect(w.photon.seats.size).toBe(1);
   });
 
   it("moves to another scout on the same number with a new contact card", async () => {
@@ -265,7 +280,7 @@ describe("texting a scout", () => {
   it("emails on day 10 and day 14 and frees the number on day 15, unless a text arrives", async () => {
     const w = world();
     await w.turnOn();
-    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "typing", active: false }, NOW + 1);
+    await w.call("user_a", "POST", CLOUD_EDGE_PATHS.scoutTextsSend, { botId: BOT, kind: "typing" }, NOW + 1);
     for (const day of [9, 10, 10.5, 14, 14.5]) await w.cron(NOW + day * DAY + MINUTE);
     expect(w.emails.map((email) => email.subject)).toEqual(["You haven't texted Rex in a while", "Texting Rex turns off tomorrow"]);
     expect((await w.status("user_a", NOW + 14.6 * DAY)).body.state).toBe("on");

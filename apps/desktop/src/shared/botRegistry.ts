@@ -991,7 +991,7 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
     skipped,
     pins,
     groups,
-    ...(texting && !deletedAt.has(texting.botId) ? { texting: { ...texting, botId: merged[texting.botId] ?? texting.botId } } : {}),
+    ...(texting ? { texting: { ...texting, botId: merged[texting.botId] ?? texting.botId } } : {}),
     ...(Object.keys(merged).length ? { merged } : {}),
   };
 }

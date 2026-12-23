@@ -225,11 +225,11 @@ import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
+import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
 import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
-import { SCOUT_TEXTING_ASK, SCOUT_TEXTING_QUESTION_ID, SCOUT_TEXTING_REQUEST_METADATA_KEY } from "../shared/scoutTexting";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
 
@@ -1873,64 +1873,12 @@ function applyBrowserMockRestingScoutChat(ade: any): void {
       },
     };
   }
-  // `?mockScoutTexts=<off|flow|pending|problem|on|other>`: texting a scout
-  // (`adeCloud.accountCall({ call: "scoutTexts" })`). Set up, switch and turn off
-  // work, and asking the scout raises its setup card in the chat. `flow` is `off`
-  // whose first text comes in 5 s after a number is given.
-  const textsState = new URLSearchParams(window.location.search).get("mockScoutTexts");
-  if (textsState) {
-    const bridge = ade.adeCloud ?? {};
-    const previousCall = bridge.accountCall;
-    const line = (state: "pending" | "on", botId: string, phoneLast4 = "0199") => ({
-      state,
-      botId,
-      number: "+14155550142",
-      phoneLast4,
-      link: "sms:+14155550142&body=Hi%20Release%20Scout%2C%20it's%20me%20(482913)",
-      ...(state === "on" ? { since: Date.now(), lastTextAt: null } : { firstText: "Hi Release Scout, it's me (482913)", expiresAt: Date.now() + 3_600_000 }),
-    });
-    let texts: { state: string; [field: string]: unknown } = textsState === "pending" || textsState === "on" ? line(textsState, BROWSER_MOCK_BOT_IDS.release)
-      : textsState === "problem" ? { ...line("pending", BROWSER_MOCK_BOT_IDS.release), problem: { kind: "wrong_sender", at: Date.now() } }
-      : textsState === "other" ? line("on", BROWSER_MOCK_BOT_IDS.research)
-        : { state: textsState === "flow" ? "off" : textsState };
-    let givenAt = 0;
-    const chatSend = ade.agentChat?.send;
-    if (ade.agentChat) ade.agentChat.send = async (args: any) => {
-      if (args?.text !== SCOUT_TEXTING_ASK) return await chatSend?.(args);
-      const botId = String(args.sessionId ?? "").replace(/-chat$/, "") || BROWSER_MOCK_BOT_IDS.release;
-      const sessionId = browserMockScoutSessionId(botId);
-      const turnId = `mock-texting-${Date.now()}`;
-      emitBrowserMockChatEvent(sessionId, { type: "user_message", text: args.text, turnId }, true);
-      emitBrowserMockChatEvent(sessionId, { type: "text", turnId, itemId: `${turnId}-text`, text: "Fill in the card below and we're set." }, true);
-      const itemId = `${turnId}-card`;
-      const question = "Enter your iPhone's number here, then send the first text. No box for it? Update DAEX.";
-      emitBrowserMockChatEvent(sessionId, {
-        type: "approval_request",
-        itemId,
-        turnId,
-        description: question,
-        detail: { request: {
-          requestId: itemId, itemId, turnId, source: "ade", kind: "structured_question", title: "Text Release Scout from iMessage", description: question,
-          blocking: true, allowsFreeform: false, canProceedWithoutAnswer: false,
-          providerMetadata: { [SCOUT_TEXTING_REQUEST_METADATA_KEY]: { botId, name: "Release Scout" } },
-          questions: [{ id: SCOUT_TEXTING_QUESTION_ID, header: "Texting", question, allowsFreeform: false, options: [{ label: "Done", value: "done" }] }],
-        } },
-      }, true);
-    };
-    ade.adeCloud = {
-      ...bridge,
-      accountCall: async (call: { call: string; botId?: string; phone?: string }) => {
-        if (call.call === "setUpScoutTexts") {
-          texts = line(call.phone ? "pending" : "on", call.botId!, call.phone?.slice(-4));
-          givenAt = Date.now();
-        }
-        else if (call.call === "turnOffScoutTexts") texts = { state: "off" };
-        else if (call.call === "scoutTexts" && textsState === "flow" && texts.state === "pending" && Date.now() - givenAt > 5_000) texts = line("on", String(texts.botId), String(texts.phoneLast4));
-        else if (call.call !== "scoutTexts") return typeof previousCall === "function" ? await previousCall(call) : null;
-        return { ok: true, result: texts };
-      },
-    };
-  }
+  installBrowserMockScoutTexts(ade, {
+    scoutId: BROWSER_MOCK_BOT_IDS.release,
+    otherScoutId: BROWSER_MOCK_BOT_IDS.research,
+    sessionIdOf: browserMockScoutSessionId,
+    emit: (sessionId, event) => emitBrowserMockChatEvent(sessionId, event, true),
+  });
   // Only where the preview has a cloud bridge (`?mockCloud=`): a bare one stalls the app's start.
   const cloud = ade?.cloud;
   if (!cloud) return;

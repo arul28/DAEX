@@ -2,6 +2,7 @@
  * A scout's reply as text messages (`botTexting.ts`): Messages shows no
  * Markdown, so marks come off and long replies become a few bubbles.
  */
+import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /** Bubbles one reply may take; a longer reply ends with a link to the rest. */
 const MAX_BUBBLES = 5;
@@ -80,7 +81,7 @@ export function textBubbles(markdown: string, link: string): string[] {
     if (last !== undefined && last.length + paragraph.length + 2 <= BUBBLE_CHARS) bubbles[bubbles.length - 1] = `${last}\n\n${paragraph}`;
     else if (paragraph) bubbles.push(paragraph);
   }
-  if (bubbles.length > MAX_BUBBLES) return [...bubbles.slice(0, MAX_BUBBLES - 1), `The rest is in DAEX: ${link}`];
-  if (hidden) return [...bubbles, `There's a picture with this in DAEX: ${link}`];
+  if (bubbles.length > MAX_BUBBLES) return [...bubbles.slice(0, MAX_BUBBLES - 1), `The rest is in ${BRAND.NAME}: ${link}`];
+  if (hidden) return [...bubbles, `There's a picture with this in ${BRAND.NAME}: ${link}`];
   return bubbles;
 }

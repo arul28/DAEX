@@ -1825,6 +1825,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     ? createBotTexting({
       ...deps.texts,
       texting: () => registry.read().texting ?? null,
+      pull: () => registry.synced(),
       isHere: (botId) => resolve(botId).kind === "local",
       isDeleted: (botId) => registry.isDeleted(botId),
       host: async (botId) => {
@@ -2143,7 +2144,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   const markTexting = (): void => {
     if (!texting || disposed || !registry.available()) return;
     for (const bot of registry.read().bots) {
-      if (!bot.status || bot.status.texts || markedTexting.has(bot.id) || !homeIsHere(bot.home)) continue;
+      // One told since this start says so itself, and the row here may be older than it.
+      if (!bot.status || bot.status.texts || markedTexting.has(bot.id) || statuses.hasTold(bot.id) || !homeIsHere(bot.home)) continue;
       markedTexting.add(bot.id);
       void registry.write([{ part: "status", botId: bot.id, value: { ...bot.status, texts: true } }]).catch((error: unknown) => {
         markedTexting.delete(bot.id);

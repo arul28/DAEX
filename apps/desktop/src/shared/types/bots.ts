@@ -364,7 +364,8 @@ export type BotRegistryParse = {
   /**
    * The scout the person texts from Messages (`bots.texting`). Only its home
    * computer needs it; an app asks the account server (`CloudScoutTexts`).
-   * Absent: none, or an older brain's answer.
+   * It can name a deleted scout, until its number is given back. Absent: none,
+   * or an older brain's answer.
    */
   texting?: { botId: BotId; at: string };
   /**

@@ -22,10 +22,12 @@ create table scout_texts (
   -- The code in the person's first text, which proves the phone is theirs.
   code text,
   code_expires_at integer,
+  -- Set while a setup runs, so an account has one at a time.
+  setup_at integer,
   -- The webhook relay hook that carries texts to the scout's home computer.
   hook_id text,
   sealed_hook text,
-  -- 1 while the contact card still has to be sent; tries so far.
+  -- When the hello and contact card fell due (0 once they went), and tries so far.
   card_due integer not null default 0,
   card_tries integer not null default 0,
   turned_on_at integer,
@@ -41,12 +43,14 @@ create table scout_texts (
   created_at integer not null,
   updated_at integer not null
 );
+-- One account per phone.
 create unique index scout_texts_phone on scout_texts (phone_hash) where phone_hash is not null;
 create index scout_texts_state on scout_texts (state, last_text_at);
 
 -- What was already handled or handed out, by Photon's id: an incoming text
 -- (`text`), a tapped choice (`vote`), a question this account was sent
--- (`poll`), a file this account may read (`file`). Pruned after a few days.
+-- (`poll`), a file this account may read (`file`), something counted or said
+-- once (`limit`). Pruned after a few days.
 create table scout_text_marks (
   id text primary key,
   user_id text not null,

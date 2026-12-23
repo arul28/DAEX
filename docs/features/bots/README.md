@@ -529,8 +529,9 @@ once those are taken.
   `hidden` (switched off, or no spot left: every client draws nothing), `off`,
   `pending`, `on`. A `problem` (a green text, no code, another sender, ran out
   of time, the day's limit) says why the last text didn't count.
-- **Setup is in the chat.** A "New" note at the top of the scout's profile and
-  Settings › Texting both send the scout a message as the person (`BotTexting.tsx`,
+- **Setup is in the chat.** A one-time note at the top of the scout's profile, drawn
+  as a lock screen with the scout's first text on it, and Settings › Texting both
+  send the scout a message as the person (`scoutTexts.ts`, `BotTexting.tsx`,
   `BotTextingPage.swift`); asking the scout in words does the same. They are offered
   only where the scout's home says it can text (`BotStatus.texts`, which an updated
   home adds to its scouts' rows by itself); Settings says why when it can't. The scout runs
@@ -540,7 +541,8 @@ once those are taken.
   number into it, and that goes from their app to the account server, never
   through the scout: a scout can't pick which phone may text it, and only the
   person can answer the card (`isUserOnlyConsentCard`). Their first text carries
-  a 6-digit code (20 minutes), so nobody can hook up someone else's phone. The
+  a 6-digit code (20 minutes), so nobody can hook up someone else's phone, and
+  only a phone that sent one is held: until then the newest setup has it. The
   scout answers with its contact card, and its computer closes the card. Another
   scout can take over at any time: the line stays the same, and it sends its own
   card.
@@ -559,12 +561,14 @@ once those are taken.
   plain text in at most 5 bubbles (`botTextFormat.ts`). A `replyNow` goes at
   once; a child or another scout reporting back within a day of the last text
   goes too. `daex scouts text "…" [--file <path>]`, from the scout's own chat,
-  sends a picture or something sooner.
+  sends a picture or something sooner. An answer that couldn't go out is kept on
+  the home (`texting.json`) and tried every 5 minutes for 6 hours.
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX.
 - **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
   with no text a warning email goes out, and on day 15 the number is given back.
+  Deleting the texted scout gives it back too, from any of the person's computers.
 - **Switch.** `SCOUT_TEXTS` on the account Worker: unset is off for everyone, a
   comma-separated list of user ids is only them, `all` is everyone. It also
   needs `PHOTON_API_KEY`, `PHOTON_PROJECT_ID` and `PHOTON_WEBHOOK_SECRET`, and a

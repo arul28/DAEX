@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from "react";
+import { X } from "@phosphor-icons/react";
 import { publicAssetUrl } from "../../lib/publicAssetUrl";
 import { botMotionReduced } from "./avatar/botSprites";
 import "./textingScene.css";
 
-/** The DAEX sky behind the texting note and card. Its parent sets `position` and `isolation`. */
-export function TextingSky() {
-  return <span className="ade-txt-sky" aria-hidden><img src={publicAssetUrl("scenes/1920/twilight-sky.webp")} alt="" draggable={false} decoding="async" /></span>;
+/** The DAEX sky behind the texting note and card. Its parent sets `position` and `isolation`. `small`: a picture sized for the panel. */
+export function TextingSky({ small = false }: { small?: boolean }) {
+  return <span className="ade-txt-sky" aria-hidden><img src={publicAssetUrl(`scenes/${small ? "thumbs" : "1920"}/twilight-sky.webp`)} alt="" draggable={false} decoding="async" /></span>;
+}
+
+/** The round close button in the scene's corner. */
+export function SceneClose({ label, title = label, disabled = false, onClick, testId }: { label: string; title?: string; disabled?: boolean; onClick: () => void; testId: string }) {
+  return <button type="button" className="ade-txt-close" aria-label={label} title={title} disabled={disabled} onClick={onClick} data-testid={testId}><X size={12} weight="bold" /></button>;
 }
 
 export function BubbleTail() {
@@ -19,7 +25,7 @@ export function BubbleTail() {
 const TYPING_MS = 750;
 
 /** Something the scout says: it types first, then says it. New words are typed again. */
-export function ScoutBubble({ children, words, tone }: { children?: React.ReactNode; /** Null: still typing. */ words: string | null; tone?: "problem" }) {
+export function ScoutBubble({ words, problem }: { /** Null: still typing. */ words: string | null; problem: boolean }) {
   const [said, setSaid] = useState<string | null>(() => (botMotionReduced() ? words : null));
   useEffect(() => {
     if (words === null || botMotionReduced()) { setSaid(words); return undefined; }
@@ -28,8 +34,8 @@ export function ScoutBubble({ children, words, tone }: { children?: React.ReactN
     return () => window.clearTimeout(timer);
   }, [words]);
   return (
-    <div className="ade-txt-bubble" key={said ?? "typing"} data-from="scout" data-tone={tone} role={tone === "problem" ? "alert" : "status"} aria-label={words ?? "Loading"}>
-      {said === null ? <span className="ade-txt-dots" aria-hidden><i /><i /><i /></span> : <span>{said}{children}</span>}
+    <div className="ade-txt-bubble" key={said ?? "typing"} data-from="scout" role={problem ? "alert" : "status"} aria-label={words ?? "Loading"}>
+      {said === null ? <span className="ade-txt-dots" aria-hidden><i /><i /><i /></span> : <span>{said}</span>}
       <BubbleTail />
     </div>
   );

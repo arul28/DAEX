@@ -12,20 +12,6 @@
   background: #17123f;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 26px 60px -30px rgba(10, 132, 255, 0.75);
 }
-.ade-stc-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 2;
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  color: rgba(255, 255, 255, 0.78);
-  background: rgba(10, 8, 30, 0.42);
-}
-.ade-stc-close:hover { color: #fff; background: rgba(10, 8, 30, 0.66); }
 .ade-stc-scout {
   flex: none;
   margin: -14px -18px -14px -14px;
@@ -41,7 +27,7 @@
 .ade-stc-thread > .ade-txt-bubble[data-from="scout"] { margin-right: 24px; }
 
 /* The person's own bubble: they type their number straight into it. */
-.ade-stc-mine { gap: 10px; width: min(330px, 100%); padding: 7px 7px 7px 18px; border-radius: 27px; animation-delay: 480ms; box-shadow: 0 14px 34px -16px rgba(10, 132, 255, 0.95); }
+.ade-stc-mine { gap: 10px; width: min(330px, 100%); animation-delay: 480ms; box-shadow: 0 14px 34px -16px rgba(10, 132, 255, 0.95); }
 .ade-stc-mine > input {
   flex: 1 1 auto;
   min-width: 0;

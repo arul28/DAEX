@@ -241,7 +241,7 @@ struct BotSettingsScreen: View {
     }
     .task {
       guard let bot, fixture == nil else { return }
-      await model.loadTexts(sync: syncService)
+      await model.texting.read()
       if model.identity == nil { await model.loadIdentity(bot, sync: syncService) }
       if model.memory == nil { await model.loadMemory(bot, sync: syncService) }
       if model.routines.isEmpty { await model.loadRoutines(bot, sync: syncService) }
@@ -303,7 +303,7 @@ struct BotSettingsScreen: View {
           navRow(.home, symbolOverride: view.kind == .cloud ? "cloud" : "desktopcomputer", value: view.kind == .cloud ? Brand.cloudName : view.label)
           navRow(.project, value: bot.project?.name ?? "None")
           // Absent, not "Off", when this account isn't offered texting.
-          if let texts = model.texts, texts != .hidden {
+          if let texts = model.texting.texts, texts != .hidden {
             navRow(.texting, value: texts.rowValue(botId: bot.id))
           }
           navRow(.notifications, value: bot.muted ? "Muted" : "On")
@@ -426,7 +426,7 @@ struct BotSettingsPage: View {
           BotMovePage(bot: bot, model: model)
           #endif
         case .project: BotProjectPage(bot: bot, model: model)
-        case .texting: BotTextingPage(bot: bot, model: model)
+        case .texting: BotTextingPage(bot: bot, model: model.texting)
         case .notifications: BotNotificationsPage(bot: bot, model: model)
         }
       } else {

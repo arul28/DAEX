@@ -120,7 +120,7 @@ import {
 } from "../../../account-directory/src/cloud/contract";
 import type { CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
-import { cloudInstanceMacViewPath, cloudScoutTextFilePath } from "../../../account-directory/src/cloud/contract";
+import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
@@ -1071,7 +1071,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Sets up texting, or moves it to another scout. */
     setUpScoutTexts: (setup: CloudScoutTextsSetup) =>
       request<CloudScoutTexts>("POST", CLOUD_EDGE_PATHS.scoutTexts, { body: setup }),
-    turnOffScoutTexts: () => orNullOn404(() => request<CloudScoutTexts>("DELETE", CLOUD_EDGE_PATHS.scoutTexts)),
+    /** `bot`: only while that scout is still the one texted. */
+    turnOffScoutTexts: (bot?: string) => orNullOn404(() => request<CloudScoutTexts>("DELETE", cloudScoutTextsOffPath(bot))),
     /** From the scout's home computer: the relay hook its texts wait on. */
     connectScoutTexts: (botId: string) =>
       orNullOn404(() => request<CloudScoutTextsConnected>("POST", CLOUD_EDGE_PATHS.scoutTextsConnect, { body: { botId } })),

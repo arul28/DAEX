@@ -284,37 +284,15 @@ struct BotScreen: View {
     .environment(\.workPageBotId, botId)
   }
 
-  /// Why texting can't be set up now, in a few words: not before its first
-  /// chat, and not on a computer whose DAEX is too old to text.
-  private func textingBlocked(_ bot: BotSummary, view: BotHomeView) -> String? {
-    if fixture != nil { return nil }
-    if view.offline { return "\(view.label) is off" }
-    guard case .chat = phase else { return "Say hi to \(bot.name) first" }
-    if bot.status?.texts == true { return nil }
-    return view.kind == .machine ? "Update \(Brand.name) on \(view.label) first" : "Say hi to \(bot.name) first"
-  }
-
-  /// Asks the scout, as the person, to set texting up: its card comes in the
-  /// chat, so the profile or Settings closes. Nil while its chat isn't open.
-  private func textingAsk(_ bot: BotSummary) -> (@MainActor () -> Void)? {
-    if fixture != nil { return {} }
-    guard case .chat(let summary) = phase, textingBlocked(bot, view: homeView(bot)) == nil else { return nil }
-    return {
+  /// Set up in the chat, so the profile or Settings closes.
+  private func textingAsk(_ bot: BotSummary, view: BotHomeView) -> ScoutTextingAsk {
+    if fixture != nil { return ScoutTextingAsk(run: {}) }
+    var sessionId: String?
+    if case .chat(let summary) = phase { sessionId = summary.sessionId }
+    return ScoutTextingAsk(bot: bot, home: view, sessionId: sessionId) { sessionId in
       profileOpen = false
       settingsOpen = false
-      Task { @MainActor in
-        do {
-          do {
-            try await syncService.sendChatMessage(sessionId: summary.sessionId, text: ScoutTexts.ask)
-          } catch where workChatErrorIndicatesActiveTurn(error) {
-            try await syncService.steerChatSession(sessionId: summary.sessionId, text: ScoutTexts.ask)
-          }
-          ADEHaptics.success()
-        } catch {
-          ADEHaptics.error()
-          textingAskError = error.localizedDescription
-        }
-      }
+      Task { textingAskError = await ScoutTextingAsk.send(sessionId, sync: syncService) }
     }
   }
 
@@ -378,8 +356,7 @@ struct BotScreen: View {
             settingsOpen = true
           }
         )
-        .environment(\.askScoutForTexting, textingAsk(bot))
-        .environment(\.scoutTextingBlocked, textingBlocked(bot, view: view))
+        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(ADEColor.pageBackground)
@@ -391,8 +368,7 @@ struct BotScreen: View {
           settingsOpen = false
           close()
         })
-        .environment(\.askScoutForTexting, textingAsk(bot))
-        .environment(\.scoutTextingBlocked, textingBlocked(bot, view: view))
+        .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
         .environmentObject(syncService)
         .environmentObject(machineFleet)
       }
