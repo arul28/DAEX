@@ -86,6 +86,7 @@ export function useChatFeedCatchUp(args: {
   sent: readonly SentWithoutRow[];
   /** The chat runs here: there is no connection to wait for. */
   onThisComputer: boolean;
+  turnActive: boolean;
   events: readonly AgentChatEventEnvelope[];
   /**
    * Reads the newest part of the chat again and merges it: no row shows twice,
@@ -96,12 +97,13 @@ export function useChatFeedCatchUp(args: {
   onNoRow: (sessionId: string, sentIds: ReadonlySet<string>) => void;
 }): {
   onFeedResync: () => void;
-  /** The queued messages without the ones whose reads ran out. */
-  open: readonly CloudChatQueuedMessage[];
-  /** The queued messages the agent still has to start on: none once it worked, or once the reads for them ran out. */
+  /**
+   * The queued messages the agent still has to start on. None while a turn runs. Not one it took and worked
+   * after, and not one whose reads ran out.
+   */
   waiting: readonly CloudChatQueuedMessage[];
 } {
-  const { sessionId, visible, connectionMark, queued, sent, onThisComputer, events, readHistory, onNoRow } = args;
+  const { sessionId, visible, connectionMark, queued, sent, onThisComputer, turnActive, events, readHistory, onNoRow } = args;
   const [gaveUpOn, setGaveUpOn] = useState<ReadonlySet<string>>(() => new Set());
 
   const latest = useRef({ sessionId, visible, sent, readHistory, onNoRow });
@@ -150,13 +152,15 @@ export function useChatFeedCatchUp(args: {
     };
   }, [arrivedIds, connectionMark, reachable, sessionId, visible]);
 
-  const open = useMemo(() => queued.filter((message) => !gaveUpOn.has(message.messageId)), [gaveUpOn, queued]);
   const waiting = useMemo(() => {
-    if (open.length === 0) return NOTHING_WAITS;
-    const worked = connectionMark !== ""
-      && agentWorkedSince(events, Math.min(...open.map((message) => message.createdAt)));
-    return worked ? NOTHING_WAITS : open;
-  }, [connectionMark, events, open]);
+    const connected = connectionMark !== "";
+    if (connected && turnActive) return NOTHING_WAITS;
+    const left = queued.filter((message) => (
+      !gaveUpOn.has(message.messageId)
+      && !(connected && message.state === "delivered" && agentWorkedSince(events, message.createdAt))
+    ));
+    return left.length ? left : NOTHING_WAITS;
+  }, [connectionMark, events, gaveUpOn, queued, turnActive]);
 
-  return { onFeedResync, open, waiting };
+  return { onFeedResync, waiting };
 }

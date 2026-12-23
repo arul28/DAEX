@@ -13651,13 +13651,14 @@ function AgentChatPaneContent({
   const answeredSend = answeredSendId && optimisticOutgoingMessage
     ? [{ id: answeredSendId, sentAtMs: Date.parse(optimisticOutgoingMessage.envelope.timestamp) }]
     : [];
-  const { onFeedResync: onChatFeedResync, open: cloudQueueOpen, waiting: cloudQueueWaiting } = useChatFeedCatchUp({
+  const { onFeedResync: onChatFeedResync, waiting: cloudQueueWaiting } = useChatFeedCatchUp({
     sessionId: readableSessionId,
     visible: isTileVisible,
     connectionMark: chatConnectionMark,
     onThisComputer: chatRuntimePin?.kind !== "remote",
     queued: cloudQueuedBubbles.open,
     sent: [...outgoing.sent, ...answeredSend],
+    turnActive,
     events: selectedEvents,
     readHistory: rereadChatTail,
     // Taken by the chat's computer, and its history holds no such message: a command that writes none.
@@ -13712,9 +13713,9 @@ function AgentChatPaneContent({
     computerGone: chatComputerGone,
     machineEntry: chatMachineEntry,
     cloudLaneComputers: chatCloudLaneComputers,
-    // Messages that wait with no line to say for what start nothing (a resting scope, a computer that
-    // signed out or did not wake), and the composer stays free.
-    queuedOpen: cloudQueueWait || cloudQueueWaiting.length === 0 ? cloudQueueOpen : NO_QUEUED_OPEN,
+    // Only while the working line says what they wait for. Else nothing is starting (a resting scope, a
+    // computer that signed out or did not wake), and the composer stays free.
+    queuedOpen: cloudQueueWait ? cloudQueueWaiting : NO_QUEUED_OPEN,
   });
   const composerTurnStateRef = useRef({ real: turnActive, starting: sendStarting });
   composerTurnStateRef.current = { real: turnActive, starting: sendStarting };
