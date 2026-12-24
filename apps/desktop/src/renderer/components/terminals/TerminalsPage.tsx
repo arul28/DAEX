@@ -1,4 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { createDefaultLeadConfig } from "../../../shared/lead";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { LeadCustomizePopover } from "../leads/LeadCustomizePopover";
+import { DeleteLeadDialog } from "../leads/DeleteLeadDialog";
+import {
+  OPEN_LEAD_CUSTOMIZE_EVENT,
+  collectLeadManagedChildren,
+  setLeadDraftMode,
+  setSessionLead,
+  takeLeadDraft,
+  useLeadDraftMode,
+  type OpenLeadCustomizeDetail,
+} from "../leads/leadApi";
+import type { NewBotAdopt } from "../bots/NewBotSheet";
+import { botPath } from "../bots/BotsPage";
+
+const LazyNewBotSheet = React.lazy(() =>
+  import("../bots/NewBotSheet").then((m) => ({ default: m.NewBotSheet })),
+);
 import { getChatLaunchEntry } from "../../state/chatLaunchStore";
 import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { cancelChatLaunch } from "../chat/launch/chatLaunchActions";
@@ -280,6 +300,19 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     session: TerminalSessionSummary;
     binding?: OpenProjectBinding | null;
   } | null>(null);
+  // Only a chat draft can start a Lead; a CLI draft opened over one hides it.
+  const draftIsLead = useLeadDraftMode(projectStateKey) && work.draftKind === "chat";
+  const [customizeLeadTarget, setCustomizeLeadTarget] = useState<{
+    session: TerminalSessionSummary;
+    anchor: { x: number; y: number };
+    binding?: OpenProjectBinding | null;
+  } | null>(null);
+  const [deleteLeadTarget, setDeleteLeadTarget] = useState<{
+    session: TerminalSessionSummary;
+    binding?: OpenProjectBinding | null;
+  } | null>(null);
+  const [adoptLeadAsScout, setAdoptLeadAsScout] = useState<NewBotAdopt | null>(null);
+  const navigate = useNavigate();
   const [bulkMenu, setBulkMenu] = useState<ContextMenuState>(null);
   const [infoPopover, setInfoPopover] = useState<InfoPopoverState>(null);
   const [sessionActionError, setSessionActionError] = useAutoDismiss<string | null>(null, 6000);
@@ -722,6 +755,25 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         work.focusSession(session.id);
         work.openSessionTab(session.id);
       }
+      // A handed-off chat does not come from the new-chat box.
+      const leadDraft = options?.source === "handoff" ? null : takeLeadDraft(projectStateKey);
+      if (leadDraft) {
+        const match = leadDraft.avatar;
+        const lead = createDefaultLeadConfig(match
+          ? { seed: session.id, definition: match.definition, color: match.color, material: "fluffy" }
+          : { seed: session.id, generating: true });
+        void setSessionLead(
+          {
+            sessionId: session.id,
+            // The avatar the pill showed is the one the Lead starts with.
+            lead: match ? { ...lead, avatar: { ...lead.avatar, eyeColor: match.eyeColor } } : lead,
+            generateAvatar: !match,
+          },
+          runtimePin,
+        ).catch((err: unknown) => {
+          console.error("[TerminalsPage] promote new Lead failed", { sessionId: session.id, err });
+        });
+      }
       void work.refresh({ showLoading: false, force: true }).catch((err: unknown) => {
         console.error("[TerminalsPage] refresh after opening chat session failed", {
           sessionId: session.id,
@@ -985,6 +1037,65 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     },
   );
 
+  const executeDeleteChatConfirmed = useCallback(
+    async (
+      session: TerminalSessionSummary,
+      runtimePin?: OpenProjectBinding | null,
+    ) => {
+      const label = (session.goal ?? session.title).trim() || "this chat";
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const permanent = cloudComputerGone(pin);
+
+      setSessionActionError(null);
+      if (hasPendingChatLaunch(session.id)) {
+        setDeletingSessionId(session.id);
+        try {
+          await cancelChatLaunch(session.id, { restorePrompt: false });
+          work.closeTab(session.id);
+          setContextMenu((current) => (current?.session.id === session.id ? null : current));
+          setInfoPopover((current) => (current?.session.id === session.id ? null : current));
+          showDeletedChatToast(session, label, null, false);
+        } catch (err) {
+          console.error("[TerminalsPage] cancel launch for delete failed", { sessionId: session.id, err });
+          setSessionActionError(`Delete failed: ${plainErrorText(err, "the session did not answer.")}`);
+        } finally {
+          setDeletingSessionId((current) => (current === session.id ? null : current));
+        }
+        return;
+      }
+
+      setDeletingSessionId(session.id);
+      try {
+        const result = await withChatPin(pin, async (chatPin): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null | void> => (
+          await deleteAtRest(session.id, chatPin, permanent) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
+        ));
+        invalidateSessionListCache();
+        if (pin) {
+          cancelCrossMachineOptimisticChatSession(pin, session.id);
+        }
+        clearAgentChatSessionViewCacheForSessions([session.id]);
+        releaseRetainedChatSession(session.id);
+        work.removeSessionFromList(session.id);
+        work.closeTab(session.id);
+        setContextMenu((current) => (current?.session.id === session.id ? null : current));
+        setInfoPopover((current) => (current?.session.id === session.id ? null : current));
+        const recoverable = result?.recoverable !== false;
+        showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
+        if (recoverable) noteTipMoment("deleted-chat");
+        await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
+          console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
+        });
+      } catch (err: unknown) {
+        console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
+        setSessionActionError(formatMachineActionError(err, "Delete"));
+        throw err;
+      } finally {
+        setDeletingSessionId((current) => (current === session.id ? null : current));
+      }
+    },
+    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
+  );
+
   const handleDeleteChat = useCallback(
     async (
       session: TerminalSessionSummary,
@@ -1014,65 +1125,115 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       });
       if (!confirmed) return;
 
-      setSessionActionError(null);
-      if (hasPendingChatLaunch(session.id)) {
-        setDeletingSessionId(session.id);
-        try {
-          await cancelChatLaunch(session.id, { restorePrompt: false });
-          work.closeTab(session.id);
-          setContextMenu((current) => (current?.session.id === session.id ? null : current));
-          setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-          showDeletedChatToast(session, label, null, false);
-        } catch (err) {
-          console.error("[TerminalsPage] cancel launch for delete failed", { sessionId: session.id, err });
-          setSessionActionError(`Delete failed: ${plainErrorText(err, "the session did not answer.")}`);
-        } finally {
-          setDeletingSessionId((current) => (current === session.id ? null : current));
-        }
+      void executeDeleteChatConfirmed(session, runtimePin).catch(() => {});
+    },
+    [executeDeleteChatConfirmed, resolveSessionRuntimePin],
+  );
+
+  // Open Lead Customize popover when requested from the chat header avatar.
+  useEffect(() => {
+    if (!workContentActive) return undefined;
+    const onOpenCustomize = (event: Event) => {
+      const detail = (event as CustomEvent<OpenLeadCustomizeDetail>).detail;
+      if (!detail?.sessionId) return;
+      const targetSession = work.sessionsById.get(detail.sessionId) ?? null;
+      if (!targetSession) return;
+      setCustomizeLeadTarget({
+        session: targetSession,
+        anchor: detail.anchor,
+        binding: detail.binding ?? resolveSessionRuntimePin(targetSession),
+      });
+    };
+    window.addEventListener(OPEN_LEAD_CUSTOMIZE_EVENT, onOpenCustomize);
+    return () => window.removeEventListener(OPEN_LEAD_CUSTOMIZE_EVENT, onOpenCustomize);
+  }, [resolveSessionRuntimePin, work.sessionsById, workContentActive]);
+
+  const handlePromoteToLead = useLatestCallback(
+    (session: TerminalSessionSummary, runtimePin?: OpenProjectBinding | null) => {
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const lead = createDefaultLeadConfig({
+        seed: primarySessionLabel(session) || session.id,
+        generating: true,
+      });
+      void setSessionLead(
+        {
+          sessionId: session.id,
+          lead,
+          generateAvatar: true,
+        },
+        pin,
+      ).catch((err: unknown) => {
+        showToast({
+          title: "Couldn't promote to Lead",
+          message: plainErrorText(err, "Please try again."),
+          tone: "error",
+        });
+      });
+    },
+  );
+
+  const handleDemoteFromLead = useLatestCallback(
+    (session: TerminalSessionSummary, runtimePin?: OpenProjectBinding | null) => {
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      void setSessionLead({ sessionId: session.id, lead: null }, pin).catch((err: unknown) => {
+        showToast({
+          title: "Couldn't demote Lead",
+          message: plainErrorText(err, "Please try again."),
+          tone: "error",
+        });
+      });
+    },
+  );
+
+  const handleCustomizeLead = useLatestCallback(
+    (
+      session: TerminalSessionSummary,
+      anchor: { x: number; y: number },
+      runtimePin?: OpenProjectBinding | null,
+    ) => {
+      setCustomizeLeadTarget({
+        session,
+        anchor,
+        binding: runtimePin ?? resolveSessionRuntimePin(session),
+      });
+    },
+  );
+
+  const handleSaveLeadAsScout = useLatestCallback(
+    (
+      session: TerminalSessionSummary,
+      runtimePin?: OpenProjectBinding | null,
+      machineName?: string | null,
+      machineId?: string | null,
+    ) => {
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const isRemote = pin?.kind === "remote";
+      setAdoptLeadAsScout({
+        machineId: machineId || (isRemote ? pin.targetId : THIS_MACHINE_ID),
+        machineKey: isRemote ? pin.targetId : null,
+        machineName: machineName || (isRemote ? pin.runtimeName || "Remote" : THIS_MACHINE_NAME),
+        sessionId: session.id,
+        title: primarySessionLabel(session),
+      });
+    },
+  );
+
+  const handleDeleteLead = useLatestCallback(
+    (session: TerminalSessionSummary, runtimePin?: OpenProjectBinding | null) => {
+      const pin = runtimePin ?? resolveSessionRuntimePin(session);
+      const managed = collectLeadManagedChildren({
+        leadSessionId: session.id,
+        localSessions: work.listSessions,
+        localLanes: sortedLanes,
+        localBinding: pin ?? projectBinding ?? null,
+        crossMachineSlices: rootAppStoreApi.getState().crossMachineLanesByMachineId,
+      });
+      if (managed.length === 0) {
+        void handleDeleteChat(session, pin);
         return;
       }
-
-      setDeletingSessionId(session.id);
-      // A caller supplies a binding only when the row was rendered under a
-      // foreign machine group. Ownership is not a property of where the row was
-      // drawn: the info popover has no binding to pass, and a stale row can sit
-      // in the active roster while its session lives elsewhere. Delete now
-      // resolves the owning machine the same way resume/continue/stop already
-      // do, instead of defaulting to whichever machine the tab is bound to.
-      const deletion = withChatPin(pin, async (chatPin): Promise<{ recoverable?: boolean; takeBack?: AtRestDelete["takeBack"] } | null | void> => (
-        await deleteAtRest(session.id, chatPin, permanent) ?? await window.ade.agentChat.delete({ sessionId: session.id }, chatPin)
-      ));
-      void deletion
-        .then(async (result) => {
-          invalidateSessionListCache();
-          if (pin) {
-            cancelCrossMachineOptimisticChatSession(pin, session.id);
-          }
-          clearAgentChatSessionViewCacheForSessions([session.id]);
-          releaseRetainedChatSession(session.id);
-          work.removeSessionFromList(session.id);
-          work.closeTab(session.id);
-          setContextMenu((current) => (current?.session.id === session.id ? null : current));
-          setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-          // An older machine returns nothing: keep its Undo.
-          const recoverable = result?.recoverable !== false;
-          showDeletedChatToast(session, label, pin ?? null, recoverable, result?.takeBack);
-          if (recoverable) noteTipMoment("deleted-chat");
-          // Refresh is post-delete housekeeping; a failure here must not be
-          // reported as "Delete failed" because the delete itself succeeded.
-          await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
-            console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
-          });
-        })
-        .catch((err: unknown) => {
-          console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
-          setSessionActionError(formatMachineActionError(err, "Delete"));
-        })
-        .finally(() => {
-          setDeletingSessionId((current) => (current === session.id ? null : current));
-        });
+      setDeleteLeadTarget({ session, binding: pin });
     },
-    [resolveSessionRuntimePin, setSessionActionError, showDeletedChatToast, work],
   );
 
   const handleDeleteSession = useCallback(
@@ -1769,6 +1930,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         visibleSessions={work.visibleSessions}
         activeItemId={work.activeItemId}
         draftKind={work.draftKind}
+        draftIsLead={draftIsLead}
         draftLaneId={work.draftLaneId}
         draftMachineId={work.draftMachineId}
         draftContextTargetId={draftContextTargetId}
@@ -1812,6 +1974,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       work.visibleSessions,
       work.activeItemId,
       work.draftKind,
+      draftIsLead,
       work.draftLaneId,
       work.draftMachineId,
       draftContextTargetId,
@@ -1956,9 +2119,16 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   });
   // A new draft draws in the normal view, so starting one leaves the grid.
   const listShowDraftKind = useLatestCallback((...args: Parameters<typeof work.showDraftKind>) => {
+    setLeadDraftMode(projectStateKey, false);
     clearLaneShareWorkSelection();
     if (work.workFocusGrid) work.setWorkFocusGrid(false);
     return work.showDraftKind(...args);
+  });
+  const listNewLead = useLatestCallback(() => {
+    clearLaneShareWorkSelection();
+    if (work.workFocusGrid) work.setWorkFocusGrid(false);
+    setLeadDraftMode(projectStateKey, true);
+    work.showDraftKind("chat");
   });
   const listSelectForeignRuntimeSession = useLatestCallback((...args: Parameters<typeof handleSelectForeignRuntimeSession>) => {
     clearLaneShareWorkSelection();
@@ -2061,6 +2231,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             draftKind={work.draftKind}
             showingDraft={!scoutOpen && work.activeItemId == null}
             onShowDraftKind={listShowDraftKind}
+            onNewLead={listNewLead}
             onSelectSession={listSelectSession}
             // Wait for a click when opening a row would leave the current view.
             // A press that becomes a drag should leave it in place.
@@ -2116,6 +2287,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     ),
     [
       listShowDraftKind,
+      listNewLead,
       work,
       active,
       sortedLanes,
@@ -2253,6 +2425,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onStopAndDelete={handleStopAndDeleteSession}
         onDeleteChat={handleDeleteChat}
         onDeleteSession={handleDeleteSession}
+        onPromoteToLead={handlePromoteToLead}
+        onCustomizeLead={handleCustomizeLead}
+        onDemoteFromLead={handleDemoteFromLead}
+        onSaveLeadAsScout={handleSaveLeadAsScout}
+        onDeleteLead={handleDeleteLead}
         deletingSessionId={deletingSessionId}
         onGoToLane={handleGoToLane}
         onCopySessionId={(id) => copyToClipboard(id, "session ID")}
@@ -2425,6 +2602,40 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         closingPtyIds={work.closingPtyIds}
         deletingSessionId={deletingSessionId}
       />
+
+      {customizeLeadTarget ? (
+        <LeadCustomizePopover
+          session={work.sessionsById.get(customizeLeadTarget.session.id) ?? customizeLeadTarget.session}
+          anchor={customizeLeadTarget.anchor}
+          binding={customizeLeadTarget.binding ?? null}
+          onClose={() => setCustomizeLeadTarget(null)}
+        />
+      ) : null}
+
+      {deleteLeadTarget ? (
+        <DeleteLeadDialog
+          open
+          session={work.sessionsById.get(deleteLeadTarget.session.id) ?? deleteLeadTarget.session}
+          binding={deleteLeadTarget.binding ?? null}
+          localSessions={work.listSessions}
+          localLanes={sortedLanes}
+          onClose={() => setDeleteLeadTarget(null)}
+          onExecuteDeleteLeadChat={executeDeleteChatConfirmed}
+        />
+      ) : null}
+
+      {adoptLeadAsScout ? (
+        <Suspense fallback={null}>
+          <LazyNewBotSheet
+            adopt={adoptLeadAsScout}
+            onClose={() => setAdoptLeadAsScout(null)}
+            onMade={(botId) => {
+              setAdoptLeadAsScout(null);
+              navigate(botPath(botId));
+            }}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

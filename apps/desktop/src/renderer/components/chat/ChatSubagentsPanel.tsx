@@ -67,6 +67,7 @@ import { requestChatActionsPane } from "./chatActionsPaneRequests";
 import { useChatEventWaitRows } from "./useChatEventWaitRows";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatSubagentRows } from "./chatSubagentRoster";
+import { ManagedChildRow } from "../leads/ManagedChildRow";
 import { ChatShellsSection, ChatTerminalsReadNotice } from "./ChatShellsSection";
 import type { ChatReadFailure } from "./chatMachinePin";
 import { TerminalWatchRow } from "./ChatTerminalWatches";
@@ -1930,12 +1931,27 @@ export function ChatSubagentsPanel({
       earlier: visible(grouped.earlier),
     };
   }, [clearedSubagentIds, hiddenDescendantIds, isPinnedSubagent, subagents]);
-  const managedGroups = useMemo(() => groupPaneSectionItems(managed, {
-    isEarlier: isEarlierSubagentSnapshot,
-    // Same rule as Subagents: Clear hides finished chats, a working one comes back.
-    isCleared: (snapshot) => snapshot.status !== "running" && clearedManagedIds.has(snapshot.taskId),
-    isPinned: isPinnedSubagent,
-  }), [clearedManagedIds, isPinnedSubagent, managed]);
+  const managedGroups = useMemo(() => {
+    const grouped = groupPaneSectionItems(managed, {
+      isEarlier: isEarlierSubagentSnapshot,
+      // Same rule as Subagents: Clear hides finished chats, a working one comes back.
+      isCleared: (snapshot) => snapshot.status !== "running" && clearedManagedIds.has(snapshot.taskId),
+      isPinned: isPinnedSubagent,
+    });
+    // Sort Managing rows by urgency: Needs you / Failed first, then Running, then Done.
+    const managedRank = (snap: ChatSubagentSnapshot): number => {
+      const childId = paneRowChildSessionId(snap);
+      const child = childId ? childById.get(childId) : undefined;
+      if (child?.phase === "needs_you" || waitingSubagentKeys?.has(subagentAgentKey(snap) ?? snap.taskId)) return 0;
+      if (snap.status === "failed" || child?.phase === "failed") return 1;
+      if (snap.status === "running") return 2;
+      return 3;
+    };
+    return {
+      ...grouped,
+      active: [...grouped.active].sort((a, b) => managedRank(a) - managedRank(b)),
+    };
+  }, [childById, clearedManagedIds, isPinnedSubagent, managed, waitingSubagentKeys]);
   const backgroundGroups = useMemo(() => groupPaneSectionItems(healedBackgroundItems, {
     isEarlier: isEarlierBackgroundItem,
     isCleared: (snapshot) => clearedBackgroundIds.has(snapshot.id),
@@ -2058,12 +2074,13 @@ export function ChatSubagentsPanel({
       }
       // The drawer you clicked in stays open in the chat you land on.
       requestChatActionsPane(snap.childSessionId);
-      // A spawned chat runs on its parent's machine, so the jump keeps this
-      // chat's pin (null = the tab's own machine).
+      // Use the child's own machine binding when known (cross-machine / DAEX Cloud managed lanes),
+      // else keep this chat's pin.
+      const childEntry = childById.get(snap.childSessionId);
       navigateToSpawnedChat(
         snap.childSessionId,
-        childById.get(snap.childSessionId)?.session.laneId ?? null,
-        scope.pin,
+        childEntry?.session.laneId ?? null,
+        childEntry?.binding ?? scope.pin,
       );
       return;
     }
@@ -2222,7 +2239,33 @@ export function ChatSubagentsPanel({
       onClick={() => handleRowClick(snap)}
     />
   );
-  const renderManagedPaneRow = (snap: ChatSubagentSnapshot) => renderSubagentPaneRow(snap, true);
+  const renderManagedPaneRow = (snap: ChatSubagentSnapshot) => {
+    const childId = paneRowChildSessionId(snap);
+    const childEntry = childId ? childById.get(childId) : undefined;
+    if (childEntry) {
+      const displayStatus = subagentDisplayOf(snap);
+      return (
+        <ManagedChildRow
+          snapshot={snap}
+          child={childEntry}
+          selected={selectedTaskId === snap.taskId
+            || (selectedChildSessionId != null && snap.childSessionId === selectedChildSessionId)}
+          needsYou={subagentNeedsYou(snap)}
+          elapsed={elapsedText(snap, displayStatus)}
+          spawnedChatTitle={
+            snap.childSessionId != null
+              ? resolveSpawnedChatTitle?.(snap.childSessionId) ?? null
+              : null
+          }
+          onOpen={() => handleRowClick(snap)}
+          onStop={snap.childSessionId != null && onStopSpawnedChild
+            ? () => onStopSpawnedChild(snap.childSessionId!)
+            : undefined}
+        />
+      );
+    }
+    return renderSubagentPaneRow(snap, true);
+  };
 
   const body = (
     <div className="flex flex-col font-sans">

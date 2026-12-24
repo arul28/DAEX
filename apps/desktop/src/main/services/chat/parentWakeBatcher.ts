@@ -2,6 +2,14 @@ import type { AgentChatSpawnCompletion } from "../../../shared/types";
 
 /** Longest an idle parent waits for sibling subagents before its wake goes anyway. */
 export const PARENT_WAKE_BATCH_HOLD_MS = 15_000;
+/** The same for a DAEX Lead: long enough for a wave of children to land as one wake. */
+export const LEAD_WAKE_BATCH_HOLD_MS = 12_000;
+/**
+ * How often a result held for a parent's running turn looks again. The turn's
+ * end asks at once (`parentTurnEnded`); this covers a turn that ends without
+ * saying so, or a runtime still busy at that moment.
+ */
+export const PARENT_BUSY_RECHECK_MS = 1_000;
 
 type PendingEntry = {
   childSessionId: string;
@@ -15,6 +23,10 @@ type PendingBatch = {
   entries: PendingEntry[];
   timer: ReturnType<typeof setTimeout> | null;
   startedAt: number;
+  /** When the batch may go without the siblings still running. */
+  dueAt: number;
+  /** The person stopped the parent's turn: nothing here restarts it until a turn ends or a new result lands. */
+  stopped: boolean;
 };
 
 /**
@@ -25,10 +37,16 @@ type PendingBatch = {
  * soon as no sibling subagent of that parent is still running, or after
  * `holdMs`. Each `wake` promise settles with its batch's delivery, so the
  * caller's retry and failure paths stay per child.
+ *
+ * A parent that takes no result mid-turn (`holdsWhileBusy`, a DAEX Lead)
+ * instead gets everything that landed during its turn as one wake after it, so
+ * a report never cuts the reply it is writing.
  */
 export function createParentWakeBatcher(deps: {
   /** True while the parent is mid-turn (it then takes the result inline). */
   isParentBusy: (parentSessionId: string) => boolean;
+  /** True for a parent whose running turn must not be joined: its results wait for the turn's end. */
+  holdsWhileBusy?: (parentSessionId: string) => boolean;
   /** True while another subagent of the parent is still running. */
   hasRunningSibling: (parentSessionId: string, exceptChildId: string) => boolean;
   /** Send one wake carrying `text`, anchored on the lead child's completion. */
@@ -39,9 +57,13 @@ export function createParentWakeBatcher(deps: {
   /** A batched child's row could not be written after its wake landed. */
   onRecordFailed?: (event: { parentSessionId: string; childSessionId: string; error: unknown }) => void;
   holdMs?: number;
+  /** Optional per-parent/completion burst debounce override (0 flushes immediately). */
+  holdMsForParent?: (parentSessionId: string, spawnCompletion: AgentChatSpawnCompletion) => number;
 }) {
   const holdMs = deps.holdMs ?? PARENT_WAKE_BATCH_HOLD_MS;
   const pending = new Map<string, PendingBatch>();
+  /** Parents a wake is on its way to: its turn is about to start, though the parent does not read busy yet. */
+  const delivering = new Set<string>();
 
   const flush = async (parentSessionId: string): Promise<void> => {
     const batch = pending.get(parentSessionId);
@@ -50,6 +72,7 @@ export function createParentWakeBatcher(deps: {
     if (batch.timer) clearTimeout(batch.timer);
     const [lead, ...rest] = batch.entries;
     if (!lead) return;
+    delivering.add(parentSessionId);
     try {
       const text = rest.length
         ? [`${batch.entries.length} of your subagents finished:`, ...batch.entries.map((entry) => entry.wakeText)].join("\n\n")
@@ -79,7 +102,27 @@ export function createParentWakeBatcher(deps: {
       for (const entry of batch.entries) entry.resolve(true);
     } catch (error) {
       for (const entry of batch.entries) entry.reject(error);
+    } finally {
+      delivering.delete(parentSessionId);
     }
+  };
+
+  /** Sends the batch if it may go now, else arms the one timer that asks again. */
+  const pump = (parentSessionId: string): void => {
+    const batch = pending.get(parentSessionId);
+    if (!batch) return;
+    if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = null;
+    if (batch.stopped) return;
+    const busy = deps.isParentBusy(parentSessionId);
+    const held = (busy || delivering.has(parentSessionId)) && deps.holdsWhileBusy?.(parentSessionId) === true;
+    const waitMs = held ? PARENT_BUSY_RECHECK_MS : busy ? 0 : batch.dueAt - Date.now();
+    if (waitMs <= 0) {
+      void flush(parentSessionId);
+      return;
+    }
+    batch.timer = setTimeout(() => pump(parentSessionId), waitMs);
+    batch.timer.unref?.();
   };
 
   return {
@@ -91,8 +134,7 @@ export function createParentWakeBatcher(deps: {
       spawnCompletion: AgentChatSpawnCompletion,
     ): Promise<boolean> {
       const existing = pending.get(parentSessionId);
-      const parentBusy = deps.isParentBusy(parentSessionId);
-      if (!existing && parentBusy) {
+      if (!existing && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
         return deps.deliverWake(parentSessionId, wakeText, spawnCompletion).then(() => {
           try {
             deps.onDelivered({ parentSessionId, completions: 1, heldMs: 0, joinedLiveTurn: true });
@@ -103,20 +145,32 @@ export function createParentWakeBatcher(deps: {
         });
       }
       return new Promise<boolean>((resolve, reject) => {
-        const batch: PendingBatch = existing ?? { entries: [], timer: null, startedAt: Date.now() };
+        const now = Date.now();
+        const batch: PendingBatch = existing
+          ?? { entries: [], timer: null, startedAt: now, dueAt: Number.POSITIVE_INFINITY, stopped: false };
         batch.entries.push({ childSessionId, wakeText, spawnCompletion, resolve, reject });
+        batch.stopped = false;
         pending.set(parentSessionId, batch);
-        // A parent that turned busy while results were held takes them now,
-        // inline, instead of waiting out the hold.
-        if (parentBusy || !deps.hasRunningSibling(parentSessionId, childSessionId)) {
-          void flush(parentSessionId);
-          return;
-        }
-        if (!batch.timer) {
-          batch.timer = setTimeout(() => { void flush(parentSessionId); }, holdMs);
-          batch.timer.unref?.();
-        }
+        // A 0 ms hold (a failed, blocked or alerting child of a Lead) and the
+        // last running sibling both mean there is nothing left to wait for.
+        const entryHoldMs = deps.hasRunningSibling(parentSessionId, childSessionId)
+          ? deps.holdMsForParent?.(parentSessionId, spawnCompletion) ?? holdMs
+          : 0;
+        batch.dueAt = Math.min(batch.dueAt, now + entryHoldMs);
+        pump(parentSessionId);
       });
+    },
+    /**
+     * The parent's turn ended. Results held for it go now, or once their
+     * siblings had their time. After a Stop they wait: a wake at once would
+     * restart the work the person just stopped.
+     */
+    parentTurnEnded(parentSessionId: string, options?: { stopped?: boolean }): void {
+      const batch = pending.get(parentSessionId);
+      if (!batch) return;
+      batch.stopped = options?.stopped === true;
+      if (!batch.stopped && !deps.hasRunningSibling(parentSessionId, "")) batch.dueAt = Date.now();
+      pump(parentSessionId);
     },
     /** A takeover retires this child's pending wake without retrying it or losing siblings. */
     withdraw(parentSessionId: string, childSessionId: string): void {

@@ -633,6 +633,9 @@ import type {
   AgentChatCancelDispatchedSteerArgs,
   AgentChatCancelDispatchedSteerResult,
   AgentChatUpdateSessionArgs,
+  SetSessionLeadArgs,
+  GenerateLeadAvatarArgs,
+  PostLeadUserUpdateArgs,
   AgentChatSetScheduledWorkPausedArgs,
   AgentChatPrewarmDraftArgs,
   AgentChatPrewarmDraftResult,
@@ -9741,6 +9744,39 @@ export function registerIpc({
     },
   );
 
+  handle(
+    IPC.sessionsSetLead,
+    async (_event, arg: SetSessionLeadArgs): Promise<TerminalSessionSummary | null> => {
+      const ctx = ensureSessionContext();
+      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
+      if (!sessionId) throw new Error("Session id is required.");
+      if (ctx.agentChatService?.setSessionLead) {
+        return await ctx.agentChatService.setSessionLead({
+          sessionId,
+          lead: arg.lead ?? null,
+          ...(arg.generateAvatar ? { generateAvatar: true } : {}),
+          ...(arg.avatarPrompt !== undefined ? { avatarPrompt: arg.avatarPrompt } : {}),
+        });
+      }
+      return ctx.sessionService.setLead(sessionId, arg.lead ?? null);
+    },
+  );
+
+  handle(
+    IPC.sessionsGenerateLeadAvatar,
+    async (_event, arg: GenerateLeadAvatarArgs): Promise<TerminalSessionSummary | null> => {
+      const ctx = ensureAgentChatContext();
+      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
+      if (!sessionId) throw new Error("Session id is required.");
+      return await ctx.agentChatService.generateLeadAvatar({
+        sessionId,
+        ...(arg.prompt !== undefined ? { prompt: arg.prompt } : {}),
+        ...(arg.color !== undefined ? { color: arg.color } : {}),
+        ...(arg.material !== undefined ? { material: arg.material } : {}),
+      });
+    },
+  );
+
   // Board moves are built from the shared factory rather than reimplemented
   // here: the staging map, the host-stamped provenance, and the reversal all
   // live behind it, and a second copy in IPC would be a second staging map — an
@@ -10645,6 +10681,18 @@ export function registerIpc({
     const ctx = ensureAgentChatContext();
     return await ctx.agentChatService.updateSession(withoutRendererRuntimeActor(arg));
   });
+
+  handle(
+    IPC.agentChatPostLeadUserUpdate,
+    async (_event, arg: PostLeadUserUpdateArgs): Promise<{ ok: boolean }> => {
+      const ctx = ensureAgentChatContext();
+      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
+      const text = typeof arg?.text === "string" ? arg.text.trim() : "";
+      if (!sessionId) throw new Error("Session id is required.");
+      if (!text) throw new Error("Update text is required.");
+      return ctx.agentChatService.postLeadUserUpdate({ sessionId, text });
+    },
+  );
 
   handle(
     IPC.agentChatRegenerateSessionMetadata,

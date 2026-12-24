@@ -1133,6 +1133,8 @@ export type GlobalOptions = {
   cloudSize?: string | null;
   /** `--os mac` with `--machine cloud`: a DAEX Cloud Mac for this start only (never a saved default). */
   cloudOs?: "linux" | "mac" | null;
+  /** `--no-wait` with `--machine cloud`: answer once the launch started, not once its agent runs. */
+  cloudNoWait?: boolean;
   /**
    * Set by `cliMachineTargeting` when a `--machine` shell start or Apple call
    * runs in this chat's work copy there (no `--lane`): how a sync readies it
@@ -2161,6 +2163,14 @@ function remoteMcpHelpScope(): "read" | "write" | undefined {
 /** Whether this account has ADE Cloud, answered by this machine's brain; false until it does. */
 let cliCloudEnabled = false;
 
+const NEW_CLOUD_HELP = `    --machine cloud        Start the chat in a new lane on its own new ${BRAND.CLOUD_NAME}
+                           computer, from the pushed code. --size small | medium |
+                           large | xlarge, or --os mac. --lane-name names the lane.
+                           --no-wait answers once it started, so several can start at
+                           once. From an agent's chat it reports back when it is done.
+                           Chats only. Everything else: daex help chat.
+`;
+
 const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new ${BRAND.CLOUD_NAME} computer: ${BRAND.NAME} makes the
                                                     computer, gets the repository there (the pushed branch) and
@@ -2171,7 +2181,9 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
                                                     names the lane and its computer (default: from the prompt).
                                                     --os mac starts a ${BRAND.CLOUD_NAME} Mac instead (one size, no
                                                     --size; only where daex cloud status offers a Mac). With no
-                                                    --os it is Linux. Asks you first. Ctrl-C stops only the waiting; the
+                                                    --os it is Linux. Asks you first. Started from a chat, it
+                                                    reports back to that chat. --no-wait answers once it
+                                                    started, not once its agent runs. Ctrl-C stops only the waiting; the
                                                     same --launch-id <id> again follows it or goes on from a
                                                     failed step. daex chat launch-status|launch-cancel <id>
                                                     --machine cloud checks it or stops it.
@@ -2179,7 +2191,7 @@ const CHAT_CLOUD_HELP = `    $ daex chat create --machine cloud --size medium --
 
 const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --os mac] [--launch-id <id>] --name <name> [...]
                    (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks you first.
-                   --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux.
+                   --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux. --no-wait answers once it started.
                    No --size: the size you saved for new lanes (a Small whose setup needs more memory moves
                    to Medium once, and the repo starts at Medium after that). The same --launch-id again follows it or
                    goes on from a failed step. A Linear issue needs its whole JSON. No --description
@@ -2193,7 +2205,7 @@ const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medi
 function withoutHiddenCloudHelp(text: string): string;
 function withoutHiddenCloudHelp(text: string | undefined): string | undefined;
 function withoutHiddenCloudHelp(text: string | undefined): string | undefined {
-  return text && !cliCloudEnabled ? text.replace(CHAT_CLOUD_HELP, "").replace(LANES_CLOUD_HELP, "") : text;
+  return text && !cliCloudEnabled ? text.replace(NEW_CLOUD_HELP, "").replace(CHAT_CLOUD_HELP, "").replace(LANES_CLOUD_HELP, "") : text;
 }
 
 function helpPagesWithoutCloud(): Record<string, string> {
@@ -3025,7 +3037,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --title <text>         The session's title.
     --print-config         Print what would launch, and launch nothing.
     --machine <name>       Start it on another of your machines (daex help machines).
-    --reasoning-effort <v> Reasoning tier. Alias: --effort.
+${NEW_CLOUD_HELP}    --reasoning-effort <v> Reasoning tier. Alias: --effort.
     --permissions <mode>   default | auto | plan | edit | full-auto | config-toml.
                            auto: the provider's own reviewer answers for you.
                            OpenCode, Droid and Pi have none.
@@ -3623,7 +3635,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     --end wait|stop, --return-when-reset, --on <triggers>.
                                                     Session defaults to your own chat. See: daex chat fallback --help
     $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
+    $ daex chat note --alert-parent "CI broke shared auth" # Managed chat only. Wake a DAEX Lead immediately on an intermediate turn (overrides milestone-only quiet mode).
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for ${STATUS_NOTE_GUIDELINE_WORDS} words or fewer; truncated past ${MAX_STATUS_NOTE_CHARACTERS} characters)
+    $ daex chat no-reply                             # DAEX Lead only. End a routine background wake silently: the whole turn is hidden from the user. Refused when the user wrote in the turn.
+    $ daex chat lead-update --text "All 3 PRs merged; starting beta build" # DAEX Lead only. Post a visible user-facing milestone bubble in the middle of a turn (accepts --text-file <path|->). A normal reply needs no command.
     $ daex chat activity debugging                   Name what this turn is doing when ${BRAND.NAME}'s own detection (from tool calls) cannot tell; use clear to remove it
                                                     Values: ${SESSION_ACTIVITY_VALUES.join(" | ")}. Agent callers need a bound ${BRAND.NAME} Work chat; --session may target that chat or a tracked terminal it owns. CTO callers may target sessions explicitly.
     $ daex chat ask "Which account should I use?"   Flag this chat Needs you on the Work row. No card in the chat:
@@ -10809,11 +10824,38 @@ function resolveNewChatLaneArgs(args: string[], prompt: string | null): {
   return { laneId: null, autoCreateLane: true, createLaneArgs };
 }
 
-function buildNewPlan(args: string[]): CliPlan {
+/**
+ * `daex new chat --machine cloud`: `daex chat create --machine cloud` by its
+ * other name. The cloud launch makes the lane, so this command's lane flags
+ * mean its new lane, and a flag that launch can't take is refused, not dropped.
+ */
+function buildNewCloudChatPlan(args: string[], defaultMode: "chat" | "cli", options: CliPlanOptions): CliPlan {
+  if (readNewChatMode(args, defaultMode) === "cli") {
+    throw new CliUsageError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex new chat --machine cloud) or the lane alone (daex lanes create --machine cloud).`);
+  }
+  const prompt = readNewChatPrompt(args);
+  const lane = readLaneId(args);
+  if (lane && !isAutoLaneSelector(lane)) throw new CliUsageError("--machine cloud makes a new lane for the chat: leave out --lane.");
+  readFlag(args, ["--auto-create-lane", "--create-lane", "--new-lane"]);
+  const laneName = readValue(args, ["--lane-name", "--name"]);
+  const laneFlag = findFlagName(args, ["--from", "--on", "--existing-branch", "--branch-name", "--description", "--desc", "--parent-lane", "--parent-lane-id", "--base", "--base-branch"]);
+  if (laneFlag) {
+    throw new CliUsageError(`${laneFlag} doesn't work with daex new chat --machine cloud yet. To choose the branch, make the lane first: daex lanes create --machine cloud.`);
+  }
+  return buildChatPlan([
+    "create",
+    ...args,
+    ...(laneName ? ["--lane-name", laneName] : []),
+    ...(prompt ? ["--prompt", prompt] : []),
+  ], options);
+}
+
+function buildNewPlan(args: string[], options: CliPlanOptions): CliPlan {
   const surface = firstStandalonePositional(args) ?? "chat";
   if (surface !== "chat" && surface !== "cli") {
     throw new CliUsageError("daex new supports `chat` or `cli`. Try `daex new chat --mode chat|cli ...`.");
   }
+  if (isCloudLaneMachineSelector(options.machine)) return buildNewCloudChatPlan(args, surface, options);
   return buildNewChatPlan(args, surface === "cli" ? "cli" : "chat");
 }
 
@@ -14970,7 +15012,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // the caller's own $ADE_CHAT_SESSION_ID and accept --session <id>.
   // `generate-names` takes no text, so a bare id names the session to rename
   // (otherwise it renamed the caller's own chat and lane by surprise).
-  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group";
+  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group" || sub === "lead-update" || sub === "no-reply";
   // New-lane launches take a prompt (`launch`) or a launch id (`launch-status`,
   // `launch-cancel`), never a session positional; they read their own.
   const launchSub = sub === "launch" || sub === "launches"
@@ -15020,6 +15062,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   if (sub === "note") {
     const explicitNote = readValue(args, ["--note", "--text"]);
     const quietReport = readFlag(args, ["--quiet-report"]);
+    const alertParent = readFlag(args, ["--alert-parent"]);
     const note = explicitNote ?? args.join(" ");
     return {
       kind: "execute",
@@ -15029,7 +15072,49 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
           "result",
           "session",
           "setSessionStatusNote",
-          withSession({ note, ...(quietReport ? { quietReport } : {}) }),
+          withSession({
+            note,
+            ...(quietReport ? { quietReport } : {}),
+            ...(alertParent ? { alertParent } : {}),
+          }),
+        ),
+      ],
+    };
+  }
+  if (sub === "no-reply") {
+    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    return {
+      kind: "execute",
+      label: "chat no-reply",
+      steps: [
+        actionStep(
+          "result",
+          "chat",
+          "leadSilent",
+          collectGenericObjectArgs(args, targetSessionId ? { sessionId: targetSessionId } : {}),
+        ),
+      ],
+    };
+  }
+  if (sub === "lead-update") {
+    const text = requireValue(
+      readChatTextFile(args, ["--text-file"], ["--text", "--message"])
+        ?? readValue(args, ["--text", "--message"]) ?? args.join(" "),
+      "update text",
+    );
+    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    return {
+      kind: "execute",
+      label: "chat lead-update",
+      steps: [
+        actionStep(
+          "result",
+          "chat",
+          "leadUpdate",
+          collectGenericObjectArgs(args, {
+            ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+            text,
+          }),
         ),
       ],
     };
@@ -17553,6 +17638,7 @@ function buildPersonalSelfReportPlan(
   }
   if (sub === "note") {
     if (readFlag(args, ["--quiet-report"])) throw new CliUsageError("--quiet-report is available only in managed chats.");
+    if (readFlag(args, ["--alert-parent"])) throw new CliUsageError("--alert-parent is available only in managed chats.");
     const note = readValue(args, ["--note", "--text"]) ?? args.join(" ");
     return {
       ...base,
@@ -29474,7 +29560,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return buildMachinesPlan(args);
   }
   if (primary === "new") {
-    return buildNewPlan(args);
+    return buildNewPlan(args, options);
   }
   if (primary === "sync") {
     return buildSyncPlan(args);
@@ -38905,9 +38991,12 @@ async function runServe(
   // project's chat service hands such completions to its router.
   let crossScopeChats: import("./services/chat/crossScopeChats").CrossScopeChats | null = null;
   if (!embedded) {
-    const [{ createCrossScopeChats }, externalChats] = await Promise.all([
+    const [{ createCrossScopeChats }, externalChats, machineIdentity, { createCloudLaunchParents }, { setCloudLaneLaunchParents }] = await Promise.all([
       import("./services/chat/crossScopeChats"),
       import("../../desktop/src/main/services/chat/externalChats"),
+      import("../../desktop/src/main/services/account/localMachineIdentity"),
+      import("./services/chat/cloudLaunchParents"),
+      import("../../desktop/src/main/services/adeCloud/cloudLaneLaunchBrainHost"),
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
     externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
@@ -38927,6 +39016,9 @@ async function runServe(
           }
         : null,
       deliverRemote: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
+      // The same road: a card is about a child, proven by the same token.
+      deliverRemoteCard: async (machineKey, payload) => (await getAgentMachineBridge()).deliverWake(machineKey, payload),
+      thisMachineKey: () => machineIdentity.getOrCreateLocalAccountMachineIdentity().machineKey || null,
       callRemote: async ({ machineKey, scope, method, params, callerChatSessionId }) => (await (await getAgentMachineBridge()).call({
         machine: machineKey,
         scope,
@@ -38943,6 +39035,18 @@ async function runServe(
       logger: headlessProjectLogger,
     });
     externalChats.setExternalParentRouter(crossScopeChats.router);
+    // A chat started on DAEX Cloud from a chat here reports back to it.
+    setCloudLaneLaunchParents(createCloudLaunchParents({
+      chats: crossScopeChats,
+      thisMachine: async () => {
+        const { deviceId, machineKey } = machineIdentity.getOrCreateLocalAccountMachineIdentity();
+        if (!deviceId || !machineKey) return null;
+        const listed = await (await getAgentMachineBridge()).listAccountMachines().catch(() => []);
+        const own = listed.find((machine) => machine.machineKey === machineKey);
+        return { deviceId, machineKey, name: (own && accountMachineDisplayName(own)) || os.hostname() };
+      },
+      logger: headlessProjectLogger,
+    }));
     crossScopeChatsForPower = crossScopeChats;
     crossScopeChats.start();
     // Register the cross-scope cloud card locator before starting scouts so

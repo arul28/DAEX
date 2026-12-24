@@ -240,6 +240,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "setScheduledWorkItemPaused", "runScheduledWorkNow", "steer",
       "unarchiveSession", "updateSession", "regenerateSessionMetadata", "setSpawnKind", "setParent",
       "dismissSubagentTakeoverPrompt", "warmupModel", "prewarmDraft", "mcpAppRequest", "revokeMcpAppGrant",
+      "leadSilent", "leadUpdate",
     ],
   },
   keybindings: {
@@ -323,7 +324,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "reportCliTurnSignal", "requestSessionAttention", "setSessionActivity", "setSessionStatusNote",
       "setSettleOverride", "setWorkGroup", "undoBoardMove", "snoozeSession", "snoozeSessions", "settleSession",
       "settleSessions", "updateLifecycleSettings", "updateWorkGroup", "unsettleSession", "unsettleSessions",
-      "updateMeta", "wakeSession", "wakeSessions",
+      "updateMeta", "wakeSession", "wakeSessions", "setLead", "generateLeadAvatar",
     ],
   },
   operation: {

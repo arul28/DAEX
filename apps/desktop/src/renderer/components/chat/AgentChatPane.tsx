@@ -150,7 +150,7 @@ import {
 import { resolveSubagentCapability } from "../../../shared/subagentCapabilities";
 import { chatProfileFor, isSupported, relaysShellPasswordPrompts } from "../../../shared/providerCapabilities";
 import { chatGoalFromEvents, type ChatGoalOp } from "../../../shared/chatGoals";
-import { formatSubagentModelChip, subagentModelAttribution } from "../../../shared/chatSubagents";
+import { formatSubagentModelChip, isBackgroundShellCommand, subagentModelAttribution } from "../../../shared/chatSubagents";
 import {
   buildChatContextAttachmentPrompt,
   makeLinearIssueContextAttachment,
@@ -746,6 +746,13 @@ import {
   type WorkPtyLaunchResult,
 } from "../terminals/cliLaunch";
 import { CenteredWorkSurfaceHeader } from "../work/WorkSurfaceHeader";
+import {
+  LeadHeaderAccessory,
+  LeadPromotionSlot,
+  useChatLeadStatus,
+} from "../leads/LeadHeaderBadge";
+import type { LeadWorkingInfo } from "../leads/LeadWorkingFooter";
+import { LeadDraftAvatarPublisher } from "../leads/useLeadAvatarSuggestion";
 import { WorkActivityModule } from "../usage/ActivityModule";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { branchNameFromRef } from "../prs/shared/laneBranchTargets";
@@ -5524,6 +5531,7 @@ function AgentChatPaneContent({
   onInitialLinearIssueContextConsumed,
   onSessionCreated,
   workDraftKind = "chat",
+  draftIsLead = false,
   onLaunchCliSession,
   onShowChatDraft,
   onOpenShellSession,
@@ -5633,6 +5641,7 @@ function AgentChatPaneContent({
   onInitialLinearIssueContextConsumed?: () => void;
   onSessionCreated?: (session: AgentChatSession, options?: AgentChatSessionCreatedOptions) => void | Promise<void>;
   workDraftKind?: "chat" | "cli";
+  draftIsLead?: boolean;
   onLaunchCliSession?: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>;
   /** Work's draft: switch it to a chat, keeping the prompt (Pricing v3's CLI notice, "Open as a chat"). */
   onShowChatDraft?: () => void;
@@ -26006,6 +26015,58 @@ function AgentChatPaneContent({
   const handBackHold = useMemo(() => browserHandBackPrompt(handoffCards), [handoffCards]);
   const cloudSizeWarning = !selectedSessionId && adeCloudMode
     ? cloudAttachmentLimitMessage(attachments) : null;
+  const selectedLeadNeedsInput = Boolean(
+    selectedSessionId
+    && (
+      (resolvedPendingInputsBySession[selectedSessionId] ?? []).some((entry) => !isNonBlockingPendingRequest(entry.request))
+      || (selectedSession?.awaitingInput === true && closingPendingInputsOf(closingInputs, selectedSessionId).length === 0)
+    ),
+  );
+  // Subagents running inside this session. One whose provider process is gone
+  // gets no end event, so its row alone does not prove that it still runs.
+  const nativeSubagentsCanRun = !chatComputerGone
+    && selectedSession?.runtimeAlive !== false
+    && selectedSession?.status !== "ended";
+  const runningNativeSubagents = useStableIdentity(useMemo(
+    () => (nativeSubagentsCanRun
+      ? selectedSubagentSnapshots
+        .filter((snapshot) => snapshot.status === "running" && !snapshot.standby && !snapshot.childSessionId
+          && !isBackgroundShellCommand({ taskType: snapshot.taskType, agentType: snapshot.agentType, description: snapshot.description }))
+        .map((snapshot) => snapshot.description)
+      : []),
+    [nativeSubagentsCanRun, selectedSubagentSnapshots],
+  ), isStructurallyEqual);
+  const chatLeadStatus = useChatLeadStatus({
+    sessionId: selectedSessionId,
+    laneId: selectedSession?.laneId ?? laneId,
+    binding: chatRuntimePin,
+    rootPath: projectRoot,
+    isLeadTurnRunning: Boolean(selectedSessionId && turnActiveBySession[selectedSessionId] === true),
+    leadNeedsInput: selectedLeadNeedsInput,
+    nativeSubagentCount: runningNativeSubagents.length,
+  });
+  // A send still starting, an optimistically-closed card answer in flight, or a
+  // launch whose agent just started shows the live working indicator unless the
+  // waking line already says what it waits for.
+  const showsWorkingTurn = (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
+    && selectedSession?.status !== "ended";
+  // A Lead's one working line, for itself and its crew. A card that waits on
+  // the person says what is needed, so nothing claims to work above it.
+  const { lead: chatLead, activeCrewCount: chatLeadCrewCount, needsYou: chatLeadNeedsYou } = chatLeadStatus;
+  const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
+  const showsLeadWorking = chatLead != null
+    && !selectedLeadNeedsInput
+    && (showsWorkingTurn || (chatLeadCrewCount > 0 && !chatLeadNeedsYou));
+  const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
+  const leadWorkingInfo = useMemo<LeadWorkingInfo | null>(() => (chatLead && showsLeadWorking ? {
+    lead: chatLead,
+    seed: selectedSession?.title?.trim() || selectedSessionId || "lead",
+    statusNote: chatLeadStatusNote,
+    subagentLabels: runningNativeSubagents,
+    threadTitles: activeManagedTitles,
+    onOpenManaging: openChatActionsPane,
+  } : null), [activeManagedTitles, chatLead, chatLeadStatusNote, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking]);
+
   const composerAboveSlot = useMemo(() => {
     const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
@@ -26015,10 +26076,21 @@ function AgentChatPaneContent({
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
     const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
-    if (!cloudSizeWarning && !handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote) return providerSignInSlot;
+    const leadPromotion = !showDraftLaunchControls && selectedSessionId && !chatLeadStatus.lead && chatLeadStatus.managedCount >= 3
+      ? (
+        <LeadPromotionSlot
+          sessionId={selectedSessionId}
+          sessionTitle={selectedSession?.title?.trim() || "Lead"}
+          status={chatLeadStatus}
+          binding={composerRuntimePin}
+        />
+      )
+      : null;
+    if (!cloudSizeWarning && !handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote && !leadPromotion) return providerSignInSlot;
     return (
       <>
         {providerSignInSlot}
+        {leadPromotion}
         {handBackHold && selectedSessionId ? (
           <BrowserHandBackBanner key={handBackHold.holdId} hold={handBackHold} sessionId={selectedSessionId} pin={composerRuntimePin} />
         ) : null}
@@ -26030,7 +26102,7 @@ function AgentChatPaneContent({
         {aboveComposer}
       </>
     );
-  }, [aboveComposer, adeCloudNotice, chatLaneJob, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSessionId]);
+  }, [aboveComposer, adeCloudNotice, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, handBackHold, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, providerSignInSlot, selectedSession?.title, selectedSessionId, showDraftLaunchControls]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
@@ -27892,9 +27964,28 @@ function AgentChatPaneContent({
     </button>
   ) : null);
   const headerTitleAccessory = cachedForRender(headerSlotCacheRef.current, "title", [
+    selectedSessionId,
+    resolvedTitle,
+    chatLeadStatus.lead,
+    chatLeadStatus.isLeadRunning,
+    chatLeadStatus.activeCrewCount,
+    chatLeadStatus.needsYou,
+    chatLeadStatus.hasFailed,
+    chatLeadStatus.isDone,
+    chatLeadStatus.isWaiting,
+    chatLeadStatus.sessionSummary?.lastActivityAt,
+    chatRuntimePin,
     selectedSession?.cursorCloudAgentId,
     selectedSession?.devinSessionId,
   ], () => <>
+        {selectedSessionId && chatLeadStatus.lead ? (
+          <LeadHeaderAccessory
+            sessionId={selectedSessionId}
+            title={resolvedTitle}
+            status={chatLeadStatus}
+            binding={chatRuntimePin}
+          />
+        ) : null}
         {selectedSession?.cursorCloudAgentId && cursorCloudAgentWebUrl(selectedSession.cursorCloudAgentId) ? (
           <button
             type="button"
@@ -29368,6 +29459,9 @@ function AgentChatPaneContent({
         sessionId={selectedSessionId}
         hasContentBesidesText={hasComposerDraftContentBesidesText}
       />
+      {draftIsLead && showDraftLaunchControls ? (
+        <LeadDraftAvatarPublisher draftStore={draftStore} pin={draftExecutionBinding} />
+      ) : null}
       <div className="flex h-full min-h-0 w-full min-w-0 flex-col">
       <ChatSurfaceShell
         containerRef={shellRef}
@@ -29670,14 +29764,11 @@ function AgentChatPaneContent({
                         threadComments={subagentView ? null : threadCommentsProp}
                         events={subagentView ? subagentEventsForDisplay : selectedEventsForDisplay}
                         chatSources={subagentView ? null : selectedChatSources}
+                        leadSurface={!subagentView && chatLeadStatus.lead != null}
+                        leadWorkingInfo={subagentView ? null : leadWorkingInfo}
                         showStreamingIndicator={subagentView
                           ? subagentTranscriptLoading || subagentViewSnapshot?.status === "running"
-                          // A send still starting, an optimistically-closed card
-                          // answer in flight, or a launch whose agent just
-                          // started shows the live working indicator unless the
-                          // waking line below already says what it waits for.
-                          : (turnActive || launchStartingFirstTurn || closingInputStartedAtMs != null || (sendStarting && !cloudWakingSince && !cloudQueueWait))
-                            && selectedSession?.status !== "ended"}
+                          : showsWorkingTurn}
                         sessionTurnActive={composerTurnActive}
                         hostTurnId={renderedSession?.currentTurnId}
                         fallbackTurnStartedAtMs={subagentView ? null : (launchFirstTurnStartedAtMs ?? closingInputStartedAtMs)}

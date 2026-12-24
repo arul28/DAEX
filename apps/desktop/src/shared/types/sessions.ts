@@ -28,8 +28,18 @@ import type { ModelId } from "./core";
 import type { LaneLinearIssue, LaneType } from "./lanes";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary } from "../workGroups";
+import type { LeadAvatarConfig, LeadAvatarMaterial, LeadAvatarSpec, LeadChildReportMode, SessionLeadConfig } from "../lead";
 
-export type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary };
+export type {
+  SessionPrFollowUpVerdict,
+  SessionWorkGroup,
+  WorkGroupSummary,
+  LeadAvatarConfig,
+  LeadAvatarMaterial,
+  LeadAvatarSpec,
+  LeadChildReportMode,
+  SessionLeadConfig,
+};
 
 /**
  * Fixed activity labels for a live turn. ADE detects them from the turn's tool
@@ -454,6 +464,8 @@ export type TerminalSessionSummary = {
   statusNote?: string | null;
   /** Optional cross-lane / cross-machine workstream group metadata (`terminal_sessions.work_group_json`). */
   workGroup?: SessionWorkGroup | null;
+  /** Optional DAEX Lead coordinator configuration (`terminal_sessions.lead_json`). */
+  lead?: SessionLeadConfig | null;
   /** Optional in-memory Jev verdict for merged-PR follow-up triage (falls back to deterministic cues). */
   prFollowUpVerdict?: SessionPrFollowUpVerdict | null;
   /** Optional for older peers and project databases that predate this report. */
@@ -1370,6 +1382,10 @@ export type UpdateSessionMetaArgs = {
    * they were previously persisted against a foreign lane.
    */
   laneId?: string;
+  /** Set or update DAEX Lead metadata (`lead_json`). Pass `null` or `clearLead: true` to demote. */
+  lead?: SessionLeadConfig | null;
+  /** Explicit null-safe clear flag for clients (e.g. iOS) that omit `null` values in command dicts. */
+  clearLead?: boolean;
 };
 
 export type ReadTranscriptTailArgs = {

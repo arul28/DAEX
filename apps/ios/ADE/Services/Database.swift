@@ -118,6 +118,7 @@ final class DatabaseService {
     let activityStatusChangedAt: String?
     let lastActivityAt: String?
     let workGroup: SessionWorkGroup?
+    let leadJson: String?
   }
 
   private struct ComputerUseArtifactRow {
@@ -1542,8 +1543,8 @@ final class DatabaseService {
             exit_code, transcript_path, head_sha_start, head_sha_end, status, last_output_preview,
             last_output_at, summary, runtime_state, resume_command, resume_metadata_json, manually_named, chat_idle_since_at, chat_session_id,
             pending_input_item_id, archived_at, settled_at, status_note, attention_requested_at, attention_message, attention_source, last_turn_failed_at,
-            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at, work_group_json
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at, work_group_json, lead_json
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             lane_id = excluded.lane_id,
             lane_name = excluded.lane_name,
@@ -1585,7 +1586,8 @@ final class DatabaseService {
             woke_reason = excluded.woke_reason,
             activity_status_json = excluded.activity_status_json,
             activity_status_changed_at = excluded.activity_status_changed_at,
-            work_group_json = excluded.work_group_json
+            work_group_json = excluded.work_group_json,
+            lead_json = excluded.lead_json
         """) { statement in
           try bindText(session.id, to: statement, index: 1)
           try bindText(session.laneId, to: statement, index: 2)
@@ -1748,6 +1750,11 @@ final class DatabaseService {
             try bindText(workGroupJson, to: statement, index: 42)
           } else {
             sqlite3_bind_null(statement, 42)
+          }
+          if let leadJson = SessionLeadConfigCoding.encode(session.lead) {
+            try bindText(leadJson, to: statement, index: 43)
+          } else {
+            sqlite3_bind_null(statement, 43)
           }
         }
       }
@@ -2453,7 +2460,7 @@ final class DatabaseService {
              s.resume_command, s.resume_metadata_json, s.chat_idle_since_at, s.chat_session_id, s.pending_input_item_id, s.archived_at,
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
-             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
+             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json, s.lead_json
         from (
           select id from (
             select s.id
@@ -2500,7 +2507,7 @@ final class DatabaseService {
              s.resume_command, s.resume_metadata_json, s.chat_idle_since_at, s.chat_session_id, s.pending_input_item_id, s.archived_at,
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
-             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
+             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json, s.lead_json
         from terminal_sessions s
         left join lanes l on l.id = s.lane_id
        where s.id = ? and (l.project_id = ? or l.id is null)
@@ -2607,7 +2614,8 @@ final class DatabaseService {
       activityStatus: decodeJson(stringValue(statement, index: 38), as: SessionActivityReport.self),
       activityStatusChangedAt: stringValue(statement, index: 39),
       lastActivityAt: stringValue(statement, index: 40),
-      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41), using: activeDecoder)
+      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41), using: activeDecoder),
+      leadJson: stringValue(statement, index: 42)
     )
   }
 
@@ -2658,7 +2666,8 @@ final class DatabaseService {
         ?? row.spawnLineage?.orchestrationParentSessionId,
       launchedBySessionId: row.resumeMetadata?.launchedBySessionId ?? row.spawnLineage?.launchedBySessionId,
       spawnKind: row.resumeMetadata?.spawnKind ?? row.spawnLineage?.spawnKind,
-      workGroup: row.workGroup
+      workGroup: row.workGroup,
+      lead: SessionLeadConfigCoding.decode(row.leadJson, using: isOnReadQueue ? readDecoder : decoder)
     )
   }
 
@@ -2699,10 +2708,19 @@ final class DatabaseService {
     sessionId: String,
     title: String? = nil,
     pinned: Bool? = nil,
-    manuallyNamed: Bool? = nil
+    manuallyNamed: Bool? = nil,
+    lead: SessionLeadConfig? = nil,
+    clearLead: Bool = false
   ) throws {
     try withLock {
-      try updateSessionMetaLocked(sessionId: sessionId, title: title, pinned: pinned, manuallyNamed: manuallyNamed)
+      try updateSessionMetaLocked(
+        sessionId: sessionId,
+        title: title,
+        pinned: pinned,
+        manuallyNamed: manuallyNamed,
+        lead: lead,
+        clearLead: clearLead
+      )
     }
   }
 
@@ -2710,7 +2728,9 @@ final class DatabaseService {
     sessionId: String,
     title: String? = nil,
     pinned: Bool? = nil,
-    manuallyNamed: Bool? = nil
+    manuallyNamed: Bool? = nil,
+    lead: SessionLeadConfig? = nil,
+    clearLead: Bool = false
   ) throws {
     guard db != nil else { return }
     let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2722,7 +2742,7 @@ final class DatabaseService {
     if let title {
       let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
       // Skip just the title write when it's blank — other field updates
-      // (pinned, manually_named) must still apply on the same call.
+      // (pinned, manually_named, lead_json) must still apply on the same call.
       if !trimmedTitle.isEmpty {
         assignments.append("title = ?")
         binders.append { statement, index in
@@ -2745,6 +2765,15 @@ final class DatabaseService {
       }
     }
 
+    if clearLead {
+      assignments.append("lead_json = null")
+    } else if let lead, let encoded = SessionLeadConfigCoding.encode(lead) {
+      assignments.append("lead_json = ?")
+      binders.append { statement, index in
+        try self.bindText(encoded, to: statement, index: index)
+      }
+    }
+
     guard !assignments.isEmpty else { return }
     _ = try execute("update terminal_sessions set \(assignments.joined(separator: ", ")) where id = ?") { statement in
       for (offset, binder) in binders.enumerated() {
@@ -2753,6 +2782,36 @@ final class DatabaseService {
       try self.bindText(trimmedSessionId, to: statement, index: Int32(binders.count + 1))
     }
     notifyDidChange(touchedTables: ["terminal_sessions"])
+  }
+
+  /// Roll one row's `lead_json` back to `previous`, only while it still holds `written`.
+  func restoreSessionLead(
+    sessionId: String,
+    to previous: SessionLeadConfig?,
+    ifStill written: SessionLeadConfig?
+  ) throws {
+    let previousJson = SessionLeadConfigCoding.encode(previous)
+    let writtenJson = SessionLeadConfigCoding.encode(written)
+    try withLock {
+      let changed = try execute(
+        "update terminal_sessions set lead_json = ? where id = ? and lead_json is ?"
+      ) { statement in
+        if let previousJson {
+          try self.bindText(previousJson, to: statement, index: 1)
+        } else {
+          sqlite3_bind_null(statement, 1)
+        }
+        try self.bindText(sessionId, to: statement, index: 2)
+        if let writtenJson {
+          try self.bindText(writtenJson, to: statement, index: 3)
+        } else {
+          sqlite3_bind_null(statement, 3)
+        }
+      }
+      if changed > 0 {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
   }
 
   /// Optimistic local write for Workstream Group membership
@@ -3631,6 +3690,11 @@ final class DatabaseService {
     try ensureColumn(
       tableName: "terminal_sessions",
       columnName: "work_group_json",
+      definition: "text"
+    )
+    try ensureColumn(
+      tableName: "terminal_sessions",
+      columnName: "lead_json",
       definition: "text"
     )
     try ensureColumn(

@@ -1,0 +1,83 @@
+import type { ChatLaunchArgs, ChatLaunchSnapshot } from "../../../shared/types";
+import { isPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
+import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
+
+/**
+ * A chat that starts another one on DAEX Cloud stays its parent. The computer
+ * does not exist yet, so what a machine call hands over when it starts a child
+ * (`machines.call`: who the parent is, and the token its reports must carry)
+ * goes inside the launch's own app args. The account server keeps those as
+ * they are, and a computer on an older build reads past the field: its chat
+ * then starts without reporting back.
+ */
+export type CloudLaunchParentGrant = {
+  /** The parent as the new computer names it: `remote:<this machine's device id>:<chat id>`. */
+  parentSessionId: string;
+  /** This machine's account key: where the reports go. */
+  machineKey: string;
+  machineName: string;
+  /** The most the child may do; null floors it at `ask`. */
+  permissionLevel: PermissionLevel | null;
+  wakeToken: string;
+  spawnKind: "subagent" | "peer";
+};
+
+const FIELD = "parentGrant";
+const TOKEN = /^[A-Za-z0-9_-]{16,128}$/;
+
+/** What the parent's machine did to link a launch to the chat that started it. */
+export type CloudLaunchParentLink = {
+  grant: CloudLaunchParentGrant;
+  workGroup: SessionWorkGroup | null;
+  /** The launch is on its way: the parent shows its new child. */
+  started(launch: ChatLaunchSnapshot): void;
+};
+
+/** This brain's record of which chat started which launch. Set by `ade serve` beside the transport. */
+export type CloudLaneLaunchParents = {
+  link(input: {
+    launchId: string;
+    parentChatSessionId: string;
+    permissionLevel: string | null;
+    args: ChatLaunchArgs;
+  }): Promise<CloudLaunchParentLink | null>;
+  /** Learns the computer the child runs on, and tells the parent when a launch ends before its chat could. */
+  launchChanged(launch: ChatLaunchSnapshot, stoppedByParent: boolean): void;
+};
+
+/** The launch with its lineage as `link` settled it. Without one the chat starts with no parent: a chat there can't name one here. */
+export function withCloudParentGrant(args: ChatLaunchArgs, link: CloudLaunchParentLink | null): ChatLaunchArgs {
+  // Never the caller's own word for a grant.
+  const { [FIELD]: _claimed, ...launch } = args as ChatLaunchArgs & { [FIELD]?: unknown };
+  if (!launch.chat) return launch;
+  const { orchestrationParentSessionId: _parent, spawnKind: _kind, ...create } = launch.chat.create;
+  return {
+    ...launch,
+    chat: {
+      ...launch.chat,
+      create: { ...create, ...(link?.workGroup && !create.workGroup ? { workGroup: link.workGroup } : {}) },
+    },
+    ...(link ? { [FIELD]: link.grant } : {}),
+  };
+}
+
+/** The grant a new computer finds in its launch, or null: none, or not one it can use. */
+export function readCloudParentGrant(appArgs: unknown): CloudLaunchParentGrant | null {
+  const raw = appArgs && typeof appArgs === "object" ? (appArgs as Record<string, unknown>)[FIELD] : null;
+  if (!raw || typeof raw !== "object") return null;
+  const grant = raw as Record<string, unknown>;
+  const text = (key: string): string => (typeof grant[key] === "string" ? (grant[key] as string).trim() : "");
+  const parentSessionId = text("parentSessionId");
+  const machineKey = text("machineKey");
+  const wakeToken = text("wakeToken");
+  if (!parseForeignCallerSessionId(parentSessionId)?.chatSessionId || !machineKey || !TOKEN.test(wakeToken)) return null;
+  return {
+    parentSessionId,
+    machineKey,
+    machineName: text("machineName") || machineKey,
+    permissionLevel: isPermissionLevel(grant.permissionLevel) ? grant.permissionLevel : null,
+    wakeToken,
+    spawnKind: grant.spawnKind === "peer" ? "peer" : "subagent",
+  };
+}

@@ -381,7 +381,8 @@ actor ChatThreadEngine {
       urgent = true
     }
     if next.artifacts != previous.artifacts
-      || next.summary.usageLimitTurnId != previous.summary.usageLimitTurnId {
+      || next.summary.usageLimitTurnId != previous.summary.usageLimitTurnId
+      || next.summary.isLead != previous.summary.isLead {
       work = .rebuild
     }
     if next.optimisticPendingSteers != previous.optimisticPendingSteers
@@ -763,7 +764,8 @@ actor ChatThreadEngine {
         transcript: transcript,
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
-        usageLimitTurnId: overlays.summary.usageLimitTurnId
+        usageLimitTurnId: overlays.summary.usageLimitTurnId,
+        isLead: overlays.summary.isLead
       )
     } else {
       let healed = workFoldSelfHealedFailures(transcript)
@@ -775,7 +777,8 @@ actor ChatThreadEngine {
         transcript: healed.transcript,
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
-        usageLimitTurnId: overlays.summary.usageLimitTurnId
+        usageLimitTurnId: overlays.summary.usageLimitTurnId,
+        isLead: overlays.summary.isLead
       )
     }
   }

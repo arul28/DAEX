@@ -1,5 +1,6 @@
 import type { SessionToolUse } from "../sessionToolUse";
 import type { SessionWorkGroup } from "../workGroups";
+import type { SessionLeadConfig } from "../lead";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
@@ -1489,6 +1490,7 @@ export type SyncRosterChat = {
   settledAt?: string | null;
   statusNote?: string | null;
   workGroup?: SessionWorkGroup | null;
+  lead?: SessionLeadConfig | null;
   activityStatus?: SessionActivityReport | null;
   attentionRequestedAt?: string | null;
   attentionMessage?: string | null;
@@ -3544,6 +3546,8 @@ export type SyncRemoteCommandAction =
   | "session.wakeSessions"
   | "session.setSettleOverride"
   | "session.setWorkGroup"
+  | "work.setLead"
+  | "work.generateLeadAvatar"
   | "session.updateWorkGroup"
   | "session.dissolveWorkGroup"
   | "session.listWorkGroups"
@@ -3698,6 +3702,7 @@ export type SyncRemoteCommandAction =
   | "chat.pauseGoal"
   | "chat.resumeGoal"
   | "chat.clearGoal"
+  | "chat.leadUpdate"
   | "chat.archive"
   | "chat.unarchive"
   | "chat.delete"

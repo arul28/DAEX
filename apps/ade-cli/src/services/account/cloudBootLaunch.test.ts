@@ -8,6 +8,7 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import { codedError, DAEX_COMPUTER_NOT_REGISTERED_CODE, DAEX_CREDENTIAL_REFUSED_CODE } from "../../../../desktop/src/shared/codedError";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
+import { childWakeToken, configureExternalChatStore, externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { ProjectRegistry } from "../projects/projectRegistry";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
@@ -298,6 +299,68 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
     } satisfies CloudBootLaunchDeps);
 
     expect(started[0]!.chat.create).toMatchObject({ provider: "claude", permissionMode: "full-auto" });
+  });
+
+  it("a chat another chat started has that parent, and the token its reports need, before it exists", async () => {
+    const request = {
+      launchId: LAUNCH,
+      kind: "chat",
+      sizeId: "small",
+      project: { origin: "github.com/acme/app" },
+      lane: { id: "lane-cloud-1", name: "Fix it", autoName: true },
+      chat: { provider: "claude", modelId: "anthropic/claude-sonnet-5", permissions: "full-auto", prompt: "Fix it", messageId: "msg_0123456789abcdef01234567" },
+      launch: {
+        kind: "chat",
+        chat: { create: { provider: "claude", orchestrationParentSessionId: "a-chat-here", spawnKind: "subagent" }, message: { text: "" } },
+        parentGrant: {
+          parentSessionId: "remote:device-a:lead-1",
+          machineKey: "key-a",
+          machineName: "MacBook",
+          permissionLevel: "auto-edit",
+          wakeToken: "token-token-token-token-1234",
+          spawnKind: "subagent",
+        },
+      },
+    };
+    configureExternalChatStore(path.join(dir, "external-chats.json"));
+    const started: Array<Record<string, any>> = [];
+    const known: unknown[] = [];
+    const api = {
+      launchStatus: async () => ({ launchId: LAUNCH, kind: "chat", state: "joined", request, stages: [] }),
+      reportLaunchStages: async () => ({}),
+    } as unknown as CloudApiClient;
+
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "chatnew12345",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => api,
+      account: {
+        isSignedIn: () => true,
+        startDeviceLogin: async () => { throw new Error("already signed in"); },
+        pollDeviceLogin: async () => { throw new Error("already signed in"); },
+      },
+      approveHeadless: null,
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args) => {
+          started.push(args as Record<string, any>);
+          known.push(childWakeToken(LAUNCH), externalChatContext("remote:device-a:lead-1")?.machineKey, externalChatContext("remote:device-a:lead-1")?.permissionLevel);
+          return {} as never;
+        },
+        get: async () => null,
+        subscribe: () => () => {},
+      }),
+      sleep: async () => {},
+    } satisfies CloudBootLaunchDeps);
+
+    configureExternalChatStore(null);
+
+    // The parent as the grant names it, never one the launch's own args claim.
+    expect(started[0]!.chat.create).toMatchObject({ orchestrationParentSessionId: "remote:device-a:lead-1", spawnKind: "subagent" });
+    expect(known).toEqual(["token-token-token-token-1234", "key-a", "auto-edit"]);
   });
 
   it("saves launch attachments with clean basenames and preserves user_prompt intent (direct and via appArgs fallback)", async () => {

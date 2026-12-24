@@ -298,6 +298,9 @@ private struct WorkSessionRowRenderSignature: Equatable {
   /// The live tool-use marks (`liveSessionToolUse`). No clock in it: the rule
   /// reads only the row's turn state, so it is safe in this signature.
   let toolUse: [SessionToolUse]
+  /// DAEX Lead state & avatar configuration so promotion, demotion, or avatar edits repaint the row.
+  let lead: SessionLeadConfig?
+  let leadAppearance: LeadAvatarAppearance
 
   init(
     session: TerminalSessionSummary,
@@ -424,6 +427,10 @@ private struct WorkSessionRowRenderSignature: Equatable {
     self.launchRail = compact ? nil : session.launchRail
     // A compact row has no line 1: it draws the marks on its one line (desktop parity).
     self.toolUse = liveSessionToolUse(session.toolUse, runtimeState: session.runtimeState, currentTurnStartedAt: session.currentTurnStartedAt)
+    self.lead = session.lead
+    self.leadAppearance = session.lead == nil
+      ? .resting
+      : leadAvatarAppearance(session: session, summary: chatSummary, crew: subagentMark, now: now)
   }
 
   var previewText: String? { previewLine?.text }
@@ -532,7 +539,15 @@ struct WorkSessionRow: View, Equatable {
   /// between providers, the overlapped stack with the current one on top.
   @ViewBuilder
   private func providerMark(size: CGFloat) -> some View {
-    if renderSignature.providerStack.count > 1 {
+    if let lead = renderSignature.lead {
+      LeadAvatarView(
+        lead: lead,
+        seed: leadAvatarSeed(title: renderSignature.title, sessionId: session.id),
+        appearance: renderSignature.leadAppearance,
+        size: size,
+        animated: false
+      )
+    } else if renderSignature.providerStack.count > 1 {
       WorkProviderLogoStack(
         providers: renderSignature.providerStack,
         tint: providerTintColor,
@@ -1190,6 +1205,9 @@ struct WorkSessionRow: View, Equatable {
   var accessibilityLabel: String {
     let effectiveStatus = renderSignature.statusLabel ?? sessionStatusLabel(for: status)
     var parts = [chatSummary?.title ?? session.title, renderSignature.laneName, effectiveStatus]
+    if renderSignature.lead != nil {
+      parts.append("Lead")
+    }
     if renderSignature.steeringInput && renderSignature.statusGlyph == .working {
       parts.append("has a question")
     }

@@ -1,0 +1,214 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  createCloudLaneLaunchBrainHost,
+  setCloudLaneLaunchParents,
+  setCloudLaneLaunchTransport,
+} from "../../../../desktop/src/main/services/adeCloud/cloudLaneLaunchBrainHost";
+import { readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import {
+  configureExternalChatStore,
+  rememberChildWakeToken,
+  rememberExternalChat,
+  type ExternalChildPendingInputEvent,
+  type ExternalParentWake,
+} from "../../../../desktop/src/main/services/chat/externalChats";
+import type { ChatLaunchArgs } from "../../../../desktop/src/shared/types";
+import { createCloudLaunchParents } from "./cloudLaunchParents";
+import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
+
+/**
+ * A chat here starts one on DAEX Cloud, whose computer does not exist yet.
+ * Two brains, each with its own state, joined by a road that carries JSON as
+ * the machine bridge does.
+ */
+const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
+const PARENT = "lead-1";
+const FOREIGN_PARENT = `remote:device-here:${PARENT}`;
+
+let dir: string;
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-parents-"));
+  configureExternalChatStore(path.join(dir, "external-chats.json"));
+});
+afterEach(() => {
+  setCloudLaneLaunchParents(null);
+  setCloudLaneLaunchTransport(null);
+  configureExternalChatStore(null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function brain(name: string, chatId: string, deps: Partial<CrossScopeChatsDeps>) {
+  const chat = {
+    permissionLevelOf: (id: string) => (id === chatId ? "auto-edit" : null),
+    deliverExternalChildCompletion: vi.fn(async (_wake: Record<string, unknown>) => "delivered"),
+    receiveExternalChildPendingInput: vi.fn((_event: ExternalChildPendingInputEvent) => undefined),
+    respondToInput: vi.fn(async (_args: Record<string, unknown>) => undefined),
+    noteExternalParentUnreachable: vi.fn(),
+    planWorkGroupForRemoteChild: vi.fn(() => ({ group: { id: "group-1", name: "Restore" }, createdForParent: true })),
+    notifyRemoteChildSpawned: vi.fn(() => true),
+  };
+  const setWorkGroup = vi.fn();
+  const runtime = { agentChatService: chat, sessionService: { get: () => ({ workGroup: null }), setWorkGroup } };
+  const stateDir = path.join(dir, name);
+  const service = createCrossScopeChats({
+    projectRegistry: { list: () => [{ projectId: name, rootPath: `/projects/${name}` }] },
+    scopeRegistry: {
+      get: async () => ({ runtime: runtime as never }),
+      getIfBooted: () => Promise.resolve({ runtime: runtime as never }),
+      isOpenBlocked: () => false,
+    },
+    personalChatScope: null,
+    stateDir,
+    ...deps,
+  });
+  return { chat, service, setWorkGroup, stateDir };
+}
+
+/** The parent's brain and the new computer's, each reaching the other by account machine key. */
+function machines() {
+  const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+  const refused: string[] = [];
+  const here = brain("here", PARENT, {
+    thisMachineKey: () => "key-here",
+    deliverRemoteCard: async (machineKey, payload) => machineKey === "key-cloud" ? await cloud.service.acceptRemoteWake(wire(payload)) : "failed",
+  });
+  const toHere = async (machineKey: string, payload: unknown) => {
+    const answer = machineKey === "key-here" ? await here.service.acceptRemoteWake(wire(payload)) : "failed" as const;
+    if (answer !== "delivered") refused.push(answer);
+    return answer;
+  };
+  const cloud = brain("cloud", LAUNCH, { thisMachineKey: () => "key-cloud", deliverRemote: toHere, deliverRemoteCard: toHere });
+  const parents = createCloudLaunchParents({
+    chats: here.service,
+    thisMachine: async () => ({ deviceId: "device-here", machineKey: "key-here", name: "MacBook" }),
+  });
+  return { here, cloud, parents, refused };
+}
+
+const launchArgs = (): ChatLaunchArgs => ({
+  kind: "chat",
+  mode: "background",
+  launchId: LAUNCH,
+  prompt: "Fix the restore",
+  laneName: "Fix the restore",
+  cloud: { sizeId: "small" },
+  chat: {
+    create: { provider: "codex", model: "gpt-5.6-sol", orchestrationParentSessionId: PARENT, spawnKind: "subagent" },
+    message: { text: "Fix the restore" },
+  },
+} as unknown as ChatLaunchArgs);
+
+async function linkedPair() {
+  const pair = machines();
+  const link = await pair.parents.link({ launchId: LAUNCH, parentChatSessionId: PARENT, permissionLevel: "auto-edit", args: launchArgs() });
+  // What the new computer's brain records from the launch (`cloudBootLaunch.ts`).
+  rememberExternalChat(FOREIGN_PARENT, { scope: null, machineKey: link!.grant.machineKey, machineName: "MacBook", permissionLevel: "auto-edit" });
+  rememberChildWakeToken(LAUNCH, link!.grant.wakeToken);
+  return { ...pair, link: link! };
+}
+
+const report = (): ExternalParentWake => ({
+  parentSessionId: FOREIGN_PARENT,
+  childSessionId: LAUNCH,
+  childTitle: "Fix the restore",
+  childProvider: "codex",
+  spawnKind: "subagent",
+  resultStatus: "completed",
+  summary: "done",
+  spawnCompletion: { childSessionId: LAUNCH, childTitle: "Fix the restore", spawnKind: "subagent", status: "completed", childTurnId: "turn-1" },
+  wakeText: "Your subagent finished",
+  childProjectRoot: "/projects/cloud",
+});
+
+it("a chat started on a computer that did not exist yet reports to its parent, and only with its own token", async () => {
+  const { here, cloud } = await linkedPair();
+  expect(here.service.remoteChild(LAUNCH)?.machineKey).toBeNull();
+
+  const forged = { parentChatSessionId: PARENT, wakeToken: "not-the-token-it-was-given", fromMachineKey: "key-evil", wake: report() };
+  expect(await here.service.acceptRemoteWake(forged)).toBe("refused");
+  expect(here.service.remoteChild(LAUNCH)?.machineKey).toBeNull();
+
+  expect(cloud.service.router.route(report())).toBe(true);
+  await cloud.service.pump();
+  expect(here.chat.deliverExternalChildCompletion).toHaveBeenCalledTimes(1);
+  expect(here.chat.deliverExternalChildCompletion.mock.calls[0]![0]).toMatchObject({ parentSessionId: PARENT, childSessionId: LAUNCH });
+  // The report said where it came from, and a restarted brain still knows.
+  expect(here.service.remoteChild(LAUNCH)?.machineKey).toBe("key-cloud");
+  const kept = JSON.parse(fs.readFileSync(path.join(here.stateDir, "remote-children.json"), "utf8"));
+  expect(kept).toEqual([expect.objectContaining({ childSessionId: LAUNCH, machineKey: "key-cloud", cloud: true })]);
+});
+
+it("a question on the cloud computer opens in the parent, is answered there, and closes there", async () => {
+  const { here, cloud, refused } = await linkedPair();
+  const card: ExternalChildPendingInputEvent = {
+    kind: "open",
+    parentSessionId: FOREIGN_PARENT,
+    childSessionId: LAUNCH,
+    childProjectRoot: "/projects/cloud",
+    childItemId: "ask-1",
+    eventKind: "tool_call",
+    description: "Which branch?",
+    request: {
+      requestId: "ask-1", source: "codex", kind: "question", allowsFreeform: true, blocking: true, canProceedWithoutAnswer: false,
+      questions: [{ id: "q", question: "Which branch?" }],
+    } as never,
+  };
+  cloud.service.router.mirrorChildPendingInput!(card);
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenCalledTimes(1));
+  expect(here.chat.receiveExternalChildPendingInput.mock.calls[0]![0]).toMatchObject({ kind: "open", parentSessionId: PARENT, childItemId: "ask-1" });
+  // No folder of the other computer comes along, and a restarted parent runtime can read the card again.
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([expect.objectContaining({ childItemId: "ask-1", childProjectRoot: "" })]);
+
+  const answer = { childProjectRoot: "", childSessionId: LAUNCH, childItemId: "ask-1", response: { sessionId: PARENT, itemId: "mirrored", answers: { q: "main" } } };
+  await expect(here.service.router.respondToExternalChildPendingInput!({ ...answer, unattributed: true })).rejects.toThrow(/Only the person/);
+  await here.service.router.respondToExternalChildPendingInput!(answer);
+  expect(cloud.chat.respondToInput.mock.calls).toEqual([[{ sessionId: LAUNCH, itemId: "ask-1", answers: { q: "main" } }]]);
+  // Nobody but the brain that started the chat may answer for the person.
+  expect(await cloud.service.acceptRemoteWake({ parentChatSessionId: PARENT, wakeToken: "guessed-token-value", cardAnswer: { childSessionId: LAUNCH, childItemId: "ask-1", response: { decision: "accept" } } })).toBe("refused");
+  expect(cloud.chat.respondToInput).toHaveBeenCalledTimes(1);
+
+  cloud.service.router.mirrorChildPendingInput!({ kind: "resolved", parentSessionId: FOREIGN_PARENT, childSessionId: LAUNCH, childItemId: "ask-1", resolution: "accepted" });
+  await vi.waitFor(() => expect(here.chat.receiveExternalChildPendingInput).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "resolved", resolution: "accepted" })));
+  expect(here.service.router.collectExternalChildPendingInputs!(PARENT)).toEqual([]);
+  expect(refused).toEqual([]);
+});
+
+it("the launch carries the parent's grant to the computer, and one that ends before its agent ran is reported", async () => {
+  const { here, parents } = machines();
+  setCloudLaneLaunchParents(parents);
+  setCloudLaneLaunchTransport({ call: async () => ({ result: {} }) });
+  const recordsDir = path.join(dir, "launches");
+  const logger = { info: () => {}, warn: () => {} };
+  // No cloud client at all: the launch fails at its first step.
+  const host = createCloudLaneLaunchBrainHost({ base: { logger, client: () => null } as never, recordsDir, logger });
+  const start = (launchId: string, parent: string) => {
+    const args = launchArgs();
+    args.launchId = launchId;
+    args.chat!.create.orchestrationParentSessionId = parent;
+    return host.start({ args, originUrl: "https://github.com/example/app.git", madeByChat: PARENT, caller: { chatSessionId: PARENT, permissionLevel: "auto-edit" } });
+  };
+  const sent = (launchId: string) => {
+    const file = path.join(recordsDir, `${launchId}.json`);
+    return { mode: fs.statSync(file).mode & 0o777, launch: JSON.parse(fs.readFileSync(file, "utf8")).launch };
+  };
+
+  await start(LAUNCH, PARENT);
+  const { mode, launch } = sent(LAUNCH);
+  expect(readCloudParentGrant(launch)).toMatchObject({ parentSessionId: FOREIGN_PARENT, machineKey: "key-here", permissionLevel: "auto-edit", spawnKind: "subagent" });
+  expect(launch.chat.create.workGroup).toEqual({ id: "group-1", name: "Restore" });
+  if (process.platform !== "win32") expect(mode).toBe(0o600);
+  expect(here.setWorkGroup).toHaveBeenCalledWith(PARENT, { id: "group-1", name: "Restore" });
+  expect(here.chat.notifyRemoteChildSpawned).toHaveBeenCalledTimes(1);
+
+  await vi.waitFor(() => expect(here.chat.deliverExternalChildCompletion).toHaveBeenCalledTimes(1));
+  expect(here.chat.deliverExternalChildCompletion.mock.calls[0]![0]).toMatchObject({ parentSessionId: PARENT, childSessionId: LAUNCH, resultStatus: "failed" });
+
+  // A chat may give a child only to itself.
+  const other = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+  await start(other, "someone-else");
+  expect(readCloudParentGrant(sent(other).launch)).toBeNull();
+  expect(sent(other).launch.chat.create.orchestrationParentSessionId).toBeUndefined();
+});

@@ -1,0 +1,71 @@
+.ade-lead-avatar-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.ade-lead-avatar-static-svg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.ade-lead-avatar-static-svg > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The ring round an avatar being drawn or at work: only `transform` moves, on its own layer. */
+.ade-lead-ring {
+  position: absolute;
+  display: block;
+  max-width: none;
+  overflow: visible;
+  pointer-events: none;
+  /* A touch of the text color keeps a pale Lead's ring visible on a light surface. */
+  color: color-mix(in srgb, var(--ade-lead-color) 85%, var(--color-fg));
+  transform-origin: 50% 50%;
+  will-change: transform;
+  animation: ade-lead-orbit 2.2s linear infinite;
+}
+
+.ade-lead-ring[data-lead-ring="generating"] {
+  animation-duration: 1.35s;
+}
+
+.ade-lead-generating-body {
+  will-change: transform, opacity;
+  animation: ade-lead-breathe 2.7s ease-in-out infinite;
+}
+
+@keyframes ade-lead-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ade-lead-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(0.96);
+  }
+
+  50% {
+    opacity: 0.78;
+    transform: scale(0.9);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-lead-ring,
+  .ade-lead-generating-body {
+    animation: none;
+  }
+}

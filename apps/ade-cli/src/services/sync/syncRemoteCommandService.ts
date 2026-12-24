@@ -1,5 +1,7 @@
 import { cancelEventWaitSchema, createEventWaitSchema, listEventWaitsSchema } from "../../../../desktop/src/main/services/chat/eventWaitInput";
 import { normalizeCodexVoicePreferences } from "../../../../desktop/src/shared/codexVoice";
+import { normalizeLeadAvatarMaterial, normalizeSessionLeadConfig } from "../../../../desktop/src/shared/lead";
+import { unwrapParentSessionId } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import type { AgentChatGeminiVoiceTranscriptLine, VoiceSurfaceKind } from "../../../../desktop/src/shared/types/chat";
 import type { SyncWorkToolShowPayload } from "../../../../desktop/src/shared/types/sync";
 import { isWorkToolShowSurface } from "../../../../desktop/src/shared/types/workToolShow";
@@ -2523,6 +2525,12 @@ function parseUpdateSessionMetaArgs(value: Record<string, unknown>): UpdateSessi
   }
   if ("resumeCommand" in value) {
     parsed.resumeCommand = value.resumeCommand == null ? null : asTrimmedString(value.resumeCommand) ?? null;
+  }
+  if ("clearLead" in value && value.clearLead === true) {
+    parsed.clearLead = true;
+  }
+  if ("lead" in value) {
+    parsed.lead = value.lead == null ? null : normalizeSessionLeadConfig(value.lead);
   }
 
   return parsed;
@@ -5048,14 +5056,14 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       const byId = new Map(sessions.map((session) => [session.id, session] as const));
       for (let i = 0; i < head.length; i += 1) {
         const row = head[i];
-        let parentId = row.spawnKind === "subagent" ? row.orchestrationParentSessionId?.trim() || null : null;
+        let parentId = row.spawnKind === "subagent" ? unwrapParentSessionId(row.orchestrationParentSessionId) : null;
         let guard = 0;
         while (parentId && !headIds.has(parentId) && guard < 8) {
           const parent = byId.get(parentId);
-          if (!parent || parent.laneId !== row.laneId || !isChatToolType(parent.toolType)) break;
+          if (!parent || (parent.laneId !== row.laneId && !parent.lead) || !isChatToolType(parent.toolType)) break;
           head.push(parent);
           headIds.add(parent.id);
-          parentId = parent.spawnKind === "subagent" ? parent.orchestrationParentSessionId?.trim() || null : null;
+          parentId = parent.spawnKind === "subagent" ? unwrapParentSessionId(parent.orchestrationParentSessionId) : null;
           guard += 1;
         }
       }
@@ -5268,6 +5276,35 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     );
     if (!match) throw new Error(`Workstream group '${target}' was not found.`);
     return match;
+  });
+  register("work.setLead", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const sessionId = requireString(payload.sessionId, "work.setLead requires sessionId.");
+    const rawLead = payload.lead ?? null;
+    const lead = rawLead === null ? null : normalizeSessionLeadConfig(rawLead);
+    if (rawLead !== null && !lead) {
+      throw new Error("work.setLead requires a valid lead configuration or null.");
+    }
+    const generateAvatar = payload.generateAvatar === true;
+    const avatarPrompt = typeof payload.avatarPrompt === "string" ? payload.avatarPrompt : null;
+    if (args.agentChatService?.setSessionLead) {
+      return await args.agentChatService.setSessionLead({
+        sessionId,
+        lead,
+        ...(generateAvatar ? { generateAvatar: true } : {}),
+        ...(payload.avatarPrompt !== undefined ? { avatarPrompt } : {}),
+      });
+    }
+    return args.sessionService.setLead(sessionId, lead);
+  });
+  register("work.generateLeadAvatar", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const sessionId = requireString(payload.sessionId, "work.generateLeadAvatar requires sessionId.");
+    const chatService = requireService(args.agentChatService, "Agent chat service not available.");
+    return await chatService.generateLeadAvatar({
+      sessionId,
+      ...(payload.prompt !== undefined ? { prompt: typeof payload.prompt === "string" ? payload.prompt : null } : {}),
+      ...(payload.color !== undefined ? { color: typeof payload.color === "string" ? payload.color : null } : {}),
+      ...(payload.material !== undefined ? { material: payload.material === null ? null : normalizeLeadAvatarMaterial(payload.material) } : {}),
+    });
   });
   register("session.clearWokeMarker", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "session.clearWokeMarker requires sessionId.");
@@ -6661,6 +6698,14 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").resumeGoal(parseAgentChatGoalArgs(payload, "chat.resumeGoal", false)));
   register("chat.clearGoal", { viewerAllowed: true, queueable: false }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").clearGoal(parseAgentChatGoalArgs(payload, "chat.clearGoal", false)));
+  register("chat.leadUpdate", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const sessionId = requireString(payload.sessionId, "chat.leadUpdate requires sessionId.");
+    const text = requireString(payload.text, "chat.leadUpdate requires text.");
+    return requireService(args.agentChatService, "Agent chat service not available.").postLeadUserUpdate({
+      sessionId,
+      text,
+    });
+  });
   register("chat.archive", { viewerAllowed: true, queueable: true }, async (payload) => {
     await requireService(args.agentChatService, "Agent chat service not available.").archiveSession(parseAgentChatArchiveArgs(payload, "chat.archive"));
     return { ok: true };

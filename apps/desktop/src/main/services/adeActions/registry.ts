@@ -1,4 +1,5 @@
 import { isProfileProvider } from "../../../shared/providerCapabilities";
+import { normalizeLeadAvatarMaterial, normalizeSessionLeadConfig } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
   askBeforeSettingChange,
@@ -1824,6 +1825,27 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
     service.clearAsk = (args?: unknown) =>
       agentChatService.clearAsk(readStringActionArg(args, "sessionId"));
   }
+  if (typeof base.postLeadUserUpdate === "function") {
+    service.leadUpdate = (args?: unknown) => {
+      const record = readObjectActionArg(args, "chat.leadUpdate");
+      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      const text = requireNonEmptyString(record.text, "text");
+      return agentChatService.postLeadUserUpdate({ sessionId, text });
+    };
+  }
+  if (typeof base.markLeadTurnSilent === "function") {
+    service.leadSilent = (args?: unknown) => {
+      const record = readObjectActionArg(args, "chat.leadSilent");
+      return agentChatService.markLeadTurnSilent({ sessionId: requireNonEmptyString(record.sessionId, "sessionId") });
+    };
+  }
+  if (typeof base.setParent === "function") {
+    service.setParent = (args?: unknown) => {
+      const record = readObjectActionArg(args, "chat.setParent");
+      const { allowExternalParent: _ignored, ...rest } = record;
+      return agentChatService.setParent(rest as Parameters<typeof agentChatService.setParent>[0]);
+    };
+  }
   if (typeof base.listScheduledWork === "function") {
     service.listScheduledWork = (args?: unknown) => {
       const record = args === undefined
@@ -2623,12 +2645,26 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       const record = readObjectActionArg(args, "session.setSessionStatusNote");
       const sessionId = requireCallerSessionId(record.sessionId);
       const quiet = record.quietReport === true;
+      const alertParent = record.alertParent === true;
       const note = record.note;
-      if (typeof note !== "string" && !(quiet && note === undefined)) {
+      if (typeof note !== "string" && !((quiet || alertParent) && note === undefined)) {
         throw new AdeExpectedError("setSessionStatusNote requires a string `note` field.", "user");
       }
-      if (typeof note === "string" && (!quiet || note.trim()) && !sessionService.setStatusNote(sessionId, note || null)) {
+      if (typeof note === "string" && (!(quiet || alertParent) || note.trim()) && !sessionService.setStatusNote(sessionId, note || null)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
+      }
+      if (alertParent) {
+        const alertOutcome = runtime.agentChatService?.requestAlertParent?.(
+          sessionId,
+          typeof note === "string" ? note : undefined,
+        ) ?? { armed: false, reason: "unavailable" };
+        return {
+          ok: true,
+          sessionId,
+          alertParentRequested: true,
+          alertParentArmed: alertOutcome.armed,
+          ...(alertOutcome.reason ? { alertParentReason: alertOutcome.reason } : {}),
+        };
       }
       const outcome = runtime.agentChatService?.requestQuietReport?.(sessionId, quiet)
         ?? { armed: false, reason: "unavailable" };
@@ -2864,6 +2900,39 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
         updated: new Set(updatedSessionIds).size,
         workGroup: group,
       };
+    },
+    setLead: async (args?: unknown) => {
+      const record = readObjectActionArg(args, "session.setLead");
+      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      const rawLead = record.lead ?? null;
+      const lead = rawLead === null ? null : normalizeSessionLeadConfig(rawLead);
+      if (rawLead !== null && !lead) {
+        throw new AdeExpectedError("session.setLead requires a valid lead configuration or null.", "user");
+      }
+      const generateAvatar = record.generateAvatar === true;
+      const avatarPrompt = typeof record.avatarPrompt === "string" ? record.avatarPrompt : null;
+      if (runtime.agentChatService?.setSessionLead) {
+        return await runtime.agentChatService.setSessionLead({
+          sessionId,
+          lead,
+          ...(generateAvatar ? { generateAvatar: true } : {}),
+          ...(record.avatarPrompt !== undefined ? { avatarPrompt } : {}),
+        });
+      }
+      return sessionService.setLead(sessionId, lead);
+    },
+    generateLeadAvatar: async (args?: unknown) => {
+      const record = readObjectActionArg(args, "session.generateLeadAvatar");
+      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      if (!runtime.agentChatService?.generateLeadAvatar) {
+        throw new AdeExpectedError("Chat service is unavailable on this runtime.", "user");
+      }
+      return await runtime.agentChatService.generateLeadAvatar({
+        sessionId,
+        ...(record.prompt !== undefined ? { prompt: typeof record.prompt === "string" ? record.prompt : null } : {}),
+        ...(record.color !== undefined ? { color: typeof record.color === "string" ? record.color : null } : {}),
+        ...(record.material !== undefined ? { material: record.material === null ? null : normalizeLeadAvatarMaterial(record.material) } : {}),
+      });
     },
     updateWorkGroup: (args?: unknown) => {
       const record = readObjectActionArg(args, "session.updateWorkGroup");

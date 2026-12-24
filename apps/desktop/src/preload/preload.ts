@@ -1075,6 +1075,9 @@ import type {
   AgentChatRegenerateSessionMetadataArgs,
   AgentChatRegenerateSessionMetadataResult,
   AgentChatUpdateSessionArgs,
+  SetSessionLeadArgs,
+  GenerateLeadAvatarArgs,
+  PostLeadUserUpdateArgs,
   KeybindingOverride,
   KeybindingsSnapshot,
   OnboardingDetectionResult,
@@ -9955,6 +9958,30 @@ const adeBridge = {
         () => ipcRenderer.invoke(IPC.sessionsListWorkGroups),
       );
     },
+    setLead: async (
+      args: SetSessionLeadArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<TerminalSessionSummary | null> => {
+      return callPinnedOrBoundRuntimeActionOr<TerminalSessionSummary | null>(
+        pin,
+        "session",
+        "setLead",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsSetLead, args),
+      );
+    },
+    generateLeadAvatar: async (
+      args: GenerateLeadAvatarArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<TerminalSessionSummary | null> => {
+      return callPinnedOrBoundRuntimeActionOr<TerminalSessionSummary | null>(
+        pin,
+        "session",
+        "generateLeadAvatar",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsGenerateLeadAvatar, args),
+      );
+    },
     /**
      * Move a chat between Work-board columns. Resolves with the move id and the
      * instant the undo window closes, or `changed: false` when the card was
@@ -10869,6 +10896,18 @@ const adeBridge = {
       );
       agentChatSummaryCache.clear();
       return session;
+    },
+    postLeadUserUpdate: async (
+      args: PostLeadUserUpdateArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ ok: boolean }> => {
+      return callPinnedOrBoundRuntimeActionOr<{ ok: boolean }>(
+        pin,
+        "chat",
+        "leadUpdate",
+        { args },
+        () => ipcRenderer.invoke(IPC.agentChatPostLeadUserUpdate, args),
+      );
     },
     regenerateSessionMetadata: async (
       args: AgentChatRegenerateSessionMetadataArgs,

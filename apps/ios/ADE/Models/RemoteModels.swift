@@ -5094,6 +5094,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// `user_message_reaction` names it by. Kept beside the event so
   /// `AgentChatEvent.userMessage` does not grow a message id.
   var userMessageReactionKey: String?
+  /// True on events emitted during a DAEX Lead's quiet background wake.
+  var leadInternal: Bool = false
+  /// True on explicit user-facing updates sent by a DAEX Lead (`update_user`).
+  var leadUserUpdate: Bool = false
   /// Byte offset of this row in the host's transcript, when it arrived on a
   /// `chat_history` page that reported one.
   ///
@@ -5203,6 +5207,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var turnId: String?
     var silentTurn: Bool?
     var quiet: Bool?
+    var metadataLeadInternal = false
+    var metadataLeadUserUpdate = false
 
     private struct MessageAuthor: Decodable {
       var kind: String?
@@ -5320,6 +5326,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
         let cardAnswerKey = MetadataKey("pendingInputAnswer")
         metadataMarksCardAnswer = metadata.contains(cardAnswerKey)
           && (try? metadata.decodeNil(forKey: cardAnswerKey)) == false
+        // A child's raw report in a Lead's thread (`leadRelay`) is internal too.
+        metadataLeadInternal = (try? metadata.decodeIfPresent(Bool.self, forKey: MetadataKey("leadInternal"))) == true
+          || (try? metadata.decodeIfPresent(Bool.self, forKey: MetadataKey("leadRelay"))) == true
+        metadataLeadUserUpdate = (try? metadata.decodeIfPresent(Bool.self, forKey: MetadataKey("leadUserUpdate"))) == true
         if let wake = try? metadata.decodeIfPresent(ScheduledWake.self, forKey: MetadataKey("scheduledWake")) {
           metadataMarksRestartResume = workIsRestartResumeScheduleId(wake.scheduleId)
           metadataScheduledWakeLine = workScheduledWakeLine(kind: wake.kind, reason: wake.reason)
@@ -5437,6 +5447,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageReactionKey = rawEvent?.type == "user_message"
       ? workUserMessageReactionKey(steerId: rawEvent?.steerId, messageId: rawEvent?.messageId, turnId: rawEvent?.turnId)
       : nil
+    leadInternal = rawEvent?.metadataLeadInternal == true
+    leadUserUpdate = rawEvent?.metadataLeadUserUpdate == true
     // Only a host that honoured `mobileChatSlimV1` sets this. A host that did
     // not sends the whole result and no flag, and the row behaves exactly as
     // it does today.
@@ -8544,6 +8556,362 @@ struct SessionActivityReport: Codable, Equatable {
   var reportedAt: String? = nil
 }
 
+/// Surface finish for a DAEX Lead's `open-bot-avatar`.
+enum LeadAvatarMaterial: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+  // Declaration order is the picker order.
+  case fluffy
+  case flat
+  case glass
+
+  /// Matches `DEFAULT_LEAD_AVATAR_MATERIAL` in `apps/desktop/src/shared/lead.ts`.
+  static let defaultMaterial: LeadAvatarMaterial = .fluffy
+
+  var id: String { rawValue }
+
+  var displayLabel: String {
+    switch self {
+    case .flat: return "Flat"
+    case .fluffy: return "Fluffy"
+    case .glass: return "Glass"
+    }
+  }
+
+  init(from decoder: Decoder) throws {
+    let raw = (try? decoder.singleValueContainer().decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    self = raw.flatMap(LeadAvatarMaterial.init(rawValue:)) ?? .defaultMaterial
+  }
+}
+
+/// Default reporting policy for managed children of a DAEX Lead.
+enum LeadChildReportMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+  case onMilestone = "on_milestone"
+  case immediate = "immediate"
+
+  var id: String { rawValue }
+
+  var displayLabel: String {
+    switch self {
+    case .onMilestone: return "On milestone"
+    case .immediate: return "Every turn"
+    }
+  }
+
+  init(from decoder: Decoder) throws {
+    let raw = (try? decoder.singleValueContainer().decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    self = raw.flatMap(LeadChildReportMode.init(rawValue:)) ?? .onMilestone
+  }
+}
+
+struct LeadAvatarBodySpec: Codable, Equatable, Hashable, Sendable {
+  var path: String
+}
+
+struct LeadAvatarEyesSpec: Codable, Equatable, Hashable, Sendable {
+  var x: Double
+  var y: Double
+  var spacing: Double
+  var scale: Double
+}
+
+/// `open-bot-avatar` v1 geometry contract in a fixed `0 0 100 100` viewBox.
+/// Mirrors `LeadAvatarSpec` in `apps/desktop/src/shared/lead.ts`.
+struct LeadAvatarSpec: Codable, Equatable, Hashable, Sendable, Identifiable {
+  var version: Int = 1
+  var id: String
+  var name: String
+  var body: LeadAvatarBodySpec
+  var eyes: LeadAvatarEyesSpec
+
+  init(version: Int = 1, id: String, name: String, body: LeadAvatarBodySpec, eyes: LeadAvatarEyesSpec) {
+    self.version = version
+    self.id = id
+    self.name = name
+    self.body = body
+    self.eyes = eyes
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case version, id, name, body, eyes
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+    let id = try container.decode(String.self, forKey: .id).trimmingCharacters(in: .whitespacesAndNewlines)
+    let name = try container.decode(String.self, forKey: .name).trimmingCharacters(in: .whitespacesAndNewlines)
+    let body = try container.decode(LeadAvatarBodySpec.self, forKey: .body)
+    let eyes = try container.decode(LeadAvatarEyesSpec.self, forKey: .eyes)
+    let path = body.path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard version == 1,
+          !id.isEmpty,
+          !name.isEmpty,
+          !path.isEmpty,
+          path.count <= 6000,
+          eyes.x.isFinite, (6...94).contains(eyes.x),
+          eyes.y.isFinite, (6...94).contains(eyes.y),
+          eyes.scale.isFinite, (0.6...1.8).contains(eyes.scale),
+          eyes.spacing.isFinite, eyes.spacing >= 7 * eyes.scale, eyes.spacing <= 60
+    else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid LeadAvatarSpec"))
+    }
+    self.version = 1
+    self.id = id
+    self.name = name
+    self.body = LeadAvatarBodySpec(path: path)
+    self.eyes = LeadAvatarEyesSpec(x: eyes.x, y: eyes.y, spacing: eyes.spacing, scale: eyes.scale)
+  }
+}
+
+struct LeadColorPreset: Equatable, Hashable, Sendable, Identifiable {
+  let id: String
+  let label: String
+  let hex: String
+  let eyeColor: String?
+
+  init(id: String, label: String, hex: String, eyeColor: String? = nil) {
+    self.id = id
+    self.label = label
+    self.hex = hex
+    self.eyeColor = eyeColor
+  }
+}
+
+let defaultLeadAvatarColor = "#ff6a1a"
+let defaultLeadAvatarEyeColor = "#151515"
+
+/// Curated Grok-style palette matching `LEAD_AVATAR_COLOR_PALETTE` in `apps/desktop/src/shared/lead.ts`.
+let leadAvatarColorPalette: [LeadColorPreset] = [
+  LeadColorPreset(id: "tangerine", label: "Tangerine", hex: "#ff6a1a"),
+  LeadColorPreset(id: "mint", label: "Mint", hex: "#3ecf8e"),
+  LeadColorPreset(id: "sky", label: "Sky", hex: "#38bdf8"),
+  LeadColorPreset(id: "violet", label: "Violet", hex: "#8b5cf6"),
+  LeadColorPreset(id: "coral", label: "Coral", hex: "#ff5470"),
+  LeadColorPreset(id: "amber", label: "Amber", hex: "#f59e0b"),
+  LeadColorPreset(id: "teal", label: "Teal", hex: "#14b8a6"),
+  LeadColorPreset(id: "indigo", label: "Indigo", hex: "#6366f1"),
+  LeadColorPreset(id: "snow", label: "Snow", hex: "#f1f5f9", eyeColor: "#151515"),
+  LeadColorPreset(id: "cocoa", label: "Cocoa", hex: "#a47148"),
+]
+
+func normalizeLeadHexColor(_ value: String?, fallback: String = defaultLeadAvatarColor) -> String {
+  guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+        raw.hasPrefix("#") else { return fallback }
+  let hex = String(raw.dropFirst())
+  guard (hex.count == 3 || hex.count == 6), hex.allSatisfy(\.isHexDigit) else { return fallback }
+  return "#" + hex.lowercased()
+}
+
+private func leadStableSeedHash(_ seed: String) -> UInt32 {
+  var hash: UInt32 = 2166136261
+  for codeUnit in seed.utf16 {
+    hash ^= UInt32(codeUnit)
+    hash = hash &* 16777619
+  }
+  return hash
+}
+
+func fallbackLeadAvatarPreset(seed: String = "lead") -> LeadAvatarSpec {
+  let effective = seed.isEmpty ? "lead" : seed
+  let index = Int(leadStableSeedHash(effective) % UInt32(leadAvatarPresets.count))
+  return leadAvatarPresets[index]
+}
+
+/// What picks a Lead's fallback look, the same on every device: its title, else its id.
+func leadAvatarSeed(title: String?, sessionId: String) -> String {
+  let title = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  return title.isEmpty ? sessionId : title
+}
+
+func defaultLeadColorPreset(seed: String = "lead") -> LeadColorPreset {
+  let effective = seed.isEmpty ? "lead" : seed
+  let index = Int(leadStableSeedHash("color:\(effective)") % UInt32(leadAvatarColorPalette.count))
+  return leadAvatarColorPalette[index]
+}
+
+func resolveLeadAvatarSpec(_ lead: SessionLeadConfig?, seed: String? = nil) -> LeadAvatarSpec {
+  if let definition = lead?.avatar.definition { return definition }
+  let effectiveSeed = [seed, lead?.promotedAt].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first(where: { !$0.isEmpty }) ?? "lead"
+  return fallbackLeadAvatarPreset(seed: effectiveSeed)
+}
+
+func createDefaultLeadConfig(
+  seed: String = "lead",
+  promotedAt: String? = nil,
+  generating: Bool = false,
+  color: String? = nil,
+  material: LeadAvatarMaterial = .defaultMaterial,
+  definition: LeadAvatarSpec? = nil,
+  prompt: String? = nil,
+  quietBackgroundWakes: Bool = true,
+  childReportMode: LeadChildReportMode = .onMilestone
+) -> SessionLeadConfig {
+  let trimmedSeed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
+  let effectiveSeed = trimmedSeed.isEmpty ? "lead" : trimmedSeed
+  let colorPreset = defaultLeadColorPreset(seed: effectiveSeed)
+  let resolvedColor = normalizeLeadHexColor(color, fallback: colorPreset.hex)
+  let resolvedDefinition = definition ?? fallbackLeadAvatarPreset(seed: effectiveSeed)
+  let timestamp = promotedAt ?? ISO8601DateFormatter().string(from: Date())
+  let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+  return SessionLeadConfig(
+    v: 1,
+    promotedAt: timestamp,
+    avatar: LeadAvatarConfig(
+      definition: resolvedDefinition,
+      color: resolvedColor,
+      eyeColor: colorPreset.eyeColor,
+      material: material,
+      prompt: trimmedPrompt?.isEmpty == false ? String(trimmedPrompt!.prefix(200)) : nil,
+      generating: generating ? true : nil
+    ),
+    quietBackgroundWakes: quietBackgroundWakes,
+    childReportMode: childReportMode
+  )
+}
+
+struct LeadAvatarConfig: Codable, Equatable, Hashable, Sendable {
+  var definition: LeadAvatarSpec? = nil
+  var color: String = defaultLeadAvatarColor
+  var eyeColor: String? = nil
+  var material: LeadAvatarMaterial = .defaultMaterial
+  var prompt: String? = nil
+  var generating: Bool? = nil
+  /// ISO timestamp of the host's one-time automatic avatar upgrade. Kept so a
+  /// save from the phone does not make the host upgrade this Lead again.
+  var autoUpgradedAt: String? = nil
+  /// True once a person picked or edited this avatar; nil otherwise.
+  var manuallyCustomized: Bool? = nil
+
+  init(
+    definition: LeadAvatarSpec? = nil,
+    color: String = defaultLeadAvatarColor,
+    eyeColor: String? = nil,
+    material: LeadAvatarMaterial = .defaultMaterial,
+    prompt: String? = nil,
+    generating: Bool? = nil,
+    autoUpgradedAt: String? = nil,
+    manuallyCustomized: Bool? = nil
+  ) {
+    self.definition = definition
+    self.color = normalizeLeadHexColor(color)
+    if let eyeColor {
+      let normalized = normalizeLeadHexColor(eyeColor, fallback: "")
+      self.eyeColor = normalized.isEmpty ? nil : normalized
+    } else {
+      self.eyeColor = nil
+    }
+    self.material = material
+    if let prompt {
+      let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+      self.prompt = trimmed.isEmpty ? nil : String(trimmed.prefix(200))
+    } else {
+      self.prompt = nil
+    }
+    self.generating = generating == true ? true : nil
+    let trimmedUpgradedAt = autoUpgradedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.autoUpgradedAt = trimmedUpgradedAt.isEmpty ? nil : trimmedUpgradedAt
+    self.manuallyCustomized = manuallyCustomized == true ? true : nil
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case definition, color, eyeColor, material, prompt, generating, autoUpgradedAt, manuallyCustomized
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let definition = (try? container.decodeIfPresent(LeadAvatarSpec.self, forKey: .definition)) ?? nil
+    let rawColor = (try? container.decodeIfPresent(String.self, forKey: .color)) ?? nil
+    let rawEyeColor = (try? container.decodeIfPresent(String.self, forKey: .eyeColor)) ?? nil
+    let material = (try? container.decodeIfPresent(LeadAvatarMaterial.self, forKey: .material)) ?? .defaultMaterial
+    let rawPrompt = (try? container.decodeIfPresent(String.self, forKey: .prompt)) ?? nil
+    let generating = (try? container.decodeIfPresent(Bool.self, forKey: .generating)) ?? nil
+    let autoUpgradedAt = (try? container.decodeIfPresent(String.self, forKey: .autoUpgradedAt)) ?? nil
+    let manuallyCustomized = (try? container.decodeIfPresent(Bool.self, forKey: .manuallyCustomized)) ?? nil
+    self.init(
+      definition: definition,
+      color: normalizeLeadHexColor(rawColor),
+      eyeColor: rawEyeColor,
+      material: material,
+      prompt: rawPrompt,
+      generating: generating,
+      autoUpgradedAt: autoUpgradedAt,
+      manuallyCustomized: manuallyCustomized
+    )
+  }
+}
+
+/// DAEX Lead configuration stored in `terminal_sessions.lead_json`.
+/// Mirrors `SessionLeadConfig` in `apps/desktop/src/shared/lead.ts`.
+struct SessionLeadConfig: Codable, Equatable, Hashable, Sendable {
+  var v: Int = 1
+  var promotedAt: String
+  var avatar: LeadAvatarConfig
+  var quietBackgroundWakes: Bool = true
+  var childReportMode: LeadChildReportMode = .onMilestone
+
+  init(
+    v: Int = 1,
+    promotedAt: String,
+    avatar: LeadAvatarConfig,
+    quietBackgroundWakes: Bool = true,
+    childReportMode: LeadChildReportMode = .onMilestone
+  ) {
+    self.v = v
+    self.promotedAt = promotedAt
+    self.avatar = avatar
+    self.quietBackgroundWakes = quietBackgroundWakes
+    self.childReportMode = childReportMode
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case v, promotedAt, avatar, quietBackgroundWakes, childReportMode
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let rawV = (try? container.decodeIfPresent(Int.self, forKey: .v)) ?? nil
+    if let rawV, rawV != 1 {
+      // Tolerate unknown future versions gracefully rather than failing session decode,
+      // while normalizing v to 1 when absent.
+      v = rawV
+    } else {
+      v = 1
+    }
+    let rawPromoted = (try? container.decodeIfPresent(String.self, forKey: .promotedAt))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    promotedAt = (rawPromoted?.isEmpty == false) ? rawPromoted! : ISO8601DateFormatter().string(from: Date())
+    avatar = (try? container.decodeIfPresent(LeadAvatarConfig.self, forKey: .avatar)) ?? LeadAvatarConfig()
+    quietBackgroundWakes = (try? container.decodeIfPresent(Bool.self, forKey: .quietBackgroundWakes)) ?? true
+    childReportMode = (try? container.decodeIfPresent(LeadChildReportMode.self, forKey: .childReportMode)) ?? .onMilestone
+  }
+}
+
+enum SessionLeadConfigCoding {
+  private static let sharedDecoderLock = NSLock()
+  private static let sharedDecoder = JSONDecoder()
+
+  static func decode(_ raw: String?) -> SessionLeadConfig? {
+    guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    guard let data = raw.data(using: .utf8) else { return nil }
+    sharedDecoderLock.lock()
+    defer { sharedDecoderLock.unlock() }
+    return try? sharedDecoder.decode(SessionLeadConfig.self, from: data)
+  }
+
+  static func decode(_ raw: String?, using decoder: JSONDecoder) -> SessionLeadConfig? {
+    guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    guard let data = raw.data(using: .utf8) else { return nil }
+    return try? decoder.decode(SessionLeadConfig.self, from: data)
+  }
+
+  static func encode(_ lead: SessionLeadConfig?) -> String? {
+    guard let lead else { return nil }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    guard let data = try? encoder.encode(lead) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
 struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   var id: String
   var laneId: String
@@ -8667,6 +9035,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Groups are chat-carried, as on desktop: no group table, and two chats on
   /// two machines join by carrying the same id. Older hosts omit it.
   var workGroup: SessionWorkGroup? = nil
+  /// DAEX Lead configuration (`terminal_sessions.lead_json`). Older hosts omit it.
+  var lead: SessionLeadConfig? = nil
   /// Batch move awaiting approval in this caller chat. Older hosts omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil
   /// Completed model/provider moves of a DAEX chat, oldest first (desktop
@@ -8694,6 +9064,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// the whole test — nothing here re-checks for a parent id the phone may not
   /// have been sent.
   var isCtoChild: Bool { parentIdentityKey == "cto" }
+  var isLead: Bool { lead != nil }
 
   static func == (lhs: TerminalSessionSummary, rhs: TerminalSessionSummary) -> Bool {
     // One guard, not a chain of `&&`: each `&&` takes its right side as an
@@ -8767,6 +9138,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
       lhs.workGroup == rhs.workGroup,
+      lhs.lead == rhs.lead,
       lhs.modelHandoffHistory == rhs.modelHandoffHistory,
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
@@ -8841,6 +9213,7 @@ extension TerminalSessionSummary {
     case crossMachineHandoff
     case crossMachineBatchApproval
     case workGroup
+    case lead
     case modelHandoffHistory
     case toolUse
     case currentTurnStartedAt
@@ -8913,6 +9286,7 @@ extension TerminalSessionSummary {
     crossMachineHandoff = try? container.decodeIfPresent(AgentChatCrossMachineHandoffRecord.self, forKey: .crossMachineHandoff)
     crossMachineBatchApproval = try? container.decodeIfPresent(AgentChatCrossMachineBatchMoveApproval.self, forKey: .crossMachineBatchApproval)
     workGroup = try? container.decodeIfPresent(SessionWorkGroup.self, forKey: .workGroup)
+    lead = try? container.decodeIfPresent(SessionLeadConfig.self, forKey: .lead)
     // Tolerant: an entry this build cannot read drops the stack, never the row.
     modelHandoffHistory = try? container.decodeIfPresent([AgentChatModelHandoffEntry].self, forKey: .modelHandoffHistory)
     // Tolerant like the decorations above: a mark this build cannot read drops the marks, never the row.

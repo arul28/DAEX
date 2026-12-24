@@ -151,40 +151,55 @@ extension WorkSessionSettingsSheet {
       break
     }
 
-    guard titleChanged || modelChanged || reasoningChanged || runtimeChanged || codexFastModeChanged else {
+    let wasLead = initialLead != nil
+    let desiredLeadConfig: SessionLeadConfig? = isLeadEnabled
+      ? leadDraft.config(over: wasLead ? currentLead : nil)
+      : nil
+    let leadChanged = isLeadEnabled ? !wasLead || leadDraft.hasEdits : wasLead
+
+    guard titleChanged || modelChanged || reasoningChanged || runtimeChanged || codexFastModeChanged || leadChanged else {
       dismiss()
       return
     }
 
     do {
       busy = true
-      _ = try await syncService.updateChatSession(
-        sessionId: sessionId,
-        title: titleChanged ? trimmedTitle : nil,
-        modelId: modelChanged ? selectedModelId : nil,
-        reasoningEffort: reasoningChanged ? reasoningPayload : nil,
-        codexFastMode: codexFastModeChanged ? effectiveCodexFastMode : nil,
-        permissionMode: permissionMode,
-        interactionMode: interactionMode,
-        claudePermissionMode: claudePermissionMode,
-        codexApprovalPolicy: codexApprovalPolicy,
-        codexSandbox: codexSandbox,
-        codexConfigSource: codexConfigSource,
-        opencodePermissionMode: opencodePermissionMode,
-        droidPermissionMode: droidPermissionMode,
-        musePermissionMode: musePermissionMode,
-        copilotPermissionMode: copilotPermissionMode,
-        copilotContextTier: copilotContextTier,
-        copilotAutoTier: copilotAutoTier,
-        devinPermissionMode: devinPermissionMode,
-        cursorModeId: cursorModeId,
-        manuallyNamed: titleChanged ? true : nil
-      )
+      if titleChanged || modelChanged || reasoningChanged || runtimeChanged || codexFastModeChanged {
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          title: titleChanged ? trimmedTitle : nil,
+          modelId: modelChanged ? selectedModelId : nil,
+          reasoningEffort: reasoningChanged ? reasoningPayload : nil,
+          codexFastMode: codexFastModeChanged ? effectiveCodexFastMode : nil,
+          permissionMode: permissionMode,
+          interactionMode: interactionMode,
+          claudePermissionMode: claudePermissionMode,
+          codexApprovalPolicy: codexApprovalPolicy,
+          codexSandbox: codexSandbox,
+          codexConfigSource: codexConfigSource,
+          opencodePermissionMode: opencodePermissionMode,
+          droidPermissionMode: droidPermissionMode,
+          musePermissionMode: musePermissionMode,
+          copilotPermissionMode: copilotPermissionMode,
+          copilotContextTier: copilotContextTier,
+          copilotAutoTier: copilotAutoTier,
+          devinPermissionMode: devinPermissionMode,
+          cursorModeId: cursorModeId,
+          manuallyNamed: titleChanged ? true : nil
+        )
+      }
       if titleChanged {
         try await syncService.updateSessionMeta(
           sessionId: sessionId,
           title: trimmedTitle,
           manuallyNamed: true
+        )
+      }
+      if leadChanged {
+        try await syncService.setSessionLead(
+          sessionId: sessionId,
+          lead: desiredLeadConfig,
+          clearLead: desiredLeadConfig == nil
         )
       }
       // Mirror a model / access-mode change into the app-wide "last used"
@@ -205,6 +220,35 @@ extension WorkSessionSettingsSheet {
       errorMessage = error.localizedDescription
     }
     busy = false
+  }
+
+  /// The Lead as it is now, which the machine may have changed since the sheet opened.
+  private var currentLead: SessionLeadConfig? {
+    syncService.localSession(id: sessionId)?.lead
+      ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
+      ?? initialLead
+  }
+
+  /// Only for a chat that already is a Lead: a promotion exists once it is saved.
+  var canGenerateLeadAvatar: Bool {
+    initialLead != nil && syncService.supportsLeadAvatarGeneration(sessionId: sessionId)
+  }
+
+  @MainActor
+  func regenerateLeadAvatarFromSettings() async {
+    leadAvatarGenerating = true
+    errorMessage = nil
+    let requested = leadDraft
+    do {
+      if let made = try await syncService.generateLeadAvatar(sessionId: sessionId, request: requested.generationRequest) {
+        leadDraft.adoptGenerated(made, for: requested)
+      }
+      ADEHaptics.success()
+    } catch {
+      ADEHaptics.error()
+      errorMessage = error.localizedDescription
+    }
+    leadAvatarGenerating = false
   }
 
   func runtimeCard(option: WorkRuntimeOption, isSelected: Bool) -> some View {

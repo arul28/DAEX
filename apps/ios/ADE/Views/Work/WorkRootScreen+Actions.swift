@@ -86,6 +86,93 @@ extension WorkRootListScreen {
     }
   }
 
+  /// Promote an ordinary chat to a DAEX Lead with a deterministic default avatar.
+  @MainActor
+  func promoteSessionToLead(_ session: TerminalSessionSummary) {
+    Task {
+      do {
+        let seed = session.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? session.id : session.title
+        let config = createDefaultLeadConfig(seed: seed)
+        try await syncService.setSessionLead(
+          sessionId: session.id,
+          lead: config,
+          clearLead: false,
+          generateAvatar: syncService.supportsLeadAvatarGeneration(sessionId: session.id)
+        )
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        leadErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Demote a DAEX Lead back into a regular Work chat.
+  @MainActor
+  func demoteSessionFromLead(_ session: TerminalSessionSummary) {
+    Task {
+      do {
+        try await demoteSessionFromLeadAsync(session)
+        ADEHaptics.success()
+      } catch {
+        ADEHaptics.error()
+        leadErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  @MainActor
+  func demoteSessionFromLeadAsync(_ session: TerminalSessionSummary) async throws {
+    try await syncService.setSessionLead(
+      sessionId: session.id,
+      lead: nil,
+      clearLead: true
+    )
+    scheduleSessionPresentationRebuild()
+    await reload(refreshRemote: false)
+  }
+
+  @MainActor
+  func leadCustomizeSheet(_ target: TerminalSessionSummary) -> some View {
+    let canGenerate = syncService.supportsLeadAvatarGeneration(sessionId: target.id)
+    let regenerate: @MainActor (LeadAvatarGenerationRequest) async throws -> SessionLeadConfig? = { request in
+      try await regenerateLeadAvatar(sessionId: target.id, request: request)
+    }
+    return WorkLeadCustomizeSheet(
+      session: target,
+      onSave: { draft in try await saveLeadAvatar(draft, for: target) },
+      onRegenerate: canGenerate ? regenerate : nil,
+      onDemote: { try await demoteSessionFromLeadAsync(target) }
+    )
+  }
+
+  @MainActor
+  func saveLeadAvatar(_ draft: LeadAvatarDraft, for session: TerminalSessionSummary) async throws {
+    let current = syncService.localSession(id: session.id)?.lead
+      ?? syncService.remoteMachineRosterChat(sessionId: session.id)?.lead
+      ?? session.lead
+    try await syncService.setSessionLead(
+      sessionId: session.id,
+      lead: draft.config(over: current),
+      clearLead: false
+    )
+    scheduleSessionPresentationRebuild()
+    await reload(refreshRemote: false)
+  }
+
+  @MainActor
+  func regenerateLeadAvatar(
+    sessionId: String,
+    request: LeadAvatarGenerationRequest
+  ) async throws -> SessionLeadConfig? {
+    let made = try await syncService.generateLeadAvatar(sessionId: sessionId, request: request)
+    scheduleSessionPresentationRebuild()
+    await reload(refreshRemote: false)
+    return made
+  }
+
   @MainActor
   func scheduleSessionPresentationRebuild() {
     sessionPresentationRebuildTask?.cancel()

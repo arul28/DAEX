@@ -51,6 +51,7 @@ import {
   type ExternalWakeUndeliveredReason,
   type MovedParentGrant,
 } from "../../../../desktop/src/main/services/chat/externalChats";
+import { BRAND } from "../../../../desktop/src/shared/brand";
 import { cutTextAtCodePoint } from "../../../../desktop/src/shared/codePointText";
 import { setAsideCorruptFile, writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
@@ -59,10 +60,18 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
 import { parseForeignCallerSessionId } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { PermissionLevel } from "../../../../desktop/src/shared/permissionLadder";
+import type { AgentChatRespondToInputArgs } from "../../../../desktop/src/shared/types";
 import type { MachineCallScope } from "../account/agentMachineBridge";
 import { remoteActionResult } from "../account/agentRemoteRpc";
 import { MachineNotFoundError, errorMessage, isRecord } from "../account/machineBridge";
 import { parentSessionLookup } from "../account/remoteWorkCopyDelete";
+import {
+  createRemoteCardSender,
+  readRemoteCard,
+  readRemoteCardAnswer,
+  type RemoteCardAnswerPayload,
+  type RemoteCardPayload,
+} from "./remoteChildCards";
 
 /** What one machine sends another to wake a parent there. */
 export type RemoteWakePayload = {
@@ -77,6 +86,8 @@ export type RemoteWakePayload = {
    * a receiver that predates it reads past it.
    */
   wake: ExternalParentWakePayload;
+  /** The child's machine, for a parent that started it before that machine existed (a DAEX Cloud launch). */
+  fromMachineKey?: string;
 };
 
 type ProjectRecordLike = { projectId: string; rootPath: string };
@@ -102,6 +113,10 @@ export type CrossScopeChatsDeps = {
   } | null;
   /** Deliver to another machine; absent on a brain with no machine bridge. */
   deliverRemote?: ((machineKey: string, payload: RemoteWakePayload) => Promise<ExternalWakeDeliveryResult>) | null;
+  /** Send a child's card, or the person's answer to one, to another machine (`remoteChildCards.ts`). */
+  deliverRemoteCard?: ((machineKey: string, payload: RemoteCardPayload | RemoteCardAnswerPayload) => Promise<ExternalWakeDeliveryResult>) | null;
+  /** This machine's account key, sent with each report; null before it has one. */
+  thisMachineKey?: () => string | null;
   /** Runs one request on another machine for a chat here; never wakes a sleeping one. */
   callRemote?: ((input: {
     machineKey: string;
@@ -172,14 +187,22 @@ type RemoteChildRecord = {
   parentChatSessionId: string;
   parentScope: ExternalChatScope | null;
   childSessionId: string;
-  machineKey: string;
+  /** Null for a DAEX Cloud launch until its computer exists (`bindRemoteChild`). */
+  machineKey: string | null;
   machineName: string;
+  /** On a computer DAEX Cloud made for it: found by its id alone, and the computer's name can change with its lane. */
+  cloud?: true;
+  /** A peer: its reports never wake the parent. */
+  peer?: true;
   wakeToken: string;
   /** When this token was recorded: the newest recording of a key wins a merge (`mergeUsedRecords`). */
   recordedAt: number;
   /** When it was recorded, or last reported here. */
   usedAt: number;
 };
+
+/** An open card in a parent here. `childMachineKey`: its child runs on that machine, where the answer goes. */
+type ActiveMirroredCard = Extract<ExternalChildPendingInputEvent, { kind: "open" }> & { childMachineKey?: string };
 
 type MovedParentGrantRecord = {
   parentChatSessionId: string;
@@ -240,6 +263,10 @@ const CLOUD_QUEUE_ASK_WINDOW_MS = CLOUD_CHAT_MESSAGE_PRUNE_MS;
  * One cut short is asked again (the same message id) on a later pass.
  */
 const CLOUD_QUEUE_REQUEST_MAX_MS = 15_000;
+/** How long the person waits for an answer to a card on another machine to be taken there. */
+const CARD_ANSWER_MAX_MS = 45_000;
+/** How long the child's machine holds that answer's reply: one still running then was taken. */
+const CARD_ANSWER_TAKEN_MS = 10_000;
 /** How long a queued same-machine delivery may keep a cloud computer awake. */
 const LOCAL_DELIVERY_HOLD_MS = 10 * 60_000;
 const PUMP_INTERVAL_MS = 30_000;
@@ -346,8 +373,9 @@ function readRemoteChild(value: unknown): RemoteChildRecord | null {
   const parentChatSessionId = text("parentChatSessionId");
   const childSessionId = text("childSessionId");
   const machineKey = text("machineKey");
+  const cloud = record.cloud === true;
   const wakeToken = text("wakeToken");
-  if (!parentChatSessionId || !childSessionId || !machineKey || !wakeToken) return null;
+  if (!parentChatSessionId || !childSessionId || (!machineKey && !cloud) || !wakeToken) return null;
   // Older stores named it `createdAt`.
   const usedAt = typeof record.usedAt === "number" ? record.usedAt : typeof record.createdAt === "number" ? record.createdAt : 0;
   return {
@@ -355,7 +383,9 @@ function readRemoteChild(value: unknown): RemoteChildRecord | null {
     parentScope: readExternalChatScope(record.parentScope),
     childSessionId,
     machineKey,
-    machineName: text("machineName") ?? machineKey,
+    machineName: text("machineName") ?? machineKey ?? BRAND.CLOUD_NAME,
+    ...(cloud ? { cloud: true as const } : {}),
+    ...(record.peer === true ? { peer: true as const } : {}),
     wakeToken,
     // Older stores kept none: their last use stands in, as their merge went by it.
     recordedAt: typeof record.recordedAt === "number" ? record.recordedAt : usedAt,
@@ -602,6 +632,24 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const saveMovedParentGrants = (): boolean =>
     lockedSave(movedParentsPath, () => mergeGrantsFromDisk({ setAside: true }), () => movedParentGrants, "moved_parents");
 
+  /**
+   * Live mirrored child cards keyed by `parentSessionId\0childSessionId\0childItemId`.
+   * Kept on the host-level router so a restarted parent runtime rebuilds its
+   * queue and "Needs you" badge immediately from still-open child cards.
+   */
+  const activeMirroredCards = new Map<string, ActiveMirroredCard>();
+  const mirroredCardKey = (parentSessionId: string, childSessionId: string, childItemId: string): string =>
+    `${parentSessionId}\0${childSessionId}\0${childItemId}`;
+  const cardSender = deps.deliverRemoteCard
+    ? createRemoteCardSender({
+        send: deps.deliverRemoteCard,
+        tokenOf: childWakeToken,
+        thisMachineKey: () => deps.thisMachineKey?.() ?? null,
+        now,
+        logger,
+      })
+    : null;
+
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;
 
@@ -729,6 +777,24 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     saveChildren();
   };
 
+  const remoteChild = (childSessionId: string): Readonly<RemoteChildRecord> | null =>
+    remoteChildren.find((entry) => entry.childSessionId === childSessionId) ?? null;
+
+  /**
+   * The computer a DAEX Cloud launch ended up on: unknown when its child was
+   * recorded, and another one after a retry.
+   */
+  const bindRemoteChild = (childSessionId: string, machine: { machineKey: string; machineName?: string | null }): void => {
+    const child = remoteChildren.find((entry) => entry.childSessionId === childSessionId);
+    const machineName = machine.machineName?.trim() || child?.machineName;
+    if (!child || !machineName || (child.machineKey === machine.machineKey && child.machineName === machineName)) return;
+    child.machineKey = machine.machineKey;
+    child.machineName = machineName;
+    // The newest use wins a merge, so another brain's unbound copy never does.
+    child.usedAt = now();
+    saveChildren();
+  };
+
   const recordMovedParentGrant = (grant: MovedParentGrant): boolean => {
     const parentChatSessionId = grant.parentChatSessionId.trim();
     const sourceMachineKey = grant.sourceMachineKey.trim();
@@ -798,8 +864,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    */
   const withReadHint = (wakeText: string, childSessionId: string, machineName: string): string => {
     if (isBotAskChildSessionId(childSessionId) || isHostForwardChildSessionId(childSessionId)) return wakeText;
-    if (wakeText.includes(`Read it with: daex chat read ${childSessionId} `)) return wakeText;
-    return `${wakeText}\n(It ran on ${machineName}. Read it with: daex chat read ${childSessionId} --machine ${JSON.stringify(machineName)})`;
+    if (wakeText.includes(`Read it with: daex chat read ${childSessionId}`)) return wakeText;
+    // A DAEX Cloud chat is found by its id; its computer's name changes with its lane.
+    const where = remoteChild(childSessionId)?.cloud ? "" : ` --machine ${JSON.stringify(machineName)}`;
+    return `${wakeText}\n(It ran on ${machineName}. Read it with: daex chat read ${childSessionId}${where})`;
   };
 
   /**
@@ -811,6 +879,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    */
   const acceptRemoteWake = async (payload: unknown): Promise<ExternalWakeDeliveryResult> => {
     const record = asRecord(payload);
+    if (record?.card !== undefined) return await acceptRemoteCard(record);
+    if (record?.cardAnswer !== undefined) return await acceptRemoteCardAnswer(record);
     const wake = readExternalParentWake(record?.wake);
     const parentChatSessionId = typeof record?.parentChatSessionId === "string" ? record.parentChatSessionId : "";
     const wakeToken = typeof record?.wakeToken === "string" ? record.wakeToken : "";
@@ -885,11 +955,127 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       child.usedAt = now();
       saveChildren();
     }
+    bindFromReport(child, record?.fromMachineKey);
+    // Its turn ended: a card whose resolution was lost on the way is not open any more.
+    if (!wake.notice) closeRemoteCards(parentChatSessionId, child.childSessionId);
     return await deliverLocally(parentChatSessionId, {
       ...wake,
       wakeText: withReadHint(wake.wakeText, child.childSessionId, child.machineName),
       spawnCompletion: { ...wake.spawnCompletion, childMachineName: child.machineName },
     }, child.parentScope);
+  };
+
+  /** The sender proved it holds the child's token; it may name its machine only where none is known yet. */
+  const bindFromReport = (child: RemoteChildRecord, fromMachineKey: unknown): void => {
+    if (child.machineKey || typeof fromMachineKey !== "string" || !fromMachineKey.trim()) return;
+    bindRemoteChild(child.childSessionId, { machineKey: fromMachineKey.trim() });
+  };
+
+  /** Shows (or closes) a mirrored card in the parent, when its scope is open; an opening one reads `activeMirroredCards`. */
+  const showMirroredCard = async (event: ExternalChildPendingInputEvent, parentScope: ExternalChatScope | null): Promise<void> => {
+    try {
+      const located = await locateChat(event.parentSessionId, { boot: false, hint: parentScope });
+      located?.runtime.agentChatService?.receiveExternalChildPendingInput?.(event);
+    } catch (error) {
+      logger?.warn("cross_scope_chats.mirror_child_card_failed", { childSessionId: event.childSessionId, kind: event.kind, error: errorMessage(error) });
+    }
+  };
+
+  const closeRemoteCards = (parentSessionId: string, childSessionId: string): void => {
+    for (const [key, open] of activeMirroredCards) {
+      if (!open.childMachineKey || open.parentSessionId !== parentSessionId || open.childSessionId !== childSessionId) continue;
+      activeMirroredCards.delete(key);
+      void showMirroredCard({ kind: "resolved", parentSessionId, childSessionId, childItemId: open.childItemId, resolution: "cancelled" }, null);
+    }
+  };
+
+  /** A card of a child this brain started on another machine, by the same proof as its reports. */
+  const acceptRemoteCard = async (record: Record<string, unknown>): Promise<ExternalWakeDeliveryResult> => {
+    const card = readRemoteCard(record.card);
+    const parentSessionId = typeof record.parentChatSessionId === "string" ? record.parentChatSessionId : "";
+    const wakeToken = typeof record.wakeToken === "string" ? record.wakeToken : "";
+    if (!card || !parentSessionId || !wakeToken) return "refused";
+    if (!remoteChild(card.childSessionId)) mergeChildrenFromDisk();
+    const child = remoteChildren.find((entry) => entry.childSessionId === card.childSessionId);
+    // Its create may still be on its way back here.
+    if (!child) return "pending";
+    if (child.parentChatSessionId !== parentSessionId || !tokensMatch(child.wakeToken, wakeToken)) {
+      logger?.warn("cross_scope_chats.remote_card_refused", { parentSessionId, childSessionId: card.childSessionId });
+      return "refused";
+    }
+    bindFromReport(child, record.fromMachineKey);
+    const key = mirroredCardKey(parentSessionId, card.childSessionId, card.childItemId);
+    if (card.kind === "resolved") {
+      if (activeMirroredCards.delete(key)) await showMirroredCard({ ...card, parentSessionId }, child.parentScope);
+      return "delivered";
+    }
+    if (!child.machineKey) return "pending";
+    // Said again while still open: already shown.
+    if (activeMirroredCards.has(key)) return "delivered";
+    const event = { ...card, parentSessionId, childProjectRoot: "", childMachineKey: child.machineKey };
+    activeMirroredCards.set(key, event);
+    await showMirroredCard(event, child.parentScope);
+    return "delivered";
+  };
+
+  /** The person's answer to a card of a child here, given in its parent on another machine. */
+  const acceptRemoteCardAnswer = async (record: Record<string, unknown>): Promise<ExternalWakeDeliveryResult> => {
+    const answer = readRemoteCardAnswer(record.cardAnswer);
+    const wakeToken = typeof record.wakeToken === "string" ? record.wakeToken : "";
+    // Only the brain that started this child was given its token.
+    const expected = answer ? childWakeToken(answer.childSessionId) : null;
+    if (!answer || !wakeToken || !expected || !tokensMatch(expected, wakeToken)) {
+      logger?.warn("cross_scope_chats.remote_card_answer_refused", { childSessionId: answer?.childSessionId ?? null });
+      return "refused";
+    }
+    const located = await locateChat(answer.childSessionId, { boot: false });
+    if (!located?.runtime.agentChatService) return "parent_gone";
+    const responding = located.runtime.agentChatService.respondToInput({
+      ...answer.response,
+      sessionId: answer.childSessionId,
+      itemId: answer.childItemId,
+    });
+    try {
+      await answerWithin<unknown>(responding, CARD_ANSWER_TAKEN_MS, () => null);
+      return "delivered";
+    } catch (error) {
+      if (/no longer waiting/i.test(errorMessage(error))) return "parent_gone";
+      throw error;
+    }
+  };
+
+  /** The person's answer, sent to the machine the child runs on. Bounded: a dark machine never holds the composer. */
+  const answerRemoteCard = async (
+    key: string,
+    card: ActiveMirroredCard & { childMachineKey: string },
+    response: AgentChatRespondToInputArgs,
+  ): Promise<void> => {
+    const child = remoteChild(card.childSessionId);
+    const where = child?.machineName ?? "the other computer";
+    if (response.planAction) {
+      throw new Error(`Open that chat on ${where} to start its plan in a new chat.`);
+    }
+    const result = child && deps.deliverRemoteCard
+      ? await answerWithin<ExternalWakeDeliveryResult>(deps.deliverRemoteCard(card.childMachineKey, {
+          parentChatSessionId: card.parentSessionId,
+          wakeToken: child.wakeToken,
+          cardAnswer: {
+            childSessionId: card.childSessionId,
+            childItemId: card.childItemId,
+            response: {
+              ...(response.decision ? { decision: response.decision } : {}),
+              ...(response.answers ? { answers: response.answers } : {}),
+              ...(typeof response.responseText === "string" ? { responseText: response.responseText } : {}),
+            },
+          },
+        }), CARD_ANSWER_MAX_MS, () => "failed")
+      : "failed";
+    if (result === "delivered") return;
+    if (result === "parent_gone") {
+      activeMirroredCards.delete(key);
+      throw new Error("That child chat's request is no longer waiting.");
+    }
+    throw new Error(`${BRAND.NAME} couldn't give your answer to that chat on ${where}. Try again, or open the chat to answer there.`);
   };
 
   /** Deliver into a parent in one known scope, opening it when needed. */
@@ -1005,11 +1191,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!tokens.length) return "pending";
     let result: ExternalWakeDeliveryResult = "pending";
     let held = false;
+    const fromMachineKey = deps.thisMachineKey?.() ?? null;
     for (const wakeToken of tokens) {
       result = await deps.deliverRemote(entry.target.machineKey, {
         parentChatSessionId: entry.target.parentChatSessionId,
         wakeToken,
         wake,
+        ...(fromMachineKey ? { fromMachineKey } : {}),
       });
       // Refused or held under one token: the other may pass, by the child's
       // own record there or by the move's grant.
@@ -1150,13 +1338,6 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return Promise.allSettled([...pumping.values()]).then(() => undefined);
   };
 
-  /**
-   * Live mirrored child cards keyed by `parentSessionId\0childSessionId\0childItemId`.
-   * Kept on the host-level router so a restarted parent runtime rebuilds its
-   * queue and "Needs you" badge immediately from still-open child cards.
-   */
-  const activeMirroredCards = new Map<string, Extract<ExternalChildPendingInputEvent, { kind: "open" }>>();
-
   const withBootedParentRuntime = (
     parentSessionId: string,
     warnEvent: string,
@@ -1193,8 +1374,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    */
   const deleteRemoteSubagent = async (child: RemoteChildRecord): Promise<void> => {
     const callRemote = deps.callRemote;
-    if (!callRemote) return;
     const { machineKey, childSessionId: sessionId, parentChatSessionId } = child;
+    if (!callRemote || !machineKey) return;
     const located = await callRemote({
       machineKey, scope: { kind: "machine" }, method: "chats.locate", params: { sessionId }, callerChatSessionId: parentChatSessionId,
     });
@@ -1214,6 +1395,50 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     // Checked there again with the delete: it may be taken over in between.
     await act("deleteSession", { onlyIfSubagentOf: parent });
     logger?.info("cross_scope_chats.remote_subagent_deleted", { machineKey, childSessionId: sessionId, parentChatSessionId });
+  };
+
+  /** Queue a report to a chat on this machine, in `scope`. False when it is not on disk. */
+  const queueLocalReport = (wake: ExternalParentWake, scope: ExternalChatScope | null): boolean => {
+    const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
+    if (outbox.some((entry) => entry.key === key)) return true;
+    // Full: delivered directly by the caller, never by dropping an accepted report.
+    if (outbox.length >= MAX_OUTBOX) {
+      logger?.warn("cross_scope_chats.outbox_full", { key });
+      return false;
+    }
+    const entry: OutboxEntry = {
+      key,
+      wake,
+      target: scope ? { kind: "local", scope } : { kind: "local" },
+      attempts: 0,
+      firstQueuedAt: now(),
+      nextAttemptAt: now(),
+      durable: true,
+    };
+    const before = outbox;
+    outbox = [...outbox, entry];
+    if (!saveOutbox()) {
+      // Not on disk, so not durable: hand it back and let the caller
+      // deliver it directly, as it does with no router.
+      outbox = before;
+      return false;
+    }
+    // Saved first, then tried at once on its own: a report to a chat here
+    // must not wait in the pump behind another machine's slow delivery.
+    void attempt(entry);
+    return true;
+  };
+
+  /**
+   * A report this brain makes itself for a child it started elsewhere: a DAEX
+   * Cloud launch that ended before there was a chat to report. False when no
+   * chat here started it, or the report could not be saved.
+   */
+  const reportForRemoteChild = (wake: ExternalParentWakePayload): boolean => {
+    if (!remoteChild(wake.childSessionId)) mergeChildrenFromDisk();
+    const child = remoteChild(wake.childSessionId);
+    if (!child) return false;
+    return queueLocalReport({ ...wake, parentSessionId: child.parentChatSessionId, childProjectRoot: "" }, child.parentScope);
   };
 
   const router: ExternalParentRouter = {
@@ -1289,42 +1514,16 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       void pump();
       return true;
     },
-    queueLocal(wake) {
-      const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
-      if (outbox.some((entry) => entry.key === key)) return true;
-      // Full: delivered directly by the caller, never by dropping an accepted report.
-      if (outbox.length >= MAX_OUTBOX) {
-        logger?.warn("cross_scope_chats.outbox_full", { key });
-        return false;
-      }
-      const entry: OutboxEntry = {
-        key,
-        wake,
-        target: {
-          kind: "local",
-          scope: scopeOfProjectRoot(wake.childProjectRoot),
-        },
-        attempts: 0,
-        firstQueuedAt: now(),
-        nextAttemptAt: now(),
-        durable: true,
-      };
-      const before = outbox;
-      outbox = [...outbox, entry];
-      if (!saveOutbox()) {
-        // Not on disk, so not durable: hand it back and let the caller
-        // deliver it directly, as it does with no router.
-        outbox = before;
-        return false;
-      }
-      // Saved first, then tried at once on its own: a report to a chat here
-      // must not wait in the pump behind another machine's slow delivery.
-      void attempt(entry);
-      return true;
-    },
+    queueLocal: (wake) => queueLocalReport(wake, scopeOfProjectRoot(wake.childProjectRoot)),
     recordMovedParentGrant,
     mirrorChildPendingInput(event: ExternalChildPendingInputEvent) {
-      const cardKey = `${event.parentSessionId}\0${event.childSessionId}\0${event.childItemId}`;
+      const foreign = parseForeignCallerSessionId(event.parentSessionId);
+      if (foreign) {
+        const machineKey = externalChatContext(event.parentSessionId)?.machineKey;
+        if (machineKey && foreign.chatSessionId) cardSender?.push(event, { machineKey, parentChatSessionId: foreign.chatSessionId });
+        return;
+      }
+      const cardKey = mirroredCardKey(event.parentSessionId, event.childSessionId, event.childItemId);
       if (event.kind === "open") {
         activeMirroredCards.set(cardKey, event);
       } else {
@@ -1374,6 +1573,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       });
     },
     async respondToExternalChildPendingInput(args) {
+      const remote = [...activeMirroredCards].find(([, entry]) => entry.childMachineKey
+        && entry.childSessionId === args.childSessionId && entry.childItemId === args.childItemId);
+      if (remote) {
+        if (args.unattributed) throw new Error("Only the person can answer this request.");
+        const [key, card] = remote;
+        return await answerRemoteCard(key, card as ActiveMirroredCard & { childMachineKey: string }, args.response);
+      }
       const located = await locateChat(args.childSessionId, {
         boot: false,
         hint: scopeOfProjectRoot(args.childProjectRoot),
@@ -1597,6 +1803,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     findChat,
     rememberLocalCaller,
     recordRemoteChild,
+    remoteChild,
+    bindRemoteChild,
+    reportForRemoteChild,
     recordMovedParentGrant,
     acceptRemoteWake,
     handoffRemoteToCloudQueue,
@@ -1619,7 +1828,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     },
     start(): void {
       if (timer) return;
-      timer = setInterval(() => { void pump(); }, PUMP_INTERVAL_MS);
+      timer = setInterval(() => {
+        void pump();
+        void cardSender?.retryDue();
+      }, PUMP_INTERVAL_MS);
       timer.unref?.();
       if (outbox.length) void pump();
     },
@@ -1627,6 +1839,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (timer) clearInterval(timer);
       timer = null;
       activeMirroredCards.clear();
+      cardSender?.clear();
     },
   };
 }

@@ -1,0 +1,406 @@
+import { validateAvatar } from "open-bot-avatar";
+import { describe, expect, it } from "vitest";
+import {
+  checkLeadAvatarGeometry,
+  generateLeadAvatarWithHelper,
+  pickLeadPresetWithJev,
+} from "../main/services/chat/leadAvatarGenerator";
+import type { JevService } from "../main/services/jev/jevService";
+import {
+  DEFAULT_LEAD_DRAFT_AVATAR,
+  LEAD_AVATAR_CATALOG,
+  LEAD_AVATAR_PRESETS,
+  createDefaultLeadConfig,
+  extractLeadAvatarSpecFromModelText,
+  matchLeadPresetLocally,
+  parseSessionLeadConfigJson,
+  serializeSessionLeadConfig,
+  validateLeadAvatarSpec,
+  type LeadAvatarSpec,
+} from "./lead";
+import { indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
+
+function makeSession(overrides: Partial<SpawnNestingSession> & { id: string; laneId: string }): SpawnNestingSession {
+  return {
+    spawnKind: undefined,
+    orchestrationParentSessionId: undefined,
+    chatSessionId: null,
+    status: "running",
+    runtimeState: "idle",
+    toolType: "claude-chat",
+    pendingInputItemId: null,
+    attentionSource: null,
+    lastOutputPreview: null,
+    lastActivityAt: "2026-12-24T09:00:00.000Z",
+    exitCode: null,
+    settledAt: null,
+    settleOverride: null,
+    attentionRequestedAt: null,
+    lastTurnFailedAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    backgroundWork: undefined,
+    activeBackgroundTaskCount: 0,
+    activePrWatch: undefined,
+    startedAt: "2026-12-24T09:00:00.000Z",
+    usageLimitResume: null,
+    chatActivityMode: null,
+    nextWakeAt: null,
+    archivedAt: null,
+    identityKey: null,
+    sideChatParentSessionId: null,
+    lead: null,
+    ...overrides,
+  };
+}
+
+describe("validateLeadAvatarSpec & extractLeadAvatarSpecFromModelText", () => {
+  it("accepts every built-in open-bot-avatar preset and rounds eye coordinates cleanly", () => {
+    for (const preset of LEAD_AVATAR_PRESETS) {
+      const checked = validateLeadAvatarSpec(preset);
+      expect(checked.ok).toBe(true);
+    }
+    const custom = validateLeadAvatarSpec({
+      version: 1,
+      id: "  Release_Bot  ",
+      name: "Release Bot",
+      body: { path: "M20 20 L80 20 L80 80 L20 80 Z" },
+      eyes: { x: 50.126, y: 46.554, spacing: 15.5, scale: 1.05 },
+    });
+    expect(custom.ok).toBe(true);
+    if (custom.ok) {
+      expect(custom.value.id).toBe("release-bot");
+      expect(custom.value.eyes).toEqual({ x: 50.13, y: 46.55, spacing: 15.5, scale: 1.05 });
+    }
+  });
+
+  it("rejects out-of-bounds eyes and unsafe SVG paths", () => {
+    const outOfBounds = validateLeadAvatarSpec({
+      version: 1,
+      id: "bad-eyes",
+      name: "Bad Eyes",
+      body: { path: "M20 20 L80 20 L80 80 Z" },
+      eyes: { x: 2, y: 98, spacing: 5, scale: 2.1 },
+    });
+    expect(outOfBounds.ok).toBe(false);
+    if (!outOfBounds.ok) {
+      expect(outOfBounds.errors.some((e) => e.includes("eyes.x"))).toBe(true);
+      expect(outOfBounds.errors.some((e) => e.includes("eyes.y"))).toBe(true);
+      expect(outOfBounds.errors.some((e) => e.includes("eyes.scale"))).toBe(true);
+      expect(outOfBounds.errors.some((e) => e.includes("eyes.spacing"))).toBe(true);
+    }
+
+    const unsafeChars = validateLeadAvatarSpec({
+      version: 1,
+      id: "xss",
+      name: "XSS",
+      body: { path: 'M10 10 L90 90 Z" onclick="alert(1)' },
+      eyes: { x: 50, y: 50, spacing: 16, scale: 1 },
+    });
+    expect(unsafeChars.ok).toBe(false);
+    if (!unsafeChars.ok) {
+      expect(unsafeChars.errors.some((e) => e.includes("unsupported characters"))).toBe(true);
+    }
+
+    const noMoveStart = validateLeadAvatarSpec({
+      version: 1,
+      id: "no-m",
+      name: "No M",
+      body: { path: "L20 20 L80 80 Z" },
+      eyes: { x: 50, y: 50, spacing: 16, scale: 1 },
+    });
+    expect(noMoveStart.ok).toBe(false);
+  });
+
+  it("extracts valid open-bot-avatar JSON from fenced markdown blocks and prose", () => {
+    const spec: LeadAvatarSpec = LEAD_AVATAR_PRESETS[0]!;
+    const fenced = `\`\`\`json\n${JSON.stringify(spec)}\n\`\`\``;
+    const fromFence = extractLeadAvatarSpecFromModelText(fenced);
+    expect(fromFence.ok).toBe(true);
+    if (fromFence.ok) expect(fromFence.value).toEqual(spec);
+
+    const wrapped = `Here is your avatar:\n${JSON.stringify(spec)}\nEnjoy!`;
+    const fromWrapped = extractLeadAvatarSpecFromModelText(wrapped);
+    expect(fromWrapped.ok).toBe(true);
+    if (fromWrapped.ok) expect(fromWrapped.value.id).toBe(spec.id);
+
+    expect(extractLeadAvatarSpecFromModelText("not json at all").ok).toBe(false);
+  });
+});
+
+describe("Lead avatar catalog", () => {
+  it("every character passes the open-bot-avatar engine with room around its enlarged eyes", () => {
+    expect(new Set(LEAD_AVATAR_CATALOG.map((item) => item.spec.id)).size).toBe(LEAD_AVATAR_CATALOG.length);
+    const problems = LEAD_AVATAR_CATALOG.flatMap(({ spec }) => {
+      // The renderer draws eyes up to 1.45x; 4.5 units each way is its face-room target.
+      const scale = Math.min(1.8, spec.eyes.scale * 1.45);
+      const variants = [
+        spec,
+        ...[[4.5, 0], [-4.5, 0], [0, 4.5], [0, -4.5]].map(([dx, dy]) => ({
+          ...spec,
+          eyes: { ...spec.eyes, x: spec.eyes.x + dx!, y: spec.eyes.y + dy!, scale },
+        })),
+      ];
+      return variants.flatMap((variant) => {
+        const checked = validateAvatar(variant);
+        return checked.ok ? [] : [`${spec.id}: ${checked.errors.join("; ")}`];
+      });
+    });
+    expect(problems).toEqual([]);
+    expect(validateAvatar(DEFAULT_LEAD_DRAFT_AVATAR.definition!).ok).toBe(true);
+  });
+
+  it("the bundled geometry check gives the engine's verdict", () => {
+    const base = LEAD_AVATAR_CATALOG.find((item) => item.spec.id === "mug")!.spec;
+    const withPath = (path: string, eyes = base.eyes): LeadAvatarSpec => ({ ...base, body: { path }, eyes });
+    const square = "M20 20H80V80H20Z";
+    const rejected = [
+      withPath("M2 20H80V80H20Z"),
+      withPath("M40 40H60V60H40Z"),
+      withPath("M10 48H90V52H10Z"),
+      withPath("M20 20H80V80H20ZM30 35V65H70V35Z"),
+      withPath(square, { ...base.eyes, x: 24 }),
+      withPath(square, { ...base.eyes, spacing: 45 }),
+      withPath("M20 20H80V80H20Z 5"),
+      withPath("M20 20A9 9 0 2 1 80 80Z"),
+    ];
+    const accepted = [
+      withPath(square),
+      withPath("m20 20h60v60h-60z"),
+      withPath("M20 50A30 30 0 1 1 80 50A30 30 0 1 1 20 50Z"),
+      withPath("M20 30Q35 20 50 30T80 30V80S50 90 20 80Z"),
+      ...LEAD_AVATAR_PRESETS,
+    ];
+    for (const spec of [...rejected, ...accepted]) {
+      expect({ path: spec.body.path, ok: checkLeadAvatarGeometry(spec).length === 0 })
+        .toEqual({ path: spec.body.path, ok: validateAvatar(spec).ok });
+    }
+    expect(rejected.every((spec) => !validateAvatar(spec).ok)).toBe(true);
+    expect(accepted.every((spec) => validateAvatar(spec).ok)).toBe(true);
+  });
+
+  it("matches the subject being typed and stays quiet on generic text", () => {
+    const pick = (text: string) => matchLeadPresetLocally(text)?.spec.id ?? null;
+    expect({
+      perf: pick("Reduce startup latency"),
+      inflected: pick("debugging the crashes"),
+      partial: pick("fix the notificat"),
+      phrase: pick("connect to remote desktop"),
+      securityReview: pick("PR2 Review Track A: Correctness & Security"),
+      perfReview: pick("PR2 Review Track B: Perf & Maintainability"),
+      monitoring: pick("monitoring CI"),
+      carplay: pick("CarPlay polish"),
+    }).toEqual({
+      perf: "lightning",
+      inflected: "bug",
+      partial: "bug",
+      phrase: "monitor",
+      securityReview: "shield",
+      perfReview: "lightning",
+      monitoring: "radar",
+      carplay: "car",
+    });
+    for (const generic of ["", "   ", "new lead for the project", "automobile", "help me with this", "🚀"]) {
+      expect(pick(generic)).toBeNull();
+    }
+  });
+});
+
+describe("generateLeadAvatarWithHelper & pickLeadPresetWithJev", () => {
+  const spec = LEAD_AVATAR_PRESETS[0]!;
+  const reply = (extra: object) => async () => JSON.stringify({ ...spec, ...extra });
+
+  it("takes the model's color only when the user locked none, and never leaks it into the spec", async () => {
+    expect(await generateLeadAvatarWithHelper({ seed: "s", title: "QA", runPrompt: reply({ color: "#22D3A6" }) }))
+      .toEqual({ spec, color: "#22d3a6", fromFallback: false });
+    expect(await generateLeadAvatarWithHelper({ seed: "s", title: "QA", color: "#8b5cf6", runPrompt: reply({ color: "#22d3a6" }) }))
+      .toEqual({ spec, color: "#8b5cf6", fromFallback: false });
+    expect(await generateLeadAvatarWithHelper({ seed: "s", title: "QA", runPrompt: reply({ color: "url(x)" }) }))
+      .toEqual({ spec, fromFallback: false });
+  });
+
+  it("replaces geometry the engine would reject with the character that fits the topic", async () => {
+    const result = await generateLeadAvatarWithHelper({
+      seed: "s",
+      title: "QA and evals",
+      runPrompt: reply({ body: { path: "M0 0H100V100H0Z" } }),
+    });
+    expect(result.fromFallback).toBe(true);
+    expect(result.spec.id).toBe("flask");
+  });
+
+  it("uses a confident Jev choice and ignores an unsure, unknown or failed one", async () => {
+    const decide = (choice: string, confidence: number) =>
+      (async () => ({ avatar: { type: "choice", choice, confidence, probabilities: {} } })) as unknown as JevService["decide"];
+    expect((await pickLeadPresetWithJev({ text: "Tokens", decide: decide("key", 0.9) }))?.spec.id).toBe("key");
+    expect(await pickLeadPresetWithJev({ text: "Tokens", decide: decide("key", 0.2) })).toBeNull();
+    expect(await pickLeadPresetWithJev({ text: "Tokens", decide: decide("nope", 0.9) })).toBeNull();
+    expect(await pickLeadPresetWithJev({ text: "Tokens", decide: async () => null })).toBeNull();
+  });
+});
+
+describe("parseSessionLeadConfigJson & serializeSessionLeadConfig", () => {
+  it("round-trips a full Lead config and preserves defaults on partial payloads", () => {
+    const original = createDefaultLeadConfig({
+      seed: "perf-lead",
+      promotedAt: "2026-12-24T09:00:00.000Z",
+      color: "#38BDF8",
+      material: "glass",
+      prompt: "speedy lightning bolt",
+      quietBackgroundWakes: false,
+      childReportMode: "immediate",
+    });
+    const serialized = serializeSessionLeadConfig(original);
+    expect(serialized).toBeTruthy();
+    const parsed = parseSessionLeadConfigJson(serialized);
+    expect(parsed).toEqual({
+      ...original,
+      avatar: {
+        ...original.avatar,
+        color: "#38bdf8",
+      },
+    });
+  });
+
+  it("handles forward-compatible optional fields and rejects invalid versions/JSON", () => {
+    const partial = parseSessionLeadConfigJson(JSON.stringify({
+      v: 1,
+      promotedAt: "2026-12-24T09:00:00.000Z",
+      avatar: { color: "not-a-hex", material: "unknown", definition: { version: 2 } },
+      futureFlag: true,
+    }));
+    expect(partial).not.toBeNull();
+    expect(partial?.avatar.definition).toBeNull();
+    expect(partial?.avatar.material).toBe("fluffy");
+    expect(partial?.avatar).not.toHaveProperty("manuallyCustomized");
+    expect(partial?.quietBackgroundWakes).toBe(true);
+    expect(partial?.childReportMode).toBe("on_milestone");
+
+    // A finish saved before "fluffy" became the default stays as it was; upgrade markers survive.
+    const saved = parseSessionLeadConfigJson(JSON.stringify({
+      v: 1,
+      avatar: { material: "flat", autoUpgradedAt: "2026-12-24T09:00:00.000Z", manuallyCustomized: true },
+    }));
+    expect(saved?.avatar).toMatchObject({ material: "flat", autoUpgradedAt: "2026-12-24T09:00:00.000Z", manuallyCustomized: true });
+    expect(parseSessionLeadConfigJson(serializeSessionLeadConfig(saved))).toEqual(saved);
+
+    expect(parseSessionLeadConfigJson(JSON.stringify({ v: 99 }))).toBeNull();
+    expect(parseSessionLeadConfigJson("{bad json")).toBeNull();
+    expect(serializeSessionLeadConfig(null)).toBeNull();
+  });
+});
+
+describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
+  const nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+
+  it("nests cross-lane subagents under a Lead parent, but not under a regular chat", () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "lead-1", promotedAt: "2026-12-24T09:00:00.000Z" });
+    const leadParent = makeSession({ id: "lead-1", laneId: "lane-main", lead: leadConfig });
+    const regularParent = makeSession({ id: "reg-1", laneId: "lane-main", lead: null });
+    const crossLaneLeadChild = makeSession({
+      id: "child-lead",
+      laneId: "lane-feature-a",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-1",
+      runtimeState: "running",
+    });
+    const remoteParentLeadChild = makeSession({
+      id: "child-remote",
+      laneId: "lane-feature-b",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:dev-mac:lead-1",
+      runtimeState: "idle",
+    });
+    const crossLaneRegularChild = makeSession({
+      id: "child-reg",
+      laneId: "lane-feature-c",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "reg-1",
+      runtimeState: "running",
+    });
+
+    const index = indexNestedSubagents(
+      [leadParent, regularParent, crossLaneLeadChild, remoteParentLeadChild, crossLaneRegularChild],
+      { nowMs },
+    );
+
+    expect(index.nestedChildToRootParentId.get("child-lead")).toBe("lead-1");
+    expect(index.nestedChildToRootParentId.get("child-remote")).toBe("lead-1");
+    expect(index.nestedChildIds.has("child-reg")).toBe(false);
+    expect(index.childrenByRootParentId.get("lead-1")?.map((s) => s.id)).toEqual(["child-lead", "child-remote"]);
+  });
+
+  it("flattens grandchildren to the root Lead and keeps peers top-level", () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "lead-root", promotedAt: "2026-12-24T09:00:00.000Z" });
+    const lead = makeSession({ id: "lead-root", laneId: "lane-main", lead: leadConfig });
+    const child = makeSession({
+      id: "child-a",
+      laneId: "lane-a",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-root",
+      startedAt: "2026-12-24T09:01:00.000Z",
+    });
+    const grandchild = makeSession({
+      id: "grandchild-a",
+      laneId: "lane-a",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "child-a",
+      startedAt: "2026-12-24T09:02:00.000Z",
+    });
+    const peer = makeSession({
+      id: "peer-a",
+      laneId: "lane-b",
+      spawnKind: "peer",
+      orchestrationParentSessionId: "lead-root",
+      startedAt: "2026-12-24T09:03:00.000Z",
+    });
+
+    const index = indexNestedSubagents([lead, child, grandchild, peer], { nowMs });
+
+    expect(index.nestedChildToRootParentId.get("child-a")).toBe("lead-root");
+    expect(index.nestedChildToRootParentId.get("grandchild-a")).toBe("lead-root");
+    expect(index.nestedChildIds.has("peer-a")).toBe(false);
+  });
+
+  it("pulls up active or needs-you children when their Lead parent is settled or snoozed, while keeping done children filed", () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "lead-quiet", promotedAt: "2026-12-24T09:00:00.000Z" });
+    const settledLead = makeSession({
+      id: "lead-quiet",
+      laneId: "lane-main",
+      lead: leadConfig,
+      settledAt: "2026-12-24T09:30:00.000Z",
+    });
+    const runningChild = makeSession({
+      id: "child-running",
+      laneId: "lane-a",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-quiet",
+      status: "running",
+      runtimeState: "running",
+    });
+    const needsYouChild = makeSession({
+      id: "child-needs-you",
+      laneId: "lane-b",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-quiet",
+      status: "running",
+      runtimeState: "idle",
+      attentionRequestedAt: "2026-12-24T09:45:00.000Z",
+    });
+    const doneChild = makeSession({
+      id: "child-done",
+      laneId: "lane-c",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "lead-quiet",
+      status: "running",
+      runtimeState: "idle",
+      settledAt: "2026-12-24T09:20:00.000Z",
+    });
+
+    const index = indexNestedSubagents([settledLead, runningChild, needsYouChild, doneChild], { nowMs });
+
+    expect(index.nestedChildIds.has("child-running")).toBe(false);
+    expect(index.nestedChildIds.has("child-needs-you")).toBe(false);
+    expect(index.nestedChildToRootParentId.get("child-done")).toBe("lead-quiet");
+  });
+});

@@ -798,6 +798,13 @@ struct WorkLaneContextMenuContent: View {
 /// Single-row renderer for the session list that carries the swipe + context-menu action set.
 /// Used inside the sidebar's grouped loop so the Work root screen can drive the section
 /// organization directly (byLane / byStatus / byTime) without a nested Section wrapper.
+/// DAEX Lead promotion / customization / demotion callbacks for a Work session row's menu.
+struct WorkSessionLeadMenuActions {
+  let onPromote: (TerminalSessionSummary) -> Void
+  let onCustomize: (TerminalSessionSummary) -> Void
+  let onDemote: (TerminalSessionSummary) -> Void
+}
+
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
   let lane: LaneSummary?
@@ -888,6 +895,8 @@ struct WorkSessionListRow: View {
   /// The host advertises `chat.restartSession`.
   var restartAvailable: Bool = false
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
+  /// DAEX Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
+  var leadMenu: WorkSessionLeadMenuActions? = nil
   /// `Hand off ▸` destinations, asked of the brain that owns THIS chat. Each
   /// false hides its item: `chat.handoff`, `chat.startCrossMachineHandoff`, and
   /// the three `automations.*` rule commands.
@@ -1437,11 +1446,31 @@ struct WorkSessionListRow: View {
     )
   }
 
-  /// Section 5 — the agent itself: restart, promote / demote.
+  /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || canDemoteToPeer || canPromoteToSubagent) {
+    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent) {
       Section {
+        if let leadMenu {
+          if session.isLead {
+            Button {
+              leadMenu.onCustomize(session)
+            } label: {
+              Label("Customize Lead…", systemImage: "sparkles")
+            }
+            Button {
+              leadMenu.onDemote(session)
+            } label: {
+              Label("Demote from Lead", systemImage: "arrow.down.circle")
+            }
+          } else {
+            Button {
+              leadMenu.onPromote(session)
+            } label: {
+              Label("Promote to Lead", systemImage: "sparkles")
+            }
+          }
+        }
         if restartAvailable {
           Button {
             onRestartAgent(session)

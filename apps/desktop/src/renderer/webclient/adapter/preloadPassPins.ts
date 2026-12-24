@@ -22,6 +22,7 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     listClaudeOutputStyles: 1,
     listClaudePlugins: 1,
     listClaudeSessions: 1,
+    postLeadUserUpdate: 1,
     reloadClaudePlugins: 1,
     resolveSmartLinkImage: 1,
     resolveSmartLinkPreview: 1,
@@ -251,6 +252,8 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     rebuildIndex: 0,
   },
   sessions: {
+    generateLeadAvatar: 1,
+    setLead: 1,
     snoozeSessions: 2,
     wakeSessions: 2,
   },

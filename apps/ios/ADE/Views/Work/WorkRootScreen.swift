@@ -828,6 +828,9 @@ struct WorkRootListScreen: View, Equatable {
   /// A group waiting on the dissolve confirmation, with its chats.
   @WorkBoxedState var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
   @State var workGroupErrorMessage: String?
+  /// Lead customization sheet target and error state.
+  @WorkBoxedState var customizeLeadTarget: TerminalSessionSummary?
+  @State var leadErrorMessage: String?
 
   // Wide-only layout state. Every property here is inert on a phone-sized
   // display, where the chat is pushed exactly as it always was.
@@ -1217,6 +1220,10 @@ struct WorkRootListScreen: View, Equatable {
 
   var workStreamGroups: [WorkStreamGroupBucket] {
     sessionPresentation.workStreamGroups
+  }
+
+  var activeLeadSessions: [TerminalSessionSummary] {
+    sessionPresentation.leadSessions
   }
 
   /// The row menu's group callbacks, typed once here so the row initializer
@@ -1798,7 +1805,10 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var duoBoardCards: some View {
-    let topLevel = displaySessions.filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) }
+    let leadIds = Set(activeLeadSessions.map(\.id))
+    let topLevel = displaySessions.filter {
+      sessionPresentation.topLevelDisplaySessionIds.contains($0.id) && !leadIds.contains($0.id)
+    }
     let board = duoWorkBoardColumns(
       sessions: topLevel,
       chatSummaries: chatSummaries,
@@ -1811,6 +1821,19 @@ struct WorkRootListScreen: View, Equatable {
       waitingReasons: board.waitingReasons,
       laneColor: { session in
         laneById[session.laneId].map { LaneColorPalette.displayColor(forHex: $0.color) }
+      },
+      leadsHeader: {
+        WorkLeadsShelf(
+          leads: activeLeadSessions,
+          chatSummaries: chatSummaries,
+          subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
+          selectedSessionId: duoSelectedRoute?.sessionId,
+          duoCompact: false,
+          onOpen: openSession,
+          onCustomize: { customizeLeadTarget = $0 },
+          onDemote: demoteSessionFromLead,
+          onDelete: deleteChatSession
+        )
       },
       card: { session in
         sessionListRow(session, compact: false, showsLaneIdentity: true, transitionNamespace: nil, boardCard: true)
@@ -2671,6 +2694,22 @@ struct WorkRootListScreen: View, Equatable {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           } else if !listEmpty {
+            if !activeLeadSessions.isEmpty {
+              WorkLeadsShelf(
+                leads: activeLeadSessions,
+                chatSummaries: chatSummaries,
+                subagentMarkByParentId: sessionPresentation.subagentMarkByParentId,
+                selectedSessionId: duoLayout.isWide ? duoSelectedRoute?.sessionId : selectedSessionTransitionId,
+                duoCompact: duoColumn,
+                onOpen: openSession,
+                onCustomize: { customizeLeadTarget = $0 },
+                onDemote: demoteSessionFromLead,
+                onDelete: deleteChatSession
+              )
+              .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+              .listRowBackground(Color.clear)
+              .listRowSeparator(.hidden)
+            }
             ForEach(workStreamGroups) { bucket in
               workStreamGroupSection(bucket)
             }
@@ -3221,6 +3260,17 @@ struct WorkRootListScreen: View, Equatable {
       } message: {
         Text(workGroupErrorMessage ?? "")
       }
+      .sheet(item: $customizeLeadTarget) { target in
+        leadCustomizeSheet(target)
+      }
+      .alert("Couldn't update Lead", isPresented: Binding(
+        get: { leadErrorMessage != nil },
+        set: { if !$0 { leadErrorMessage = nil } }
+      )) {
+        Button("OK", role: .cancel) { leadErrorMessage = nil }
+      } message: {
+        Text(leadErrorMessage ?? "")
+      }
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
       .task(id: "\(inputs.autoHandoffAvailable)|\(inputs.activeProjectId ?? "")|\(sessions.count)") {
@@ -3718,6 +3768,14 @@ struct WorkRootListScreen: View, Equatable {
     let tagAvailable = live && syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id)
     let autoHandoffAvailable = live && syncService.autoHandoffRulesAvailable(sessionId: session.id)
     let groupActionsAvailable = live && syncService.supportsChatRemoteAction("session.setWorkGroup", sessionId: session.id)
+    let leadActionsAvailable = live && syncService.supportsLeadActions(sessionId: session.id)
+    let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
+      ? WorkSessionLeadMenuActions(
+        onPromote: promoteSessionToLead,
+        onCustomize: { customizeLeadTarget = $0 },
+        onDemote: demoteSessionFromLead
+      )
+      : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = groupActionsAvailable ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = groupActionsAvailable ? workGroupCreateHandler : nil
     return WorkSessionListRow(
@@ -3789,6 +3847,7 @@ struct WorkRootListScreen: View, Equatable {
       onCreateWorkGroup: rowCreateWorkGroup,
       restartAvailable: restartAvailable,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
+      leadMenu: rowLeadMenu,
       localHandoffAvailable: localHandoffAvailable,
       crossMachineHandoffAvailable: syncService.crossMachineHandoffAvailable(sessionId: session.id)
         || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,

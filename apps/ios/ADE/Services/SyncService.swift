@@ -17163,6 +17163,134 @@ final class SyncService: ObservableObject {
     }
   }
 
+  /// Whether the host holding `sessionId` can accept Lead promote/customize/demote commands.
+  func supportsLeadActions(sessionId: String) -> Bool {
+    supportsChatRemoteAction("work.setLead", sessionId: sessionId)
+      || supportsChatRemoteAction("work.updateSessionMeta", sessionId: sessionId)
+  }
+
+  /// Whether the host holding `sessionId` can generate a custom `open-bot-avatar` for a Lead.
+  func supportsLeadAvatarGeneration(sessionId: String) -> Bool {
+    supportsChatRemoteAction("work.generateLeadAvatar", sessionId: sessionId)
+  }
+
+  /// Promote, customize, or demote a DAEX Lead.
+  /// Prefers `work.setLead` and falls back to `work.updateSessionMeta` (with `lead` / `clearLead`)
+  /// on older hosts that have not advertised `work.setLead` yet.
+  func setSessionLead(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    clearLead: Bool = false,
+    generateAvatar: Bool = false,
+    avatarPrompt: String? = nil,
+    projectKey: String? = nil
+  ) async throws {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else { return }
+    let effectiveClear = clearLead || lead == nil
+    let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
+    let baseline = database.fetchSession(id: trimmedId)?.lead
+    try database.updateSessionMeta(
+      sessionId: trimmedId,
+      lead: effectiveLead,
+      clearLead: effectiveClear
+    )
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+
+    let scope = chatCommandScope(for: trimmedId)
+    let targetProjectId = projectKey ?? scope.projectId
+    let leadPayload = leadCommandPayload(effectiveLead)
+
+    do {
+      if supportsChatRemoteAction("work.setLead", sessionId: trimmedId) || supportsRemoteAction("work.setLead") {
+        var args: [String: Any] = [
+          "sessionId": trimmedId,
+          "lead": leadPayload,
+        ]
+        if effectiveClear {
+          args["clearLead"] = true
+        }
+        if generateAvatar {
+          args["generateAvatar"] = true
+        }
+        if let prompt = avatarPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+          args["avatarPrompt"] = prompt
+        }
+        _ = try await sendCommand(
+          action: "work.setLead",
+          args: args,
+          targetProjectId: targetProjectId,
+          targetProjectRootPath: scope.rootPath
+        )
+      } else if supportsChatRemoteAction("work.updateSessionMeta", sessionId: trimmedId) || supportsRemoteAction("work.updateSessionMeta") {
+        var args: [String: Any] = [
+          "sessionId": trimmedId,
+        ]
+        if effectiveClear {
+          args["clearLead"] = true
+          args["lead"] = NSNull()
+        } else {
+          args["lead"] = leadPayload
+        }
+        _ = try await sendCommand(
+          action: "work.updateSessionMeta",
+          args: args,
+          targetProjectId: targetProjectId,
+          targetProjectRootPath: scope.rootPath
+        )
+      } else {
+        throw sessionLifecycleUnsupportedError("DAEX Leads")
+      }
+    } catch {
+      try? database.restoreSessionLead(sessionId: trimmedId, to: baseline, ifStill: effectiveLead)
+      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      throw error
+    }
+  }
+
+  /// Asks the host to make a new avatar for a Lead, and returns the Lead with it.
+  @discardableResult
+  func generateLeadAvatar(
+    sessionId: String,
+    request: LeadAvatarGenerationRequest,
+    projectKey: String? = nil
+  ) async throws -> SessionLeadConfig? {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else { return nil }
+    guard supportsChatRemoteAction("work.generateLeadAvatar", sessionId: trimmedId)
+      || supportsRemoteAction("work.generateLeadAvatar") else {
+      throw sessionLifecycleUnsupportedError("Lead avatar generation")
+    }
+    let scope = chatCommandScope(for: trimmedId)
+    let targetProjectId = projectKey ?? scope.projectId
+    // An absent prompt means "the one it had", so an empty one goes along too.
+    var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
+    if let color = request.color {
+      args["color"] = color
+    }
+    if let material = request.material {
+      args["material"] = material.rawValue
+    }
+    let raw = try await sendCommand(
+      action: "work.generateLeadAvatar",
+      args: args,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: scope.rootPath
+    )
+    guard let lead = (raw as? [String: Any])?["lead"] as? [String: Any],
+          let data = try? JSONSerialization.data(withJSONObject: lead)
+    else { return nil }
+    return try? JSONDecoder().decode(SessionLeadConfig.self, from: data)
+  }
+
+  private func leadCommandPayload(_ lead: SessionLeadConfig?) -> Any {
+    guard let lead,
+          let data = try? JSONEncoder().encode(lead),
+          let object = try? JSONSerialization.jsonObject(with: data)
+    else { return NSNull() }
+    return object
+  }
+
   // MARK: - Session lifecycle (settle / settle override / snooze / woke marker)
   //
   // The phone is a controller and never runs agents, so every lifecycle change

@@ -26,15 +26,19 @@
  */
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import path from "node:path";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { botBrainRefusal } from "../../../../desktop/src/shared/botBrain";
 import { defaultBotLookFor, newBotId, normalizeBotLook, normalizeBotName } from "../../../../desktop/src/shared/botRegistry";
 import {
   BOTS_MAX_PER_ACCOUNT,
   type BotId,
   type BotLook,
+  type BotProjectNote,
   type BotRegistryWrite,
 } from "../../../../desktop/src/shared/types/bots";
+import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BotRegistryStore } from "./botRegistryStore";
 
@@ -99,10 +103,13 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
   const located = await deps.locateChat(args.sessionId);
   if (!located) refuse("That chat isn't on this computer.", "chat_not_found");
   if (located!.scope.kind === "bots") refuse(`That chat is already a ${BRAND.BOT_NOUN}'s.`, "already_bot");
-  if (located!.scope.kind === "project") {
-    refuse(`Only a chat outside a project can become a ${BRAND.BOT_NOUN}. This one belongs to a project.`, "project_chat");
+  const sourceRuntime = located!.runtime ?? null;
+  const sourceSessionRow = sourceRuntime?.sessionService?.get?.(args.sessionId) ?? null;
+  const isProjectLead = located!.scope.kind === "project" && Boolean(sourceSessionRow?.lead);
+  if (located!.scope.kind === "project" && !isProjectLead) {
+    refuse(`Only a chat outside a project (or a ${BRAND.NAME} Lead) can become a ${BRAND.BOT_NOUN}. This one belongs to a project.`, "project_chat");
   }
-  const source = located!.runtime?.agentChatService ?? null;
+  const source = sourceRuntime?.agentChatService ?? null;
   if (!source) refuse("That chat isn't on this computer.", "chat_not_found");
   const summary = await source!.getSessionSummary(args.sessionId);
   if (!summary) refuse("That chat isn't on this computer.", "chat_not_found");
@@ -154,7 +161,26 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     identity: { identityKey: "cto", botId },
   });
 
-  // 3. The registry rows: the scout, no project, home = this computer.
+  // 3. The registry rows: the scout, project note (when graduating a project Lead), home = this computer.
+  let projectNote: BotProjectNote = null;
+  if (isProjectLead && sourceRuntime) {
+    let origin: string | null = null;
+    try {
+      origin = readGitOriginUrl(sourceRuntime.projectRoot);
+    } catch {
+      origin = null;
+    }
+    const repoScope = accountRepoScopeKey(origin);
+    const projectName = sourceRuntime.project?.displayName?.trim()
+      || path.basename(sourceRuntime.projectRoot)
+      || "Project";
+    projectNote = {
+      origin,
+      name: projectName,
+      localDeviceId: origin ? null : deviceId!,
+      ...(repoScope ? { addresses: [repoScope] } : {}),
+    };
+  }
   const at = (deps.now?.() ?? new Date()).toISOString();
   const machineName = (await Promise.resolve(deps.localMachineName?.()).catch(() => null))?.trim()
     || os.hostname().trim()
@@ -169,7 +195,7 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
       botId,
       value: { v: 1, id: botId, kind: "bot", name: args.name, look, createdAt: at, createdBy: { kind: "person" } },
     } as BotRegistryWrite,
-    { part: "project", botId, value: null } as BotRegistryWrite,
+    { part: "project", botId, value: projectNote } as BotRegistryWrite,
     {
       part: "home",
       botId,
@@ -193,11 +219,45 @@ export async function adoptChatAsBot(deps: BotAdoptDeps, raw: unknown): Promise<
     throw error;
   }
 
-  // 4. Hosted on that chat, then the plain chat goes to Recently deleted.
+  // 4. Hosted on that chat, re-parent live managed children of a graduated Lead
+  //    BEFORE deleting the old session so they report to the new Scout instead
+  //    of relinking to the project CTO, then send the old chat to Recently deleted.
   try {
     await scope!.hostScout(botId);
     const hostedOn = (await target!.listBotSessions(botId))[0]?.sessionId ?? null;
     if (hostedOn !== newSessionId) throw new Error(`the ${BRAND.BOT_NOUN} is hosted on ${hostedOn ?? "no chat"}`);
+    if (isProjectLead && typeof source!.listSessions === "function" && typeof source!.setParent === "function") {
+      try {
+        const allChats = await source!.listSessions(undefined, { includeArchived: false, uncapped: true });
+        for (const child of allChats) {
+          if (child.sessionId === args.sessionId) continue;
+          if (child.orchestrationParentSessionId?.trim() !== args.sessionId) continue;
+          if (child.archivedAt) continue;
+          try {
+            source!.setParent({
+              sessionId: child.sessionId,
+              parentSessionId: newSessionId,
+              spawnKind: child.spawnKind ?? "subagent",
+              allowExternalParent: true,
+            });
+          } catch (reparentError) {
+            deps.logger.warn("bots.adopt_child_reparent_failed", {
+              botId,
+              from: args.sessionId,
+              childSessionId: child.sessionId,
+              newSessionId,
+              error: errorText(reparentError),
+            });
+          }
+        }
+      } catch (listError) {
+        deps.logger.warn("bots.adopt_children_list_failed", {
+          botId,
+          from: args.sessionId,
+          error: errorText(listError),
+        });
+      }
+    }
     await source!.deleteSession({ sessionId: args.sessionId, keepSubagents: true });
   } catch (error) {
     // The scout and its chat are made; the plain chat stays so nothing is lost.

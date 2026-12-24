@@ -219,13 +219,28 @@ private func workImmediateSubagentParentId(
   chatSummaries: [String: AgentChatSessionSummary]
 ) -> String? {
   guard workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent else { return nil }
-  guard let parentId = workOrchestrationParentId(session, summary: chatSummaries[session.id]),
-    parentId != session.id,
-    let parent = byId[parentId],
-    parent.laneId == session.laneId,
-    // Only a chat lists its subagents (Chat Info). A child of a tracked CLI or
-    // a shell stays a top-level row, or nothing would show it.
-    isWorkChatToolType(parent.toolType)
+  guard let rawParentId = workOrchestrationParentId(session, summary: chatSummaries[session.id]) else {
+    return nil
+  }
+  // Unwrap `remote:<deviceId>:<chatId>` so a Lead on one machine can tuck its
+  // managed lanes even when they carry a cross-machine parent reference.
+  // Mirrors `immediateSubagentParentId` in `apps/desktop/src/shared/sessionSpawnNesting.ts`.
+  let parentId: String
+  if byId[rawParentId] != nil {
+    parentId = rawParentId
+  } else if let unwrapped = workParentChatRowId(rawParentId) {
+    parentId = unwrapped
+  } else {
+    return nil
+  }
+  guard parentId != session.id,
+        let parent = byId[parentId],
+        // Ordinary Work chats file only same-lane subagents; a DAEX Lead also tucks
+        // its managed cross-lane children into Chat Info -> Managing.
+        (parent.laneId == session.laneId || parent.isLead),
+        // Only a chat lists its subagents (Chat Info). A child of a tracked CLI or
+        // a shell stays a top-level row, or nothing would show it.
+        isWorkChatToolType(parent.toolType)
   else { return nil }
   return parent.id
 }
@@ -656,6 +671,7 @@ func workChatInfoSubagentsWithChildChats(
     return next
   }
   for child in roster.filed + roster.managed where !named.contains(child.id) {
+    named.insert(child.id)
     let childSummary = summary(child.id)
     let childPhase = phase(child)
     let title = (childSummary?.title ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)

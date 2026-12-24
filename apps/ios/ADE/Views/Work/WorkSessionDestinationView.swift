@@ -1302,6 +1302,19 @@ struct WorkSessionDestinationContent: View {
     refreshArtifactContentRenderSignature()
   }
 
+  /// The chat's DAEX Lead identity; nil for any other chat.
+  var chatLead: SessionLeadConfig? {
+    let row = session ?? initialSession
+    guard var lead = row != nil ? row?.lead : syncService.remoteMachineRosterChat(sessionId: sessionId)?.lead
+    else { return nil }
+    // Settled here, where the title is known, so every face in the chat matches its row.
+    lead.avatar.definition = resolveLeadAvatarSpec(
+      lead,
+      seed: leadAvatarSeed(title: chatSummary?.title ?? row?.title, sessionId: sessionId)
+    )
+    return lead
+  }
+
   var sessionDestinationNavigationTitle: String {
     if let navigationTitleOverride {
       return navigationTitleOverride
@@ -2242,11 +2255,20 @@ struct WorkSessionDestinationContent: View {
   @ViewBuilder
   private func chatInfoDetailsContent(sections: WorkChatInfoSections, embedded: Bool) -> some View {
     let threadSnapshot = threadModel?.frame?.snapshot ?? .empty
+    let managedLaneNamesById: [String: String] = Dictionary(
+      uniqueKeysWithValues: effectiveChatChildRoster.managed.compactMap { child in
+        let trimmed = child.laneName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return (child.id, trimmed)
+      }
+    )
     WorkChatInfoDetailsSheet(
       sections: sections,
       sessionId: sessionId,
       subagentSnapshots: subagentSnapshots,
       managedChildIds: effectiveChatChildRoster.managedIds,
+      leadConfig: chatLead,
+      managedLaneNamesById: managedLaneNamesById,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
       nextWakeAt: composerChatSummary?.nextWakeAt,
@@ -3184,6 +3206,8 @@ struct WorkSessionDestinationContent: View {
         mode: sessionChromeMode,
         title: sessionDestinationNavigationTitle,
         subtitle: sessionDestinationNavigationSubtitle,
+        // A still face: the footer above the composer shows the work.
+        leadAvatar: chatLead.map { LeadAvatarView(lead: $0, seed: sessionId, size: 32, animated: false) },
         connectionState: sessionHeaderConnectionState,
         leadingSymbol: "sidebar.left",
         leadingLabel: duoShowsSidebar ? "Hide chats" : "Show chats",
@@ -4443,6 +4467,7 @@ struct WorkSessionDestinationContent: View {
       toolsRelay: toolsRelay
     )
     chatView.ctoLive = ctoLiveModel
+    chatView.leadConfig = chatLead
     chatView.livePillStore = livePillStore
     chatView.workToolsEnabled = canUseWorkTools
     if let cardAnswerError, errorMessage == cardAnswerError.message {
@@ -5734,6 +5759,7 @@ extension WorkSessionDestinationContent {
         modelId: summary?.modelId,
         usageLimitTurnId: usageLimitResume?.turnId,
         hasUsageLimitResume: usageLimitResume != nil,
+        isLead: chatLead != nil,
         pendingInputItemId: hostPendingInputItemId,
         claudeGoal: summary?.claudeGoal,
         chatGoal: summary?.chatGoal,
@@ -6209,6 +6235,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
   let mode: WorkSessionNavigationChrome
   let title: String
   let subtitle: String?
+  let leadAvatar: LeadAvatarView?
   let connectionState: WorkChatHeaderConnectionState
   /// Overrides Back for `.column` and any other mode that supplies one. Nil
   /// keeps the pushed-detail dismiss.
@@ -6261,6 +6288,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            leadAvatar: leadAvatar,
             connectionState: connectionState,
             onBack: {
               if let onBack {
@@ -6295,6 +6323,7 @@ private struct WorkSessionNavigationChromeModifier<TrailingControls: View>: View
           WorkChatGlassHeader(
             title: title,
             subtitle: subtitle,
+            leadAvatar: leadAvatar,
             connectionState: connectionState,
             onBack: { onBack?() },
             trailingControls: trailingControls,
@@ -6339,6 +6368,7 @@ extension View {
     mode: WorkSessionNavigationChrome,
     title: String,
     subtitle: String? = nil,
+    leadAvatar: LeadAvatarView? = nil,
     connectionState: WorkChatHeaderConnectionState = .connected,
     leadingSymbol: String = "chevron.left",
     leadingLabel: String = "Back",
@@ -6352,6 +6382,7 @@ extension View {
         mode: mode,
         title: title,
         subtitle: subtitle,
+        leadAvatar: leadAvatar,
         connectionState: connectionState,
         onBack: onBack,
         leadingSymbol: leadingSymbol,
@@ -6419,6 +6450,8 @@ func workChatHeaderSubtitle(machineName: String?) -> String? {
 struct WorkChatGlassHeader<TrailingControls: View>: View {
   let title: String
   let subtitle: String?
+  /// A DAEX Lead's face before its title; nil for any other chat.
+  var leadAvatar: LeadAvatarView? = nil
   var connectionState: WorkChatHeaderConnectionState = .connected
   let onBack: () -> Void
   let trailingControls: () -> TrailingControls
@@ -6460,17 +6493,21 @@ struct WorkChatGlassHeader<TrailingControls: View>: View {
   }
 
   private var titleCapsule: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      Text(title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-        .truncationMode(.tail)
-      if showsSubtitleSlot {
-        headerSubtitleSlot
+    HStack(spacing: 8) {
+      if let leadAvatar { leadAvatar }
+      VStack(alignment: .leading, spacing: 0) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        if showsSubtitleSlot {
+          headerSubtitleSlot
+        }
       }
     }
-    .padding(.horizontal, 16)
+    .padding(.leading, leadAvatar == nil ? 16 : 8)
+    .padding(.trailing, 16)
     .padding(.vertical, 4)
     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
     // Stops growing where the pills and the prompt box stop, so the largest

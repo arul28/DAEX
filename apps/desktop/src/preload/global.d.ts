@@ -593,6 +593,9 @@ import type {
   AgentChatRegenerateSessionMetadataArgs,
   AgentChatRegenerateSessionMetadataResult,
   AgentChatUpdateSessionArgs,
+  SetSessionLeadArgs,
+  GenerateLeadAvatarArgs,
+  PostLeadUserUpdateArgs,
   AutomationsEventPayload,
   AutomationManualTriggerRequest,
   AutomationTestCleanupResult,
@@ -3124,6 +3127,14 @@ declare global {
         listWorkGroups: (
           pin?: OpenProjectBinding | null,
         ) => Promise<import("../shared/workGroups").WorkGroupSummary[]>;
+        setLead: (
+          args: SetSessionLeadArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<TerminalSessionSummary | null>;
+        generateLeadAvatar: (
+          args: GenerateLeadAvatarArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<TerminalSessionSummary | null>;
         moveOnBoard: (
           sessionId: string,
           to: WorkBoardMoveTarget,
@@ -3448,6 +3459,10 @@ declare global {
           args: AgentChatUpdateSessionArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatSession>;
+        postLeadUserUpdate: (
+          args: PostLeadUserUpdateArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ ok: boolean }>;
         regenerateSessionMetadata: (
           args: AgentChatRegenerateSessionMetadataArgs,
           pin: OpenProjectBinding,

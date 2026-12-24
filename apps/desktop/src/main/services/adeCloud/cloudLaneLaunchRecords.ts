@@ -93,7 +93,8 @@ export function createCloudLaneLaunchRecordStore(args: {
     const tmp = `${target}.${process.pid}.tmp`;
     try {
       fs.mkdirSync(recordsDir, { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify(record));
+      // Owner only: the launch can hold the token its chat reports back with.
+      fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
       fs.renameSync(tmp, target);
     } catch (error) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }

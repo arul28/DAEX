@@ -1439,6 +1439,9 @@ struct WorkChatSessionView: View, Equatable {
   /// changes instead of the turn-end line, one working line while it runs.
   /// Every other chat leaves it nil and renders exactly as before.
   var ctoLive: CtoLiveModel? = nil
+  /// Set on a DAEX Lead's chat only. Its live status sits above the composer
+  /// (`leadWorkingFooter`) instead of in the thread.
+  var leadConfig: SessionLeadConfig? = nil
   /// The person's reactions shown before their machine's event arrives, by
   /// reaction key. Pruned once the transcript shows the same state.
   @State var assistantReactionOverrides: [String: WorkAssistantReactionOverride] = [:]
@@ -1906,6 +1909,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.livePillStore === rhs.livePillStore,
           lhs.workToolsEnabled == rhs.workToolsEnabled,
           lhs.ctoLive === rhs.ctoLive,
+          lhs.leadConfig == rhs.leadConfig,
           lhs.sponsoredInstanceId == rhs.sponsoredInstanceId,
           lhs.sponsoredFreeModels == rhs.sponsoredFreeModels,
           lhs.sponsoredHoldsPhone == rhs.sponsoredHoldsPhone,
@@ -2980,7 +2984,7 @@ struct WorkChatSessionView: View, Equatable {
         WorkChatTranscriptRow(id: "chat-sponsored", kind: .sponsored, revision: hasher.finalize(), measuresLive: true)
       )
     }
-    if showsStreamingStatus {
+    if showsStreamingStatusRow {
       var hasher = Hasher()
       hasher.combine(isStreamingTurn)
       hasher.combine(turnToolActivity.active?.count ?? 0)
@@ -3331,6 +3335,41 @@ struct WorkChatSessionView: View, Equatable {
   /// The working line shows: a turn runs, or a held message is on its way.
   var showsStreamingStatus: Bool {
     isStreamingTurn || cloudHeld?.isWorking == true
+  }
+
+  /// The working line's own row. A Lead's turn shows above the composer; its
+  /// row stays only for a held message, which has no turn yet.
+  private var showsStreamingStatusRow: Bool {
+    leadConfig == nil ? showsStreamingStatus : cloudHeldStartingOnly
+  }
+
+  /// A Lead's crew at work right now.
+  private var leadActiveCrew: [WorkSubagentSnapshot] {
+    guard leadConfig != nil else { return [] }
+    return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput }
+  }
+
+  /// One quiet line above the composer while the Lead or its crew works.
+  @ViewBuilder
+  private var leadWorkingFooter: some View {
+    if let leadConfig {
+      let crew = leadActiveCrew
+      if let status = workLeadStatusLine(
+        isLeadRunning: isStreamingTurn,
+        activity: frame?.activityPresentation?.label,
+        crewNames: crew.map(workSubagentMeaningfulName)
+      ) {
+        WorkLeadWorkingFooter(
+          lead: leadConfig,
+          seed: session.id,
+          status: status,
+          onOpen: isStreamingTurn && turnToolActivity.active != nil
+            ? { toolActivitySheet = .active }
+            : onOpenChatInfo
+        )
+        .transition(.opacity)
+      }
+    }
   }
 
   /// No turn runs yet, but a message DAEX Cloud holds is on its way (the
@@ -3731,6 +3770,8 @@ struct WorkChatSessionView: View, Equatable {
       if showsFloatingCloudErrorBanner, let errorText = errorMessageSnapshot {
         floatingCloudErrorBanner(errorText)
       }
+
+      leadWorkingFooter
 
       WorkComposerPillRowVisibilityHost(
         store: activeLivePillStore,

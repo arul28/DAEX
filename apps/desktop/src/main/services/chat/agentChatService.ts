@@ -571,7 +571,27 @@ import {
 import type { ChatLaunchArgs } from "../../../shared/types/chatLaunch";
 import { applySteerOrder, moveSteerId, STEER_NO_LONGER_QUEUED_MESSAGE } from "../../../shared/steerOrder";
 import { foldsCase } from "../../../shared/pathCase";
-import { createParentWakeBatcher } from "./parentWakeBatcher";
+import { extractTypedUserPreviewText } from "../../../shared/chatOutputContext";
+import { createParentWakeBatcher, LEAD_WAKE_BATCH_HOLD_MS, PARENT_WAKE_BATCH_HOLD_MS } from "./parentWakeBatcher";
+import { generateLeadAvatarWithHelper, pickLeadPresetWithJev } from "./leadAvatarGenerator";
+import {
+  buildLeadAvatarTopic,
+  buildLeadPrompt,
+  buildLeadWakeNote,
+  LEAD_CHILD_ALERT_PREFIX,
+  LEAD_FINAL_REPLY_MIN_CHARS,
+  LEAD_PROMPT_REVOKED,
+  leadHasAvatarContext,
+} from "./leadPrompt";
+import {
+  createDefaultLeadConfig,
+  isLeadSession,
+  LEAD_AVATAR_PRESETS,
+  normalizeLeadAvatarMaterial,
+  normalizeLeadHexColor,
+  type LeadAvatarConfig,
+  type SessionLeadConfig,
+} from "../../../shared/lead";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
 import { withDeadline } from "../shared/withTimeout";
@@ -944,6 +964,9 @@ import type {
   AgentChatSpawnKind,
   AgentChatSetSpawnKindArgs,
   AgentChatSetParentArgs,
+  SetSessionLeadArgs,
+  GenerateLeadAvatarArgs,
+  PostLeadUserUpdateArgs,
   AgentChatDismissSubagentTakeoverPromptArgs,
   AgentChatEventHistoryPage,
   AgentChatEventHistorySnapshot,
@@ -7058,6 +7081,28 @@ type ReconstructionSectionSpan = {
   start: number;
 };
 
+/** What a Lead's background wake turn has done so far, for `daex chat no-reply`. */
+type LeadWakeTurn = {
+  /** The Lead ended this turn with no reply: its later events are internal and its `done` is quiet. */
+  silent: boolean;
+  /** An explicit user update, an error or a card already reached the person, so the end is not quiet. */
+  surfaced: boolean;
+  /** Characters of normal reply text written in this turn. */
+  replyChars: number;
+};
+
+/** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
+const LEAD_INTERNAL_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
+  "text", "reasoning", "tool_call", "tool_result", "command", "file_change", "web_search",
+]);
+
+function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
+  if (!LEAD_INTERNAL_EVENT_TYPES.has(event.type)) return event;
+  const metadata = (event as { metadata?: AgentChatEventMetadata | null }).metadata;
+  if (metadata?.leadUserUpdate === true || metadata?.leadInternal === true) return event;
+  return { ...event, metadata: { ...(metadata ?? {}), leadInternal: true } } as AgentChatEvent;
+}
+
 /**
  * The epoch directives that live only in memory. Each is re-sent when its key
  * changes, and forgotten with the provider thread. A new one adds its name
@@ -7075,7 +7120,9 @@ type EpochDirective =
    * the provider's own thread id and the text, so a new thread or changed
    * text is told again and a resumed thread is not.
    */
-  | "laneGuidance";
+  | "laneGuidance"
+  /** The DAEX Lead's job (`leadPrompt.ts`), keyed by its text. */
+  | "leadPrompt";
 type EpochDirectiveKeys = Partial<Record<EpochDirective, string>>;
 
 const CTO_REFRESH_REASONS: ReadonlySet<string> = new Set<CtoProviderThreadRefreshReason>([
@@ -7135,6 +7182,13 @@ type ManagedChatSession = {
   // A child may leave progress in the parent's transcript for one live turn.
   // Forget this on restart, a new message or any change of ownership.
   quietReport?: { turnId: string; parentId: string; continuation: string };
+  // A child may explicitly wake its Lead parent on an intermediate turn
+  // (`daex chat note --alert-parent "..."`), overriding milestone-only quiet mode.
+  alertParent?: { turnId: string; parentId: string; reason?: string };
+  /** A DAEX Lead's turn that background work opened (`markLeadTurnSilent`). Cleared by the turn's `done`. */
+  leadWakeTurn?: LeadWakeTurn | null;
+  /** A person wrote in the running turn, so a wake that joins it is not a background turn. */
+  leadTurnPersonWrote?: boolean;
   /**
    * The failed turn's report a pending fallback-chain move is holding back.
    * The chain continues the same task on the next model, so the parent must
@@ -12579,6 +12633,8 @@ function buildEpochDirectiveRevocation(kind: EpochDirective): string {
       return "DAEX: the lane device last announced is no longer bound. Earlier <ade-lane-tools> instructions no longer apply: this lane has no Apple device or Android emulator. Create one with `daex apple start` or `daex android device-create` if this chat needs it.";
     case "laneGuidance":
       return "DAEX's guidance for this session changed. Earlier guidance no longer applies.";
+    case "leadPrompt":
+      return LEAD_PROMPT_REVOKED;
   }
 }
 
@@ -13821,6 +13877,7 @@ function buildSpawnSelfReportGuidance(
     return [
       "Your parent automatically receives your final reply each turn. Report decisions, blockers, handoffs, requested check-ins and results normally.",
       'For routine progress with a live PR watch or scheduled wake and no action needed, add `--quiet-report` to an already planned `daex chat note`. Never make an extra call for this.',
+      'If your parent is a DAEX Lead in milestone mode and you need to wake it immediately on an intermediate turn (e.g. a blocker, cross-sibling finding, or decision needed), run `daex chat note --alert-parent "<reason>"`.',
       "Ask the parent for decisions with your recommendation. Only the person can grant user-only approvals. Direct collaboration leaves reporting on. If the person explicitly takes over, run `daex chat demote`.",
       `Mid-turn updates or failed delivery: ${selfReportCommandGuidance} Do not read the parent's transcript to coordinate.`,
     ].join(" ");
@@ -32634,6 +32691,52 @@ export function createAgentChatService(args: {
     }
   };
 
+  const getSessionLead = (sessionId: string): SessionLeadConfig | null =>
+    sessionService.get(sessionId)?.lead ?? null;
+
+  const isCoordinatorMirrorParent = (parent: ManagedChatSession | null | undefined): parent is ManagedChatSession =>
+    Boolean(parent && !parent.deleted && (parent.session.identityKey === "cto" || Boolean(getSessionLead(parent.session.id))));
+
+  const isLeadBackgroundWakeMetadata = (metadata: AgentChatEventMetadata | null | undefined): boolean => {
+    if (!metadata || isPersonAuthoredUserMessage(metadata)) return false;
+    if (metadata.boardMove || metadata.pendingInputAnswer) return false;
+    return Boolean(
+      metadata.spawnCompletion
+      || metadata.prWatchWake
+      || metadata.terminalWatchWake
+      || metadata.scheduledWake
+      || metadata.agentRelay
+      || metadata.automationRun
+      || metadata.hostContinuation
+      || metadata.botReply
+      || metadata.sentBy,
+    );
+  };
+
+  /** Children of a Lead still at work, the crew it may still hear from. */
+  const countRunningCrew = (leadSessionId: string): number => {
+    let count = 0;
+    for (const child of managedSessions.values()) {
+      if (child.deleted || child.session.spawnKind !== "subagent") continue;
+      if (child.session.orchestrationParentSessionId?.trim() !== leadSessionId) continue;
+      if (
+        child.session.status === "active"
+        || runtimeMidTurn(child)
+        || totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0
+      ) count += 1;
+    }
+    return count;
+  };
+
+  const leadWakeNoteFor = (
+    managed: ManagedChatSession,
+    metadata: AgentChatEventMetadata | null | undefined,
+  ): string | null => (
+    getSessionLead(managed.session.id)?.quietBackgroundWakes === true && isLeadBackgroundWakeMetadata(metadata)
+      ? buildLeadWakeNote({ runningCrew: countRunningCrew(managed.session.id) })
+      : null
+  );
+
   const commitChatEvent = (
     managed: ManagedChatSession,
     event: AgentChatEvent,
@@ -32642,6 +32745,35 @@ export function createAgentChatService(args: {
     let decoratedEvent = event.type === "error"
       ? presentStorageFailure(decorateAgentCliError(managed, event), managed.session)
       : event;
+    // A turn no message opened is the provider's own (a background task it ran
+    // came back): a background turn too.
+    if (
+      decoratedEvent.type === "status"
+      && decoratedEvent.turnStatus === "started"
+      && !managed.leadWakeTurn
+      && !managed.leadTurnPersonWrote
+      && getSessionLead(managed.session.id)
+    ) {
+      managed.leadWakeTurn = { silent: false, surfaced: false, replyChars: 0 };
+    }
+    const leadWake = managed.leadWakeTurn;
+    if (leadWake) {
+      if (decoratedEvent.type === "error" || decoratedEvent.type === "approval_request" || decoratedEvent.type === "structured_question") {
+        leadWake.surfaced = true;
+      } else if (decoratedEvent.type === "text" && decoratedEvent.metadata?.leadUserUpdate !== true) {
+        leadWake.replyChars += decoratedEvent.text.trim().length;
+      }
+      if (leadWake.silent) decoratedEvent = asLeadInternalEvent(decoratedEvent);
+    }
+    // A child's raw report in a Lead's thread is crew traffic: clients keep it
+    // in the Managing pane and out of the conversation.
+    if (
+      decoratedEvent.type === "user_message"
+      && decoratedEvent.metadata?.spawnCompletion
+      && getSessionLead(managed.session.id)
+    ) {
+      decoratedEvent = { ...decoratedEvent, metadata: { ...decoratedEvent.metadata, leadRelay: true } };
+    }
     if (decoratedEvent.type === "done" && managed.session.identityKey === "cto") {
       // Never leave the person with silence when they wrote in this turn: if
       // the turn completed with neither visible words nor a reaction (across
@@ -32677,9 +32809,21 @@ export function createAgentChatService(args: {
       turnWasPersonTyped = managed.turnPersonTyped === true;
       managed.turnPersonTyped = false;
       // What the completion chime needs to stay silent, stamped where it is
-      // known: a quiet CTO ending (read before the step below clears it) and
-      // a subagent chat. Every client reads these off the event itself.
-      const quiet = managed.session.identityKey === "cto" && ctoTurnEndsQuiet(managed.ctoTurn, decoratedEvent.turnId);
+      // known: a quiet CTO ending (read before the step below clears it), a
+      // Lead's background wake it ended with no reply, and a subagent chat.
+      // Every client reads these off the event itself.
+      const leadQuietDone = Boolean(
+        leadWake?.silent
+        && !leadWake.surfaced
+        && decoratedEvent.status === "completed"
+        && !hasLivePendingInput(managed)
+        && !hasMirroredChildPendingInput(managed)
+        && !sessionService.get(managed.session.id)?.attentionRequestedAt,
+      );
+      managed.leadWakeTurn = null;
+      managed.leadTurnPersonWrote = false;
+      const quiet = (managed.session.identityKey === "cto" && ctoTurnEndsQuiet(managed.ctoTurn, decoratedEvent.turnId))
+        || leadQuietDone;
       const subagent = managed.session.spawnKind === "subagent";
       if (quiet || subagent) {
         decoratedEvent = {
@@ -32784,11 +32928,36 @@ export function createAgentChatService(args: {
       managed.turnTrigger = turnTriggerOf(decoratedEvent.metadata, isPersonAuthoredUserMessage(decoratedEvent.metadata));
       if (decoratedEvent.deliveryState !== "queued") {
         const personTyped = isPersonTypedMessage(decoratedEvent.metadata);
+        if (isLeadBackgroundWakeMetadata(decoratedEvent.metadata)) {
+          // A wake that joins a running turn (Codex and others steer some
+          // inline) does not make the person's turn a background one. A queued
+          // one opens its own turn, on its steer id.
+          const opensTurn = !decoratedEvent.steerId
+            || (decoratedEvent.deliveryState === "delivered" && !managed.leadTurnPersonWrote && !managed.leadWakeTurn);
+          if (opensTurn && getSessionLead(managed.session.id)) {
+            managed.leadWakeTurn = { silent: false, surfaced: false, replyChars: 0 };
+            managed.leadTurnPersonWrote = false;
+          }
+        } else if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
+          // The person wrote or acted in this turn, so it owes them an answer.
+          managed.leadWakeTurn = null;
+          managed.leadTurnPersonWrote = true;
+          if (isPersonAuthoredUserMessage(decoratedEvent.metadata)) pickStarterLeadAvatarSoon(managed.session.id);
+        }
         if (!decoratedEvent.steerId) {
           // The message that opens the turn decides; a report or a wake that
           // later steers in does not take the person's ask away.
           managed.turnPersonTyped = personTyped;
           managed.turnAskHops = askHopsAfter(decoratedEvent.metadata);
+          // A Lead's status line tells of the work before this message.
+          if (
+            !isDroppedSteerDeliveryState(decoratedEvent.deliveryState)
+            && isPersonAuthoredUserMessage(decoratedEvent.metadata)
+            && getSessionLead(managed.session.id)
+            && sessionService.get(managed.session.id)?.statusNote
+          ) {
+            storageOwed.run(() => sessionService.setStatusNote(managed.session.id, null));
+          }
         } else if (personTyped) {
           managed.turnPersonTyped = true;
         }
@@ -33240,6 +33409,9 @@ export function createAgentChatService(args: {
       // store can come later in this same tick, after this was queued.
       if (serviceDisposed) return;
       crossMachineHandoff?.onTurnSettled(settledSessionId);
+      // Child reports a Lead's running turn held back (`parentWakes`).
+      parentWakes.parentTurnEnded(settledSessionId, { stopped: event.status === "interrupted" && !managed.deleted });
+      if (event.status === "completed") maybeUpgradeLeadAvatar(settledSessionId);
     });
     // Devices this chat drove on other machines are let go of when its turn
     // ends, as a local chat's are when it ends (those machines never see this
@@ -34096,7 +34268,10 @@ export function createAgentChatService(args: {
       }
       turnEnds.beginDone(managed.session.id, event.turnId);
     }
-    if (event.type === "user_message") delete managed.quietReport;
+    if (event.type === "user_message") {
+      delete managed.quietReport;
+      delete managed.alertParent;
+    }
     // agy's goal markers (`<!-- GOAL_COMPLETE -->`) settle the goal and never
     // show, live or in the saved transcript.
     if (managed.session.provider === "antigravity") {
@@ -62686,6 +62861,7 @@ export function createAgentChatService(args: {
           personalChatUserPromptFallback(managed.session, managed.laneWorktreePath),
           personalSession ? null : buildExecutionModeDirective(nextSteer.executionMode, managed.session.provider),
           personalSession ? null : buildClaudeInteractionModeDirective(managed.session.interactionMode, managed.session.provider),
+          personalSession ? null : leadWakeNoteFor(managed, nextSteer.metadata),
           buildChatContextAttachmentPrompt(nextSteer.contextAttachments) || null,
         ]);
 
@@ -64311,6 +64487,7 @@ export function createAgentChatService(args: {
     }
     const previous = managed.session.spawnKind;
     delete managed.quietReport;
+    delete managed.alertParent;
     if (source === "takeover" || source === "orphan") {
       managed.session.subagentTakeoverPromptShownAt = managed.session.subagentTakeoverPromptShownAt ?? nowIso();
     }
@@ -64465,6 +64642,7 @@ export function createAgentChatService(args: {
     // The latest status note wins, even if the new request cannot be armed.
     delete child.quietReport;
     if (!requested) return { armed: false };
+    delete child.alertParent;
     if (child.deleted || child.closed) return { armed: false, reason: "closed" };
     if (child.session.spawnKind !== "subagent") return { armed: false, reason: "not_subagent" };
     const parentId = child.session.orchestrationParentSessionId?.trim();
@@ -64474,6 +64652,22 @@ export function createAgentChatService(args: {
     const continuation = reportContinuation(sessionId);
     if (!continuation) return { armed: false, reason: "no_continuation" };
     child.quietReport = { turnId, parentId, continuation };
+    return { armed: true };
+  };
+
+  const requestAlertParent = (sessionId: string, reason?: string): { armed: boolean; reason?: string } => {
+    const child = managedSessions.get(sessionId);
+    if (!child) return { armed: false, reason: "not_managed" };
+    delete child.alertParent;
+    delete child.quietReport;
+    if (child.deleted || child.closed) return { armed: false, reason: "closed" };
+    if (child.session.spawnKind !== "subagent") return { armed: false, reason: "not_subagent" };
+    const parentId = child.session.orchestrationParentSessionId?.trim();
+    const turnId = activeTurnIdForManaged(child);
+    if (!parentId || isTrackedAgentCliSession(parentId)) return { armed: false, reason: "no_managed_parent" };
+    if (!turnId) return { armed: false, reason: "no_active_turn" };
+    const trimmedReason = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 240) : undefined;
+    child.alertParent = { turnId, parentId, ...(trimmedReason ? { reason: trimmedReason } : {}) };
     return { armed: true };
   };
 
@@ -64518,6 +64712,7 @@ export function createAgentChatService(args: {
     parentSessionId,
     spawnKind,
     actingAgentSessionId,
+    allowExternalParent,
   }: AgentChatSetParentArgs): AgentChatSession => {
     if (spawnKind !== undefined && spawnKind !== "subagent" && spawnKind !== "peer") {
       throw new Error(`Spawn type must be "subagent" (reports back) or "peer" (does not report back).`);
@@ -64527,6 +64722,7 @@ export function createAgentChatService(args: {
     const previousParent = managed.session.orchestrationParentSessionId?.trim() || null;
     const previousSpawnKind = managed.session.spawnKind ?? null;
     delete managed.quietReport;
+    delete managed.alertParent;
     if (parentSessionId === undefined) throw new Error("parentSessionId is required (null detaches the chat).");
     const nextParent = typeof parentSessionId === "string" ? parentSessionId.trim() : "";
     const previousParentLive = previousParent !== null
@@ -64555,7 +64751,7 @@ export function createAgentChatService(args: {
       managed.session.reportingTakenOver = false;
     } else {
       if (nextParent === childId) throw new Error("A chat cannot be its own parent.");
-      if (!parentSessionReachableHere(nextParent) && !externalParentReachable(nextParent)) {
+      if (!allowExternalParent && !parentSessionReachableHere(nextParent) && !externalParentReachable(nextParent)) {
         throw new Error(
           `Chat '${nextParent}' was not found here. A parent must be a chat in this project, or one this machine already reports to.`,
         );
@@ -64745,6 +64941,7 @@ export function createAgentChatService(args: {
   });
 
   const parentWakes = createParentWakeBatcher({
+    holdsWhileBusy: (parentSessionId) => Boolean(getSessionLead(parentSessionId)),
     isParentBusy: (parentSessionId) => {
       const parent = managedSessions.get(parentSessionId);
       return Boolean(parent && (parent.session.status === "active" || runtimeMidTurn(parent)));
@@ -64792,6 +64989,15 @@ export function createAgentChatService(args: {
       childSessionId,
       error: error instanceof Error ? error.message : String(error),
     }),
+    holdMsForParent: (parentSessionId, completion) => {
+      if (!getSessionLead(parentSessionId)) return PARENT_WAKE_BATCH_HOLD_MS;
+      if (completion.status !== "completed") return 0;
+      const child = managedSessions.get(completion.childSessionId);
+      const childRow = sessionService.get(completion.childSessionId);
+      if (childRow?.attentionRequestedAt || (child && hasLivePendingInput(child))) return 0;
+      if (completion.summary?.startsWith(LEAD_CHILD_ALERT_PREFIX)) return 0;
+      return LEAD_WAKE_BATCH_HOLD_MS;
+    },
   });
 
   /**
@@ -65870,7 +66076,7 @@ export function createAgentChatService(args: {
     const parentId = child.session.orchestrationParentSessionId?.trim();
     if (!parentId || parentId === child.session.id) return null;
     const parent = managedSessions.get(parentId) ?? null;
-    if (!parent || parent.deleted || parent.session.identityKey !== "cto") return null;
+    if (!isCoordinatorMirrorParent(parent)) return null;
     return parent;
   };
 
@@ -65932,9 +66138,10 @@ export function createAgentChatService(args: {
         },
       });
       scheduleBotStatus(parent);
+      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
       return;
     }
-    // Same-scope non-scout (or deleted) parent: do not mirror across scopes.
+    // Same-scope non-coordinator (or deleted) parent: do not mirror across scopes.
     if (managedSessions.has(parentId)) return;
     const router = getExternalParentRouter();
     if (!router?.mirrorChildPendingInput) return;
@@ -65970,6 +66177,7 @@ export function createAgentChatService(args: {
         ...(event.answers ? { answers: event.answers } : {}),
       });
       scheduleBotStatus(parent);
+      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
       return;
     }
     const parentId = child.session.orchestrationParentSessionId?.trim();
@@ -65989,7 +66197,7 @@ export function createAgentChatService(args: {
     if (!tracked?.size) return;
     mirroredChildCardIdsByChild.delete(childSessionId);
     const parent = parentSessionId ? managedSessions.get(parentSessionId) ?? null : null;
-    if (parent && !parent.deleted && parent.session.identityKey === "cto") {
+    if (isCoordinatorMirrorParent(parent)) {
       for (const childItemId of tracked) {
         emitTransientChatEnvelope(parent.session.id, {
           type: "pending_input_resolved",
@@ -65998,6 +66206,7 @@ export function createAgentChatService(args: {
         });
       }
       scheduleBotStatus(parent);
+      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
       return;
     }
     if (!parentSessionId) return;
@@ -66017,7 +66226,7 @@ export function createAgentChatService(args: {
   /** Receives a mirrored child card (or its resolution) from a child in another local scope. */
   const receiveExternalChildPendingInput = (event: ExternalChildPendingInputEvent): void => {
     const parent = managedSessions.get(event.parentSessionId.trim()) ?? null;
-    if (!parent || parent.deleted || parent.session.identityKey !== "cto") return;
+    if (!isCoordinatorMirrorParent(parent)) return;
     const mirroredId = mirroredChildCardItemId(event.childSessionId, event.childItemId);
     if (event.kind === "open") {
       externalMirroredChildCards.set(mirroredId, {
@@ -66039,6 +66248,7 @@ export function createAgentChatService(args: {
         },
       });
       scheduleBotStatus(parent);
+      if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
       return;
     }
     if (!externalMirroredChildCards.delete(mirroredId)) return;
@@ -66049,10 +66259,11 @@ export function createAgentChatService(args: {
       ...(event.answers ? { answers: event.answers } : {}),
     });
     scheduleBotStatus(parent);
+    if (getSessionLead(parent.session.id)) sessionService.notifyChanged?.(parent.session.id);
   };
 
   const collectMirroredChildPendingInputsForScout = (parent: ManagedChatSession): PendingInputRequest[] => {
-    if (parent.session.identityKey !== "cto" || parent.deleted) return [];
+    if (!isCoordinatorMirrorParent(parent)) return [];
     const mirrored: PendingInputRequest[] = [];
     const seen = new Set<string>();
     for (const child of managedSessions.values()) {
@@ -66086,7 +66297,7 @@ export function createAgentChatService(args: {
   };
 
   const hasMirroredChildPendingInput = (parent: ManagedChatSession): boolean => {
-    if (parent.session.identityKey !== "cto" || parent.deleted) return false;
+    if (!isCoordinatorMirrorParent(parent)) return false;
     for (const child of managedSessions.values()) {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
       if (child.session.orchestrationParentSessionId?.trim() !== parent.session.id) continue;
@@ -66098,6 +66309,381 @@ export function createAgentChatService(args: {
     const externalLive = getExternalParentRouter()?.collectExternalChildPendingInputs?.(parent.session.id);
     if (externalLive && externalLive.length > 0) return true;
     return false;
+  };
+
+  const writeSessionLead = (sessionId: string, lead: SessionLeadConfig | null): TerminalSessionSummary | null => {
+    const svc = sessionService as unknown as {
+      setLead?: (id: string, value: SessionLeadConfig | null) => TerminalSessionSummary | null;
+      updateMeta?: (args: { sessionId: string; lead?: SessionLeadConfig | null; clearLead?: boolean }) => TerminalSessionSummary | null;
+    };
+    if (typeof svc.setLead === "function") {
+      return svc.setLead(sessionId, lead);
+    }
+    if (typeof svc.updateMeta === "function") {
+      return svc.updateMeta({ sessionId, lead, ...(lead ? {} : { clearLead: true }) }) ?? sessionService.get(sessionId);
+    }
+    return sessionService.get(sessionId);
+  };
+
+  /** What people wrote in this chat, oldest first, without wakes, relays and other agents' messages. */
+  const leadPersonMessages = (sessionId: string): string[] => {
+    const managed = managedSessions.get(sessionId);
+    if (!managed) return [];
+    const texts = new Map<string, string>();
+    for (const { event } of readRecentTranscriptEnvelopes(managed)) {
+      if (event.type !== "user_message" || !isPersonTypedMessage(event.metadata)) continue;
+      if (event.deliveryState === "queued" || isDroppedSteerDeliveryState(event.deliveryState)) continue;
+      const text = extractTypedUserPreviewText(event.displayText?.trim() || event.text).trim();
+      // A steer writes one row per delivery state, all on its id.
+      if (text) texts.set(event.steerId ?? event.messageId ?? `row-${texts.size}`, text);
+    }
+    return [...texts.values()];
+  };
+
+  const sameLeadLook = (left: LeadAvatarConfig, right: LeadAvatarConfig): boolean =>
+    left.color === right.color && JSON.stringify(left.definition) === JSON.stringify(right.definition);
+
+  /** One retry after a failed drawing; an offline helper is not asked every turn. */
+  const MAX_AUTO_UPGRADE_ATTEMPTS = 2;
+  /** Automatic upgrades started per Lead since this process started. */
+  const leadAvatarUpgradeAttempts = new Map<string, number>();
+
+  const runLeadAvatarGeneration = async (
+    args: GenerateLeadAvatarArgs,
+    options: { automatic?: boolean } = {},
+  ): Promise<TerminalSessionSummary | null> => {
+    const sessionId = args.sessionId?.trim();
+    if (!sessionId) throw new Error("Session id is required.");
+    const row = sessionService.get(sessionId);
+    if (!row) return null;
+    const attempt = (leadAvatarUpgradeAttempts.get(sessionId) ?? 0) + 1;
+    if (options.automatic) setBounded(leadAvatarUpgradeAttempts, sessionId, attempt, 1_024);
+    const existingLead = row.lead ?? createDefaultLeadConfig({ seed: row.title || sessionId });
+    // Only a color the caller sent is locked. Without one, the model picks the
+    // color that suits what it drew.
+    const lockedColor = args.color ? normalizeLeadHexColor(args.color, existingLead.avatar.color) : undefined;
+    const material = args.material ? normalizeLeadAvatarMaterial(args.material) : existingLead.avatar.material;
+    const typedPrompt = typeof args.prompt === "string" && args.prompt.trim() ? args.prompt.trim().slice(0, 200) : null;
+    // Left out, the prompt the avatar already has stands; `null` draws from the conversation.
+    const storedPrompt = args.prompt === undefined ? existingLead.avatar.prompt ?? null : typedPrompt;
+    const personMessages = leadPersonMessages(sessionId);
+    const helperPrompt = storedPrompt || buildLeadAvatarTopic(row.title, personMessages) || null;
+    const started: SessionLeadConfig = {
+      ...existingLead,
+      avatar: {
+        ...existingLead.avatar,
+        ...(lockedColor ? { color: lockedColor } : {}),
+        material,
+        prompt: storedPrompt,
+        generating: true,
+        ...(typedPrompt ? { manuallyCustomized: true } : {}),
+      },
+    };
+    writeSessionLead(sessionId, started);
+    try {
+      const managed = managedSessions.get(sessionId) ?? null;
+      let helperModelId: string | null = null;
+      try {
+        const auth = await detectAuth();
+        const availableModels = await getAvailableRegistryModels(auth);
+        const candidates = sessionHelperModelIds({
+          helper: "lead_avatar",
+          sessionId,
+          availableModels,
+          provider: managed?.session.provider,
+          sessionModelId: managed?.session.modelId,
+          sessionModel: managed?.session.model,
+        });
+        helperModelId = candidates[0] ?? null;
+      } catch {
+        helperModelId = null;
+      }
+      const generated = await generateLeadAvatarWithHelper({
+        seed: row.title || sessionId,
+        title: row.title,
+        prompt: helperPrompt,
+        color: lockedColor,
+        runPrompt: helperModelId
+          ? ({ prompt: avatarPrompt, timeoutMs }) => runSessionIntelligencePrompt({
+              cwd: managed?.laneWorktreePath ?? projectRoot,
+              modelId: helperModelId!,
+              prompt: avatarPrompt,
+              timeoutMs,
+              taskType: "session_summary",
+              ...(managed ? { providerAccount: sessionProviderAccount(managed), forChat: managed } : {}),
+              helperTask: "lead_avatar",
+            })
+          : null,
+      });
+      if (options.automatic && generated.fromFallback) {
+        logger.warn("agent_chat.lead_avatar_upgrade_fallback", {
+          sessionId,
+          attempt,
+          helperModelId,
+          reason: generated.fallbackReason,
+          detail: generated.fallbackDetail,
+        });
+      }
+      const latestLead = sessionService.get(sessionId)?.lead;
+      if (!latestLead) return sessionService.get(sessionId);
+      // The person picked or edited the look while the model drew: theirs stays.
+      if (
+        !sameLeadLook(latestLead.avatar, started.avatar)
+        || (!typedPrompt && latestLead.avatar.manuallyCustomized && !existingLead.avatar.manuallyCustomized)
+      ) return sessionService.get(sessionId);
+      // An automatic drawing the model could not make is no upgrade over the
+      // current character. A later turn may try again, up to the cap.
+      if (options.automatic && generated.fromFallback) return sessionService.get(sessionId);
+      const { eyeColor, ...avatarWithoutEyeColor } = latestLead.avatar;
+      const color = generated.color ?? latestLead.avatar.color;
+      return writeSessionLead(sessionId, {
+        ...latestLead,
+        avatar: {
+          ...avatarWithoutEyeColor,
+          // An eye color is chosen against its body color.
+          ...(eyeColor && color === latestLead.avatar.color ? { eyeColor } : {}),
+          definition: generated.spec,
+          color,
+          generating: false,
+          // Drawn from a whole conversation once, by either route: no automatic redraw.
+          ...(options.automatic || (!storedPrompt && !generated.fromFallback && leadHasAvatarContext(personMessages))
+            ? { autoUpgradedAt: nowIso() }
+            : {}),
+        },
+      });
+    } finally {
+      const latestLead = sessionService.get(sessionId)?.lead;
+      if (latestLead?.avatar.generating) {
+        writeSessionLead(sessionId, { ...latestLead, avatar: { ...latestLead.avatar, generating: false } });
+      }
+    }
+  };
+
+  const generateLeadAvatar = (args: GenerateLeadAvatarArgs): Promise<TerminalSessionSummary | null> =>
+    runLeadAvatarGeneration(args);
+
+  /** Still the character a Lead starts with (or a catalog one), which nobody chose. */
+  const hasStarterLeadAvatar = (avatar: LeadAvatarConfig): boolean => {
+    if (avatar.manuallyCustomized || avatar.autoUpgradedAt) return false;
+    const definitionId = avatar.definition?.id;
+    return !definitionId || LEAD_AVATAR_PRESETS.some((preset) => preset.id === definitionId);
+  };
+
+  /** Leads Jev already chose a starter character for since this process started. */
+  const leadStartersPicked = new Set<string>();
+
+  /** Stage 1: Jev's quick pick of a catalog character and its color for the work so far. True when it changed. */
+  const pickStarterLeadAvatar = async (sessionId: string): Promise<boolean> => {
+    const row = sessionService.get(sessionId);
+    if (!jevDecide || !row?.lead || leadStartersPicked.has(sessionId) || !hasStarterLeadAvatar(row.lead.avatar)) return false;
+    const text = buildLeadAvatarTopic(row.title, leadPersonMessages(sessionId), 800);
+    if (!text) return false;
+    rememberBoundedId(leadStartersPicked, sessionId, 1_024);
+    const before = row.lead.avatar;
+    const picked = await pickLeadPresetWithJev({ text, decide: jevDecide });
+    const latest = sessionService.get(sessionId)?.lead;
+    if (!picked || !latest || !hasStarterLeadAvatar(latest.avatar) || !sameLeadLook(latest.avatar, before)) return false;
+    const { eyeColor: _eyeColor, ...avatar } = latest.avatar;
+    writeSessionLead(sessionId, {
+      ...latest,
+      avatar: {
+        ...avatar,
+        ...(picked.eyeColor ? { eyeColor: picked.eyeColor } : {}),
+        definition: picked.spec,
+        color: picked.defaultColor,
+      },
+    });
+    return true;
+  };
+
+  /** A new Lead is made before its first message; that message is the first thing to pick a character by. */
+  const pickStarterLeadAvatarSoon = (sessionId: string): void => {
+    if (!jevDecide || leadStartersPicked.has(sessionId) || !getSessionLead(sessionId)) return;
+    // After the message is in the history the pick reads.
+    queueMicrotask(() => {
+      if (serviceDisposed) return;
+      void pickStarterLeadAvatar(sessionId).catch((error) => {
+        logger.warn("agent_chat.lead_avatar_pick_failed", { sessionId, error: getErrorMessage(error) });
+      });
+    });
+  };
+
+  /**
+   * Stage 2: once the person has said enough to know the work, one custom
+   * avatar in the background. Succeeds once per Lead, retries a failed drawing
+   * on a later turn, and never draws over a look the person chose.
+   */
+  const maybeUpgradeLeadAvatar = (sessionId: string): void => {
+    const row = sessionService.get(sessionId);
+    const avatar = row?.lead?.avatar;
+    if (!avatar || avatar.manuallyCustomized || avatar.autoUpgradedAt || avatar.generating) return;
+    if ((leadAvatarUpgradeAttempts.get(sessionId) ?? 0) >= MAX_AUTO_UPGRADE_ATTEMPTS) return;
+    if (!leadHasAvatarContext(leadPersonMessages(sessionId))) return;
+    void runLeadAvatarGeneration({ sessionId, prompt: null }, { automatic: true }).catch((error) => {
+      logger.warn("agent_chat.lead_avatar_upgrade_failed", { sessionId, error: getErrorMessage(error) });
+    });
+  };
+
+  const setSessionLead = async (args: SetSessionLeadArgs): Promise<TerminalSessionSummary | null> => {
+    const sessionId = args.sessionId?.trim();
+    if (!sessionId) throw new Error("Session id is required.");
+    const previousLead = getSessionLead(sessionId);
+    // A new shape or color on a Lead that already has one is the person's own
+    // choice, which no automatic upgrade may replace.
+    const editedLook = Boolean(
+      previousLead && args.lead && !args.generateAvatar && !sameLeadLook(previousLead.avatar, args.lead.avatar),
+    );
+    const updated = writeSessionLead(sessionId, editedLook && args.lead
+      ? { ...args.lead, avatar: { ...args.lead.avatar, manuallyCustomized: true } }
+      : args.lead);
+    if (!updated) return null;
+    const parent = managedSessions.get(sessionId) ?? null;
+    if (args.lead) {
+      if (parent && !parent.deleted) {
+        for (const child of managedSessions.values()) {
+          if (child.deleted || child.session.spawnKind !== "subagent") continue;
+          if (child.session.orchestrationParentSessionId?.trim() !== sessionId) continue;
+          for (const req of collectPendingInputRequests(child)) {
+            if (!isMirrorableChildPendingInput(req)) continue;
+            const childItemId = pendingInputRequestItemId(req);
+            if (!childItemId) continue;
+            const mirroredId = mirroredChildCardItemId(child.session.id, childItemId);
+            const mirroredReq = buildMirroredChildCardRequest(child, { ...req, itemId: childItemId });
+            trackMirroredChildCardId(child.session.id, childItemId);
+            emitTransientChatEnvelope(sessionId, {
+              type: "approval_request",
+              itemId: mirroredId,
+              kind: req.kind === "approval" ? "command" : "tool_call",
+              requestKind: req.kind,
+              description: req.title ?? req.questions?.[0]?.question ?? waitingOnYouDescription(),
+              detail: { request: mirroredReq },
+            });
+          }
+        }
+        sessionService.notifyChanged?.(sessionId);
+      }
+      const typedPrompt = args.avatarPrompt?.trim() || null;
+      if (!previousLead || args.generateAvatar) {
+        // The caller already matched a character and showed it to the person: no second quick pick may swap it.
+        if (args.lead.avatar.definition && !args.generateAvatar && !typedPrompt) {
+          rememberBoundedId(leadStartersPicked, sessionId, 1_024);
+        }
+        const material = args.lead.avatar.material;
+        void (async () => {
+          // The catalog character shows at once. A drawing waits until there is
+          // something to draw: a prompt, a conversation, or at least a topic
+          // when nothing was picked.
+          const picked = !typedPrompt && await pickStarterLeadAvatar(sessionId);
+          const messages = leadPersonMessages(sessionId);
+          const automatic = !typedPrompt && leadHasAvatarContext(messages);
+          const topic = typedPrompt
+            || args.lead?.avatar.prompt
+            || buildLeadAvatarTopic(sessionService.get(sessionId)?.title, messages);
+          if (args.generateAvatar && topic && (typedPrompt || automatic || !picked)) {
+            await runLeadAvatarGeneration(
+              { sessionId, ...(typedPrompt ? { prompt: typedPrompt } : {}), material },
+              { automatic },
+            );
+            return;
+          }
+          const latest = getSessionLead(sessionId);
+          if (latest?.avatar.generating) {
+            writeSessionLead(sessionId, { ...latest, avatar: { ...latest.avatar, generating: false } });
+          }
+        })().catch((error) => {
+          logger.warn("agent_chat.lead_avatar_generate_failed", {
+            sessionId,
+            error: getErrorMessage(error),
+          });
+        });
+      }
+    } else {
+      if (parent) {
+        parent.leadWakeTurn = null;
+        // No longer a Lead: what waited for its turns goes as for any chat.
+        parentWakes.parentTurnEnded(sessionId);
+        for (const [childSessionId, tracked] of Array.from(mirroredChildCardIdsByChild.entries())) {
+          const child = managedSessions.get(childSessionId);
+          if (child && child.session.orchestrationParentSessionId?.trim() !== sessionId) continue;
+          for (const childItemId of tracked) {
+            emitTransientChatEnvelope(sessionId, {
+              type: "pending_input_resolved",
+              itemId: mirroredChildCardItemId(childSessionId, childItemId),
+              resolution: "cancelled",
+            });
+          }
+          mirroredChildCardIdsByChild.delete(childSessionId);
+        }
+        for (const [mirroredId, entry] of Array.from(externalMirroredChildCards.entries())) {
+          if (entry.parentSessionId !== sessionId) continue;
+          externalMirroredChildCards.delete(mirroredId);
+          emitTransientChatEnvelope(sessionId, {
+            type: "pending_input_resolved",
+            itemId: mirroredId,
+            resolution: "cancelled",
+          });
+        }
+        sessionService.notifyChanged?.(sessionId);
+      }
+    }
+    return updated;
+  };
+
+  /**
+   * `daex chat no-reply`: a Lead ends a background wake with nothing to tell
+   * the person. What it writes from here on is tagged `leadInternal`, and its
+   * `done` is `quiet`, which hides the whole turn by its id. What the turn
+   * already wrote is not rewritten: history merges the live ring with the
+   * transcript by payload (`envelopeDedupKey`), so a changed copy would show
+   * twice. Refused on a turn the person wrote in, and on one that already
+   * holds the final answer.
+   */
+  const markLeadTurnSilent = (args: { sessionId: string }): { silent: boolean; note?: string } => {
+    const sessionId = args.sessionId?.trim();
+    if (!sessionId) throw new Error("Session id is required.");
+    const managed = managedSessions.get(sessionId);
+    const lead = getSessionLead(sessionId);
+    if (!managed || managed.deleted || !lead) {
+      return { silent: false, note: "Not done: no-reply is only for a DAEX Lead's own chat." };
+    }
+    if (managed.session.status !== "active" && !runtimeMidTurn(managed)) {
+      return { silent: false, note: "Not done: no turn is running." };
+    }
+    if (!lead.quietBackgroundWakes) {
+      return { silent: false, note: "Not done: the user chose to see every wake of this Lead. Say what changed in one line." };
+    }
+    flushBufferedReasoning(managed);
+    flushBufferedText(managed, "interleave");
+    const wake = managed.leadWakeTurn;
+    if (!wake) {
+      return { silent: false, note: "Not done: the user wrote in this turn, so it needs a reply. Answer them in normal text." };
+    }
+    if (wake.silent) return { silent: true };
+    if (wake.replyChars >= LEAD_FINAL_REPLY_MIN_CHARS && countRunningCrew(sessionId) === 0) {
+      return {
+        silent: false,
+        note: "Not done: your crew is finished and this turn already holds your reply, so it stays visible. Do not repeat it; just end the turn.",
+      };
+    }
+    wake.silent = true;
+    return { silent: true };
+  };
+
+  const postLeadUserUpdate = (args: PostLeadUserUpdateArgs): { ok: boolean } => {
+    const sessionId = args.sessionId?.trim();
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    if (!sessionId) throw new Error("Session id is required.");
+    if (!text) throw new Error("Update text is required.");
+    const managed = ensureManagedSession(sessionId);
+    if (managed.leadWakeTurn) managed.leadWakeTurn.surfaced = true;
+    const turnId = activeTurnIdForManaged(managed);
+    commitChatEvent(managed, {
+      type: "text",
+      text,
+      ...(turnId ? { turnId } : {}),
+      metadata: { leadUserUpdate: true },
+    });
+    return { ok: true };
   };
 
   const relayedChildQuestionKeys = new Set<string>();
@@ -66587,15 +67173,34 @@ export function createAgentChatService(args: {
     // its idle reader's turn, and each reports.
     const stoppedByParent = options?.quietReport ?? (resultStatus === "stopped" && isStoppedByParent(child));
     const quiet = child.quietReport;
-    const quietProgress = quiet?.turnId === resolvedTurnId && quiet.parentId === parentSessionId
-      && source === "done" && resultStatus === "completed" && spawnKind === "subagent"
-      && !relinkNote && Boolean(assistantFinal?.trim()) && !raisedHandAnnotation
-      && !childRow?.attentionRequestedAt && child.asyncQuestions.size === 0
+    const alert = child.alertParent;
+    const alertArmed = Boolean(alert?.turnId === resolvedTurnId && alert.parentId === parentSessionId);
+    if (alert?.turnId === resolvedTurnId) delete child.alertParent;
+    const activeContinuation = reportContinuation(childSessionId);
+    const hasActiveBackgroundTasks = totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0;
+    const parentLead = getSessionLead(parentSessionId);
+    const isIntermediateTurn = source === "done"
+      && resultStatus === "completed"
+      && spawnKind === "subagent"
+      && !relinkNote
+      && !raisedHandAnnotation
+      && !childRow?.attentionRequestedAt
+      && child.asyncQuestions.size === 0
       && collectPendingInputRequests(child).length === 0
-      && reportContinuation(childSessionId) === quiet.continuation;
+      && (Boolean(activeContinuation) || hasActiveBackgroundTasks);
+    const explicitQuietProgress = quiet?.turnId === resolvedTurnId && quiet.parentId === parentSessionId
+      && isIntermediateTurn
+      && Boolean(assistantFinal?.trim())
+      && activeContinuation === quiet.continuation;
+    const leadMilestoneQuiet = parentLead?.childReportMode === "on_milestone" && isIntermediateTurn;
+    const quietProgress = !alertArmed && (explicitQuietProgress || leadMilestoneQuiet);
     if (quietProgress) spawnCompletion.quietProgress = true;
     if (quiet?.turnId === resolvedTurnId) delete child.quietReport;
-    const wakeText = composeChildWakeText({ childTitle, childSessionId, relinkNote, summary });
+    const effectiveSummary = alertArmed && alert?.reason?.trim()
+      ? `${LEAD_CHILD_ALERT_PREFIX}${alert.reason.trim()}]\n\n${summary}`
+      : summary;
+    if (effectiveSummary !== summary) spawnCompletion.summary = effectiveSummary;
+    const wakeText = composeChildWakeText({ childTitle, childSessionId, relinkNote, summary: effectiveSummary });
     const ctoPrNumber = takenOver ? null : readChildPullRequestNumber(child.session.completion, summary);
     const wake = routeCtoOrphanReport(child, {
       parentSessionId,
@@ -67328,7 +67933,7 @@ export function createAgentChatService(args: {
       return null;
     }
     const parentRow = sessionService.get(parentId);
-    if (!parentRow) return null;
+    if (!parentRow || isLeadSession(parentRow)) return null;
     if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
     if (!opts.allowCreateForCrossLane) return null;
     const isCrossLaneOrRemote = opts.childLaneId === null
@@ -75458,7 +76063,6 @@ export function createAgentChatService(args: {
         { readHint: managed.session.agentLaunched !== true },
       );
     const agentText = relayNote ? `${relayNote}\n\n${withoutMessageSourceNote(trimmed)}` : trimmed;
-
     // Recheck after the send's async preflight. A second question can
     // open while a deferred note waits on lane or account setup.
     assertChildNoteReady(managed, metadata);
@@ -75624,6 +76228,12 @@ export function createAgentChatService(args: {
       : null;
     const shouldInjectLaneScreenDirective = laneScreenDirectiveKey != null
       && managed.deliveredDirectiveKeys.laneScreen !== laneScreenDirectiveKey;
+    // A Lead's job, on the first turn after it is promoted, its thread is
+    // replaced or its context compacted. A cloud VM has no `daex` to run it with.
+    const lead = personalSession || cursorCloudTurn ? null : getSessionLead(sessionId);
+    const leadPrompt = lead ? buildLeadPrompt({ silentWakes: lead.quietBackgroundWakes }) : null;
+    const leadPromptKey = leadPrompt ? directiveTextFingerprint(leadPrompt) : null;
+    const shouldInjectLeadPrompt = leadPromptKey != null && managed.deliveredDirectiveKeys.leadPrompt !== leadPromptKey;
     // A Devin Cloud turn runs on a Devin VM: every directive below describes
     // this machine (its worktree path, the `ade` CLI, computer use) and none of
     // it exists there. Its only framing is the branch pin `runAcpTurn` adds.
@@ -75657,6 +76267,9 @@ export function createAgentChatService(args: {
       }
       if (laneScreenDirectiveKey == null && managed.deliveredDirectiveKeys.laneScreen != null) {
         revokedEpochDirectives.push("laneScreen");
+      }
+      if (leadPromptKey == null && managed.deliveredDirectiveKeys.leadPrompt != null) {
+        revokedEpochDirectives.push("leadPrompt");
       }
     }
     const expandedSlashCommandPrompt = providerSlashCommand && !personalSession
@@ -75706,6 +76319,8 @@ export function createAgentChatService(args: {
             ? laneScreenDirective
             : null,
           shouldInjectLaneDevicesDirective ? laneDevices.directive : null,
+          shouldInjectLeadPrompt ? leadPrompt : null,
+          lead ? leadWakeNoteFor(managed, metadata) : null,
           ...revokedEpochDirectives.map(buildEpochDirectiveRevocation),
           contextAttachmentPrompt || null,
         ]);
@@ -75775,6 +76390,7 @@ export function createAgentChatService(args: {
             ...(shouldInjectComputerUseDirective ? { computerUse: computerUseDirectiveKey } : {}),
             ...(shouldInjectLaneDevicesDirective ? { laneDevices: laneDevices.key } : {}),
             ...(shouldInjectLaneScreenDirective ? { laneScreen: laneScreenDirectiveKey } : {}),
+            ...(shouldInjectLeadPrompt ? { leadPrompt: leadPromptKey } : {}),
           },
       revokedEpochDirectives,
       providerSlashCommand: personalSession ? false : providerSlashCommand === true,
@@ -85858,6 +86474,12 @@ export function createAgentChatService(args: {
    * waits for (`noteCtoRunningWork`).
    */
   const endCtoTurnQuietly = (args: { sessionId: string }): { quiet: boolean; note?: string } => {
+    // A Lead that has the tool means the same by it as `daex chat no-reply`.
+    const lead = managedSessions.get(args.sessionId.trim());
+    if (lead && lead.session.identityKey !== "cto" && getSessionLead(lead.session.id)) {
+      const outcome = markLeadTurnSilent({ sessionId: lead.session.id });
+      return { quiet: outcome.silent, ...(outcome.note ? { note: outcome.note } : {}) };
+    }
     const turn = runningCtoTurn(args.sessionId, "noReply");
     if ("note" in turn) return { quiet: false, note: turn.note };
     flushBufferedText(turn.managed, "interleave");
@@ -88155,7 +88777,11 @@ export function createAgentChatService(args: {
       const usesProviderDefault = normalizedKind === "auto" || ctoIdentityTarget;
       let dispatchMode: ActiveTurnSendMode;
       if (isSpawnCompletion) {
+        // Never into a Lead's running turn: it would cut the reply it is
+        // writing. The batcher holds reports for it; this covers one that
+        // raced a turn's start, and a child's question.
         dispatchMode = !cursorCloud
+          && !getSessionLead(sessionId)
           && supportsActiveTurnDispatchMode(managed.session.provider, "inline")
           ? "inline"
           : "queue";
@@ -111357,6 +111983,11 @@ ${schedule.prompt}`
     setSpawnKind,
     readSpawnLineage,
     requestQuietReport,
+    requestAlertParent,
+    setSessionLead,
+    generateLeadAvatar,
+    postLeadUserUpdate,
+    markLeadTurnSilent,
     setParent,
     dismissSubagentTakeoverPrompt,
     reconcileThreadPointerFromRedundantSources,

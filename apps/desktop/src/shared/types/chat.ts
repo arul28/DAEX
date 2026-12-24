@@ -29,6 +29,7 @@ import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
+import type { LeadAvatarMaterial, SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
@@ -1771,6 +1772,10 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
    * rather than assigning new work, so it never reassigns ownership of a
    * spawned child's current mission. */
   hostContinuation?: AgentChatHostContinuationMetadata;
+  /** Set by the host when a DAEX Lead runs a background/relayed wake in quiet intercom mode. */
+  leadInternal?: boolean;
+  /** Set by the host when a DAEX Lead publishes an explicit user-facing update (`chat.leadUpdate`). */
+  leadUserUpdate?: boolean;
   /** Marks a request the user spoke in a Codex voice conversation. */
   voiceInput?: { realtimeSessionId: string };
   /** Marks a message a side chat sent to its main chat because the user asked it to. */
@@ -2087,6 +2092,7 @@ export type AgentChatEvent =
       userReaction?: ChatReactionEmoji;
       /** Renderer-folded: the person's active reactions on specific parts of this CTO message. */
       partReactions?: ChatAssistantPartReaction[];
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "tool_call";
@@ -2104,6 +2110,7 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "tool_result";
@@ -2148,6 +2155,7 @@ export type AgentChatEvent =
       /** Grep or Glob hit its time limit, so more matches may exist. */
       searchTimedOut?: boolean;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "file_change";
@@ -2206,6 +2214,7 @@ export type AgentChatEvent =
       itemId?: string;
       summaryIndex?: number;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "approval_request";
@@ -8533,6 +8542,11 @@ export type AgentChatSetParentArgs = {
    * parent is gone. Never taken from the caller.
    */
   actingAgentSessionId?: string;
+  /**
+   * Host-only internal flag used when graduating a project Lead to a bots-scope
+   * Scout so live project children can be re-parented across scopes immediately.
+   */
+  allowExternalParent?: boolean;
 };
 
 export type AgentChatDismissSubagentTakeoverPromptArgs = {
@@ -8935,4 +8949,23 @@ export type AgentChatOpenBundleResult = {
   projectConfig?: ProjectConfigSnapshot;
   slashCommands?: AgentChatSlashCommand[];
   threadComments?: ChatThreadComment[];
+};
+
+export type SetSessionLeadArgs = {
+  sessionId: string;
+  lead: SessionLeadConfig | null;
+  generateAvatar?: boolean;
+  avatarPrompt?: string | null;
+};
+
+export type GenerateLeadAvatarArgs = {
+  sessionId: string;
+  prompt?: string | null;
+  color?: string | null;
+  material?: LeadAvatarMaterial | null;
+};
+
+export type PostLeadUserUpdateArgs = {
+  sessionId: string;
+  text: string;
 };

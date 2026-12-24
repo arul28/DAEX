@@ -34,6 +34,7 @@ import { getErrorMessage, isRecord } from "../shared/utils";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { cloudLaneLaunchOutcomes, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
+import { withCloudParentGrant, type CloudLaneLaunchParents } from "./cloudLaunchParentGrant";
 import { BRAND } from "../../../shared/brand";
 
 /** The creator's deps a brain fills in with no desktop window. */
@@ -72,6 +73,13 @@ let transport: CloudLaneLaunchMachineTransport | null = null;
 
 export function setCloudLaneLaunchTransport(next: CloudLaneLaunchMachineTransport | null): void {
   transport = next;
+}
+
+let parents: CloudLaneLaunchParents | null = null;
+
+/** Set before the transport, so a launch resumed at start already finds the chat it belongs to. */
+export function setCloudLaneLaunchParents(next: CloudLaneLaunchParents | null): void {
+  parents = next;
 }
 
 /** Only a process with the transport (`ade serve`) owns launches: any other would resume the same records a second time. */
@@ -156,7 +164,7 @@ export type CloudLaneLaunchBrainHost = {
     caller: CloudLaneLaunchCaller;
   }): Promise<{ status: CloudLaneLaunchStatus; created: boolean }>;
   /** `deleteComputer`: the person's choice to delete work someone did on the computer; without it such a computer is kept. */
-  cancel(launchId: string, options?: { deleteComputer?: boolean }): Promise<CloudLaneLaunchStatus | null>;
+  cancel(launchId: string, options?: { deleteComputer?: boolean; byParent?: boolean }): Promise<CloudLaneLaunchStatus | null>;
 };
 
 export function createCloudLaneLaunchBrainHost(deps: {
@@ -176,6 +184,8 @@ export function createCloudLaneLaunchBrainHost(deps: {
   const countOutcome = cloudLaneLaunchOutcomes(deps.analytics, "api");
   /** Who asked, per launch, for this process only: after a restart only the record's chat is known. */
   const callers = new Map<string, CloudLaneLaunchCaller>();
+  /** Launches their own parent chat cancelled: it needs no report of that. */
+  const cancelledByParent = new Set<string>();
 
   const requireTransport = (): CloudLaneLaunchMachineTransport => {
     if (!transport) throw new Error(NO_TRANSPORT);
@@ -214,7 +224,16 @@ export function createCloudLaneLaunchBrainHost(deps: {
     // Nobody here listens for events (the CLI reads `status`), except the outcome count.
     emit: (event: ChatLaunchEvent) => {
       countOutcome(event);
-      if (event.type === "launch-removed") callers.delete(event.launchId);
+      if (event.type === "launch-removed") {
+        callers.delete(event.launchId);
+        cancelledByParent.delete(event.launchId);
+        return;
+      }
+      try {
+        parents?.launchChanged(event.launch, cancelledByParent.has(event.launch.launchId));
+      } catch (error) {
+        logger.warn("cloud_lane_launch.parent_update_failed", { launchId: event.launch.launchId, error: getErrorMessage(error) });
+      }
     },
     creator: deps.base,
     ...(deps.updateChannel ? { updateChannel: deps.updateChannel } : {}),
@@ -303,13 +322,23 @@ export function createCloudLaneLaunchBrainHost(deps: {
       const known = Boolean(launchId) && service.owns(launchId);
       // A repeat keeps the first start's caller.
       if (!known || !callers.has(launchId)) callers.set(launchId, input.caller);
+      // A chat's own child, exactly as `machines.call` decides it; any other parent named is dropped.
+      const parentChat = input.caller.chatSessionId;
+      const link = !known && parents && parentChat && input.args.chat?.create.orchestrationParentSessionId === parentChat
+        ? await parents.link({ launchId, parentChatSessionId: parentChat, permissionLevel: input.caller.permissionLevel, args: input.args })
+          .catch((error: unknown) => {
+            logger.warn("cloud_lane_launch.parent_link_failed", { launchId, error: getErrorMessage(error) });
+            return null;
+          })
+        : null;
       try {
-        let launch = await service.start({ args: input.args, originUrl: input.originUrl, madeByChat: input.madeByChat, madeByAgent: input.madeByAgent ?? null });
+        let launch = await service.start({ args: withCloudParentGrant(input.args, link), originUrl: input.originUrl, madeByChat: input.madeByChat, madeByAgent: input.madeByAgent ?? null });
         // The same command again retries a launch that failed.
         // An unattended agent's retry whose limits now hold it at Small says so ("capped").
         if (known && launch.phase === "failed") {
           launch = (await service.retry({ launchId: launch.launchId }, { sizeChoice: input.args.cloud?.sizeChoice })) ?? launch;
         }
+        link?.started(launch);
         return { status: statusOf(launch), created: !known };
       } catch (error) {
         if (!known) callers.delete(launchId);
@@ -319,6 +348,7 @@ export function createCloudLaneLaunchBrainHost(deps: {
 
     async cancel(launchId, options) {
       if (!service.owns(launchId)) return null;
+      if (options?.byParent) cancelledByParent.add(launchId);
       const launch = await service.cancel({ launchId, ...(options?.deleteComputer ? { deleteComputer: true } : {}) });
       return launch ? statusOf(launch) : null;
     },

@@ -533,6 +533,8 @@ export const IPC = {
   sessionsUpdateWorkGroup: "ade.sessions.updateWorkGroup",
   sessionsDissolveWorkGroup: "ade.sessions.dissolveWorkGroup",
   sessionsListWorkGroups: "ade.sessions.listWorkGroups",
+  sessionsSetLead: "ade.sessions.setLead",
+  sessionsGenerateLeadAvatar: "ade.sessions.generateLeadAvatar",
   // A Work-board drag: the lifecycle write plus the host-authored message the
   // agent reacts to, and the 5s reversal for both.
   sessionsMoveOnBoard: "ade.sessions.moveOnBoard",
@@ -633,6 +635,7 @@ export const IPC = {
   /** Window to main: per-window chat event stream filter (`{ wildcard, sessionIds }`), fail-open until set. */
   chatEventSubscriptions: "ade.agentChat.eventSubscriptions",
   agentChatUpdateSession: "ade.agentChat.updateSession",
+  agentChatPostLeadUserUpdate: "ade.agentChat.postLeadUserUpdate",
   agentChatRegenerateSessionMetadata: "ade.agentChat.regenerateSessionMetadata",
   agentChatCreateEventWait: "ade.agentChat.eventWait.create",
   agentChatListEventWaits: "ade.agentChat.eventWait.list",

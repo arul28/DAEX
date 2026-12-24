@@ -18,6 +18,10 @@ struct WorkSessionSettingsSheet: View {
   @State var selectedReasoningEffort: String
   @State var selectedRuntimeMode: String
   @State var selectedCodexFastMode: Bool
+  @State var initialLead: SessionLeadConfig?
+  @State var isLeadEnabled: Bool
+  @State var leadDraft: LeadAvatarDraft
+  @State var leadAvatarGenerating = false
   @State var busy = false
   @State var errorMessage: String?
 
@@ -25,6 +29,7 @@ struct WorkSessionSettingsSheet: View {
     sessionId: String,
     laneName: String,
     summary: AgentChatSessionSummary,
+    lead: SessionLeadConfig? = nil,
     onSaved: @escaping @MainActor () async -> Void
   ) {
     self.sessionId = sessionId
@@ -36,6 +41,12 @@ struct WorkSessionSettingsSheet: View {
     _selectedReasoningEffort = State(initialValue: summary.reasoningEffort ?? "")
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
+    let resolvedInitialLead = lead
+      ?? SyncService.shared?.localSession(id: sessionId)?.lead
+      ?? SyncService.shared?.remoteMachineRosterChat(sessionId: sessionId)?.lead
+    _initialLead = State(initialValue: resolvedInitialLead)
+    _isLeadEnabled = State(initialValue: resolvedInitialLead != nil)
+    _leadDraft = State(initialValue: LeadAvatarDraft(lead: resolvedInitialLead, seed: leadAvatarSeed(title: summary.title, sessionId: sessionId)))
   }
 
   var selectedModel: AgentChatModelInfo? {
@@ -257,6 +268,52 @@ struct WorkSessionSettingsSheet: View {
                     runtimeCard(option: option, isSelected: selectedRuntimeMode == option.id)
                   }
                   .buttonStyle(.plain)
+                }
+              }
+            }
+          }
+
+          if syncService.supportsLeadActions(sessionId: sessionId) || isLeadEnabled {
+            ADEKitCard(title: "DAEX Lead") {
+              VStack(alignment: .leading, spacing: 12) {
+                if isLeadEnabled {
+                  WorkLeadEditorFields(
+                    seed: leadAvatarSeed(title: summary.title, sessionId: sessionId),
+                    draft: $leadDraft,
+                    isGenerating: leadAvatarGenerating,
+                    // Not tied to the view: closing the sheet leaves the machine drawing.
+                    onRegenerate: canGenerateLeadAvatar
+                      ? { Task { await regenerateLeadAvatarFromSettings() } }
+                      : nil
+                  )
+                  Button(role: .destructive) {
+                    ADEHaptics.light()
+                    isLeadEnabled = false
+                  } label: {
+                    Label("Demote from Lead", systemImage: "arrow.down.circle")
+                      .font(.subheadline.weight(.semibold))
+                      .frame(maxWidth: .infinity)
+                      .padding(.vertical, 8)
+                  }
+                  .buttonStyle(.bordered)
+                  .tint(ADEColor.danger)
+                } else {
+                  VStack(alignment: .leading, spacing: 10) {
+                    Text("A Lead runs other chats for you, keeps them together under one avatar, and tells you what matters.")
+                      .font(.caption)
+                      .foregroundStyle(ADEColor.textSecondary)
+                    Button {
+                      ADEHaptics.light()
+                      isLeadEnabled = true
+                    } label: {
+                      Label("Promote to Lead", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ADEColor.accent)
+                  }
                 }
               }
             }

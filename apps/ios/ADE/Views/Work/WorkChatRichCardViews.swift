@@ -2,6 +2,61 @@ import SwiftUI
 import UIKit
 import AVKit
 
+/// Compact collapsible row for DAEX Lead quiet background wake activity (`metadata.leadInternal == true`).
+struct WorkLeadInternalActivityRow: View {
+  let text: String
+  let role: String
+  @State private var expanded = false
+
+  private var summaryLine: String {
+    let first = text
+      .split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .first(where: { !$0.isEmpty }) ?? ""
+    if first.isEmpty {
+      return role == "user" ? "Lead background wake" : "Lead internal note"
+    }
+    return String(first.prefix(96))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        expanded.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "sparkles")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+          Text(expanded ? "Lead background activity" : summaryLine)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+          Spacer(minLength: 4)
+          Image(systemName: expanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      }
+      .buttonStyle(.plain)
+
+      if expanded {
+        Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 10)
+          .padding(.bottom, 6)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 /// Tool results longer than this threshold collapse to the first N characters
 /// with a "Show all (N chars)" toggle so the transcript stays scannable.
 /// Matches the desktop `TOOL_RESULT_TRUNCATE_LIMIT` in
@@ -3746,6 +3801,10 @@ struct WorkChatInfoDetailsSheet: View {
   /// Child chats in another lane that report back (`WorkChatChildRoster.managedIds`):
   /// their rows go under Managing, not Subagents.
   var managedChildIds: Set<String> = []
+  /// Optional DAEX Lead configuration for this chat, used to enrich the Managing section.
+  var leadConfig: SessionLeadConfig? = nil
+  /// Optional lane display names keyed by managed child session id.
+  var managedLaneNamesById: [String: String] = [:]
   let scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]
   let scheduledWorkPaused: Bool
   let nextWakeAt: String?
@@ -3800,6 +3859,8 @@ struct WorkChatInfoDetailsSheet: View {
     sessionId: String,
     subagentSnapshots: [WorkSubagentSnapshot],
     managedChildIds: Set<String> = [],
+    leadConfig: SessionLeadConfig? = nil,
+    managedLaneNamesById: [String: String] = [:],
     scheduledWorkSnapshots: [WorkScheduledWorkSnapshot],
     scheduledWorkPaused: Bool,
     nextWakeAt: String?,
@@ -3833,6 +3894,8 @@ struct WorkChatInfoDetailsSheet: View {
     self.sessionId = sessionId
     self.subagentSnapshots = subagentSnapshots
     self.managedChildIds = managedChildIds
+    self.leadConfig = leadConfig
+    self.managedLaneNamesById = managedLaneNamesById
     self.scheduledWorkSnapshots = scheduledWorkSnapshots
     self.scheduledWorkPaused = scheduledWorkPaused
     self.nextWakeAt = nextWakeAt
@@ -3894,6 +3957,7 @@ struct WorkChatInfoDetailsSheet: View {
     subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty
       && sourceRefs.isEmpty && omittedSourceRefCount == 0
       && taskList == nil && proof.isEmpty
+      && !(leadConfig != nil && sections.contains(.agents))
   }
 
   private var nextWakeLabel: String? {
@@ -4135,8 +4199,38 @@ struct WorkChatInfoDetailsSheet: View {
                 }
               }
             }
-            if !managed.isEmpty {
+            if let leadConfig, sections.contains(.agents) {
               infoSection(first: taskList == nil && subagents.isEmpty) {
+                HStack(spacing: 10) {
+                  LeadAvatarView(
+                    lead: leadConfig,
+                    seed: sessionId,
+                    appearance: managedPartition.active.contains(where: { $0.status == .running }) ? .working : .resting,
+                    size: 32,
+                    animated: false
+                  )
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text("DAEX Lead")
+                      .font(.subheadline.weight(.semibold))
+                      .foregroundStyle(ADEColor.textPrimary)
+                    Text("Coordinates other chats")
+                      .font(.caption2)
+                      .foregroundStyle(ADEColor.textMuted)
+                  }
+                  Spacer(minLength: 0)
+                  if !managed.isEmpty {
+                    Text("\(managed.count) crew")
+                      .font(.caption2.monospacedDigit().weight(.semibold))
+                      .foregroundStyle(ADEColor.accent)
+                      .padding(.horizontal, 8)
+                      .padding(.vertical, 3)
+                      .background(ADEColor.accent.opacity(0.12), in: Capsule())
+                  }
+                }
+              }
+            }
+            if !managed.isEmpty {
+              infoSection(first: taskList == nil && subagents.isEmpty && leadConfig == nil) {
                 section(
                   style: .managing,
                   foldedCount: workChatInfoFoldedCount(managedPartition),
@@ -4153,7 +4247,25 @@ struct WorkChatInfoDetailsSheet: View {
                   clearedCount: managedPartition.clearedCount,
                   allClear: managedPartition.active.isEmpty && managedPartition.earlier.isEmpty && managedPartition.clearedCount > 0
                 ) {
-                  scalableSectionBody(title: "Managing", sectionKey: "managing", spacing: 2, partition: managedPartition, visible: visibleManaged) { snapshot, _ in subagentRow(snapshot) }
+                  scalableSectionBody(title: "Managing", sectionKey: "managing", spacing: 2, partition: managedPartition, visible: visibleManaged) { snapshot, _ in
+                    VStack(alignment: .leading, spacing: 2) {
+                      subagentRow(snapshot)
+                      if let childId = workChatInfoChildSessionId(snapshot),
+                         let laneLabel = managedLaneNamesById[childId],
+                         !laneLabel.isEmpty {
+                        HStack(spacing: 4) {
+                          Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9, weight: .semibold))
+                          Text(laneLabel)
+                            .font(.caption2)
+                            .lineLimit(1)
+                        }
+                        .foregroundStyle(ADEColor.textMuted)
+                        .padding(.leading, 26)
+                        .padding(.bottom, 2)
+                      }
+                    }
+                  }
                 }
               }
             }
