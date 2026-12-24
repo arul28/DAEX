@@ -5472,6 +5472,8 @@ type ShownTurnBeforeRuntime = {
   turnId: string;
   /** A Stop (or a delete) ended the turn during the start. */
   stopped: boolean;
+  /** A message waits for the start to settle. */
+  messageWaits?: boolean;
   /** Resolves once the start settles (`settleTurnShownBeforeRuntime`), stopped or not. */
   settled: Promise<void>;
   release: () => void;
@@ -30133,6 +30135,7 @@ export function createAgentChatService(args: {
       entry = turnsShownBeforeRuntime.get(sessionId)
     ) {
       logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: entry.turnId });
+      entry.messageWaits = true;
       await entry.settled;
     }
   };
@@ -30167,7 +30170,9 @@ export function createAgentChatService(args: {
     const refuseIfChatEnded = chatEndCheck(managedSessions.get(sessionId));
     logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: turnsShownBeforeRuntime.get(sessionId)?.turnId });
     while (hasTurnStartInFlight(sessionId, excludeToken)) {
-      await Promise.race([(turnsShownBeforeRuntime.get(sessionId) ?? pendingTurnStarts.get(sessionId))?.settled, sleepMs(100)]);
+      const shown = turnsShownBeforeRuntime.get(sessionId);
+      if (shown) shown.messageWaits = true;
+      await Promise.race([(shown ?? pendingTurnStarts.get(sessionId))?.settled, sleepMs(100)]);
       refuseIfChatEnded();
       if (queueClearsAtStart !== undefined && queueClearsOf(sessionId) !== queueClearsAtStart) {
         throw new AdeExpectedError(STOPPED_BEFORE_MESSAGE, "user");
@@ -41281,9 +41286,22 @@ export function createAgentChatService(args: {
           // Codex answers `{}` and names the turn in the `turn/started` that
           // follows, which takes it as this chat's turn (0.177).
           const giveUpAt = performance.now() + CODEX_SHELL_TURN_START_TIMEOUT_MS;
-          while (runtime.awaitingTurnStart && managed.runtime === runtime && performance.now() < giveUpAt) await sleepMs(10);
+          // After a Stop, a message that waits for this start waits no longer than for any Stop.
+          const stopHoldsMessage = () => runtime.stopRequestedDuringTurnStart
+            && turnsShownBeforeRuntime.get(managed.session.id)?.messageWaits === true;
+          let messageWaitEndsAt = Infinity;
+          while (runtime.awaitingTurnStart && managed.runtime === runtime && performance.now() < Math.min(giveUpAt, messageWaitEndsAt)) {
+            if (messageWaitEndsAt === Infinity && stopHoldsMessage()) messageWaitEndsAt = performance.now() + STOP_WAIT_LIMIT_MS;
+            await sleepMs(10);
+          }
           if (runtime.awaitingTurnStart) {
             if (managed.runtime !== runtime) throw new Error("Codex stopped before the command started.");
+            if (stopHoldsMessage()) {
+              // With its process, or a late `turn/started` would pass for the waiting message's turn.
+              markDispatched();
+              endStoppedCodexTurn(managed, runtime, null, "Interrupted by user; Codex did not name the command's turn");
+              return;
+            }
             runtime.awaitingTurnStart = false;
             completeInlineCodexSlash(runtime.stopRequestedDuringTurnStart
               ? "Codex did not say which turn runs this command, so Stop could not end it. It can still be running."
