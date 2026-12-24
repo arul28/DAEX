@@ -820,12 +820,14 @@ armed for restart.
   or is refused back to its sender where an active chat refuses it (Copilot,
   Muse). It never runs alongside the first turn or loses its text.
 - **A Stop ends its own message, and the next message is answered once.** A
-  Codex start is a shown turn too: a Stop before Codex has the message ends the
-  turn and `turn/start` is never sent; a Stop while Codex takes it interrupts
-  that turn, and the next message waits until it has ended. After a Stop, Claude
-  still sends the rest of the stopped message and one `result` that names it.
-  `claudeMessageOwner` keeps both out of the next turn, and it holds text with
-  no name until Claude says whose it is. A new message waits for a Stop that
+  Stop turns a Codex start into a shown turn: before Codex has the message, the
+  turn ends and `turn/start` is never sent; while Codex takes it, that turn is
+  interrupted, and the next message waits until it has ended. With no Stop, a
+  second message is still steered, queued or refused as during any Codex turn.
+  After a Stop, Claude still sends the rest of the stopped message and one
+  `result`, which names the message Claude worked on: the first one or a steer.
+  `claudeMessageOwner` keeps both out of the next turn. It holds text with no
+  name until Claude says whose it is, for 10 seconds at most. A new message waits for a Stop that
   still runs (`waitForRunningStop`, 10 s at most).
   A Stop while a cloud computer still fetches the provider's sign-in ends the
   message for every agent (`endSendStoppedAtSignIn`).

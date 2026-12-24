@@ -743,13 +743,15 @@ describe("a Stop, and the next message at once", () => {
     expect(written("status").filter((event) => event.turnStatus === "started")).toHaveLength(1);
   });
 
-  it.each(["comes late", "never comes", "comes without a name"])("Claude: the next answer is whole when the stopped message's result %s", async (result) => {
+  /** A Claude chat whose stream the test writes, stopped after it said "one. " and before Claude sent the rest. */
+  const stoppedClaude = async (options: { steer?: boolean } = {}) => {
     const queue: object[] = [];
     let wake = () => {};
     const emit = (...messages: object[]) => { queue.push(...messages); wake(); };
     let streams = 0;
+    const send = vi.fn(async (_message: string | { uuid?: string }) => undefined);
     vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
-      send: vi.fn().mockResolvedValue(undefined),
+      send,
       stream: vi.fn(() => (async function* () {
         streams += 1;
         yield { type: "system", subtype: "init", session_id: "sdk-stop", slash_commands: [] };
@@ -763,33 +765,70 @@ describe("a Stop, and the next message at once", () => {
       sessionId: "sdk-stop",
       setPermissionMode: vi.fn().mockResolvedValue(undefined),
     } as never);
-    const { service, sessionId, written, ends } = await stopChat({ provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    const chat = await stopChat({ provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" });
+    const { service, sessionId, written } = chat;
     const idOf = (text: string) => written("user_message").find((event) => event.text === text)?.messageId;
     const says = (text: string, owner?: string) => ({
       type: "stream_event", ...(owner ? { user_message_uuid: owner } : {}),
       event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
     });
-    const shown = () => written("text").map((event) => event.text).join("");
-    const ended = (owner?: string, stopped = false) => ({
+    const ended = (owner?: string, how: "whole" | "steered" | "stopped" = "whole") => ({
       type: "result", ...(owner ? { user_message_uuid: owner } : {}), usage: { input_tokens: 1, output_tokens: 1 },
-      ...(stopped ? { subtype: "error_during_execution", is_error: true, errors: [], terminal_reason: "aborted_streaming" } : { subtype: "success", is_error: false }),
+      ...(how === "stopped" ? { subtype: "error_during_execution", is_error: true, errors: [] } : { subtype: "success", is_error: false }),
+      ...(how === "whole" ? {} : { terminal_reason: "aborted_streaming" }),
     });
-
+    const shown = () => written("text").map((event) => event.text).join("");
     await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
     emit(says("one. ", idOf("first")));
     await vi.waitFor(() => expect(shown()).toBe("one. "));
+    // A steer that interrupts ends the first message; Claude then works on, and names, the steer.
+    let stopped = idOf("first");
+    if (options.steer) {
+      await service.steer({ sessionId, text: "steer", dispatchMode: "interrupt" });
+      emit(ended(stopped, "steered"));
+      stopped = send.mock.calls.flatMap(([message]) => typeof message === "string" ? [] : [message.uuid]).at(-1);
+      emit(says("steered. ", stopped));
+      await vi.waitFor(() => expect(shown()).toBe("one. steered. "));
+    }
     // The stopped turn still waits for Claude's next message when the new one starts.
     await service.interrupt({ sessionId });
     await service.sendMessage({ sessionId, text: "second" }, { awaitDispatch: true });
-    const second = idOf("second");
-    if (result === "comes late") emit(says("one, again", idOf("first")), says("more of one"), ended(idOf("first"), true));
-    else emit({ type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } });
+    return { ...chat, emit, says, ended, shown, first: stopped, second: idOf("second") };
+  };
+  const interruptedNote = { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } };
+
+  // Each order is one that a real Claude 2.1 sent (recorded 2026-12-23), or an older Claude that names nothing.
+  it.each([
+    "comes late", "comes late and names a steer", "never comes", "comes without a name", "never comes, and the new turn's result names a steer",
+  ])("Claude: the next answer is whole when the stopped message's result %s", async (result) => {
+    const { service, sessionId, written, ends, emit, says, ended, shown, first, second } = await stoppedClaude({ steer: result.endsWith("names a steer") && result.startsWith("comes") });
+    if (result.startsWith("comes late")) emit(says("one, again", first), says("more of one"), ended(first, "stopped"), { type: "command_lifecycle", state: "started", command_uuid: second });
+    else emit(interruptedNote);
     if (result === "comes without a name") emit(says("two"), says(" and more"), ended());
+    else if (result.startsWith("never comes, ")) emit(says("two"), says(" and more"), ended("a-steer-that-joined-the-turn"));
     else emit(says("two"), says(" and more", second), ended(second));
 
     await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
-    expect(shown()).toBe("one. two and more");
+    expect(shown().replace("steered. ", "")).toBe("one. two and more");
     expect(written("error")).toEqual([]);
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
+  });
+
+  it("Claude: text with no name shows after 10 s, and a late result still ends nothing", async () => {
+    const { ends, emit, says, ended, shown, first, second } = await stoppedClaude();
+    vi.useFakeTimers();
+    try {
+      emit(interruptedNote, says("two"));
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(shown()).toBe("one. ");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(shown()).toBe("one. two");
+      emit(ended(first, "stopped"), says(" and more"), ended(second));
+      await vi.advanceTimersByTimeAsync(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(ends()).toEqual(["interrupted", "completed"]));
+    expect(shown()).toBe("one. two and more");
   });
 });
