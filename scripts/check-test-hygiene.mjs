@@ -311,7 +311,7 @@ function findCallParen(source, i) {
  * of an array literal in the same file. Infinity for a table this cannot read.
  */
 function countTableRows(source, open) {
-  const literal = matchAt(/\((?:\s|\/\/.*|\/\*[\s\S]*?\*\/)*(?=\[)/y, source, open);
+  const literal = matchAt(/\((?:\s|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)*(?=\[)/y, source, open);
   if (literal) return readGroup(source, open + literal[0].length).items;
   const name = matchAt(/\(\s*([A-Za-z_$][\w$]*)\s*\)/y, source, open)?.[1];
   const declared = name && new RegExp(`\\bconst\\s+${name.replaceAll("$", "\\$")}(?![\\w$])`).exec(source);
