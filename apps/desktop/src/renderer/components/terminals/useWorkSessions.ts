@@ -11,6 +11,7 @@ import {
   oldestSettledSessionCursor,
   settledRoomFor,
 } from "../../../shared/sessionPagination";
+import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
@@ -948,12 +949,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   }, [rawCrossMachineSlices]);
   const chatLaunchRowSources = useLaunchesWithoutUpstream(useChatLaunchRowSources());
   // A launch pinned to another machine routes its chat there from the first
-  // frame, before that machine's slice lists the session. Once a list has shown
-  // the chat (`bridgeRetired`), its lane can move, so the launch stops deciding.
+  // frame, before that machine's slice lists the session. After a launch is done
+  // and a list has shown its chat (`bridgeRetired`), the lane can move, so the
+  // launch stops deciding.
   const launchPins = useMemo(() => {
     const pins = new Map<string, OpenProjectBinding>();
     for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
-      if (!binding || !snapshot.sessionId || bridgeRetired || binding.key === activeBindingKey) continue;
+      if (!binding || !snapshot.sessionId || binding.key === activeBindingKey) continue;
+      if (bridgeRetired && !isChatLaunchPending(snapshot)) continue;
       pins.set(snapshot.sessionId, binding);
     }
     return pins.size > 0 ? pins : null;
