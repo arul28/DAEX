@@ -1642,10 +1642,13 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * computer, sync the account registry on a short bounded cadence (2s, up to
    * 3 min for asks, or up to 15 min while a person's start is held and its
    * launch is still alive) instead of waiting up to 30s for background sync.
+   * After that a person's message whose scout has its chat is tried once a
+   * minute: nothing else may happen there, and newer messages wait behind it.
    */
   const DEFERRED_FAST_SYNC_MS = 2_000;
   const DEFERRED_FAST_SYNC_MAX_MS = 3 * 60_000;
   const DEFERRED_START_FAST_SYNC_MAX_MS = 15 * 60_000;
+  const DEFERRED_SLOW_RETRY_MS = 60_000;
   const LAUNCH_STATUS_CHECK_INTERVAL_MS = 15_000;
   const DONE_LAUNCH_LIVE_MS = 5 * 60_000;
   const AD_PROOF_ID_PATTERN = /^[A-Za-z0-9:_-]{1,64}$/;
@@ -1653,6 +1656,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   let deferredSyncTimer: ReturnType<typeof setTimeout> | null = null;
   let deferredSyncRunning = false;
   let deferredSyncStartedAt = 0;
+  /** The timer that is set is the slow one: a new keep starts a fast window in its place. */
+  let deferredSyncSlow = false;
   const launchStatusCheckedAt = new Map<BotId, number>();
 
   const stopDeferredFastSync = (): void => {
@@ -1661,6 +1666,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       deferredSyncTimer = null;
     }
     deferredSyncStartedAt = 0;
+    deferredSyncSlow = false;
   };
 
   /** True when at least one held person start still has a non-terminal cloud launch. */
@@ -1740,22 +1746,30 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     return anyLive;
   };
 
-  const shouldContinueFastSync = async (entries: readonly DeferredAsk[]): Promise<boolean> => {
-    if (entries.length === 0) return false;
+  /** A home with a chat to send to: a cloud one whose computer and chat are known, or this computer. */
+  const canTakeStart = (botId: BotId): boolean => {
+    const resolution = resolve(botId);
+    return resolution.kind === "local"
+      || (resolution.kind === "cloud" && Boolean(resolution.home.machineKey && cloudStatusSessionId(resolution.bot, resolution.home)));
+  };
+
+  /** How long until the kept entries are tried again; null: only a registry change or a new send does. */
+  const nextDeferredSyncIn = async (entries: readonly DeferredAsk[]): Promise<number | null> => {
+    if (disposed || entries.length === 0) return null;
     const elapsed = now() - deferredSyncStartedAt;
-    if (elapsed <= DEFERRED_FAST_SYNC_MAX_MS) return true;
-    if (elapsed > DEFERRED_START_FAST_SYNC_MAX_MS) return false;
-    return await hasLiveStartLaunch(entries);
+    if (elapsed <= DEFERRED_FAST_SYNC_MAX_MS
+      || (elapsed <= DEFERRED_START_FAST_SYNC_MAX_MS && await hasLiveStartLaunch(entries))) return DEFERRED_FAST_SYNC_MS;
+    return entries.some((entry) => entry.personStart && canTakeStart(entry.ask.botId)) ? DEFERRED_SLOW_RETRY_MS : null;
   };
 
   const ensureDeferredFastSync = (refreshWindow = false): void => {
     if (disposed || deferred.read().length === 0) return;
+    if (deferredSyncSlow && !deferredSyncRunning) stopDeferredFastSync();
     if (refreshWindow || !deferredSyncStartedAt) deferredSyncStartedAt = now();
     if (deferredSyncTimer || deferredSyncRunning) return;
     const tick = async () => {
       deferredSyncTimer = null;
-      const before = deferred.read();
-      if (disposed || !(await shouldContinueFastSync(before))) {
+      if (await nextDeferredSyncIn(deferred.read()) === null) {
         stopDeferredFastSync();
         return;
       }
@@ -1766,13 +1780,15 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       } finally {
         deferredSyncRunning = false;
       }
-      const after = deferred.read();
-      if (!disposed && !deferredSyncTimer && (await shouldContinueFastSync(after))) {
-        deferredSyncTimer = setTimeout(() => void tick(), DEFERRED_FAST_SYNC_MS);
-        deferredSyncTimer.unref?.();
-      } else if (!deferredSyncTimer) {
+      const wait = await nextDeferredSyncIn(deferred.read());
+      if (deferredSyncTimer) return;
+      if (wait === null) {
         stopDeferredFastSync();
+        return;
       }
+      deferredSyncSlow = wait === DEFERRED_SLOW_RETRY_MS;
+      deferredSyncTimer = setTimeout(() => void tick(), wait);
+      deferredSyncTimer.unref?.();
     };
     deferredSyncTimer = setTimeout(() => void tick(), DEFERRED_FAST_SYNC_MS);
     deferredSyncTimer.unref?.();

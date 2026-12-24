@@ -20,6 +20,7 @@ const cloudHome = (ids: { instanceId: string | null; deviceId: string | null; ma
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -655,6 +656,7 @@ describe("asks kept for a resting cloud home", () => {
 
   // Data-loss path: the order the person typed in, and no message that ends without a word.
   it("a new message waits behind a kept one, and one the account refuses for good stays with its reason until it is dropped", async () => {
+    vi.useFakeTimers();
     const person = { role: "cto" as const, userClient: true, remoteBrain: false };
     const sent: string[] = [];
     let answer: ((text: string) => Error | null) = () => new Error("network");
@@ -694,6 +696,17 @@ describe("asks kept for a resting cloud home", () => {
     await start("four");
     expect(sent).toEqual(["two", "four"]);
     expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+
+    // One that keeps failing for a moment is still tried when nothing else happens: once a minute, after the fast tries.
+    answer = () => new Error("network");
+    await start("five");
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(sent).not.toContain("five");
+    const tries = sendChatMessage.mock.calls.length;
+    answer = () => null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sendChatMessage.mock.calls.length).toBe(tries + 1);
+    expect(sent.at(-1)).toBe("five");
 
     for (const clientSendId of ["id-one", "id-three"]) await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId } }, person);
     expect(await read()).toEqual({ held: [] });

@@ -1364,20 +1364,45 @@ extension SyncService {
     return machineFleet?.liveMachineKeys.first { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
   }
 
-  /// What each connected computer keeps for a cloud scout (`chat.heldStart`):
-  /// first messages that still wait, and those that will not be sent
-  /// (`refused`; an older computer names none). One that gives no answer soon
-  /// counts as keeping nothing, so a send goes on as it always did.
-  private func keptFirstMessages(_ bot: BotSummary) async -> [(brainKey: String, held: [[String: Any]], refused: [[String: Any]])] {
+  /// What one connected computer keeps for a scout (`chat.heldStart`).
+  private struct KeptFirstMessages: Sendable {
+    struct Refused: Sendable {
+      let id: String
+      let text: String
+      let reason: String?
+    }
+
+    let brainKey: String
+    /// A first message still waits there.
+    let waits: Bool
+    /// Those that will not be sent; an older computer names none.
+    let refused: [Refused]
+  }
+
+  /// Asks every connected computer at the same time what it keeps for a cloud
+  /// scout. One that gives no answer in 3 seconds counts as keeping nothing, so
+  /// a send goes on as it always did. The phone hears nothing when a computer
+  /// keeps a message, so it has to ask.
+  private func keptFirstMessages(_ bot: BotSummary) async -> [KeptFirstMessages] {
     guard botHomeView(bot).kind == .cloud else { return [] }
-    var brains = Array(machineFleet?.liveMachineKeys ?? []).filter { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
+    var brains = (machineFleet?.liveMachineKeys ?? []).filter { machineFleet?.connection(for: $0)?.supportsAction("bots.call") == true }
     if let focused = anyLiveBotsBrain(), !brains.contains(focused) { brains.append(focused) }
-    var kept: [(brainKey: String, held: [[String: Any]], refused: [[String: Any]])] = []
-    for brainKey in brains {
-      let payload: [String: Any] = ["botId": bot.id, "method": "chat.heldStart", "args": [String: Any]()]
-      let raw = try? await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
-      guard let answer = raw as? [String: Any] else { continue }
-      kept.append((brainKey, answer["held"] as? [[String: Any]] ?? [], answer["refused"] as? [[String: Any]] ?? []))
+    let botId = bot.id
+    let looks = brains.map { brainKey in
+      Task { @MainActor () -> KeptFirstMessages? in
+        let payload: [String: Any] = ["botId": botId, "method": "chat.heldStart", "args": [String: Any]()]
+        let raw = try? await self.sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
+        guard let answer = raw as? [String: Any] else { return nil }
+        let refused = (answer["refused"] as? [[String: Any]] ?? []).compactMap { row -> KeptFirstMessages.Refused? in
+          guard let id = row["id"] as? String, let text = row["text"] as? String else { return nil }
+          return KeptFirstMessages.Refused(id: id, text: text, reason: row["reason"] as? String)
+        }
+        return KeptFirstMessages(brainKey: brainKey, waits: !((answer["held"] as? [Any]) ?? []).isEmpty, refused: refused)
+      }
+    }
+    var kept: [KeptFirstMessages] = []
+    for look in looks {
+      if let answer = await look.value { kept.append(answer) }
     }
     return kept
   }
@@ -1386,7 +1411,7 @@ extension SyncService {
   /// a new one waits behind it there. False: none does, so it goes its own way.
   func sendBehindKeptMessage(botId: String, text: String, messageId: String, hasFiles: Bool) async throws -> Bool {
     guard let bot = BotsStore.shared.bot(botId) else { return false }
-    guard let brainKey = await keptFirstMessages(bot).first(where: { !$0.held.isEmpty })?.brainKey else { return false }
+    guard let brainKey = await keptFirstMessages(bot).first(where: { $0.waits })?.brainKey else { return false }
     guard !hasFiles else { throw BotRegistryRefusal(message: "An earlier message still waits to be sent. Send files once it's gone.") }
     let payload: [String: Any] = ["botId": botId, "method": "chat.startScout", "args": ["text": text, "clientSendId": messageId]]
     _ = try await sendBotsCall(payload, fleetKey: brainKey, timeoutNanoseconds: Self.startScoutTimeoutNanoseconds, disconnectOnTimeout: false)
@@ -1394,15 +1419,17 @@ extension SyncService {
   }
 
   /// A message a connected computer kept and will not send: this phone holds
-  /// it from here, with its reason, so the page shows it with Retry. It stays
-  /// here also when the computer's own copy can't be dropped now.
+  /// it from here, with its reason, so the page shows it with Retry. The
+  /// computer's copy goes at once, not at Retry or Dismiss: those, and the
+  /// delivery when the scout wakes, go to the scout's own computer, so the copy
+  /// would go on saying that a message was not sent. It stays here also when
+  /// that copy can't be dropped now.
   func takeRefusedFirstMessages(_ bot: BotSummary) async {
     for kept in await keptFirstMessages(bot) {
-      for row in kept.refused {
-        guard let id = row["id"] as? String, let text = row["text"] as? String,
-              BotsStore.shared.holdFirstMessage(text, for: bot.id, clientSendId: id) else { continue }
-        BotsStore.shared.noteFirstMessageFailure((row["reason"] as? String) ?? "\(Brand.name) couldn't send this message.", for: bot.id, messageId: id)
-        let payload: [String: Any] = ["botId": bot.id, "method": "chat.cancelStart", "args": ["clientSendId": id]]
+      for message in kept.refused {
+        guard BotsStore.shared.holdFirstMessage(message.text, for: bot.id, clientSendId: message.id) else { continue }
+        BotsStore.shared.noteFirstMessageFailure(message.reason ?? "\(Brand.name) couldn't send this message.", for: bot.id, messageId: message.id)
+        let payload: [String: Any] = ["botId": bot.id, "method": "chat.cancelStart", "args": ["clientSendId": message.id]]
         _ = try? await sendBotsCall(payload, fleetKey: kept.brainKey, timeoutNanoseconds: 3_000_000_000, disconnectOnTimeout: false)
       }
     }
