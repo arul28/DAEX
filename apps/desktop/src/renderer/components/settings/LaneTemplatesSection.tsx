@@ -548,9 +548,8 @@ function TemplateEditor({
   }, []);
 
   // Setup script state — one set of commands by default, per-platform variants on demand
-  const [setupScriptForm, setSetupScriptForm] = useState<SetupScriptForm>(() =>
-    setupScriptFormFrom(initial.setupScript)
-  );
+  const [savedSetupScriptForm] = useState<SetupScriptForm>(() => setupScriptFormFrom(initial.setupScript));
+  const [setupScriptForm, setSetupScriptForm] = useState(savedSetupScriptForm);
   const patchSetupScript = useCallback((patch: Partial<SetupScriptForm>) => {
     setSetupScriptForm((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -572,7 +571,8 @@ function TemplateEditor({
   function handleSubmit() {
     if (!name.trim()) return;
 
-    const setupScript = setupScriptFromForm(setupScriptForm);
+    // Not touched here: it stays exactly as it was saved, also what this form doesn't show.
+    const setupScript = setupScriptForm === savedSetupScriptForm ? initial.setupScript : setupScriptFromForm(setupScriptForm);
 
     const { dockerCompose, dockerServices, mountPoints, envVars } = advancedForm;
     const filteredEnvVars = envVars.filter((v) => v.key.trim());

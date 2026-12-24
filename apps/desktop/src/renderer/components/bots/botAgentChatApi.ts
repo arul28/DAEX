@@ -769,7 +769,8 @@ async function sendWebPendingStarts(botId: BotId): Promise<void> {
       const code = (error as { code?: unknown } | null)?.code;
       // Anything but a refusal for good: kept, and tried again in a minute or on the next bots registry update.
       if (typeof code !== "string" || !FINAL_QUEUE_REFUSAL_CODES.has(code)) break;
-      refuseWebPending(botId, next, (error as Error).message);
+      // Taken back, or of an account that has left, while it was out: no refusal to show.
+      if (webPendingStarts.get(botId)?.some((entry) => entry.clientSendId === next.clientSendId)) refuseWebPending(botId, next, (error as Error).message);
     }
   }
 }
