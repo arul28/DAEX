@@ -64,6 +64,7 @@ import { createLaneBuildOutputSweeper } from "./laneBuildOutput";
 import { createLaneLifecycleScan, type LaneLifecycleBackend, type LifecycleLaneRow } from "./laneLifecycleScan";
 import { parseGitWorktreePorcelain } from "../lanes/gitWorktreePorcelain";
 import { removeWorktreeCheckout } from "../lanes/laneFolderRemoval";
+import { isExpiredLaneWorktreeLock } from "../lanes/laneWorktreeLockService";
 import { isDirectChildFolder, isFolderInside, sameFolder } from "../shared/sameFolder";
 import { BRAND } from "../../../shared/brand";
 
@@ -506,14 +507,11 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
 
   const hasActiveLaneWorktreeLock = (laneId: string): boolean => {
     const now = Date.now();
-    const locks = options.db.all<{ expires_at: string }>(
-      "select expires_at from lane_worktree_locks where lane_id = ?",
+    const locks = options.db.all<{ owner_kind: string; token: string; created_at: string; expires_at: string }>(
+      "select owner_kind, token, created_at, expires_at from lane_worktree_locks where lane_id = ?",
       [laneId],
     );
-    return locks.some((lock) => {
-      const expiresAt = Date.parse(lock.expires_at);
-      return Number.isFinite(expiresAt) && expiresAt > now;
-    });
+    return locks.some((lock) => !isExpiredLaneWorktreeLock(lock, now));
   };
 
   const lifecycle = createLaneLifecycleScan({
