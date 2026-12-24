@@ -408,6 +408,7 @@ describe("projectConfigService - settings that follow the account", () => {
   function makeAccountStore() {
     const rows = new Map<string, unknown>();
     const deleted = new Set<string>();
+    const changed = new Map<string, string>();
     const id = (scope: string, key: string) => `${scope}|${key}`;
     const keysOf = (set: Iterable<string>, scope: string) =>
       [...set].filter((entry) => entry.startsWith(`${scope}|`)).map((entry) => ({ key: entry.slice(scope.length + 1) }));
@@ -421,6 +422,7 @@ describe("projectConfigService - settings that follow the account", () => {
         set: (scope: string, key: string, value: unknown) => {
           if (store.refuses(key)) return false;
           rows.set(id(scope, key), structuredClone(value));
+          changed.set(id(scope, key), new Date().toISOString());
           deleted.delete(id(scope, key));
           return true;
         },
@@ -430,7 +432,7 @@ describe("projectConfigService - settings that follow the account", () => {
           deleted.add(id(scope, key));
           return true;
         },
-        list: (scope: string) => keysOf(rows.keys(), scope),
+        list: (scope: string) => keysOf(rows.keys(), scope).map((row) => ({ ...row, changedAt: changed.get(id(scope, row.key)) ?? null })),
         deletedKeys: (scope: string) => keysOf(deleted, scope),
       },
     };
@@ -467,7 +469,7 @@ describe("projectConfigService - settings that follow the account", () => {
       change(local);
       return service.save({ shared: snapshot.shared, local, baseLocalHash: snapshot.trust.localHash });
     };
-    return { service, file, edit, logger, root, origin, device, account };
+    return { service, file, edit, logger, root, adeDir, origin, device, account };
   }
 
   // acme/widgets became acme/renamed after its settings moved to the account:
@@ -560,6 +562,73 @@ describe("projectConfigService - settings that follow the account", () => {
     b.account.store = other;
     b.service.moveSettingsToAccount();
     expect([...other.rows.entries()]).toEqual([[`${SCOPE}|prs.pollIntervalSeconds`, 45]]);
+  });
+
+  it("a setting cleared while signed out is deleted in the account it came from, and a newer save elsewhere wins", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_000_000 });
+    try {
+      const store = makeAccountStore();
+      const a = makeComputer("a", store, { github: { prPollingIntervalSeconds: 30, autoMapByBranch: true }, issueTrackers: { jira: { projectKeys: ["WEB"] } } });
+      a.service.moveSettingsToAccount();
+      const b = makeComputer("b", store, {});
+      b.service.moveSettingsToAccount();
+
+      vi.setSystemTime(2_000_000);
+      b.account.id = null;
+      b.edit((local) => {
+        delete local.github.prPollingIntervalSeconds;
+        delete local.issueTrackers;
+      });
+      vi.setSystemTime(3_000_000);
+      a.edit((local) => { local.issueTrackers.jira.projectKeys = ["API"]; });
+
+      // Another account signs in here first: nothing of it is deleted.
+      const other = makeAccountStore();
+      other.rows.set(`${SCOPE}|prs.pollIntervalSeconds`, 90);
+      b.account.id = "user_2";
+      b.account.store = other;
+      b.service.moveSettingsToAccount();
+      expect(other.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
+
+      b.account.id = "user_1";
+      b.account.store = store;
+      store.refuse = true;
+      b.service.moveSettingsToAccount();
+      expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(30);
+      store.refuse = false;
+      b.service.moveSettingsToAccount();
+      expect(store.rows.has(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(false);
+      expect(b.file().github?.prPollingIntervalSeconds).toBeUndefined();
+      expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBeUndefined();
+      expect(b.service.get().local.issueTrackers?.jira?.projectKeys).toEqual(["API"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a different value stays on this computer until its notice is on disk, and the notice survives an account switch", () => {
+    const store = makeAccountStore();
+    makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 } }).service.moveSettingsToAccount();
+    const b = makeComputer("b", store, { github: { prPollingIntervalSeconds: 90 } });
+    // A folder in the state file's place: no write can replace it.
+    const statePath = path.join(b.adeDir, "account-settings-move.state.json");
+    fs.mkdirSync(statePath);
+    b.service.moveSettingsToAccount();
+    expect(b.file().github.prPollingIntervalSeconds).toBe(90);
+    fs.rmdirSync(statePath);
+    b.service.moveSettingsToAccount();
+    expect(b.file().github.prPollingIntervalSeconds).toBe(30);
+
+    b.account.id = "user_2";
+    b.account.store = makeAccountStore();
+    b.service.moveSettingsToAccount();
+    expect(b.service.get().accountNotices ?? []).toEqual([]);
+    b.account.id = "user_1";
+    b.account.store = store;
+    b.service.moveSettingsToAccount();
+    expect(b.service.get().accountNotices).toEqual([expect.objectContaining({ key: "prs.pollIntervalSeconds" })]);
+    b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
   });
 
   it("lane rules reach every computer in their order, and a rule taken off one is off all", () => {
