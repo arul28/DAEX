@@ -107,6 +107,7 @@ function readBranchNames(value: unknown, current: LaneBranchNames | null): SetCo
 
 type BranchMoveOutcome =
   | "renamed"
+  | "lane_being_deleted"
   | "git_rename_failed"
   | "persistence_failed_git_rolled_back"
   | "persist_reconciled_after_rollback_failure";
@@ -138,6 +139,10 @@ export function createLaneBranchNaming(deps: {
   normalizeBranchKey: (ref: string) => string;
   /** One branch mutation per lane at a time; shared with the lane service. */
   autoLaneIdentityInFlight: Set<string>;
+  /** Runs a rename that a delete starting now waits for; null, and no rename, while a delete runs. */
+  moveUnlessDeleting: <T>(laneId: string, move: () => Promise<T>) => Promise<T> | null;
+  /** Settles when no delete runs for the lane any more, whatever its outcome. */
+  laneDeleteEnded: (laneId: string) => Promise<void>;
   renameLane: (args: { laneId: string; name: string }) => void;
   /** Waits for a new lane's background upstream push, so "never pushed" is read after it. */
   settleUpstreamPush: (laneId: string) => Promise<void>;
@@ -420,7 +425,7 @@ export function createLaneBranchNaming(deps: {
    * row can't be written the git rename is rolled back; when that fails too
    * the row is forced to match git, so the two never disagree.
    */
-  const moveLaneBranch = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> => {
+  const moveLaneBranchNow = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> => {
     // A rename that only changes case (`foo` → `Foo`): on a case-insensitive
     // file system `-m` sees `Foo` as already there and refuses. `-M` only then.
     const moveFlag = from !== to && from.toLowerCase() === to.toLowerCase() ? "-M" : "-m";
@@ -491,6 +496,9 @@ export function createLaneBranchNaming(deps: {
       return "persistence_failed_git_rolled_back";
     }
   };
+
+  const moveLaneBranch = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> =>
+    (await deps.moveUnlessDeleting(lane.id, () => moveLaneBranchNow(lane, from, to))) ?? "lane_being_deleted";
 
   const applyAutoLaneIdentityNow = async (args: {
     laneId: string;
@@ -643,6 +651,7 @@ export function createLaneBranchNaming(deps: {
     }
 
     const moved = await moveLaneBranch(lane, temporaryBranch, targetRef);
+    if (moved === "lane_being_deleted") return skipBranch(moved);
     if (moved === "git_rename_failed" || moved === "persistence_failed_git_rolled_back") {
       return {
         laneRenameOutcome,
@@ -740,7 +749,13 @@ export function createLaneBranchNaming(deps: {
       }
       autoLaneIdentityInFlight.add(args.laneId);
       try {
-        return await applyAutoLaneIdentityNow(args);
+        // A refused or cancelled delete keeps the lane, so its naming waits for the end and then checks everything
+        // again. The delete never waits for a naming, only for `moveLaneBranch`.
+        for (;;) {
+          await deps.laneDeleteEnded(args.laneId);
+          const result = await applyAutoLaneIdentityNow(args);
+          if (result.reason !== "lane_being_deleted") return result;
+        }
       } finally {
         autoLaneIdentityInFlight.delete(args.laneId);
       }
@@ -780,6 +795,7 @@ export function createLaneBranchNaming(deps: {
       autoLaneIdentityInFlight.add(args.laneId);
       try {
         const moved = await moveLaneBranch(lane, current, target);
+        if (moved === "lane_being_deleted") return blockedResult("This lane is being deleted.");
         if (moved === "git_rename_failed") throw new Error(`git couldn't rename ${current} to ${target}.`);
         if (moved === "persistence_failed_git_rolled_back") throw new Error(`${BRAND.NAME} couldn't save the new branch name, so ${current} was kept.`);
         return { branchRef: target, renamed: true, blocked: null };
