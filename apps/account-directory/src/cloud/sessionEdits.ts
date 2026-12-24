@@ -14,7 +14,7 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import { sealJson, userKeys, type UserKeys } from "./seal";
 import { callingComputer, deleteSessionCopy, patchSessionSummary, segmentsAfter } from "./sessionCopies";
-import { editTitleAad, editValues, pendingValues, takeBackDelete, type EditRow, type SummaryPatch } from "./sessionEditRows";
+import { editTitleAad, editValues, pendingValues, showPendingSettles, takeBackDelete, type EditRow, type SummaryPatch } from "./sessionEditRows";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -252,7 +252,8 @@ async function editValuesOf(env: CloudEnv, keys: UserKeys, userId: string, compu
       now,
     ))));
   }
-  if (settledAt !== undefined && chats.length) {
+  if (settledAt !== undefined && computer) await showPendingSettles(env, userId, machineKey, chats.map((row) => row.chat_id));
+  else if (settledAt !== undefined && chats.length) {
     await env.DB.prepare("update cloud_chat_copies set settled_at = ? where user_id = ? and machine_key in (select value from json_each(?)) and chat_id in (select value from json_each(?))")
       .bind(settledAt || null, userId, JSON.stringify([...new Set(chats.map((row) => row.machine_key))]), JSON.stringify([...new Set(chats.map((row) => row.chat_id))])).run();
   }

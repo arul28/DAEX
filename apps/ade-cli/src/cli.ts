@@ -39243,7 +39243,7 @@ async function runServe(
   // process's env now, so nothing the brain starts inherits it. A server
   // copy's fork gets it in a one-time file instead, deleted as it is read.
   const bootLaunchEnv = !embedded && cloudInstanceId ? takeCloudLaunch(layout.adeDir, headlessProjectLogger, process.env) : null;
-  cloudBootLaunchId = bootLaunchEnv?.launchId ?? null;
+  cloudBootLaunchId = (bootLaunchEnv?.signInOf ? bootLaunchEnv.ownLaunch : bootLaunchEnv)?.launchId ?? null;
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
   const cloudProviderReady = createProviderReady(

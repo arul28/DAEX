@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { request as httpRequest } from "node:http";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import path from "node:path";
 
 import {
@@ -133,6 +133,8 @@ export function isLiveProxyPid(pid: unknown, startedAtMs?: number): boolean {
 
 /** The default bound on a synchronous health probe. Blocking, so: short. */
 const PROXY_HEALTH_PROBE_TIMEOUT_MS = 1_500;
+/** Windows can try a closed port again for about two seconds before it says so. */
+const PORT_CHECK_TIMEOUT_MS = 5_000;
 
 /**
  * Ask a loopback proxy whether it is healthy, synchronously.
@@ -215,6 +217,26 @@ function findFreeLoopbackPort(): Promise<number> {
       });
     });
   });
+}
+
+/** Whether nothing listens on the port. No clear answer counts as a listener. */
+function loopbackPortIsClosed(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: PROXY_HOST, port });
+    const answer = (closed: boolean): void => {
+      socket.destroy();
+      resolve(closed);
+    };
+    socket.setTimeout(PORT_CHECK_TIMEOUT_MS, () => answer(false));
+    socket.once("connect", () => answer(false));
+    socket.once("error", (error: NodeJS.ErrnoException) => answer(error.code === "ECONNREFUSED"));
+  });
+}
+
+function healthIsRecent(state: CliProxyApiState | null): boolean {
+  if (state?.healthyAt == null) return false;
+  const ageMs = Date.now() - state.healthyAt;
+  return ageMs >= 0 && ageMs <= PROXY_HEALTH_MAX_AGE_MS;
 }
 
 /**
@@ -350,6 +372,8 @@ export class CliProxyApiSupervisor {
   private healthCheckPromise: Promise<void> | null = null;
   private restartAttempt = 0;
   private stopping = false;
+  /** Counts the stops, so a start that waited can tell that one came in between. */
+  private stops = 0;
   private readonly expectedTerminations = new WeakSet<ChildProcess>();
 
   constructor(options: CliProxyApiSupervisorOptions = {}) {
@@ -446,15 +470,17 @@ export class CliProxyApiSupervisor {
 
   async ensureRunning(): Promise<CliProxyApiSupervisorStatus> {
     if (isLiveChild(this.child)) return this.getStatus();
-    if (this.adoptedPid !== null && this.isLivePid(this.adoptedPid, this.adoptedStartedAtMs)) return this.getStatus();
+    if (this.adoptedPid !== null && this.isLivePid(this.adoptedPid, this.adoptedStartedAtMs)) {
+      const { stops } = this;
+      if (!await this.adoptedProxyIsGone() || this.stops !== stops) return this.getStatus();
+      this.adoptedPid = null;
+      return this.ensureRunning();
+    }
     const persisted = readCliProxyApiState(this.paths.statePath);
     const persistedPidIsLive = persisted?.pid !== null
       && persisted?.pid !== undefined
       && this.isLivePid(persisted.pid, persisted.startedAt);
-    const persistedHealthIsRecent = persisted?.healthyAt !== null
-      && persisted?.healthyAt !== undefined
-      && Date.now() >= persisted.healthyAt
-      && Date.now() - persisted.healthyAt <= PROXY_HEALTH_MAX_AGE_MS;
+    const persistedHealthIsRecent = healthIsRecent(persisted);
     // The health timer belongs to the old supervisor process. If that timer
     // stopped while the proxy stayed alive, a fresh supervisor must verify the
     // loopback endpoint before adopting it; otherwise it can race a live
@@ -495,6 +521,18 @@ export class CliProxyApiSupervisor {
       this.startPromise = null;
     }
     return this.getStatus();
+  }
+
+  /**
+   * Whether the adopted proxy exited and another program has its pid now.
+   * Windows gives no start time to tell the two apart, but the port does: no
+   * health check passed for a while, and nothing listens there. A proxy that
+   * is only slow still listens, so it stays adopted.
+   */
+  private async adoptedProxyIsGone(): Promise<boolean> {
+    const state = readCliProxyApiState(this.paths.statePath);
+    if (!state || healthIsRecent(state)) return false;
+    return loopbackPortIsClosed(state.port);
   }
 
   private async ensureConfig(): Promise<CliProxyApiConfigSummary> {
@@ -729,6 +767,7 @@ export class CliProxyApiSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.stops += 1;
     this.stopHealthChecks();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);

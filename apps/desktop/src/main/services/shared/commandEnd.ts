@@ -5,6 +5,9 @@ import type { Readable } from "node:stream";
 /** After a kill (a limit, a stop, any signal): the killed processes close their output within moments. */
 export const KILLED_OUTPUT_WAIT_MS = 2_000;
 
+/** A shell whose command a signal ended exits with 128 + that signal: HUP, INT, KILL, TERM. */
+const SHELL_SIGNAL_EXIT_CODES: ReadonlySet<number | null> = new Set([129, 130, 137, 143]);
+
 export type CommandEnd = {
   /** The command's own exit. Both are null only when `endNow` came before it. */
   code: number | null;
@@ -94,7 +97,7 @@ export function watchCommandEnd(
   };
   const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
     exit = { code, signal };
-    if (signal) killed = true;
+    if (signal || SHELL_SIGNAL_EXIT_CODES.has(code)) killed = true;
     waitForOutput();
     if (options.maxMs !== undefined) maxTimer = setTimeout(() => finish(true), options.maxMs);
   };

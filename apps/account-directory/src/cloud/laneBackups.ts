@@ -415,14 +415,21 @@ async function deleteBackupAsRead(env: CloudEnv, row: BackupUploads, restoredBy:
     env.DB.prepare(`delete from cloud_lane_backups where ${where.sql}`).bind(...where.binds)) != null;
 }
 
-/** One backup, whatever it holds now. Twice at most: an upload that started or committed since the read is read again. */
-async function deleteBackup(env: CloudEnv, key: BackupKey): Promise<void> {
+/**
+ * One backup, whatever it holds now. Twice at most: an upload that started or
+ * committed since the read is read again. False when the backup is still there.
+ */
+async function deleteBackup(env: CloudEnv, key: BackupKey): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const row = await readRow(env, key.user_id, key.machine_key, key.lane_id);
-    if (!row || await deleteBackupAsRead(env, row)) return;
+    if (!row || await deleteBackupAsRead(env, row)) return true;
   }
   logCloud("cloud.backup_delete_changed", { userId: key.user_id });
+  return false;
 }
+
+/** The backup is still there, so the caller must not count it as deleted. The same delete again finishes it. */
+const backupStays = (): Response => fail("backup_changed", "This lane's saved work changed during the delete. Try again.", 503);
 
 /**
  * Takes an unfinished upload off its row and deletes its parts: true when this
@@ -451,15 +458,18 @@ async function handleDelete(request: Request, env: CloudEnv, userId: string, mac
   const body = await readJson(request);
   const computer = await writingComputer(env, request, userId, machineKey, body?.instanceId ?? null);
   if (!computer) return noComputer();
-  const rows = (await env.DB.prepare(`
+  const read = async () => (await env.DB.prepare(`
     select user_id, machine_key, lane_id, upload_id, pending_upload_id from cloud_lane_backups
     where user_id = ? and lane_id = ? and (machine_key = ? or restored_by_machine_key = ?)
   `).bind(userId, laneId, machineKey, machineKey).all<BackupRow>()).results ?? [];
+  const rows = await read();
   // Its own backup goes whole; another machine's goes only while it is still the one this computer restored.
   for (const row of rows) {
     if (row.machine_key === machineKey) await deleteBackup(env, row);
     else await deleteBackupAsRead(env, row, machineKey);
   }
+  // One that stayed could later bring back edits the person undid.
+  if (rows.length && (await read()).length) return backupStays();
   if (rows.length) logCloud("cloud.backup_deleted", { userId, instanceId: computer.instance_id, reason: "on_github", count: rows.length });
   return json({ deleted: rows.length });
 }
@@ -496,7 +506,7 @@ async function handleForget(env: CloudEnv, userId: string, machineKey: string, l
   const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null limit 1")
     .bind(userId, machineKey).first<{ n: number }>();
   if (live) return fail("backup_computer_live", "This lane's computer still has its work. Delete the lane or its computer instead.", 409);
-  await deleteBackup(env, row);
+  if (!await deleteBackup(env, row)) return backupStays();
   logCloud("cloud.backup_deleted", { userId, reason: "forgot", count: 1 });
   return json({ deleted: 1 });
 }
@@ -710,6 +720,13 @@ export async function deleteBackupsWithComputer(
   return removed;
 }
 
+/** Throws when one stays, so the caller's next try finishes it. */
+async function deleteBackups(env: CloudEnv, rows: BackupKey[]): Promise<void> {
+  for (const row of rows) {
+    if (!await deleteBackup(env, row)) throw new Error("A lane's saved work changed during its delete.");
+  }
+}
+
 /** Every backup made on these machine keys goes. */
 async function deleteBackupsForMachines(env: CloudEnv, userId: string, machineKeys: ReadonlyArray<string | null | undefined>): Promise<number> {
   let removed = 0;
@@ -717,7 +734,7 @@ async function deleteBackupsForMachines(env: CloudEnv, userId: string, machineKe
     for (;;) {
       const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and machine_key = ? limit 500")
         .bind(userId, machineKey).all<BackupRow>()).results ?? [];
-      for (const row of rows) await deleteBackup(env, row);
+      await deleteBackups(env, rows);
       removed += rows.length;
       if (rows.length < 500) break;
     }
@@ -732,7 +749,7 @@ export async function deleteBackupsForLane(env: CloudEnv, userId: string, laneId
   for (;;) {
     const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and lane_id = ? limit 500")
       .bind(userId, laneId).all<BackupRow>()).results ?? [];
-    for (const row of rows) await deleteBackup(env, row);
+    await deleteBackups(env, rows);
     removed += rows.length;
     if (rows.length < 500) break;
   }

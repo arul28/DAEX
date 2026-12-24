@@ -5,6 +5,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import { SCENE_STILL_METADATA_KIND } from "../../../shared/types";
 import { artifactImageSrc } from "../../../shared/artifactStreamUrl";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { resetSceneLocalCacheForTests } from "./sceneLocalCache";
 
@@ -128,6 +129,7 @@ async function loadSessionStills(
     const list = window.ade?.computerUse?.listArtifacts;
     // No machine for the chat: no stills to read.
     if (typeof list !== "function" || !pin) return;
+    const account = accountReadStamp();
 
     const artifacts = await list(
       {
@@ -140,6 +142,8 @@ async function loadSessionStills(
       },
       pin,
     ).catch(() => []);
+    // The account changed during the read: another computer's chat was the last account's.
+    if (pin.kind === "remote" && !isAccountReadCurrent(account)) return;
     // Newest first from the broker; read oldest first.
     for (const artifact of [...artifacts].reverse()) {
       const uri = typeof artifact?.uri === "string" ? artifact.uri.trim() : "";

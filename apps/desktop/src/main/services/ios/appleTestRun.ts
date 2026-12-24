@@ -170,8 +170,6 @@ type FollowedTests = {
   interrupted: Map<string, string | null>;
   /** The interrupted names that did not fail afterwards: the test ran again, or a test of another suite has its name. */
   finishedLater: Set<string>;
-  /** The interrupted names that a framework's own line says failed afterwards. */
-  failedLater: Set<string>;
   completed: Map<string, "passed" | "failed" | "skipped">;
   /** A process died, so the totals in the log are not the run's: they can say "Executed 0 tests, with 0 failures". */
   restarted: boolean;
@@ -186,7 +184,6 @@ function followTestCases(output: string): FollowedTests {
   const active: string[] = [];
   const interrupted: FollowedTests["interrupted"] = new Map();
   const finishedLater: FollowedTests["finishedLater"] = new Set();
-  const failedLater: FollowedTests["failedLater"] = new Set();
   const completed: FollowedTests["completed"] = new Map();
   /** From `Test case 'Class/test()' passed on '…'`, which can repeat a framework's own line. */
   const completedForXcodebuild: FollowedTests["completed"] = new Map();
@@ -203,7 +200,6 @@ function followTestCases(output: string): FollowedTests {
     into.set(name, result as "passed" | "failed" | "skipped");
     crashLine = null;
     if (result !== "failed") for (const each of interrupted.keys()) if (sameTest(each, name)) finishedLater.add(each);
-    if (result === "failed" && into === completed && interrupted.has(name)) failedLater.add(name);
     const idx = active.indexOf(name);
     if (idx >= 0) {
       active.splice(idx, 1);
@@ -228,7 +224,6 @@ function followTestCases(output: string): FollowedTests {
       for (const name of active) {
         interrupted.set(name, crashLine ?? interrupted.get(name) ?? null);
         finishedLater.delete(name);
-        failedLater.delete(name);
       }
       active.length = 0;
       crashLine = null;
@@ -277,7 +272,7 @@ function followTestCases(output: string): FollowedTests {
   }
   const isFollowed = testNameLookup([...completed.keys(), ...[...interrupted.keys()].filter((name) => !finishedLater.has(name))]);
   for (const [name, result] of completedForXcodebuild) if (!isFollowed(name)) completed.set(name, result);
-  return { lastActive: active.at(-1) ?? null, interrupted, finishedLater, failedLater, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
+  return { lastActive: active.at(-1) ?? null, interrupted, finishedLater, completed, restarted, diedBetweenTests, lastCrashLine: crashLine };
 }
 
 /**
@@ -393,14 +388,13 @@ function resultsFromLog(output: string, log: FollowedTests, logged: AppleTestFai
   if (!crashed.size) return { failures: logged, crashedTests: [], total };
   // A crashed test can also have a completion line, which `total` counts. A
   // path belongs to one test, so that line is another attempt of it. A Swift
-  // test's name can belong to two tests: the block says how many of them
-  // failed, or else the one that failed after the crash is the same test.
+  // test's name can belong to two tests: only the block says how many of them
+  // failed. Without it they count as two, so no failure is hidden.
   const ranTwice = [...crashed.keys()].filter((name) => {
     const result = log.completed.get(name);
     if (!result) return false;
     if (name.includes("/")) return true;
-    const named = block.filter((each) => sameTest(each, name)).length;
-    return result === "failed" && (named ? named === 1 : log.failedLater.has(name));
+    return result === "failed" && block.filter((each) => sameTest(each, name)).length === 1;
   });
   const failures = [...logged];
   for (const [test, line] of crashed) {
