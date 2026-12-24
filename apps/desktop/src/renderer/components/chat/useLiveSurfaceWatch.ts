@@ -38,27 +38,33 @@ export function useLiveSurfaceWatch({
     active: boolean;
     timer: number | null;
     startedAt: number;
+    surface: string | null;
+    surfaceLabel: string | null;
     lastFrameData: string | null;
-    /** The preview of the first frame; null until there is one. */
-    surface: unknown;
+    /** The brain's name for that frame. Sent back, it spares the image while the screen stands still. */
+    frameId: string | null;
     consecutiveFailures: number;
     seq: number;
   }>({
     active: false,
     timer: null,
     startedAt: 0,
-    lastFrameData: null,
     surface: null,
+    surfaceLabel: null,
+    lastFrameData: null,
+    frameId: null,
     consecutiveFailures: 0,
     seq: 0,
   });
 
   const stopLiveWatch = useCallback((notifyModel = false) => {
     const watch = watchRef.current;
-    const wasActive = watch.active;
+    // Before the first frame the model was never told of a watch.
+    const modelKnows = watch.active && watch.lastFrameData !== null;
     watch.active = false;
     watch.seq += 1;
     watch.lastFrameData = null;
+    watch.frameId = null;
     watch.consecutiveFailures = 0;
     if (watch.timer != null) {
       window.clearTimeout(watch.timer);
@@ -66,7 +72,7 @@ export function useLiveSurfaceWatch({
     }
     setWatchingSurface(false);
     setLookingAtSurface(false);
-    if (wasActive && notifyModel) {
+    if (modelKnows && notifyModel) {
       const conn = connectionRef.current;
       if (conn && !conn.closed && conn.media?.kind === "daex") {
         void conn.media.handle.sendInput("silent", "[DAEX] Live watch paused.").catch((err: unknown) => {
@@ -105,8 +111,10 @@ export function useLiveSurfaceWatch({
     watch.seq = seq;
     watch.active = true;
     watch.startedAt = Date.now();
-    watch.lastFrameData = null;
     watch.surface = null;
+    watch.surfaceLabel = null;
+    watch.lastFrameData = null;
+    watch.frameId = null;
     watch.consecutiveFailures = 0;
     setWatchingSurface(true);
     setLookingAtSurface(true);
@@ -115,6 +123,8 @@ export function useLiveSurfaceWatch({
     connection.activity = pending;
     onActivity(pending);
     playVoiceCue("lookup", { enabled: connection.soundCues, muted: mutedRef.current });
+
+    const stillWatching = () => watch.active && watch.seq === seq;
 
     const captureAndStream = async (firstTick: boolean): Promise<boolean> => {
       if (!watch.active || watch.seq !== seq) return false;
@@ -136,7 +146,7 @@ export function useLiveSurfaceWatch({
         onActivity(capped);
         return false;
       }
-      if (!firstTick && document.visibilityState === "hidden") {
+      if (!firstTick && (document.visibilityState === "hidden" || activeConn.reconnecting)) {
         return true;
       }
       try {
@@ -145,27 +155,38 @@ export function useLiveSurfaceWatch({
           token: activeConn.token!,
           callId: firstTick ? `eye_${Date.now()}` : `eye_tick_${Date.now()}`,
           name: "look_at_surface",
-          arguments: firstTick ? { surface: "auto" } : { surface: watch.surface, liveWatchTick: true },
+          arguments: {
+            surface: watch.surface ?? "auto",
+            ...(firstTick ? {} : { liveWatchTick: true, ...(watch.frameId ? { knownFrameId: watch.frameId } : {}) }),
+          },
         }, chatPin));
         if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
           return false;
         }
-        if (res.videoFrame && activeConn.media?.kind === "daex") {
-          watch.surface ??= res.result.surface;
+        if (res.result.unchanged === true) {
+          watch.consecutiveFailures = 0;
+          return true;
+        }
+        const frameId = typeof res.result.frameId === "string" ? res.result.frameId : null;
+        // An older brain may not name the surface. Then its label tells that
+        // the brain picked another one, which the person never chose to show.
+        const otherSurface = Boolean(res.videoFrame) && watch.surfaceLabel !== null
+          && res.videoFrame?.surfaceLabel !== watch.surfaceLabel;
+        if (res.videoFrame && !otherSurface && activeConn.media?.kind === "daex") {
           const frameData = res.videoFrame.dataBase64;
           const isInitialDelivery = watch.lastFrameData === null;
           if (isInitialDelivery || frameData !== watch.lastFrameData) {
             const sent = await activeConn.media.handle.sendVideoFrame({
               mimeType: res.videoFrame.mimeType,
               dataBase64: res.videoFrame.dataBase64,
-            });
+            }, stillWatching);
             if (!watch.active || watch.seq !== seq || activeConn.closed || connectionRef.current !== activeConn) {
               return false;
             }
             if (!sent) {
               watch.consecutiveFailures += 1;
               if (watch.consecutiveFailures >= LIVE_WATCH_MAX_CONSECUTIVE_ERRORS) {
-                stopLiveWatch(false);
+                stopLiveWatch(true);
                 const failed: VoiceBarActivity = {
                   kind: "surface",
                   label: "Surface watch paused",
@@ -182,9 +203,13 @@ export function useLiveSurfaceWatch({
             }
             watch.consecutiveFailures = 0;
             watch.lastFrameData = frameData;
+            watch.frameId = frameId;
+            // A changing screen is someone at work, so it keeps the call open.
+            activeConn.lastActivityAt = Date.now();
             if (isInitialDelivery) {
+              watch.surface = typeof res.result.surface === "string" ? res.result.surface : null;
+              watch.surfaceLabel = res.videoFrame.surfaceLabel;
               activeConn.lookupCount += 1;
-              activeConn.lastActivityAt = Date.now();
               await activeConn.media.handle.sendInput(
                 "silent",
                 `[DAEX] Live watch started on ${res.videoFrame.surfaceLabel}. Fresh frames will stream once per second when the screen changes.`,
@@ -205,16 +230,17 @@ export function useLiveSurfaceWatch({
             }
           } else {
             watch.consecutiveFailures = 0;
+            watch.frameId = frameId;
           }
           return true;
         }
         watch.consecutiveFailures += 1;
         if (firstTick || watch.consecutiveFailures >= LIVE_WATCH_MAX_CONSECUTIVE_ERRORS) {
-          stopLiveWatch(false);
+          stopLiveWatch(true);
           const failed: VoiceBarActivity = {
             kind: "surface",
-            label: res.lookup.label,
-            detail: res.lookup.detail,
+            label: otherSurface ? `${watch.surfaceLabel} closed` : res.lookup.label,
+            detail: otherSurface ? undefined : res.lookup.detail,
             running: false,
             ok: false,
             updatedAt: Date.now(),
@@ -235,7 +261,7 @@ export function useLiveSurfaceWatch({
             tags: { area: "daex_voice", op: "live_watch" },
             handled: true,
           });
-          stopLiveWatch(false);
+          stopLiveWatch(true);
           const failed: VoiceBarActivity = {
             kind: "surface",
             label: "Surface watch failed",
@@ -274,7 +300,7 @@ export function useLiveSurfaceWatch({
     }
   }, [connectionRef, lookingAtSurface, mutedRef, onActivity, stopLiveWatch]);
 
-  useEffect(() => () => stopLiveWatch(false), [stopLiveWatch]);
+  useEffect(() => () => stopLiveWatch(true), [stopLiveWatch]);
 
   return {
     lookingAtSurface,

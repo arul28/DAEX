@@ -507,6 +507,7 @@ private struct RootContentView: View, Equatable {
       .sheet(isPresented: syncService.bindings.cursorCloudPanePresented, onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
         CursorCloudPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
           .laneShareRootSheet("cursor-cloud")
       }
       .sheet(isPresented: syncService.bindings.cloudPanePresented, onDismiss: { Self.rootSheetDismissed("cloud") }) {
@@ -514,11 +515,13 @@ private struct RootContentView: View, Equatable {
         // a requested section, what the computer allows) without observing it.
         SyncObservingContent { CloudPaneSheet(syncService: $0) }
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
           .laneShareRootSheet("cloud")
       }
       .sheet(isPresented: syncService.bindings.githubIssuesPanePresented, onDismiss: { Self.rootSheetDismissed("github-issues") }) {
         GitHubIssuesPaneSheet(syncService: syncService)
           .environmentObject(syncService)
+          .voiceCallPillOnTop()
           .laneShareRootSheet("github-issues")
       }
       // Presented rather than bound to the request itself: the card's stage
@@ -563,13 +566,19 @@ private struct RootContentView: View, Equatable {
   }
 
   private var presentedRootContent: some View {
-    rootContent
-      // Global capture popup. Sits just below the notch on every tab, stays in
-      // sync with the composer's pill (both observe the same global
-      // DictationController), and lets you Done/Cancel from anywhere.
-      .safeAreaInset(edge: .top, spacing: 0) {
-        GlobalDictationPill()
-      }
+    // A running call sits above the app in its flow while it shows, so every
+    // page (its navigation bar, and a chat's floating header that reaches into
+    // the top safe area) starts below it instead of under it.
+    VStack(spacing: 0) {
+      VoiceCallPill()
+      rootContent
+        // Global capture popup. Sits just below the notch on every tab, stays in
+        // sync with the composer's pill (both observe the same global
+        // DictationController), and lets you Done/Cancel from anywhere.
+        .safeAreaInset(edge: .top, spacing: 0) {
+          GlobalDictationPill()
+        }
+    }
       .tint(adeAccent)
       .adeScreenBackground()
       .adeNavigationGlass()

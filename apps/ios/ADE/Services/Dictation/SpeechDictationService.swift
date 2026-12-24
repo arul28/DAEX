@@ -620,7 +620,7 @@ final class DictationBufferConverter: @unchecked Sendable {
 
 /// Which language dictation listens for. Automatic, the default, follows the
 /// phone's preferred languages and takes the first one the on-device
-/// transcriber supports; Settings › Chat › Dictation can pick one instead.
+/// transcriber supports; Settings › Voice › Dictation can pick one instead.
 /// Saved on this phone only, like Appearance.
 enum DictationLanguage {
   /// `UserDefaults` key: empty is Automatic, otherwise a BCP 47 identifier.

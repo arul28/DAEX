@@ -380,6 +380,8 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   // (`warmupModel` with `sdkOnly`, which a composer repeats while the person
   // types). Any other warmup (Cursor's, when its tile is only viewed) is not use.
   if (domain === "chat" && action === "prewarmDraft") return "typing";
+  // A live ChatGPT voice call: this read is its only heartbeat, and it stops when the call ends.
+  if (domain === "chat" && action === "getCodexRealtimeState") return "work";
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;
   }

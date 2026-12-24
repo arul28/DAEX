@@ -800,6 +800,9 @@ export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>
   "chat.terminalDispose",
   "chat.warmupModel",
   "chat.prewarmDraft",
+  // Hanging up: a computer already at rest has no call left to end.
+  "chat.stopCodexRealtime",
+  "chat.stopGeminiVoice",
 ]);
 
 /** `bots.call` methods only the person's own client may send. */
@@ -826,6 +829,14 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "chat.setFallbackChain", "chat.continueUsageLimitOnAlternate", "chat.resumeUsageLimitNow", "chat.reactToMessage",
   // The card that says the scout couldn't reconnect: Try again or Start fresh thread is the person's pick.
   "chat.recoverContinuity",
+  // Live voice calls use the person's own microphone and account spend.
+  "chat.startCodexRealtime",
+  "chat.getCodexRealtimeState",
+  "chat.stopCodexRealtime",
+  "chat.startGeminiVoice",
+  "chat.executeGeminiVoiceTool",
+  "chat.syncGeminiVoiceState",
+  "chat.stopGeminiVoice",
 ] as const;
 
 export type BotsCallCaller = {

@@ -190,6 +190,7 @@ struct BotSettingsScreen: View {
   /// The open page's `rawValue`.
   @State private var openPageKey: String?
   @State private var pendingDelete: BotSummary?
+  @State private var addingContact = false
   @State private var deleteError: String?
 
   private var bot: BotSummary? { fixture?.bot ?? store.bot(botId) }
@@ -298,6 +299,16 @@ struct BotSettingsScreen: View {
         }
       }
 
+      VStack(alignment: .leading, spacing: 6) {
+        ADESettingsRows {
+          ADESettingsActionRow(title: "Add to Contacts", symbol: "person.crop.circle.badge.plus") { addingContact = true }
+        }
+        Text("The card has a link that calls \(bot.name) in \(Brand.name).")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textMuted)
+          .padding(.horizontal, 4)
+      }
+
       // Danger zone
       VStack(alignment: .leading, spacing: 6) {
         ADESettingsRows {
@@ -315,10 +326,19 @@ struct BotSettingsScreen: View {
         ADESettingsNotice(message: deleteError, tone: .crit)
       }
     }
+    .sheet(isPresented: $addingContact) {
+      NewContactSheet(contact: ScoutContact.contact(bot, number: textingNumber(bot))) { addingContact = false }
+        .ignoresSafeArea()
+    }
     .toolbar {
       ToolbarItem(placement: .topBarLeading) { BotSavedBadge(model: model) }
         .sharedBackgroundVisibility(.hidden)
     }
+  }
+
+  private func textingNumber(_ bot: BotSummary) -> String? {
+    guard case .on(let line) = model.texting.texts, line.botId == bot.id else { return nil }
+    return line.number
   }
 
   private func navRow(_ route: BotSettingsRoute, symbolOverride: String? = nil, value: String?) -> some View {

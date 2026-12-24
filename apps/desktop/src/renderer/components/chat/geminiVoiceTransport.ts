@@ -10,6 +10,7 @@ import { isWebClientMode } from "../../lib/webClientMode";
 
 import type { AgentChatCodexRealtimeCaption } from "../../../shared/types";
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
+import { logVoice } from "./voiceCallConnection";
 
 export type GeminiVoiceUsageCounters = {
   inputAudioTokens: number;
@@ -18,6 +19,8 @@ export type GeminiVoiceUsageCounters = {
   cachedInputTokens: number;
   outputAudioTokens: number;
   outputTextTokens: number;
+  /** Google searches the voice ran. Google bills each one. */
+  groundedSearches: number;
 };
 
 export type GeminiVoiceToolInvocation = {
@@ -36,7 +39,10 @@ export type GeminiVoiceTransportCallbacks = {
     result: Record<string, unknown>;
     videoFrame?: { mimeType: "image/jpeg" | "image/png"; dataBase64: string };
   }>;
-  onClosed: (error: string | null) => void;
+  /** The audio link dropped and is being set up again (true), or is back (false). */
+  onReconnecting: (reconnecting: boolean) => void;
+  /** The call ended without `close()`: the service ended it, or the link could not be set up again. */
+  onClosed: (error: string) => void;
 };
 
 export type GeminiVoiceLiveHandle = {
@@ -49,13 +55,25 @@ export type GeminiVoiceLiveHandle = {
   isMuted: () => boolean;
   /** Sends a text input over the live DataChannel; returns false if reconnecting or closed so callers can retain it. */
   sendInput: (mode: "queue" | "silent" | "immediate", text: string) => Promise<boolean>;
-  sendVideoFrame: (frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string }) => Promise<boolean>;
+  /** `shouldSend` is asked again after compression, which can outlast the watch that captured the frame. */
+  sendVideoFrame: (
+    frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string },
+    shouldSend?: () => boolean,
+  ) => Promise<boolean>;
   getUsage: () => GeminiVoiceUsageCounters;
   close: () => Promise<void>;
 };
 
 const CAPTION_LIMIT = 4;
 const MAX_DATACHANNEL_JPEG_BYTES = 44 * 1024;
+/** Reconnects in a row before the call ends. The Worker allows six connects per call, the first included. */
+const RECONNECT_ATTEMPTS = 4;
+const RECONNECT_BACKOFF_MS = 2_000;
+/** A connection that lasted this long was a good one, so the next drop starts the count again. */
+const STABLE_CONNECTION_MS = 30_000;
+
+const SERVICE_ENDED_MESSAGE = "The voice service ended the call. Call again to continue.";
+const LINK_LOST_MESSAGE = "Voice lost its connection. Check your network and call again.";
 
 function isNormalLiveCloseError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -80,6 +98,16 @@ function closeConnectionQuietly(
     // Ignore connection teardown errors.
   }
 }
+
+const zeroUsage = (): GeminiVoiceUsageCounters => ({
+  inputAudioTokens: 0,
+  inputVideoTokens: 0,
+  inputTextTokens: 0,
+  cachedInputTokens: 0,
+  outputAudioTokens: 0,
+  outputTextTokens: 0,
+  groundedSearches: 0,
+});
 
 type ModalityEntry = { modality?: unknown; tokens?: unknown };
 
@@ -114,6 +142,12 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
   const outText = sumModality(u.output_tokens_by_modality, "text")
     + (typeof u.total_thought_tokens === "number" && Number.isFinite(u.total_thought_tokens) ? Math.max(0, Math.floor(u.total_thought_tokens)) : 0)
     || (outAudio === 0 && typeof u.total_output_tokens === "number" ? Math.max(0, Math.floor(u.total_output_tokens)) : 0);
+  const searches = (Array.isArray(u.grounding_tool_count) ? u.grounding_tool_count as Array<{ count?: unknown; type?: unknown }> : [])
+    .reduce((total, entry) => total + (
+      entry?.type === "google_search" && typeof entry.count === "number" && Number.isFinite(entry.count)
+        ? Math.max(0, Math.floor(entry.count))
+        : 0
+    ), 0);
 
   if (cumulative) {
     target.inputAudioTokens = Math.max(target.inputAudioTokens, inAudio);
@@ -122,6 +156,7 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
     target.cachedInputTokens = Math.max(target.cachedInputTokens, cached);
     target.outputAudioTokens = Math.max(target.outputAudioTokens, outAudio);
     target.outputTextTokens = Math.max(target.outputTextTokens, outText);
+    target.groundedSearches = Math.max(target.groundedSearches, searches);
   } else {
     target.inputAudioTokens += inAudio;
     target.inputVideoTokens += inVideo;
@@ -129,6 +164,7 @@ function accumulateUsage(target: GeminiVoiceUsageCounters, rawUsage: unknown, cu
     target.cachedInputTokens += cached;
     target.outputAudioTokens += outAudio;
     target.outputTextTokens += outText;
+    target.groundedSearches += searches;
   }
 }
 
@@ -299,28 +335,39 @@ export async function connectGeminiVoiceWebRTC(args: {
     detachRemoteMeter();
     void audioContext?.close().catch(() => {});
     gestures.abort();
-    if (isWebClientMode()) throw new Error("Voice could not connect.");
-    captureError(error, {
-      fingerprint: ["daex_voice", "webrtc_connect_failed"],
-      tags: { area: "daex_voice" },
-      handled: true,
-    });
-    throw error;
+    logVoice("webrtc connect failed", error);
+    if (!isWebClientMode()) {
+      captureError(error, {
+        fingerprint: ["daex_voice", "webrtc_connect_failed"],
+        tags: { area: "daex_voice" },
+        handled: true,
+      });
+    }
+    throw new Error("the voice service did not answer. Check your network and try again.");
   }
   transport.setAudioEnabled(!muted);
   attachRemoteMeter(transport.remoteMediaStream as MediaStream | undefined);
   await audioContext?.resume().catch(() => {});
 
-  const usage: GeminiVoiceUsageCounters = {
-    inputAudioTokens: 0,
-    inputVideoTokens: 0,
-    inputTextTokens: 0,
-    cachedInputTokens: 0,
-    outputAudioTokens: 0,
-    outputTextTokens: 0,
+  // The running total can arrive before the update for the same step, so the
+  // two are counted apart. Added together they would count that step twice.
+  const summedUsage = zeroUsage();
+  const cumulativeUsage = zeroUsage();
+  let hasFinalUsage = false;
+  const getUsage = (): GeminiVoiceUsageCounters => {
+    const total = { ...cumulativeUsage };
+    // A dropped call never got its final total: keep the steps after the last one.
+    if (!hasFinalUsage) {
+      for (const key of Object.keys(total) as Array<keyof GeminiVoiceUsageCounters>) {
+        total[key] = Math.max(total[key], summedUsage[key]);
+      }
+    }
+    return total;
   };
 
   let loopEnded = false;
+  /** Set by `close()`: the last events may still arrive, nothing more goes out. */
+  let closing = false;
   let resourcesCleaned = false;
   let notifiedClosed = false;
   let reconnecting = false;
@@ -335,6 +382,8 @@ export async function connectGeminiVoiceWebRTC(args: {
   const captions: AgentChatCodexRealtimeCaption[] = [];
   const transcriptRoles = new Map<string, "user" | "assistant">();
   const transcriptBuffers = new Map<string, string>();
+  /** Function results the dropped link did not take, sent again once it is back. */
+  const unsentResults: Array<Record<string, unknown>> = [];
 
   const cleanupResources = () => {
     if (resourcesCleaned) return;
@@ -353,7 +402,7 @@ export async function connectGeminiVoiceWebRTC(args: {
     void audioContext?.close().catch(() => {});
   };
 
-  const notifyClosedOnce = (error: string | null) => {
+  const notifyClosedOnce = (error: string) => {
     if (notifiedClosed) return;
     notifiedClosed = true;
     cleanupResources();
@@ -378,22 +427,34 @@ export async function connectGeminiVoiceWebRTC(args: {
     pushCaptions();
   };
 
-  const safeSend = async (event: Record<string, unknown>): Promise<boolean> => {
-    if (loopEnded || resourcesCleaned || reconnecting) return false;
+  const trySend = async (event: Record<string, unknown>): Promise<"sent" | "too_large" | "failed"> => {
+    if (closing || loopEnded || resourcesCleaned || reconnecting) return "failed";
     try {
       await connection.send(event as never);
-      return true;
-    } catch {
-      // Transient drop during reconnect or close.
-      return false;
+      return "sent";
+    } catch (error) {
+      // The SDK throws RangeError only for a message over the channel's limit.
+      // Anything else is a drop during reconnect or close.
+      return error instanceof RangeError ? "too_large" : "failed";
     }
+  };
+  const safeSend = async (event: Record<string, unknown>): Promise<boolean> => await trySend(event) === "sent";
+
+  const sendFunctionResult = async (event: Record<string, unknown>): Promise<void> => {
+    let outcome = await trySend(event);
+    if (outcome === "too_large") {
+      event = { ...event, is_error: true, result: { error: "That result was too long. Ask for something narrower." } };
+      outcome = await trySend(event);
+    }
+    if (outcome !== "sent") unsentResults.push(event);
   };
 
   const sendCompressedFrame = async (
     frame: { mimeType: "image/jpeg" | "image/png"; dataBase64: string },
+    shouldSend?: () => boolean,
   ): Promise<boolean> => {
     const jpegBase64 = await compressFrameToJpegBase64(frame);
-    if (!jpegBase64 || loopEnded || resourcesCleaned) return false;
+    if (!jpegBase64 || shouldSend?.() === false) return false;
     return await safeSend({
       event_type: "input.video.append",
       mime_type: "image/jpeg",
@@ -460,14 +521,14 @@ export async function connectGeminiVoiceWebRTC(args: {
         const toolArgs = event.arguments && typeof event.arguments === "object" && !Array.isArray(event.arguments)
           ? event.arguments as Record<string, unknown>
           : {};
-        if (!name) return "continue";
+        if (!name || closing) return "continue";
         // Execute async so we never block receiving barge-in / subsequent events!
         void args.callbacks.onToolCall({ callId, name, arguments: toolArgs }).then(async (res) => {
           if (loopEnded || resourcesCleaned) return;
           if (res.videoFrame) {
             await sendCompressedFrame(res.videoFrame);
           }
-          await safeSend({
+          await sendFunctionResult({
             event_type: "function_result",
             call_id: callId,
             name,
@@ -476,7 +537,7 @@ export async function connectGeminiVoiceWebRTC(args: {
           });
         }).catch(async (err) => {
           if (loopEnded || resourcesCleaned) return;
-          await safeSend({
+          await sendFunctionResult({
             event_type: "function_result",
             call_id: callId,
             name,
@@ -487,11 +548,11 @@ export async function connectGeminiVoiceWebRTC(args: {
         return "continue";
       }
       case "usage_update": {
-        accumulateUsage(usage, event.usage ?? event, false);
+        accumulateUsage(summedUsage, event.usage ?? event, false);
         return "continue";
       }
       case "interaction.status_update": {
-        if (event.usage) accumulateUsage(usage, event.usage, true);
+        if (event.usage) accumulateUsage(cumulativeUsage, event.usage, true);
         return "continue";
       }
       case "interaction.requires_reconnection": {
@@ -499,7 +560,10 @@ export async function connectGeminiVoiceWebRTC(args: {
       }
       case "interaction.completed":
       case "interaction.cancelled": {
-        if (event.usage) accumulateUsage(usage, event.usage, true);
+        if (event.usage) {
+          accumulateUsage(cumulativeUsage, event.usage, true);
+          hasFinalUsage = Object.values(cumulativeUsage).some((count) => count > 0);
+        }
         return "terminal";
       }
       case "error": {
@@ -511,8 +575,9 @@ export async function connectGeminiVoiceWebRTC(args: {
           tags: { area: "daex_voice", code },
           level: "warning",
         });
+        logVoice("live server error", msg);
         loopEnded = true;
-        notifyClosedOnce(isWebClientMode() ? "Voice connection interrupted." : msg);
+        notifyClosedOnce(SERVICE_ENDED_MESSAGE);
         return "terminal";
       }
       default:
@@ -520,76 +585,98 @@ export async function connectGeminiVoiceWebRTC(args: {
     }
   };
 
-  // Continuous receive + clean reconnection loop.
+  /** Replaces the dropped connection. False when the call ended meanwhile; throws when it could not connect. */
+  const reconnect = async (): Promise<boolean> => {
+    // Detach the previous connection and close its transport BEFORE
+    // connecting its replacement so closing the old peer cannot fail
+    // `receive()` with code 1000 or clear `audio.srcObject` after the
+    // new peer attaches its remote stream.
+    closeConnectionQuietly(connection);
+    try { transport.close(); } catch { /* ignore */ }
+    const nextTransport = makeTransport();
+    let nextConn: typeof connection;
+    try {
+      nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
+    } catch (error) {
+      try { nextTransport.close(); } catch { /* ignore */ }
+      throw error;
+    }
+    if (loopEnded || resourcesCleaned || notifiedClosed) {
+      closeConnectionQuietly(nextConn);
+      try { nextTransport.close(); } catch { /* ignore */ }
+      return false;
+    }
+    transport = nextTransport;
+    connection = nextConn;
+    transport.setAudioEnabled(!muted);
+    const remoteStream = transport.remoteMediaStream as MediaStream | undefined;
+    if (remoteStream && audio.srcObject !== remoteStream) {
+      audio.srcObject = remoteStream;
+      void audio.play().catch(() => {});
+    }
+    attachRemoteMeter(remoteStream);
+    return true;
+  };
+
+  // Continuous receive + reconnection loop. The service asks for a new
+  // connection from time to time, and a changed or lost network drops one: both
+  // go through the same bounded reconnect, because the interaction lives on.
   void (async () => {
-    let reconnectCount = 0;
+    let failures = 0;
+    let connectedAt = Date.now();
+    let lastError: unknown = null;
     try {
       while (!loopEnded) {
         let shouldReconnect = false;
-        let sawTerminal = false;
-        for await (const event of connection.receive()) {
-          if (loopEnded) break;
-          const action = handleServerEvent(event);
-          if (action === "reconnect") {
+        try {
+          for await (const event of connection.receive()) {
+            if (loopEnded) break;
+            const action = handleServerEvent(event);
+            if (action === "continue") continue;
+            shouldReconnect = action === "reconnect";
+            break;
+          }
+        } catch (error) {
+          if (!isNormalLiveCloseError(error)) {
             shouldReconnect = true;
-            break;
-          }
-          if (action === "terminal") {
-            sawTerminal = true;
-            break;
+            lastError = error;
           }
         }
-        if (loopEnded || sawTerminal) break;
-        if (shouldReconnect && reconnectCount < 4) {
-          reconnectCount += 1;
-          reconnecting = true;
-          const prevConnection = connection;
-          const prevTransport = transport;
-          // Detach the previous connection and close its transport BEFORE
-          // connecting its replacement so closing the old peer cannot fail
-          // `receive()` with code 1000 or clear `audio.srcObject` after the
-          // new peer attaches its remote stream.
-          closeConnectionQuietly(prevConnection);
-          try { prevTransport.close(); } catch { /* ignore */ }
-          if (loopEnded || resourcesCleaned || notifiedClosed) break;
-          const nextTransport = makeTransport();
-          const nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
-          if (loopEnded || resourcesCleaned || notifiedClosed) {
-            closeConnectionQuietly(nextConn);
-            try { nextTransport.close(); } catch { /* ignore */ }
-            break;
+        if (loopEnded || notifiedClosed || !shouldReconnect) break;
+
+        reconnecting = true;
+        args.callbacks.onReconnecting(true);
+        if (Date.now() - connectedAt >= STABLE_CONNECTION_MS) failures = 0;
+        while (reconnecting && !loopEnded && !notifiedClosed) {
+          if (failures >= RECONNECT_ATTEMPTS) {
+            if (lastError && !isWebClientMode()) captureError(lastError, {
+              fingerprint: ["daex_voice", "webrtc_receive_failed"],
+              tags: { area: "daex_voice" },
+              handled: true,
+            });
+            loopEnded = true;
+            notifyClosedOnce(LINK_LOST_MESSAGE);
+            return;
           }
-          transport = nextTransport;
-          connection = nextConn;
-          reconnecting = false;
-          transport.setAudioEnabled(!muted);
-          const remoteStream = transport.remoteMediaStream as MediaStream | undefined;
-          if (remoteStream && audio.srcObject !== remoteStream) {
-            audio.srcObject = remoteStream;
-            void audio.play().catch(() => {});
+          if (failures > 0) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, RECONNECT_BACKOFF_MS * 2 ** (failures - 1)));
+            if (loopEnded || notifiedClosed) return;
           }
-          attachRemoteMeter(remoteStream);
-          continue;
+          failures += 1;
+          try {
+            if (!await reconnect()) return;
+            reconnecting = false;
+          } catch (error) {
+            lastError = error;
+          }
         }
-        break;
+        if (reconnecting) return;
+        connectedAt = Date.now();
+        args.callbacks.onReconnecting(false);
+        for (const event of unsentResults.splice(0)) await sendFunctionResult(event);
       }
-      if (!loopEnded) {
-        loopEnded = true;
-        notifyClosedOnce(null);
-      }
-    } catch (error) {
-      if (loopEnded || notifiedClosed || isNormalLiveCloseError(error)) {
-        loopEnded = true;
-        notifyClosedOnce(null);
-      } else {
-        if (!isWebClientMode()) captureError(error, {
-          fingerprint: ["daex_voice", "webrtc_receive_failed"],
-          tags: { area: "daex_voice" },
-          handled: true,
-        });
-        loopEnded = true;
-        notifyClosedOnce(!isWebClientMode() && error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
-      }
+      loopEnded = true;
+      notifyClosedOnce(SERVICE_ENDED_MESSAGE);
     } finally {
       markTerminal();
       cleanupResources();
@@ -618,9 +705,18 @@ export async function connectGeminiVoiceWebRTC(args: {
       });
     },
     sendVideoFrame: sendCompressedFrame,
-    getUsage: () => ({ ...usage }),
+    getUsage,
     close: async () => {
       notifiedClosed = true;
+      closing = true;
+      // The words on screen belong in the transcript, even when the call ends
+      // in the middle of them. Runs before the caller sends its last lines.
+      for (const [id, role] of transcriptRoles) {
+        const text = (captions.find((caption) => caption.id === id)?.text ?? transcriptBuffers.get(id) ?? "").trim();
+        if (text) args.callbacks.onFinalTranscriptLine({ role, text });
+      }
+      transcriptRoles.clear();
+      transcriptBuffers.clear();
       // Stop microphone & audio output immediately on hangup while keeping the
       // data channel open briefly (~400ms max) to absorb `interaction.completed`
       // final token counters from `connection.complete()`.

@@ -13,6 +13,7 @@ type OpenTarget =
   | { kind: "linear-issue"; issue: string; branch?: string }
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
+  | { kind: "bot"; botId: string }
   | { kind: "call"; targetKind: "bot"; botId: string }
   | { kind: "call"; targetKind: "session"; sessionId: string; laneId?: string }
   | { kind: "settings" }
@@ -214,6 +215,10 @@ function parseTarget(query: URLSearchParams): OpenTarget {
       return { kind: "lane-share-link", token };
     }
   }
+  if (type === "bot") {
+    const botId = (query.get("id") ?? "").trim();
+    if (BOT_ID_RE.test(botId)) return { kind: "bot", botId };
+  }
   if (type === "call") {
     const botId = (query.get("bot") ?? "").trim();
     const sessionId = (query.get("session") ?? "").trim();
@@ -320,6 +325,11 @@ function describe(target: OpenTarget): { title: string; description: string } {
       return {
         title: "Join a shared lane in DAEX",
         description: "Open in DAEX to view or join this shared lane.",
+      };
+    case "bot":
+      return {
+        title: "Open your scout in DAEX",
+        description: "Opens its chat, where you can answer it.",
       };
     case "call":
       return {

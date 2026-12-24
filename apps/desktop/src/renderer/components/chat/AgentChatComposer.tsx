@@ -354,8 +354,10 @@ import { openChatInWork } from "../../lib/workSessionRequests";
 import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../services/globalVoiceRecorder";
 import { isDaexVoiceReady, useDaexVoiceStatus } from "../../lib/daexVoiceStatusCache";
 import type { VoiceSurfaceKind } from "../../../shared/types";
-import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
-import { hasPendingVoiceCall, subscribePendingVoiceCall, takePendingVoiceCall } from "./pendingVoiceCallRequests";
+import { CodexVoiceBar, CodexVoiceButton, confirmVoiceCallSwitch, useCodexVoice, type CodexVoiceController } from "./CodexVoice";
+import { subscribePendingVoiceCall, takePendingVoiceCall, type PendingVoiceCallTarget } from "./pendingVoiceCallRequests";
+import { endScoutCallWake, useScoutCallWakes, wakeScoutForCall } from "./scoutCallWake";
+import { useLiveVoiceCall } from "./voiceCallConnection";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
 import { bodyLogoFamily } from "../settings/harnesses/presetFacts";
@@ -4132,11 +4134,17 @@ function AgentChatComposerImpl({
   chatRuntimePinRef.current = chatRuntimePin;
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
   const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
-  const managedHost = !webVoice || Boolean(projectChatPane && voicePin && [
-    "chat.startGeminiVoice", "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
-  ].every((action) => checkWebHostActionSupport(action, voicePin).supported === true));
-  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !webVoice && !!voicePin && codexVoicePreferences.enabled }).status.openai;
-  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && managedHost));
+  const webHostVoice = webVoice && voicePin
+    ? [
+        "chat.startGeminiVoice", "chat.executeGeminiVoiceTool", "chat.syncGeminiVoiceState", "chat.stopGeminiVoice",
+      ].map((action) => checkWebHostActionSupport(action, voicePin).supported)
+    : [];
+  const managedHost = !webVoice || (webHostVoice.length > 0 && webHostVoice.every((supported) => supported === true));
+  // A Scout whose DAEX Cloud computer sleeps: a call wakes it first.
+  const scoutAsleep = chatPaneScope?.kind === "bot" && chatPaneScope.resting === true;
+  const codexAuthStatus = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !webVoice && !!voicePin && codexVoicePreferences.enabled });
+  const codexAuth = codexAuthStatus.status.openai;
+  const daexVoiceStatus = useDaexVoiceStatus(Boolean(sessionId && codexVoicePreferences.enabled && (managedHost || scoutAsleep)));
   const daexVoiceReady = isDaexVoiceReady(daexVoiceStatus);
   const activeProjectStateKey = useAppStore(selectActiveProjectStateKey);
   const voiceToolStateKey = projectStateKeyForBinding(chatRuntimePin, activeProjectStateKey) || activeProjectStateKey;
@@ -4158,33 +4166,37 @@ function AgentChatComposerImpl({
     () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId))?.family,
     [modelCatalogScopeKey, modelId],
   );
-  const voiceHostEligible = Boolean(
+  const voiceHost = Boolean(
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
-    && managedHost
-    && !parallelChatMode
-    && layoutVariant !== "grid-tile",
+    && !parallelChatMode,
   );
+  const voiceHostEligible = voiceHost && managedHost && layoutVariant !== "grid-tile";
+  // A grid tile, or a web tab whose computer dropped out, offers no call, but it shows the one its chat is on.
+  const chatOnCall = useLiveVoiceCall((s) => s.call != null && s.call.sessionId === sessionId);
   const codexVoiceOffered = Boolean(
     voiceHostEligible
     && codexVoicePreferences.enabled
     && (daexVoiceReady || (!webVoice && codexAuth === "ok")),
   );
   const codexVoice = useCodexVoice({
-    sessionId: voiceHostEligible ? sessionId ?? null : null,
+    sessionId: voiceHostEligible || (voiceHost && chatOnCall) ? sessionId ?? null : null,
     laneId: sessionLaneId,
+    page: sessionId && chatPaneScope?.openChatTarget
+      ? chatPaneScope.openChatTarget(sessionId)
+      : surfaceProfile === "persistent_identity" ? { kind: "route", route: "/cto" } : null,
     provider: voiceChatProvider,
     runtimePin: chatRuntimePin,
     preferences: codexVoicePreferences,
     openSurfaces: openVoiceSurfaces,
     onUiAction: (action) => {
       if (action.kind === "open_panel") {
-        if (action.panel === "app_control" && onToggleAppControl) {
+        if (action.panel === "app_control" && showAppControlToggle && onToggleAppControl) {
           if (!appControlOpen) onToggleAppControl();
           return true;
         }
-        if (action.panel === "ios" && onToggleIosSimulator) {
+        if (action.panel === "ios" && showIosSimulatorToggle && onToggleIosSimulator) {
           if (!iosSimulatorOpen) onToggleIosSimulator();
           return true;
         }
@@ -4197,27 +4209,102 @@ function AgentChatComposerImpl({
   const voiceBotId = chatPaneScope?.kind === "bot" && chatPaneScope.modelCatalogScopeKey.startsWith("bot:")
     ? chatPaneScope.modelCatalogScopeKey.slice(4)
     : null;
-  const codexVoiceStartRef = useRef(codexVoice.start);
-  codexVoiceStartRef.current = codexVoice.start;
+  const scoutCallWake = useScoutCallWakes((wakes) => (voiceBotId ? wakes[voiceBotId] : undefined));
+  const sleepingScoutKey = scoutAsleep ? chatPaneScope?.cloudMachine?.machineKey ?? null : null;
+  const scoutName = chatPaneScope?.scoutName?.trim() || `the ${BRAND.BOT_NOUN}`;
+  // The question about another call goes away with the Scout it is about.
+  const wakeQuestionRef = useRef(new AbortController());
   useEffect(() => {
-    if (!voiceHostEligible) return;
-    const alreadyInCall = codexVoice.phase !== "idle";
-    if (!alreadyInCall && !codexVoice.canStart) return;
-    const handlePending = () => {
-      let consumed = false;
-      if (sessionId && hasPendingVoiceCall({ kind: "session", sessionId }) && takePendingVoiceCall({ kind: "session", sessionId })) {
-        consumed = true;
-      }
-      if (voiceBotId && hasPendingVoiceCall({ kind: "bot", botId: voiceBotId }) && takePendingVoiceCall({ kind: "bot", botId: voiceBotId })) {
-        consumed = true;
-      }
-      if (!consumed) return;
-      // Treat duplicate call links arriving while already connecting/live as fulfilled
-      // so they do not linger and auto-redial immediately after hang-up.
-      if (!alreadyInCall) {
-        codexVoiceStartRef.current();
-      }
-    };
+    const question = new AbortController();
+    wakeQuestionRef.current = question;
+    return () => question.abort();
+  }, [sleepingScoutKey, voiceBotId]);
+  const wakeScoutCall = useCallback(async () => {
+    if (!sessionId || !voiceBotId || !sleepingScoutKey) return;
+    const { signal } = wakeQuestionRef.current;
+    const decision = await confirmVoiceCallSwitch({ sessionId, botId: voiceBotId, who: () => scoutName, signal });
+    if (!decision.agreed || signal.aborted) return;
+    void wakeScoutForCall({
+      botId: voiceBotId,
+      name: scoutName,
+      machineKey: sleepingScoutKey,
+      agreedOtherWindowSessionId: decision.otherWindowSessionId,
+    });
+  }, [scoutName, sessionId, sleepingScoutKey, voiceBotId]);
+  const canWakeScoutCall = Boolean(
+    sessionId && voiceBotId && sleepingScoutKey && codexVoicePreferences.enabled && daexVoiceReady,
+  );
+  // The button and the bar while the Scout's computer is not up yet.
+  const voiceControls = useMemo<CodexVoiceController>(() => {
+    if (codexVoice.phase !== "idle" || !voiceBotId) return codexVoice;
+    if (scoutCallWake) {
+      return {
+        ...codexVoice,
+        phase: "connecting",
+        connectingLabel: `Waking ${scoutName}…`,
+        stop: () => {
+          endScoutCallWake(voiceBotId);
+          takePendingVoiceCall({ kind: "bot", botId: voiceBotId });
+        },
+      };
+    }
+    return canWakeScoutCall ? { ...codexVoice, canStart: true, start: () => void wakeScoutCall() } : codexVoice;
+  }, [canWakeScoutCall, codexVoice, scoutCallWake, scoutName, voiceBotId, wakeScoutCall]);
+
+  // Why this chat can't take a call, once that is certain. Null while it can,
+  // and while an answer is still on its way: the link's own time limit covers that.
+  const voiceCallRefusal = (() => {
+    if (!codexVoicePreferences.enabled) return "Voice calls are off. Turn them on in Settings → Voice.";
+    if (chatPaneScope && chatPaneScope.kind !== "bot") return `Voice calls work in project chats and with ${BRAND.BOTS_TAB_LABEL}, not in this chat.`;
+    if (webHostVoice.includes(false)) return `This chat's computer has an older ${BRAND.NAME}. Update it to call from the web.`;
+    if (codexVoice.canStart || canWakeScoutCall || !daexVoiceStatus || daexVoiceStatus.unknown) return null;
+    if (!webVoice && !scoutAsleep && !codexAuthStatus.loaded) return null;
+    // Ready, but not in this layout (a grid, a parallel launch).
+    if (daexVoiceReady || (codexAuth === "ok" && !voiceHostEligible)) return null;
+    if (!daexVoiceStatus.signedIn) return `Sign in to ${BRAND.NAME} to use voice calls.`;
+    if (!daexVoiceStatus.eligible) {
+      return webVoice
+        ? `Voice calls need a paid ${BRAND.NAME} plan.`
+        : `Voice calls need a paid ${BRAND.NAME} plan, your own Gemini key, or ChatGPT Plus or Pro. See Settings → Voice.`;
+    }
+    return "Voice is busy or unavailable right now. Try again later.";
+  })();
+  const voiceCallReady = voiceHostEligible && codexVoice.canStart;
+  const voiceCallHandlerRef = useRef<() => void>(() => {});
+  voiceCallHandlerRef.current = () => {
+    const inCall = codexVoice.phase !== "idle" || chatOnCall;
+    // The computer is up: the pane that replaces this one takes the call. Read
+    // from the store: the request can arrive before this pane renders again.
+    if (scoutAsleep && voiceBotId && useScoutCallWakes.getState()[voiceBotId]?.awake) return;
+    if (!inCall && !voiceCallReady && !canWakeScoutCall && !voiceCallRefusal) return;
+    const targets: PendingVoiceCallTarget[] = [
+      ...(sessionId ? [{ kind: "session" as const, sessionId }] : []),
+      ...(voiceBotId ? [{ kind: "bot" as const, botId: voiceBotId }] : []),
+    ];
+    const asked = targets.filter((target) => takePendingVoiceCall(target)).length > 0;
+    // Treat duplicate call links arriving while already connecting/live as fulfilled
+    // so they do not linger and auto-redial immediately after hang-up.
+    if (!asked || inCall) return;
+    if (!voiceCallReady && canWakeScoutCall) {
+      void wakeScoutCall();
+      return;
+    }
+    // The person answered for a call in the way before the Scout's computer woke up.
+    const wake = voiceBotId ? useScoutCallWakes.getState()[voiceBotId] : undefined;
+    const switchAgreed = Boolean(wake);
+    if (voiceBotId) endScoutCallWake(voiceBotId);
+    if (voiceCallReady) {
+      codexVoice.start({
+        switchAgreed,
+        agreedOtherWindowSessionId: wake?.agreedOtherWindowSessionId ?? null,
+      });
+    } else setVoiceError(voiceCallRefusal);
+  };
+  useEffect(() => {
+    voiceCallHandlerRef.current();
+  }, [canWakeScoutCall, codexVoice.phase, voiceCallReady, voiceCallRefusal]);
+  useEffect(() => {
+    const handlePending = () => voiceCallHandlerRef.current();
     handlePending();
     const unsubs: Array<() => void> = [];
     if (sessionId) unsubs.push(subscribePendingVoiceCall({ kind: "session", sessionId }, handlePending));
@@ -4225,7 +4312,7 @@ function AgentChatComposerImpl({
     return () => {
       for (const unsub of unsubs) unsub();
     };
-  }, [codexVoice.canStart, codexVoice.phase, sessionId, voiceBotId, voiceHostEligible]);
+  }, [sessionId, voiceBotId]);
 
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {
@@ -9786,7 +9873,7 @@ function AgentChatComposerImpl({
       ) : null}
     </>
   ), [busy, chatRuntimePin, contextAttachments, githubIssuePickerOpen, jiraIssuePickerOpen, linearIssuePickerOpen, onAddContextAttachment, onOpenLinearSettings, onRemoveContextAttachment, parallelLaunchBusy, pinnedLinearIssue, selectedGitHubContextIssue, selectedJiraContextIssue, selectedLinearContextIssue]);
-  const codexVoiceBar = useMemo(() => <CodexVoiceBar voice={codexVoice} />, [codexVoice]);
+  const codexVoiceBar = useMemo(() => <CodexVoiceBar voice={voiceControls} />, [voiceControls]);
   const parallelLaunchPanel = useMemo(() => (parallelChatMode ? (
 
       <div className="rounded-xl border border-[color:color-mix(in_srgb,var(--chat-accent)_22%,transparent)] bg-[color:color-mix(in_srgb,var(--chat-accent)_06%,transparent)] p-3">
@@ -10333,7 +10420,7 @@ function AgentChatComposerImpl({
       />
 
       {/* Codex voice: talk with this chat. */}
-      {(codexVoiceOffered || codexVoice.phase !== "idle") ? <CodexVoiceButton voice={codexVoice} /> : null}
+      {(codexVoiceOffered || canWakeScoutCall || voiceControls.phase !== "idle") ? <CodexVoiceButton voice={voiceControls} /> : null}
 
       {/* Voice dictation — paired just left of the send control. */}
       {voiceInputEnabled && !composerInputLocked && !parallelChatMode ? (
@@ -10362,7 +10449,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, codexVoice, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceInputEnabled, voiceModelInstalled]);
+  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
   // The recording's check mark is the only way to commit speech here.
   // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (

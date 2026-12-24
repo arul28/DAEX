@@ -1082,6 +1082,28 @@ export function isConcurrentReadEnvelope(envelope: ParsedSyncEnvelope): boolean 
   return false;
 }
 
+const LIVE_VOICE_CALL_METHODS: ReadonlySet<string> = new Set([
+  "syncGeminiVoiceState",
+  "executeGeminiVoiceTool",
+  "stopGeminiVoice",
+  "getCodexRealtimeState",
+  "stopCodexRealtime",
+]);
+
+/**
+ * A running voice call's heartbeat, lookup or hang-up, also as a scout's
+ * `bots.call`. These skip the peer's queue: behind a slow write (a commit with
+ * hooks) the heartbeat came too late, and the brain ended a healthy call. Order
+ * does not matter to them: each names its call by token, and captions carry a seq.
+ */
+export function isLiveVoiceCallEnvelope(envelope: ParsedSyncEnvelope): boolean {
+  if (envelope.type !== "command") return false;
+  const payload = envelope.payload as Partial<SyncCommandPayload> | null;
+  const action = toOptionalString(payload?.action);
+  const method = action === "bots.call" ? toOptionalString(payload?.args?.method) : action;
+  return method != null && LIVE_VOICE_CALL_METHODS.has(method.slice(method.lastIndexOf(".") + 1));
+}
+
 function acquirePeerReadSlot(peer: PeerState): Promise<void> {
   if (peer.activeReadCount < MAX_CONCURRENT_PEER_READS) {
     peer.activeReadCount += 1;
@@ -3987,6 +4009,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.pendingTerminalOwnershipChanges = Math.max(0, peer.pendingTerminalOwnershipChanges - 1);
         }
       });
+    if (peer.authenticated && isLiveVoiceCallEnvelope(envelope)) {
+      void runEnvelope();
+      return;
+    }
     const previousWork = peer.messageQueue.catch(() => {});
     let scheduled: Promise<void>;
     if (isConcurrentReadEnvelope(envelope)) {
@@ -8231,7 +8257,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const commandScopeKey = matchesHostProject
       ? hostProjectId ?? args.projectRoot
       : requestedProjectId ?? hostProjectId ?? args.projectRoot;
-    const commandCacheKey = isLiveSessionCommand(payload.action) ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
+    const commandCacheKey = isLiveSessionCommand(payload.action, payload.args) ? null : mobileCommandCacheKey(commandScopeKey, peer, commandId);
     const commandArgsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
     pruneMobileCommandResultCache();
 

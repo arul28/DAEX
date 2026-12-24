@@ -650,6 +650,7 @@ struct ScoutPagePanels: View {
           }
         )
         .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
+        .voiceCallPillOnTop()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(ADEColor.pageBackground)
@@ -661,6 +662,7 @@ struct ScoutPagePanels: View {
           page.settingsOpen = false
           onGone()
         })
+        .voiceCallPillOnTop()
         .environment(\.scoutTextingAsk, textingAsk(bot, view: view))
         .environmentObject(syncService)
         .environmentObject(machineFleet)
@@ -728,6 +730,7 @@ struct BotPageChrome: ViewModifier {
   let onProfile: () -> Void
   let onSettings: () -> Void
 
+  @ObservedObject private var voice = VoicePreferencesStore.shared
   @Environment(\.duoLayout) private var duo
   @State private var columnWidth: CGFloat = 0
 
@@ -748,6 +751,7 @@ struct BotPageChrome: ViewModifier {
           ToolbarSpacer(.fixed, placement: .topBarTrailing)
           ToolbarItemGroup(placement: .topBarTrailing) {
             CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, inToolbar: true, turnRunning: live.turnActive, displayName: bot.name)
+            callItem
             settingsItem
           }
         }
@@ -765,6 +769,7 @@ struct BotPageChrome: ViewModifier {
               Button(action: onProfile) {
                 Label("\(bot.name) info", systemImage: "info.circle")
               }
+              callItem
               settingsItem
             }
           }
@@ -776,6 +781,17 @@ struct BotPageChrome: ViewModifier {
         .adeRootTabBarHidden(!duo.hasEdgeRail)
     }
   }
+
+  @ViewBuilder
+  private var callItem: some View {
+    if voice.value.enabled {
+      Button(action: call) {
+        Label("Call \(bot.name)", systemImage: "phone")
+      }
+    }
+  }
+
+  private func call() { VoiceCallCenter.shared.call(.scout(botId: bot.id), title: bot.name) }
 
   private var settingsItem: some View {
     Button(action: onSettings) {
@@ -826,6 +842,13 @@ struct BotPageChrome: ViewModifier {
 
       if !duo.hasSideRail {
         CloudLaneHeaderStateButton(fleetKey: cloudFleetKey, turnRunning: live.turnActive, displayName: bot.name)
+        if voice.value.enabled {
+          Button(action: call) {
+            WorkChatGlassCircleLabel(systemName: "phone", glyphSize: 17)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Call \(bot.name)")
+        }
         Button(action: onSettings) {
           WorkChatGlassCircleLabel(systemName: "gearshape", glyphSize: 17)
         }

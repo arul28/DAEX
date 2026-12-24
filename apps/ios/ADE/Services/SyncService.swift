@@ -20251,6 +20251,64 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return canInvokeRemoteAction(action)
   }
 
+  /// Whether a voice call can reach a chat's computer right now.
+  enum VoiceChatReach { case ready, resting, offline, unsupported, unknown }
+
+  func voiceChatReach(sessionId: String) -> VoiceChatReach {
+    // A chat this phone never listed would be asked of the wrong computer, or wake it.
+    guard remoteMachineChatsBySession[sessionId] != nil || chatCommandScopeBySession[sessionId] != nil
+      || database.fetchSession(id: sessionId) != nil else { return .unknown }
+    if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil { return .resting }
+    let live = routedRemoteMachineChat(sessionId) == nil
+      ? canSendLiveRequests()
+      : remoteChatConnection(for: sessionId)?.isLive == true
+    guard live else { return .offline }
+    return offersVoiceCall(sessionId: sessionId) ? .ready : .unsupported
+  }
+
+  /// Where a chat's commands go, as an address that stays right when the chat's
+  /// page closes, or another project or computer is opened.
+  struct VoiceChatRoute: Equatable {
+    /// `chat.`, or what a chat outside a project uses instead.
+    var actionPrefix: String
+    /// Names its machine too (`syncFleetMarkedProjectId`).
+    var projectId: String?
+    var rootPath: String?
+  }
+
+  func voiceChatRoute(sessionId: String) -> VoiceChatRoute {
+    let probe = "stopGeminiVoice"
+    let prefix = String(chatActionName("chat.\(probe)", sessionId: sessionId).dropLast(probe.count))
+    let scope = chatCommandScope(for: sessionId)
+    guard syncFleetParseMarkedProjectId(scope.projectId) == nil, let machineKey = focusedMachineKey else {
+      return VoiceChatRoute(actionPrefix: prefix, projectId: scope.projectId, rootPath: scope.rootPath)
+    }
+    // A chat of the open project has no scope of its own; one outside every project never gets one.
+    let inOpenProject = scope.projectId == nil && !isPersonalChatScope(sessionId: sessionId)
+    return VoiceChatRoute(
+      actionPrefix: prefix,
+      projectId: syncFleetMarkedProjectId(
+        machineKey: machineKey, projectId: scope.projectId ?? (inOpenProject ? activeProjectId : nil) ?? ""
+      ),
+      rootPath: inOpenProject ? activeProjectRootPath : scope.rootPath
+    )
+  }
+
+  /// The one chat this phone knows whose id ends this way (`VoiceCallAddress`).
+  func knownChatId(voiceSuffix suffix: String) -> String? {
+    var ids = Set(chatSummaryCache.keys)
+    for machine in machineFleet?.machines ?? [] {
+      for project in machine.projects { ids.formUnion(project.chats.map(\.id)) }
+    }
+    let matches = ids.filter { VoiceCallAddress.chatSuffix($0) == suffix }
+    return matches.count == 1 ? matches.first : nil
+  }
+
+  /// The chat's computer takes voice calls from a phone. True for one engine is enough.
+  func offersVoiceCall(sessionId: String) -> Bool {
+    ["chat.startGeminiVoice", "chat.startCodexRealtime"].contains { canInvokeChatRemoteAction($0, sessionId: sessionId) }
+  }
+
   func isChatRemoteActionQueueable(_ projectAction: String, sessionId: String) -> Bool {
     // Commands for another machine are never queued: a queued command could
     // replay later to whichever machine is focused then.

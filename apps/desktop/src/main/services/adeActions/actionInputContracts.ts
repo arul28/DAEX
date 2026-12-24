@@ -1135,11 +1135,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "Start a Codex realtime voice conversation on a chat from a renderer WebRTC offer. "
         + "The session uses the signed-in ChatGPT account and is CTO-only.",
-      input: "object { sessionId: string, sdp: string, preferences?: CodexVoicePreferences | null }",
+      input: "object { sessionId: string, sdp: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null }",
     },
     stopCodexRealtime: {
       description: "Stop the current Codex realtime voice conversation for a chat. CTO-only.",
-      input: "object { sessionId: string, token?: string }",
+      input: "object { sessionId: string, token?: string, endReason?: string, error?: string | null }",
     },
     getCodexRealtimeState: {
       description:
@@ -1151,7 +1151,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       description:
         "Start a DAEX Voice (Gemini Live 1) session on a chat, returning the prepared system prompt, "
         + "curated tool declarations, and recent history for WebRTC setup. CTO-only.",
-      input: "object { sessionId: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null, openSurfaces?: string[] }",
+      input: "object { sessionId: string, preferences?: CodexVoicePreferences | null, fallbackFrom?: \"daex\" | \"codex\" | null, openSurfaces?: string[], timeZone?: string }",
     },
     executeGeminiVoiceTool: {
       description:
