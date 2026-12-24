@@ -1065,7 +1065,8 @@ callers must keep the path inside the project.
   sender rebuilds from the same `fromDbVersion` with smaller windows (host down
   to 16 rows / 16 KB; iOS down to one row / 4 KB). A phone more than 5,000
   versions behind with ack and chunk support gets one compact `catchup` batch
-  (≤10,000 rows / 4 MiB).
+  (≤10,000 rows / 4 MiB). Once a project's state is over that, the host sends
+  normal batches at once and tries no compact batch again until it restarts.
 - **Command dedupe.** Phone commands are cached by `commandId` (30 min, 512
   entries, plus a persisted journal) so a retry after reconnect does not run
   twice.
