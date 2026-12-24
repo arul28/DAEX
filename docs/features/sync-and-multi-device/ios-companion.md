@@ -844,7 +844,7 @@ launches (connect, foreground, every 3 s on the Hub). See
   camera) attaches a camera photo with the same downscale and JPEG steps.
 - **Dictation** (`Services/Dictation/`) transcribes on the phone with
   `SpeechTranscriber` in the phone's first supported preferred language, or the
-  one picked in Settings › Chat › Dictation (`DictationLanguage`, saved on the
+  one picked in Settings › Voice › Dictation (`DictationLanguage`, saved on the
   phone). The glossary's term corrections apply in every language; its English
   fillers only to English. Tapping the mic shows the dune and Cancel right away.
   Only a slow start shows “Starting…”. The phone buffers early audio while the analyzer
@@ -909,6 +909,38 @@ of a chat nest under it. Non-chat sessions delete through `work.deleteSession`;
 PR Watch / Ship (`prs.setChatWatch`), Goals, Stop modes
 (`WorkChatStopCapability`, mirror of `shared/chatStopModes.ts`) and Restart
 agent session (`chat.restartSession`, optional).
+
+### Voice calls
+
+`Services/Calls/` and `Views/Calls/`. A Scout or a project chat can be called
+from the phone, on the same two voices as the desktop
+([voice conversations](../chat/composer-and-ui.md#voice-conversations)).
+
+- **The path.** `VoiceCallSession` asks the chat's computer to start
+  (`bots.call` with `chat.startGeminiVoice` for a Scout, the `chat.*` command
+  for a project chat; `VoiceBrainLink`), then connects the audio straight to
+  Google or OpenAI (`VoicePeer`, WebRTC). The account server mints and settles
+  DAEX's own voice (`VoiceAccountClient`, `/voice/*`). A report that could not
+  be sent stays in `VoiceUsageLedger` for the next launch. The person's own
+  Gemini key stays on the desktop, so the phone never uses it.
+- **iOS.** `VoiceCallCenter` owns the one call and CallKit: the lock screen, the
+  Dynamic Island, AirPods and a car all control it, so there is no Live Activity
+  of ours. CallKit turns the audio session on, never the app. In China, where
+  apps may not use CallKit, the app runs the session itself. The app keeps its
+  connections in the background until the call is settled.
+- **Ending.** `VoiceCallClock`: 30 seconds of real silence (talking, the voice
+  speaking, a lookup, a followed agent turn and a reconnect are not silence; a
+  muted microphone with nothing running counts as silence, and unmuting resets
+  it), or 10 minutes. A
+  brain that sends `limitMs` warns and ends by itself; for an older one the
+  phone does both.
+- **Recents and contacts.** Each Scout has an address of its own
+  (`VoiceCallAddress`, `<name>-<end of its id>@scouts.daex.dev`), and each chat
+  one on `chats.daex.dev`. They receive no email. iOS hands the address back in
+  an `INStartCallIntent` activity, and the app opens the same call link as any
+  other. A Scout's contact card has the address and a call link.
+- **Links** dial at once. A call that is already running is only left after a
+  question, and an app that is not in front within 20 seconds does not dial.
 
 ### Unified Work tools drawer, source switching, and Now Live pill
 

@@ -2,12 +2,11 @@ import { BRAND } from "../../../shared/brand";
 import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, Check, SpinnerGap } from "@phosphor-icons/react";
-import { selectActiveProjectRoot, useAppStore } from "../../state/appStore";
+import { useAppStore } from "../../state/appStore";
 import {
   CODEX_VOICE_NAMES,
   DEFAULT_CODEX_VOICE_NAME,
   GEMINI_VOICE_NAMES,
-  codexPlanIncludesVoice,
   type CodexVoiceCatalog,
   type CodexVoicePersonality,
   type CodexVoiceUpdateLevel,
@@ -15,16 +14,6 @@ import {
   type VoiceEngine,
   type VoiceEnginePreference,
 } from "../../../shared/codexVoice";
-import type { AiSettingsStatus } from "../../../shared/types";
-import {
-  AI_STATUS_CACHE_INVALIDATED_EVENT,
-  AI_STATUS_CACHE_UPDATED_EVENT,
-  aiStatusRootMatches,
-  aiStatusUpdatedRoot,
-  getAiStatusCached,
-  peekAiStatusCached,
-  type AiStatusCacheInvalidatedEventDetail,
-} from "../../lib/aiDiscoveryCache";
 import {
   beginDaexVoiceByoVerification,
   isDaexVoiceReady,
@@ -33,6 +22,7 @@ import {
   useDaexVoiceByoVerification,
   useDaexVoiceStatus,
 } from "../../lib/daexVoiceStatusCache";
+import { plainErrorText } from "../../lib/plainError";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { Banner } from "../ui/notice";
 import {
@@ -43,10 +33,12 @@ import {
   SettingsToggle,
   type SegmentedOption,
 } from "./primitives";
+import { useCodexVoiceReady } from "./useCodexVoiceReady";
 import {
   AllVoicesPopover,
   useVoiceSamplePreview,
   VoicePlayGlyph,
+  voicePreviewLabel,
   type VoiceCatalogOption,
 } from "./VoiceSampleAndPicker";
 
@@ -225,63 +217,10 @@ function SegRadio<T extends string>({
 export function VoiceConversationSection() {
   const web = isWebClientMode();
   const saved = useAppStore((s) => s.codexVoice);
-  const projectRoot = useAppStore(selectActiveProjectRoot);
-  const projectBinding = useAppStore((s) => s.projectBinding);
-  const projectBindingKey = projectBinding?.key ?? null;
-  const projectBindingRef = useRef(projectBinding);
-  projectBindingRef.current = projectBinding;
   const preferences = web ? { ...saved, engine: "daex" as const } : saved;
   const update = useAppStore((s) => s.setCodexVoicePreferences);
   const daexStatus = useDaexVoiceStatus(true);
-  const [aiStatus, setAiStatus] = useState<AiSettingsStatus | null>(() => (
-    web ? null : peekAiStatusCached(projectRoot, projectBinding)
-  ));
-
-  useEffect(() => {
-    if (web) return;
-    let disposed = false;
-    let reqSeq = 0;
-    const pin = projectBindingRef.current;
-    setAiStatus(peekAiStatusCached(projectRoot, pin));
-    const refresh = (revalidate = false) => {
-      const seq = ++reqSeq;
-      void getAiStatusCached({ projectRoot, pin, ...(revalidate ? { revalidate: true } : {}) }).then((next) => {
-        if (!disposed && seq === reqSeq) setAiStatus(peekAiStatusCached(projectRoot, pin) ?? next);
-      }).catch(() => undefined);
-    };
-    refresh(false);
-    const onUpdated = (event: Event) => {
-      if (!aiStatusRootMatches(aiStatusUpdatedRoot(event), projectRoot)) return;
-      const latest = peekAiStatusCached(projectRoot, pin);
-      if (latest && !disposed) {
-        reqSeq += 1;
-        setAiStatus(latest);
-      }
-    };
-    const onInvalidated = (event: Event) => {
-      const detail = (event as CustomEvent<AiStatusCacheInvalidatedEventDetail | undefined>).detail;
-      if (detail && !detail.allProjects && !aiStatusRootMatches(detail.projectRoot, projectRoot)) return;
-      refresh(false);
-    };
-    const onFocus = () => { refresh(true); };
-    window.addEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onUpdated);
-    window.addEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onInvalidated);
-    window.addEventListener("focus", onFocus);
-    return () => {
-      disposed = true;
-      window.removeEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onUpdated);
-      window.removeEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onInvalidated);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [projectBindingKey, projectRoot, web]);
-
-  const codexAccount = aiStatus?.providerConnections?.codex;
-  const codexReady = Boolean(
-    !web
-    && aiStatus?.availableProviders.codex === true
-    && (!codexAccount || (codexAccount.authAvailable && (!codexAccount.signInState || codexAccount.signInState === "signed-in")))
-    && codexPlanIncludesVoice(codexAccount?.accountPlan),
-  );
+  const codexReady = useCodexVoiceReady();
 
   const [catalog, setCatalog] = useState<CodexVoiceCatalog | null>(null);
   const [byoEditing, setByoEditing] = useState(false);
@@ -374,7 +313,7 @@ export function VoiceConversationSection() {
       setByoEditing(false);
     } catch (error) {
       if (mountedRef.current) {
-        setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
+        setByoError(plainErrorText(error, "Could not verify Gemini API key."));
       }
     } finally {
       byoInFlightRef.current = false;
@@ -405,7 +344,7 @@ export function VoiceConversationSection() {
     } catch (error) {
       if (!mountedRef.current) return;
       setDaexVoiceByoVerification("none", null, verificationEpoch);
-      setByoError(error instanceof Error ? error.message : "Could not verify Gemini API key.");
+      setByoError(plainErrorText(error, "Could not verify Gemini API key."));
     } finally {
       byoInFlightRef.current = false;
       if (mountedRef.current) setByoBusy("idle");
@@ -423,7 +362,7 @@ export function VoiceConversationSection() {
       if (mountedRef.current) setByoEditing(false);
     } catch (error) {
       if (mountedRef.current) {
-        setByoError(error instanceof Error ? error.message : "Could not remove Gemini API key.");
+        setByoError(plainErrorText(error, "Could not remove Gemini API key."));
       }
     } finally {
       byoInFlightRef.current = false;
@@ -463,8 +402,16 @@ export function VoiceConversationSection() {
     return [...base.slice(0, 5), saved];
   }, [codexPickerOptions, preferences.voice, preferences.voiceExplicit]);
 
+  const chatGptNote = codexReady ? " · Calls use ChatGPT (Codex) for now" : "";
   const statusDisplay = (() => {
     if (!web && preferences.engine === "codex") {
+      if (codexReady === false && (daexReady || (daexStatus && !daexStatus.unknown))) {
+        return {
+          tone: "amber" as const,
+          text: `Needs a ChatGPT Plus or Pro sign-in${daexReady ? " · Calls use DAEX (Gemini) for now" : ""}`,
+          showUpgrade: false,
+        };
+      }
       return {
         tone: "neutral" as const,
         text: "GPT-Live-1.2 via your ChatGPT Plus or Pro sign-in · Chat handoff only (no workspace lookups or preview watch)",
@@ -491,7 +438,7 @@ export function VoiceConversationSection() {
       if (daexStatus.capped) {
         return {
           tone: "amber" as const,
-          text: web ? "Temporarily busy. Try again later." : "Temporarily busy — uses ChatGPT (Codex) or your Gemini key",
+          text: chatGptNote ? `Temporarily busy${chatGptNote}` : "Temporarily busy. Try again later.",
           showUpgrade: false,
         };
       }
@@ -501,37 +448,44 @@ export function VoiceConversationSection() {
         showUpgrade: false,
       };
     }
-    if (isAuto) {
+    if (!daexStatus || (daexStatus.unknown && !daexStatus.eligible)) {
+      return {
+        tone: "neutral" as const,
+        text: daexStatus ? `Couldn't check your plan${chatGptNote}` : "Checking your plan…",
+        showUpgrade: false,
+      };
+    }
+    if (isAuto && !daexStatus.eligible) {
       if (codexReady) {
         return {
           tone: "ready" as const,
           text: "Auto · Uses your ChatGPT sub (GPT-Live-1.2) on Free — upgrade or add a Gemini key for workspace tools & preview watch",
-          showUpgrade: Boolean(daexStatus?.signedIn),
+          showUpgrade: daexStatus.signedIn,
         };
       }
       return {
         tone: "neutral" as const,
         text: "Auto · Sign in with ChatGPT Plus/Pro (Codex), add a Gemini key, or upgrade DAEX to start voice calls",
-        showUpgrade: Boolean(daexStatus?.signedIn),
+        showUpgrade: daexStatus.signedIn,
       };
     }
-    if (daexStatus && !daexStatus.signedIn) {
+    if (!daexStatus.signedIn) {
       return {
         tone: "neutral" as const,
-        text: web ? "Sign in on a paid plan" : "Sign in on a paid plan, or add a Gemini key",
+        text: web ? "Sign in on a paid plan" : `Sign in on a paid plan, or add a Gemini key${chatGptNote}`,
         showUpgrade: false,
       };
     }
-    if (daexStatus && daexStatus.signedIn && !daexStatus.configured) {
+    if (!daexStatus.configured) {
       return {
         tone: "amber" as const,
-        text: web ? "Voice is currently unavailable" : "Server not live yet — add a Gemini key or switch to ChatGPT (Codex)",
+        text: web ? "Voice is currently unavailable" : `Server not live yet${chatGptNote || " — add a Gemini key or switch to ChatGPT (Codex)"}`,
         showUpgrade: false,
       };
     }
     return {
       tone: "neutral" as const,
-      text: web ? "Included on Plus, Pro, and Max" : "Included on Plus, Pro, and Max — or add a Gemini key",
+      text: web ? "Included on Plus, Pro, and Max" : `Included on Plus, Pro, and Max — or add a Gemini key${chatGptNote}`,
       showUpgrade: true,
     };
   })();
@@ -581,8 +535,8 @@ export function VoiceConversationSection() {
             type="button"
             className="ade-voice-tile-play"
             data-playing={playing}
-            aria-label={playing ? `Stop ${name} preview` : `Preview ${name}`}
-            title={playing ? "Stop preview" : `Preview ${name}`}
+            aria-label={playing ? `Stop ${name} preview` : voicePreviewLabel(name)}
+            title={playing ? "Stop preview" : voicePreviewLabel(name)}
             onClick={onPreview}
           >
             <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />
@@ -646,7 +600,7 @@ export function VoiceConversationSection() {
                     setAllVoicesOpen(false);
                     setByoError(null);
                     clearSampleError();
-                    update({ engine });
+                    update({ engine, engineExplicit: true });
                   }}
                 />
               )}

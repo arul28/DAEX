@@ -20,6 +20,7 @@ import {
   compPlanOf,
   groupByUser,
   hasAccountTest,
+  hydrateUpstreamCredits,
   isCompAccount,
   isPaidDowngrade,
   paidPlanOf,
@@ -34,6 +35,7 @@ import {
   isProduction,
   logCloud,
   reportCloudFailure,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type CloudPlanChange,
@@ -1685,8 +1687,10 @@ export async function reportExtraHours(env: CloudEnv, now = Date.now()): Promise
     env.DB.prepare("select * from cloud_computers where deleted_at is null and awake_since is not null and user_id in (select value from json_each(?))")
       .bind(JSON.stringify(accounts.map((account) => account.user_id))).all<ComputerRow>(),
     unsettledPhoneMilliByUser(env, accounts, now),
+    hydrateUpstreamCredits(env, accounts),
   ]);
-  const awakeByUser = groupByUser(awake.results ?? []);
+  const awakeRows = await withBotLinks(env, awake.results ?? []);
+  const awakeByUser = groupByUser(awakeRows);
 
   for (const account of accounts) {
     const live = liveUsedMilli(account, awakeByUser.get(account.user_id) ?? [], now) + (phoneMilliByUser.get(account.user_id) ?? 0);

@@ -83,6 +83,7 @@ struct ADEApp: App {
     // The launch update gate's cover: from the first scene on, a phone below
     // its minimum shows only "Update ADE to keep working".
     PhoneUpdateGateWindows.shared.start()
+    VoiceCallWindow.shared.start()
     ADEIntentCommandRegistry.register(ADESyncIntentBridge.shared)
     // Nothing from a previous launch can still be on screen, so this is the one
     // moment the whole preview cache is provably unreferenced. Previews are
@@ -148,6 +149,21 @@ struct ADEApp: App {
             await appUpdateAdvisor.checkForUpdates()
           }
           .task {
+            let calls = VoiceCallCenter.shared
+            calls.dictation = dictationController
+            calls.onReleaseBackground = { [syncService, machineFleet] in
+              syncService.handleBackgroundTransition()
+              machineFleet.setAppActive(false)
+            }
+          }
+          .onReceive(accountService.$phase.removeDuplicates()) { phase in
+            guard phase == .signedIn else { return }
+            Task {
+              await VoicePreferencesStore.shared.refresh()
+              await VoiceCallCenter.shared.settleLeftovers()
+            }
+          }
+          .task {
             // The first read of the minimum, then every 3 hours in front.
             ClientUpdateGateStore.shared.appBecameActive()
           }
@@ -195,15 +211,18 @@ struct ADEApp: App {
           }
           if newPhase == .background {
             didEnterBackground = true
+            // A voice call runs on with the app in the background, and talks to
+            // its chat's computer all along: the connections stay up for it.
+            let inCall = VoiceCallCenter.shared.holdBackground()
             // Stamp the suspension so the next foreground can tell a glance at
             // the notification shade from an hour in a pocket. iOS suspends
             // sockets without a close event, so the gap is the only evidence
             // available about whether the connection is still real.
-            syncService.handleBackgroundTransition()
+            if !inCall { syncService.handleBackgroundTransition() }
             SyncLiveDropReport.noteAppBackgrounded()
             // Roster connections to other machines close in the background;
             // push and Activity cover "needs you" meanwhile.
-            machineFleet.setAppActive(false)
+            if !inCall { machineFleet.setAppActive(false) }
             accountService.stopAttentionPolling()
             ClientUpdateGateStore.shared.appEnteredBackground()
             MainStackMonitor.checkSoon()
@@ -219,6 +238,13 @@ struct ADEApp: App {
             return
           }
           guard newPhase == .active else { return }
+          VoiceCallCenter.shared.returnedToFront()
+          if accountService.isSignedIn {
+            Task {
+              await VoicePreferencesStore.shared.refresh(maxAge: 60)
+              await VoiceCallCenter.shared.settleLeftovers()
+            }
+          }
           // The link is first: what is on screen reads through it. A link that
           // still waits for its dial is never throttled away.
           let now = Date()
@@ -261,6 +287,10 @@ struct ADEApp: App {
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
           guard let url = activity.webpageURL else { return }
           LaunchGateState.whenShown { DeepLinkRouter.shared.handle(url) }
+        }
+        // A call from a contact card, Recents or Siri.
+        .onContinueUserActivity(VoiceCallCenter.startCallActivity) { activity in
+          LaunchGateState.whenShown { VoiceCallCenter.shared.handle(activity) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .adeSendToMacRequested)) { note in
           // Parse the URL out of the payload posted by `DeepLinkRouter`. We

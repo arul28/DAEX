@@ -781,6 +781,23 @@
 		5F0000000000000000000B02 /* SessionReplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F0000000000000000000C01 /* SessionReplay.swift */; };
 		5F0000000000000000000B04 /* MainStackMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F0000000000000000000C04 /* MainStackMonitor.swift */; };
 		5F0000000000000000000B03 /* ProductAnalyticsException.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F0000000000000000000C03 /* ProductAnalyticsException.swift */; };
+		CA1100000000000000000002 /* GeminiVoiceWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000001 /* GeminiVoiceWire.swift */; };
+		CA1100000000000000000004 /* VoiceAccountClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000003 /* VoiceAccountClient.swift */; };
+		CA1100000000000000000006 /* VoiceBrainLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000005 /* VoiceBrainLink.swift */; };
+		CA1100000000000000000008 /* VoiceCallAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000007 /* VoiceCallAddress.swift */; };
+		CA110000000000000000000A /* VoiceCallCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000009 /* VoiceCallCenter.swift */; };
+		CA110000000000000000000C /* VoiceCallModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA110000000000000000000B /* VoiceCallModels.swift */; };
+		CA110000000000000000000E /* VoiceCallSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA110000000000000000000D /* VoiceCallSession.swift */; };
+		CA1100000000000000000010 /* VoiceCallTones.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA110000000000000000000F /* VoiceCallTones.swift */; };
+		CA1100000000000000000012 /* VoicePeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000011 /* VoicePeer.swift */; };
+		CA1100000000000000000014 /* VoicePreferencesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000013 /* VoicePreferencesStore.swift */; };
+		CA1100000000000000000016 /* VoiceCallPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000015 /* VoiceCallPage.swift */; };
+		CA1100000000000000000018 /* VoiceCallPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000017 /* VoiceCallPill.swift */; };
+		CA110000000000000000001A /* VoiceCallPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000019 /* VoiceCallPreviews.swift */; };
+		CA110000000000000000001C /* VoiceCallWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA110000000000000000001B /* VoiceCallWindow.swift */; };
+		CA110000000000000000001E /* SettingsVoicePage.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA110000000000000000001D /* SettingsVoicePage.swift */; };
+		CA1100000000000000000020 /* VoiceCallTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA110000000000000000001F /* VoiceCallTests.swift */; };
+		CA1100000000000000000023 /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = CA1100000000000000000022 /* WebRTC */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1580,6 +1597,22 @@
 		5F0000000000000000000C01 /* SessionReplay.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SessionReplay.swift; path = ADE/Services/SessionReplay.swift; sourceTree = "<group>"; };
 		5F0000000000000000000C04 /* MainStackMonitor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MainStackMonitor.swift; path = ADE/Services/MainStackMonitor.swift; sourceTree = "<group>"; };
 		5F0000000000000000000C03 /* ProductAnalyticsException.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProductAnalyticsException.swift; path = ADE/Services/ProductAnalyticsException.swift; sourceTree = "<group>"; };
+		CA1100000000000000000001 /* GeminiVoiceWire.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GeminiVoiceWire.swift; path = ADE/Services/Calls/GeminiVoiceWire.swift; sourceTree = "<group>"; };
+		CA1100000000000000000003 /* VoiceAccountClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceAccountClient.swift; path = ADE/Services/Calls/VoiceAccountClient.swift; sourceTree = "<group>"; };
+		CA1100000000000000000005 /* VoiceBrainLink.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceBrainLink.swift; path = ADE/Services/Calls/VoiceBrainLink.swift; sourceTree = "<group>"; };
+		CA1100000000000000000007 /* VoiceCallAddress.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallAddress.swift; path = ADE/Services/Calls/VoiceCallAddress.swift; sourceTree = "<group>"; };
+		CA1100000000000000000009 /* VoiceCallCenter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallCenter.swift; path = ADE/Services/Calls/VoiceCallCenter.swift; sourceTree = "<group>"; };
+		CA110000000000000000000B /* VoiceCallModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallModels.swift; path = ADE/Services/Calls/VoiceCallModels.swift; sourceTree = "<group>"; };
+		CA110000000000000000000D /* VoiceCallSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallSession.swift; path = ADE/Services/Calls/VoiceCallSession.swift; sourceTree = "<group>"; };
+		CA110000000000000000000F /* VoiceCallTones.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallTones.swift; path = ADE/Services/Calls/VoiceCallTones.swift; sourceTree = "<group>"; };
+		CA1100000000000000000011 /* VoicePeer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoicePeer.swift; path = ADE/Services/Calls/VoicePeer.swift; sourceTree = "<group>"; };
+		CA1100000000000000000013 /* VoicePreferencesStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoicePreferencesStore.swift; path = ADE/Services/Calls/VoicePreferencesStore.swift; sourceTree = "<group>"; };
+		CA1100000000000000000015 /* VoiceCallPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallPage.swift; path = ADE/Views/Calls/VoiceCallPage.swift; sourceTree = "<group>"; };
+		CA1100000000000000000017 /* VoiceCallPill.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallPill.swift; path = ADE/Views/Calls/VoiceCallPill.swift; sourceTree = "<group>"; };
+		CA1100000000000000000019 /* VoiceCallPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallPreviews.swift; path = ADE/Views/Calls/VoiceCallPreviews.swift; sourceTree = "<group>"; };
+		CA110000000000000000001B /* VoiceCallWindow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallWindow.swift; path = ADE/Views/Calls/VoiceCallWindow.swift; sourceTree = "<group>"; };
+		CA110000000000000000001D /* SettingsVoicePage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsVoicePage.swift; path = ADE/Views/Settings/SettingsVoicePage.swift; sourceTree = "<group>"; };
+		CA110000000000000000001F /* VoiceCallTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = VoiceCallTests.swift; path = ADETests/VoiceCallTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1599,6 +1632,7 @@
 				5E0000000000000000000B01 /* Sentry in Frameworks */,
 				5F0000000000000000000B01 /* PostHog in Frameworks */,
 				6A0000000000000000000B01 /* GravitySDK in Frameworks */,
+				CA1100000000000000000023 /* WebRTC in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1846,6 +1880,7 @@
 				DU0000000000000000000GRP /* Duo */,
 				H10000000000000000000020 /* Cto */,
 				B07A00000000000000000003 /* Bots */,
+				CA1100000000000000000025 /* Calls */,
 				D2000000000000000000009F /* Linear */,
 				D2A00000000000000000CA /* CursorCloud */,
 				A37A0000000000000000C001 /* Cloud */,
@@ -2309,6 +2344,7 @@
 				5E77000000000000000A0001 /* SettingsRoute.swift */,
 				5E77000000000000000A0002 /* SettingsGeneralPage.swift */,
 				5E77000000000000000A0003 /* SettingsChatPage.swift */,
+				CA110000000000000000001D /* SettingsVoicePage.swift */,
 				D2000000000000000000DE06 /* SettingsAccountPage.swift */,
 				5E77000000000000000A0004 /* SettingsProvidersPage.swift */,
 				C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */,
@@ -2442,6 +2478,7 @@
 				C5A000000000000000000007 /* SSHHostFingerprintValidator.swift */,
 				C5A000000000000000000008 /* SSHBootstrapService.swift */,
 				B34C6C526E3BBB1E720C8D7C /* Dictation */,
+				CA1100000000000000000024 /* Calls */,
 			);
 			name = Services;
 			sourceTree = "<group>";
@@ -2640,6 +2677,7 @@
 				FA55A0000000000000000A03 /* PasswordsVaultTests.swift */,
 				AC7100000000000000000001 /* ActivityContractDecodingTests.swift */,
 				AC71000000000000000000A1 /* UsageQuotaAccountDecodingTests.swift */,
+				CA110000000000000000001F /* VoiceCallTests.swift */,
 				AC71000000000000000000B7 /* ProviderAccountsMachineTests.swift */,
 				AC71000000000000000000A2 /* WorkComposerFileAttachmentGateTests.swift */,
 				AC7300000000000000000001 /* ActivityAckQueueTests.swift */,
@@ -2667,6 +2705,34 @@
 				D2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift */,
 			);
 			name = ADETests;
+			sourceTree = "<group>";
+		};
+		CA1100000000000000000024 /* Calls */ = {
+			isa = PBXGroup;
+			children = (
+				CA1100000000000000000001 /* GeminiVoiceWire.swift */,
+				CA1100000000000000000003 /* VoiceAccountClient.swift */,
+				CA1100000000000000000005 /* VoiceBrainLink.swift */,
+				CA1100000000000000000007 /* VoiceCallAddress.swift */,
+				CA1100000000000000000009 /* VoiceCallCenter.swift */,
+				CA110000000000000000000B /* VoiceCallModels.swift */,
+				CA110000000000000000000D /* VoiceCallSession.swift */,
+				CA110000000000000000000F /* VoiceCallTones.swift */,
+				CA1100000000000000000011 /* VoicePeer.swift */,
+				CA1100000000000000000013 /* VoicePreferencesStore.swift */,
+			);
+			name = Calls;
+			sourceTree = "<group>";
+		};
+		CA1100000000000000000025 /* Calls */ = {
+			isa = PBXGroup;
+			children = (
+				CA1100000000000000000015 /* VoiceCallPage.swift */,
+				CA1100000000000000000017 /* VoiceCallPill.swift */,
+				CA1100000000000000000019 /* VoiceCallPreviews.swift */,
+				CA110000000000000000001B /* VoiceCallWindow.swift */,
+			);
+			name = Calls;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -2733,6 +2799,7 @@
 				5E0000000000000000000A02 /* Sentry */,
 				5F0000000000000000000A02 /* PostHog */,
 				6A0000000000000000000A02 /* GravitySDK */,
+				CA1100000000000000000022 /* WebRTC */,
 			);
 			productName = ADE;
 			productReference = 27A125DE2C17BA32F9291513 /* ADE.app */;
@@ -2868,6 +2935,7 @@
 				5E0000000000000000000A01 /* XCRemoteSwiftPackageReference "sentry-cocoa" */,
 				5F0000000000000000000A01 /* XCRemoteSwiftPackageReference "posthog-ios" */,
 				6A0000000000000000000A01 /* XCRemoteSwiftPackageReference "gravity-swift-sdk" */,
+				CA1100000000000000000021 /* XCRemoteSwiftPackageReference "WebRTC" */,
 			);
 			productRefGroup = 7FAD2BF35AA6A286BCF68D49 /* Products */;
 			projectDirPath = "";
@@ -3023,6 +3091,21 @@
 				01FE6A4E9FAB343B48940038 /* DictationCleanup.swift in Sources */,
 				8FCB968194DE9C66EC194223 /* VoiceGlossary.swift in Sources */,
 				D1C7A70000000000000001B1 /* DictationController.swift in Sources */,
+				CA1100000000000000000002 /* GeminiVoiceWire.swift in Sources */,
+				CA1100000000000000000004 /* VoiceAccountClient.swift in Sources */,
+				CA1100000000000000000006 /* VoiceBrainLink.swift in Sources */,
+				CA1100000000000000000008 /* VoiceCallAddress.swift in Sources */,
+				CA110000000000000000000A /* VoiceCallCenter.swift in Sources */,
+				CA110000000000000000000C /* VoiceCallModels.swift in Sources */,
+				CA110000000000000000000E /* VoiceCallSession.swift in Sources */,
+				CA1100000000000000000010 /* VoiceCallTones.swift in Sources */,
+				CA1100000000000000000012 /* VoicePeer.swift in Sources */,
+				CA1100000000000000000014 /* VoicePreferencesStore.swift in Sources */,
+				CA1100000000000000000016 /* VoiceCallPage.swift in Sources */,
+				CA1100000000000000000018 /* VoiceCallPill.swift in Sources */,
+				CA110000000000000000001A /* VoiceCallPreviews.swift in Sources */,
+				CA110000000000000000001C /* VoiceCallWindow.swift in Sources */,
+				CA110000000000000000001E /* SettingsVoicePage.swift in Sources */,
 				A90000000000000000000001 /* ProductAnalytics.swift in Sources */,
 				5E0000000000000000000B02 /* CrashReporting.swift in Sources */,
 				5F0000000000000000000B02 /* SessionReplay.swift in Sources */,
@@ -3683,6 +3766,7 @@
 				FA55A0000000000000000B03 /* PasswordsVaultTests.swift in Sources */,
 				AC7200000000000000000001 /* ActivityContractDecodingTests.swift in Sources */,
 				AC72000000000000000000A1 /* UsageQuotaAccountDecodingTests.swift in Sources */,
+				CA1100000000000000000020 /* VoiceCallTests.swift in Sources */,
 				AC72000000000000000000B7 /* ProviderAccountsMachineTests.swift in Sources */,
 				AC72000000000000000000A2 /* WorkComposerFileAttachmentGateTests.swift in Sources */,
 				AC7400000000000000000001 /* ActivityAckQueueTests.swift in Sources */,
@@ -3917,7 +4001,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.23;
+				MARKETING_VERSION = 1.1.24;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Owholemodule";
 				SWIFT_VERSION = 5.0;
@@ -3974,7 +4058,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.23;
+				MARKETING_VERSION = 1.1.24;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_COMPILATION_MODE = singlefile;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -4103,7 +4187,7 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				MARKETING_VERSION = 1.1.23;
+				MARKETING_VERSION = 1.1.24;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -4200,7 +4284,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.23;
+				MARKETING_VERSION = 1.1.24;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4233,7 +4317,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.23;
+				MARKETING_VERSION = 1.1.24;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4267,7 +4351,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.23;
+				MARKETING_VERSION = 1.1.24;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -4454,6 +4538,14 @@
 				version = 1.2.2;
 			};
 		};
+		CA1100000000000000000021 /* XCRemoteSwiftPackageReference "WebRTC" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/stasel/WebRTC";
+			requirement = {
+				kind = exactVersion;
+				version = 159.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -4486,6 +4578,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 6A0000000000000000000A01 /* XCRemoteSwiftPackageReference "gravity-swift-sdk" */;
 			productName = GravitySDK;
+		};
+		CA1100000000000000000022 /* WebRTC */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = CA1100000000000000000021 /* XCRemoteSwiftPackageReference "WebRTC" */;
+			productName = WebRTC;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

@@ -359,6 +359,8 @@ export function cloudLaneStartBlock(
     personMessage?: boolean;
     /** A DAEX Cloud Mac start (`mac`): it always uses credits. */
     os?: "linux" | "mac" | null;
+    /** A DAEX Upstream task: draws from the account's separate monthly Upstream credits first. */
+    upstream?: boolean;
   } = { newLane: true },
 ): CloudLaneStartBlock | null {
   if (!account) return null;
@@ -372,7 +374,8 @@ export function cloudLaneStartBlock(
   // A held free plan (GitHub rules, refused) stops every size, Small too.
   const github = (account as Partial<CloudAccountState>).rules === "free" ? cloudFreePlanOf(account).github : undefined;
   const why = github && github.state !== "ok" ? github.sentence : null;
-  if (cloudOutOfHours(account) && !extraHours?.enabled && (usesHours || why)) {
+  const upstreamCovered = Boolean(options.upstream && !why && (account.upstream?.credits?.leftMilli ?? 0) > 0);
+  if (!upstreamCovered && cloudOutOfHours(account) && !extraHours?.enabled && (usesHours || why)) {
     // The free plan's GitHub rules hold its credits: their sentence says why and what to do.
     return {
       code: "out_of_hours",

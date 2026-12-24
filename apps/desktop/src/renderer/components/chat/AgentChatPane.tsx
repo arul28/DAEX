@@ -24509,7 +24509,13 @@ function AgentChatPaneContent({
     const status: Partial<Record<ProviderFamily, "ok">> = {};
     for (const id of adeCloudModelIds) {
       const descriptor = resolveScopedModelDescriptor(id, modelCatalogScopeKey);
-      if (descriptor) status[isPiRoutedModel(descriptor) ? "pi" : descriptor.family] = "ok";
+      if (!descriptor) continue;
+      const family = descriptor.providerRoute === "opencode"
+        ? "opencode"
+        : isPiRoutedModel(descriptor)
+          ? "pi"
+          : descriptor.family;
+      status[family] = "ok";
     }
     return Object.keys(status).length > 0 ? status : null;
   }, [adeCloudModelIds, modelCatalogScopeKey]);

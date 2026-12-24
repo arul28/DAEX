@@ -122,6 +122,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   /// The Side chat item's status ("Ask a quick question", "Answering",
   /// "3 turns behind"), or nil when this chat cannot have a side chat.
   var sideChatStatus: String? = nil
+  /// The chat's computer takes voice calls, and calls are on for this account.
+  var offersCall: Bool = false
 }
 
 /// One running lane tool, as the Tools menus list it.
@@ -218,6 +220,15 @@ struct WorkChatActionsMenuItems: View {
   @Environment(\.laneShareMenuTarget) private var shareTarget
 
   var body: some View {
+    if model.offersCall {
+      Section {
+        Button {
+          VoiceCallCenter.shared.call(.chat(sessionId: model.sessionId))
+        } label: {
+          Label("Call", systemImage: "phone")
+        }
+      }
+    }
     if let provider, let session {
       WorkSessionActionsMenuContent(row: row(provider, session), includesSelect: false)
     } else {

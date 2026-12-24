@@ -867,8 +867,9 @@ export type DaexVoiceAnalyticsEvent = {
 
 /**
  * One `ade_daex_voice` event per session start/refusal (rate-limited to one per
- * account, route, reason, and hour) or settled usage report. Closed fields
- * only: never transcripts, prompts, keys, or interaction IDs.
+ * account, route, reason, and hour), settled usage report, or failed web
+ * connect (`webrtc`, refusals only). Closed fields only: never transcripts,
+ * prompts, keys, or interaction IDs.
  */
 export function captureDaexVoice(
   env: AnalyticsEnv,

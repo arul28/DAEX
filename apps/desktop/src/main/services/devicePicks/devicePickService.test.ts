@@ -329,10 +329,12 @@ describe("the person's device pick", () => {
     expect(wider.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "chat" });
     expect(wider.service.resolve({ kind: "ios", chatSessionId: "next", laneId: "L1" })).toMatchObject({ place: "cloud-iphone", scope: "project" });
 
-    // A failed account-wide save keeps existing lane/chat picks intact; tracked CLI sessions reject "next" and receive explicit --machine flags.
+    // A failed account-wide save keeps existing lane/chat picks intact (for both "now" and "next"); tracked CLI sessions reject "next" and receive explicit --machine flags.
     const failing = setUp({ failEverywhereWrite: true });
     failing.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
     await expect(failing.service.host.set({ sessionId: "main", kind: "ios", place: `machine:${STUDIO}`, scope: "everywhere", when: "now" })).rejects.toThrow(/account-wide/);
+    expect(failing.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
+    await expect(failing.service.host.set({ sessionId: "main", kind: "ios", place: `machine:${STUDIO}`, scope: "everywhere", when: "next" })).rejects.toThrow(/account-wide/);
     expect(failing.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
 
     const trackedCli = setUp({ canSavePick: () => false, canTell: () => false });

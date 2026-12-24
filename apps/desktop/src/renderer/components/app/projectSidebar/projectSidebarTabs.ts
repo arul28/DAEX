@@ -10,12 +10,10 @@ import {
 } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import type { KeybindingsSnapshot } from "../../../../shared/types";
-import { UPSTREAM_ROUTE } from "../../../../shared/upstreamRoutes";
 import { getEffectiveBinding } from "../../../lib/keybindings";
 import { isMac } from "../../../lib/platform";
 import { isWebClientMode, WEB_CLIENT_TAB_PATHS } from "../../../lib/webClientMode";
 import { readStoredPrsRoute } from "../../prs/prsRouteState";
-import { UpstreamMark } from "../../upstream/UpstreamMark";
 
 export type ProjectSidebarTab = {
   to: string;
@@ -42,8 +40,6 @@ export const PROJECT_SIDEBAR_FOOTER_TABS: ProjectSidebarTab[] = [
   { to: "/history", label: "History", icon: HourglassSimple },
   // DAEX Scouts: drawn as the person's own scouts (`BotsCluster`), not this icon.
   { to: "/bots", label: BRAND.BOTS_TAB_LABEL, icon: Robot },
-  // Shown only to an account DAEX Upstream reaches (`useUpstreamReaches`).
-  { to: UPSTREAM_ROUTE, label: BRAND.UPSTREAM_TAB_LABEL, icon: UpstreamMark },
 ];
 
 export const PROJECT_SIDEBAR_TOGGLE_KEYBINDING = { id: "shell.sidebar.toggle", fallback: "Mod+B" };

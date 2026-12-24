@@ -394,7 +394,10 @@ switch (command) {
     console.table(list.projects.map((row) => ({ project: row.repo, started: row.started, merged: row.merged, added: added(row.added_at) })));
     console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: added(user.added_at) })));
     if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: added(entry.added_at) })));
-    if (list.asking?.length) console.table(list.asking.map((entry) => ({ "asks to join": entry.repo, asked: added(entry.asked_at) })));
+    const asking = (list.asking ?? []).filter((entry) => entry.found_at !== null);
+    const coming = (list.asking ?? []).filter((entry) => entry.found_at === null);
+    if (asking.length) console.table(asking.map((entry) => ({ "asks to join": entry.repo, asked: added(entry.asked_at) })));
+    if (coming.length) console.table(coming.map((entry) => ({ "no file yet": entry.repo, asked: added(entry.asked_at) })));
     break;
   }
   case "upstream-tester": {

@@ -3093,7 +3093,8 @@ struct WorkSessionDestinationContent: View {
           answering: currentSideChatStatus.answering,
           turnsBehind: currentSideChatStatus.turnsBehind
         )
-        : nil
+        : nil,
+      offersCall: VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
     )
   }
 

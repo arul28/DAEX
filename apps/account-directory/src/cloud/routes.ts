@@ -631,18 +631,31 @@ function macOutOfHours(account: AccountRow, smallFree: boolean, freeGithub: Clou
   return fail("out_of_hours", macOutOfHoursSentence(way), 402);
 }
 
+/** Whether `requestId` or `laneId` belongs to a DAEX Upstream task for `userId`. */
+async function isUpstreamTaskRef(env: Pick<CloudEnv, "DB">, userId: string, requestId: string | null | undefined, laneId: string | null | undefined): Promise<boolean> {
+  const ids = [requestId, laneId].filter((value): value is string => typeof value === "string" && value.length > 0);
+  if (ids.length === 0) return false;
+  const row = await env.DB.prepare(
+    ids.length === 1
+      ? "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id = ? limit 1"
+      : "select 1 as found from cloud_upstream_tasks where user_id = ? and launch_id in (?, ?) limit 1",
+  ).bind(userId, ...ids).first<{ found: number }>();
+  return Boolean(row);
+}
+
 /**
  * The account, its computers, and whether a computer at a rate may not run
  * for lack of hours (`isOutOfHoursFor`: Small never uses hours, except on an
- * account with no free plan).
+ * account with no free plan). Upstream computers draw from the account's
+ * separate monthly Upstream credits first.
  */
 async function getAccountContext(env: CloudEnv, userId: string, now: number): Promise<{
   account: AccountRow;
   computers: ComputerRow[];
-  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). */
-  outOfHoursFor: (multiplierMilli: number, mac?: boolean) => Refused | null;
+  /** `mac`: a cloud Mac's refusal names what runs a Mac (`macOutOfHours`). `upstream`: an Upstream computer draws from monthly Upstream credits first. */
+  outOfHoursFor: (multiplierMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** The same check at the rate the computer runs at, as it is (Pricing v3's price now). */
-  outOfHoursAt: (rateMilli: number, mac?: boolean) => Refused | null;
+  outOfHoursAt: (rateMilli: number, mac?: boolean, upstream?: boolean) => Refused | null;
   /** Small runs without hours for this account now (`smallUsesNoHours`). */
   smallFree: boolean;
   /**
@@ -665,6 +678,7 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
   ]);
   const computers = snapshot.computers;
   const liveUsed = snapshot.liveUsedMilli ?? liveUsedMilli(account, computers, now);
+  const upstreamLeftMilli = snapshot.upstreamCredits?.leftMilli ?? 0;
   const held = freeGithub && freeGithub.state !== "ok" ? freeGithub : null;
   // Free under Pricing v3 with no credits left: the refusal says how its Small keeps working. Read only then.
   const wayOut = !smallFree && !hasNoFreePlan(account) && isOutOfHours(account, liveUsed) ? await freeSmallWayOut(env as GravityEnv, account) : null;
@@ -673,11 +687,15 @@ async function getAccountContext(env: CloudEnv, userId: string, now: number): Pr
     account,
     computers,
     smallFree,
-    outOfHoursFor: (multiplierMilli, mac = false) => {
+    outOfHoursFor: (multiplierMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
       const rate = multiplierMilli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : multiplierMilli;
       return isOutOfHoursFor(account, liveUsed, rate) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
     },
-    outOfHoursAt: (rateMilli, mac = false) => (isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null),
+    outOfHoursAt: (rateMilli, mac = false, upstream = false) => {
+      if (upstream && upstreamLeftMilli > 0) return null;
+      return isOutOfHoursFor(account, liveUsed, rateMilli) ? { response: refusal(mac), refusal: "out_of_hours" } : null;
+    },
     noAdRoom: async (which, instanceId) => {
       if (held || hasNoFreePlan(account)) return { response: refusal(false), refusal: "out_of_hours" };
       const room = await noRoomOf(env as GravityEnv, account.user_id, instanceId, now);
@@ -700,12 +718,13 @@ async function wakeBlocker(
   now: number,
   multiplierMilli = computer.multiplier_milli,
 ): Promise<{ blocked: Refused | null; account: AccountRow; noAdRoom: (which: NoAdRoomKind, instanceId: string | null) => Promise<Refused>; adDayFull: (which: NoAdRoomKind) => Refused }> {
-  const { account, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
+  const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = await getAccountContext(env, computer.user_id, now);
   // Pricing v3: the computer wakes at the price it has now (a Small on Free with a live proof at the
   // price with ads, 0; a paid plan's Small, 0), not its size's rule. A resize keeps the size's rule.
   const v3Rate = multiplierMilli === computer.multiplier_milli ? await wakeRateMilli(env as GravityEnv, account, computer, now) : null;
   const mac = isMacRow(computer);
-  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac) : outOfHoursFor(multiplierMilli, mac) };
+  const upstream = computer.upstream ?? Boolean(computers.find((entry) => entry.instance_id === computer.instance_id)?.upstream);
+  return { account, noAdRoom, adDayFull, blocked: v3Rate != null ? outOfHoursAt(v3Rate, mac, upstream) : outOfHoursFor(multiplierMilli, mac, upstream) };
 }
 
 /**
@@ -1501,7 +1520,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const first = firstProof ? await firstMessageRate(env as GravityEnv, account, size, firstProof, now, waitUntil) : null;
   const adRates = first?.rates ?? null;
   // Only the size being made: a Small computer never uses hours.
-  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac") : outOfHoursFor(size.multiplierMilli, size.type === "mac");
+  const moveSource = isMove && typeof body.moveFromInstanceId === "string"
+    ? computers.find((computer) => computer.instance_id === body.moveFromInstanceId) ?? null
+    : null;
+  const isUpstream = Boolean(moveSource?.upstream) || await isUpstreamTaskRef(env, userId, requestId, laneFactsOf(metadata).laneId);
+  const empty = adRates ? outOfHoursAt(adRates.adMilli, size.type === "mac", isUpstream) : outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
   // A Small at 0 credits whose first message lost the price with ads for want of room (`noAdRoom`) or to the
   // day's proofs (`adDayFull`) says which; any other refusal keeps its own words.
   const adPriceRefusal = async (refusal: Refused, why: "room" | "day" | null | undefined): Promise<Refused> => {
@@ -1576,7 +1599,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (reservation.adPriceTaken) {
     // Another create took the message, or the last room for a window-opening message, first: this one is at the
     // full price, and its hours are checked at it. A Small that lost the last room (or met the day's proofs) says so, as above.
-    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac");
+    const fullEmpty = outOfHoursFor(size.multiplierMilli, size.type === "mac", isUpstream);
     if (fullEmpty) {
       await releasePending(env, reservation.pendingId);
       return refused(refuse(await adPriceRefusal(fullEmpty, reservation.adPriceTaken === true ? null : reservation.adPriceTaken)));
@@ -1731,7 +1754,8 @@ async function planFork(
     }
   }
   // Only the copy's own size: a Small copy never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  // A copy receives a fresh identity outside `cloud_upstream_tasks`, so it meters against regular credits.
+  const empty = outOfHoursFor(size.multiplierMilli, false, false);
   if (empty) return no(refuse(empty));
   if (await freeCapRefuses(env, account, now, waitUntil)) return no(refuse({ response: cantMakeComputer(), refusal: "owner_limit" }));
   const over = overPlanLimits(env, account, computers);
@@ -1901,7 +1925,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it runs at after: at 0 hours a resize to Small (or a Small's disk grow) goes ahead, one to a bigger size doesn't.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(computer.upstream));
   if (empty) return refuse(empty);
 
   if (body.disk !== undefined && (typeof body.disk !== "number" || !Number.isInteger(body.disk))) return badRequest("That disk size isn't valid.");
@@ -2775,7 +2799,7 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
   if (limited) return limited;
   // The size it moves to: a move to a Small never uses hours.
-  const empty = outOfHoursFor(size.multiplierMilli);
+  const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(source.upstream));
   if (empty) return refuse(empty);
   if (await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantMakeComputer(), refusal: "owner_limit" });
   if (source.moving_from != null || await env.DB.prepare("select 1 as busy from cloud_computers where moving_from = ? and deleted_at is null limit 1").bind(source.instance_id).first()) {

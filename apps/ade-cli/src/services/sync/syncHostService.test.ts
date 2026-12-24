@@ -9483,6 +9483,42 @@ describe("sync host reliability guards", () => {
     }
   });
 
+  // Behind a commit with slow hooks, a call's heartbeat came too late and the
+  // brain ended a healthy call. Only the queue is under test: this peer is not
+  // the person's paired phone, so the voice commands themselves are refused.
+  it("answers a voice call's commands while a slow write from the same peer runs", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    let release: () => void = () => {};
+    const host = createReliabilityHost(projectRoot, {
+      agentChatService: {
+        sendMessage: vi.fn(() => new Promise<void>((resolve) => { release = resolve; })),
+        subscribeToEvents: vi.fn(() => vi.fn()),
+      } as unknown as Parameters<typeof createSyncHostService>[0]["agentChatService"],
+    });
+    let peer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    try {
+      peer = await connectPeer(await host.waitUntilListening(), host.getBootstrapToken(), "voice-queue");
+      const command = (requestId: string, action: string, args: Record<string, unknown>) => peer!.ws.send(encodeSyncEnvelope({
+        type: "command", requestId, projectId: "project-1", payload: { commandId: requestId, action, projectId: "project-1", args },
+      }));
+      sendChat(peer, "slow", "commit");
+      await envelopeOn(peer, "command_ack", "slow");
+      command("other", "bots.call", { botId: "b", method: "getState" });
+      command("sync", "chat.syncGeminiVoiceState", { sessionId: "session-1", token: "t" });
+      command("stop", "chat.stopCodexRealtime", { sessionId: "session-1", token: "t" });
+      command("scout", "bots.call", { botId: "b", method: "chat.executeGeminiVoiceTool" });
+      await Promise.all(["sync", "stop", "scout"].map((id) => envelopeOn(peer!, "command_result", id)));
+      expect(peer.envelopes.some((envelope) => envelope.requestId === "other")).toBe(false);
+      release();
+      await envelopeOn(peer, "command_result", "other");
+    } finally {
+      release();
+      peer?.ws.close();
+      await host.dispose();
+      cleanup();
+    }
+  });
+
   it("aborts an opt-in remote command executor when its peer closes", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     let markAborted!: () => void;

@@ -179,6 +179,7 @@ export type AppControlAgentActionDeps<TClient extends AppControlAgentCdpClient =
 
 /** One capture; a page in mid-change never answers it. */
 const SCREENSHOT_TIMEOUT_MS = 4_000;
+const EPHEMERAL_IMAGE_JPEG_QUALITY = 72;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -343,6 +344,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   const capturePageScreenshotForObservation = async (
     client: TClient,
     session: AppControlSession,
+    format: "png" | "jpeg" = "png",
   ): Promise<AppControlScreenshot> => {
     await deps.enablePageDomain(client);
     const capture = async (): Promise<CdpScreenshotResponse> => {
@@ -350,7 +352,11 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       let stopListening: (() => void) | undefined;
       try {
         return await Promise.race([
-          client.send<CdpScreenshotResponse>("Page.captureScreenshot", { format: "png", fromSurface: true }),
+          client.send<CdpScreenshotResponse>("Page.captureScreenshot", {
+            format,
+            ...(format === "jpeg" ? { quality: EPHEMERAL_IMAGE_JPEG_QUALITY } : {}),
+            fromSurface: true,
+          }),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => reject(new Error(`Page.captureScreenshot timed out after ${SCREENSHOT_TIMEOUT_MS}ms.`)), SCREENSHOT_TIMEOUT_MS);
             stopListening = client.on?.("Page.frameNavigated", (event) => {
@@ -378,7 +384,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       capturedAt: nowIso(),
       width: dimensions.width,
       height: dimensions.height,
-      dataUrl: `data:image/png;base64,${response.data}`,
+      dataUrl: `data:image/${format};base64,${response.data}`,
     };
   };
 
@@ -398,7 +404,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const keepCount = normalizeObservationKeepCount(input.keepCount);
     const id = `obs-${Date.now()}-${randomBytes(9).toString("base64url")}`;
     const dir = observationDirectory(rootPath, session.id);
-    const filePath = screenshot && path.join(dir, `${id}.png`);
+    const filePath = screenshot && !input.ephemeral ? path.join(dir, `${id}.png`) : null;
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
     const image = screenshot && decodeObservationDataUrl(screenshot.dataUrl);
@@ -417,7 +423,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       }
     };
     if (filePath && image) await writeFileEnsuringDir(filePath, image.buffer);
-    const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
+    const domWithHandles = dom && !input.ephemeral ? applyObservationHandles(dom, id) : dom;
     let elementMap: AppControlObservationElementMap | null = null;
     if (elementMapScreenshot) {
       const elementMapImage = decodeObservationDataUrl(elementMapScreenshot.dataUrl);
@@ -432,8 +438,12 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         ...(input.includeDataUrl ? { dataUrl: elementMapScreenshot.dataUrl } : {}),
       };
     }
-    const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
-    void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
+    let cleanup: AppControlObservation["cleanup"] = { keepCount, keptCount: 0, deletedCount: 0 };
+    if (!input.ephemeral) {
+      const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
+      cleanup = { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount };
+      void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
+    }
     const observation: AppControlObservation = {
       ...geometry,
       ...(domWithHandles?.viewport ? { viewport: domWithHandles.viewport } : {}),
@@ -454,8 +464,9 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       ...(diagnostics ? { diagnostics } : {}),
       laneId: session.laneId,
       chatSessionId: session.chatSessionId,
-      cleanup: { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount },
+      cleanup,
     };
+    if (input.ephemeral) return observation;
     await writeFileEnsuringDir(jsonPath, `${JSON.stringify(observation)}\n`);
     let sessionCache = recentObservationsBySession.get(session.id);
     if (!sessionCache) {
@@ -482,7 +493,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     let screenshot: AppControlScreenshot | null = null;
     if (wantsScreenshot) {
       try {
-        screenshot = await capturePageScreenshotForObservation(client, session);
+        screenshot = await capturePageScreenshotForObservation(client, session, input.ephemeral ? "jpeg" : "png");
       } catch (error) {
         const cached = deps.getLastScreencastFrame();
         if (cached?.sessionId === session.id) {
@@ -513,7 +524,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         });
     const dom = domRead.snapshot;
     if (!screenshot && !dom) throw new Error("App Control DOM unavailable: no snapshot returned.");
-    const elementMapScreenshot = input.includeElementMap && dom
+    const elementMapScreenshot = input.includeElementMap && !input.ephemeral && dom
       ? await captureElementMapScreenshot(client, session, dom).catch((error) => {
           deps.logger.debug?.("app_control.observe_element_map_failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -548,7 +559,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       ? validatePageGuardValue(input, domRead.pageGuard, before)
       : await pageGuard(input, evaluatePage(client), before);
     if (guard) Object.assign(observation, { batchGuard: guard });
-    deps.updateSession({ lastObservationId: observation.id });
+    if (!input.ephemeral) deps.updateSession({ lastObservationId: observation.id });
     return observation;
   };
 

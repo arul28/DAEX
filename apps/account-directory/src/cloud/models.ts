@@ -69,6 +69,25 @@ function versionOf(providers: CloudCatalogProvider[]): string {
 }
 
 /**
+ * Paid / subscription OpenCode models from the newest models.dev snapshot:
+ * OpenCode Go (`opencode-go/*`) and paid OpenCode Zen (`opencode/*`, non-free).
+ * Carried `opencode.ai` logins run both on DAEX Cloud computers, so web,
+ * desktop and iPhone pickers can offer them before any computer exists.
+ */
+function openCodePaidDescriptors(openCodeGoIds: readonly string[], zenModelIds: readonly string[]): ModelDescriptor[] {
+  const ids = [
+    ...openCodeGoIds.map((id) => encodeOpenCodeRegistryId("opencode-go", id)),
+    ...zenModelIds
+      .filter((id) => !modelOnlyRunsInOpenCode("opencode", id))
+      .map((id) => encodeOpenCodeRegistryId("opencode", id)),
+  ];
+  return [...new Set(ids)].flatMap((id) => {
+    const descriptor = getModelById(id);
+    return descriptor && !descriptor.deprecated && !isLocal(descriptor) ? [descriptor] : [];
+  });
+}
+
+/**
  * The free models OpenCode's group adds: the ADE Free Models first, then
  * Zen's free ones from the snapshot's OpenCode Zen prices, and ADE's own
  * fallback free model when the snapshot has none of them.
@@ -92,7 +111,7 @@ function freeDescriptors(zenModelIds: readonly string[], withAdeFree: boolean): 
  */
 type FreeRows = "none" | "zen" | "all";
 
-function buildCatalog(zenModelIds: readonly string[], freeRows: FreeRows): CloudModelCatalog {
+function buildCatalog(openCodeGoIds: readonly string[], zenModelIds: readonly string[], freeRows: FreeRows): CloudModelCatalog {
   const providers: CloudCatalogProvider[] = [];
   for (const provider of MODEL_PROVIDER_GROUPS) {
     const row = CLOUD_REMOTE_SIGN_IN.find((entry) => entry.provider === provider);
@@ -102,9 +121,14 @@ function buildCatalog(zenModelIds: readonly string[], freeRows: FreeRows): Cloud
     const usableFallback = fallback && !isLocal(fallback) ? fallback : null;
     // A provider whose list is its CLI's (Cursor, Droid) still offers the model a chat there starts with.
     if (usableFallback && !descriptors.some((descriptor) => descriptor.id === usableFallback.id)) descriptors.unshift(usableFallback);
-    if (provider === "opencode" && freeRows !== "none") {
-      for (const descriptor of freeDescriptors(zenModelIds, freeRows === "all")) {
+    if (provider === "opencode") {
+      for (const descriptor of openCodePaidDescriptors(openCodeGoIds, zenModelIds)) {
         if (!descriptors.some((entry) => entry.id === descriptor.id)) descriptors.push(descriptor);
+      }
+      if (freeRows !== "none") {
+        for (const descriptor of freeDescriptors(zenModelIds, freeRows === "all")) {
+          if (!descriptors.some((entry) => entry.id === descriptor.id)) descriptors.push(descriptor);
+        }
       }
     }
     const models = descriptors.map((descriptor) => modelOf(descriptor, freeRows !== "none"));
@@ -129,11 +153,21 @@ const CATALOG_TTL_MS = 10 * 60_000;
 const CATALOG_RETRY_MS = 60_000;
 let built: { catalogs: Record<FreeRows, CloudModelCatalog>; until: number } | null = null;
 
-/** OpenCode Zen's model ids in the newest models.dev snapshot, or null when it can't be read. */
-async function zenModelIds(env: CloudDb): Promise<string[] | null> {
+/** Clears the in-isolate catalog cache (for tests). */
+export function resetCloudModelCatalogCache(): void {
+  built = null;
+}
+
+/** OpenCode Go and OpenCode Zen model ids in the newest models.dev snapshot, or null when it can't be read. */
+async function openCodeSnapshotIds(env: CloudDb): Promise<{ go: string[]; zen: string[] } | null> {
   try {
     const snapshot = await readNewestSnapshot(env.DB);
-    return snapshot ? Object.keys(snapshot.prices.opencode ?? {}) : [];
+    return snapshot
+      ? {
+          go: Object.keys(snapshot.prices["opencode-go"] ?? {}),
+          zen: Object.keys(snapshot.prices.opencode ?? {}),
+        }
+      : { go: [], zen: [] };
   } catch (error) {
     reportCloudFailure("cloud.models.snapshot_unreadable", { message: error instanceof Error ? error.message : "unknown" });
     return null;
@@ -142,11 +176,12 @@ async function zenModelIds(env: CloudDb): Promise<string[] | null> {
 
 export async function cloudModelCatalog(env: CloudDb, freeRows: FreeRows, now = Date.now()): Promise<CloudModelCatalog> {
   if (!built || now >= built.until) {
-    const zen = await zenModelIds(env);
-    const ids = zen ?? [];
+    const snap = await openCodeSnapshotIds(env);
+    const go = snap?.go ?? [];
+    const zen = snap?.zen ?? [];
     built = {
-      catalogs: { none: buildCatalog(ids, "none"), zen: buildCatalog(ids, "zen"), all: buildCatalog(ids, "all") },
-      until: now + (zen ? CATALOG_TTL_MS : CATALOG_RETRY_MS),
+      catalogs: { none: buildCatalog(go, zen, "none"), zen: buildCatalog(go, zen, "zen"), all: buildCatalog(go, zen, "all") },
+      until: now + (snap ? CATALOG_TTL_MS : CATALOG_RETRY_MS),
     };
   }
   return built.catalogs[freeRows];

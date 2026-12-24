@@ -7,13 +7,14 @@
  * `Buffer` or Worker-specific imports so both runtimes share one contract.
  */
 
-import { DEFAULT_GEMINI_VOICE_NAME, isGeminiVoiceName } from "./codexVoice";
+import { DEFAULT_GEMINI_VOICE_NAME, isGeminiVoiceName, VOICE_CALL_LIMIT_MS } from "./codexVoice";
 
 export const DAEX_VOICE_DEFAULT_MODEL = "gemini-live-1";
 export const DAEX_VOICE_DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts";
 /** `Fola` is a Live Interactions voice not yet exposed on `gemini-2.5-flash-preview-tts`. */
 export const DAEX_VOICE_TTS_FALLBACK_VOICE = "Aoede";
-export const DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS = 30 * 60;
+/** The call limit, plus time to connect and to hang up. */
+export const DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS = VOICE_CALL_LIMIT_MS / 1_000 + 90;
 export const DAEX_VOICE_MAX_SYSTEM_INSTRUCTION_CHARS = 32_000;
 export const DAEX_VOICE_MAX_TOOLS = 24;
 export const DAEX_VOICE_MAX_OFFER_SDP_CHARS = 64_000;
@@ -59,6 +60,42 @@ export function sanitizeVoiceTools(rawTools: unknown): unknown[] {
   return tools;
 }
 
+/** What people type as the voice language, and the code Google documents for it. */
+const SPEECH_LANGUAGE_NAMES: Record<string, string> = {
+  afrikaans: "af", albanian: "sq", amharic: "am", arabic: "ar", armenian: "hy", azerbaijani: "az",
+  basque: "eu", belarusian: "be", bengali: "bn", bosnian: "bs", bulgarian: "bg", burmese: "my", catalan: "ca",
+  chinese: "zh-Hans", mandarin: "zh-Hans", "simplified chinese": "zh-Hans", "traditional chinese": "zh-Hant",
+  zh: "zh-Hans", "zh-tw": "zh-Hant", "zh-hk": "zh-Hant",
+  croatian: "hr", czech: "cs", danish: "da", dutch: "nl",
+  english: "en", "american english": "en-US", "british english": "en-GB",
+  "australian english": "en-AU", "indian english": "en-IN",
+  estonian: "et", filipino: "fil", tagalog: "fil", finnish: "fi", french: "fr", galician: "gl", georgian: "ka",
+  german: "de", greek: "el", gujarati: "gu", hebrew: "he", hindi: "hi", hungarian: "hu", icelandic: "is",
+  indonesian: "id", irish: "ga", italian: "it", japanese: "ja", kannada: "kn", kazakh: "kk", khmer: "km",
+  korean: "ko", latvian: "lv", lithuanian: "lt", macedonian: "mk", malay: "ms", malayalam: "ml", marathi: "mr",
+  mongolian: "mn", nepali: "ne", norwegian: "no", persian: "fa", farsi: "fa", polish: "pl",
+  portuguese: "pt-BR", "brazilian portuguese": "pt-BR", "european portuguese": "pt-PT", pt: "pt-BR",
+  punjabi: "pa", romanian: "ro", russian: "ru", serbian: "sr", sinhala: "si", slovak: "sk", slovenian: "sl",
+  somali: "so", spanish: "es", swahili: "sw", swedish: "sv", tamil: "ta", telugu: "te", thai: "th", turkish: "tr",
+  ukrainian: "uk", urdu: "ur", uzbek: "uz", vietnamese: "vi", welsh: "cy", zulu: "zu",
+  deutsch: "de", español: "es", français: "fr", italiano: "it", português: "pt-BR", 中文: "zh-Hans", 日本語: "ja", 한국어: "ko",
+};
+const SPEECH_LANGUAGE_CODES = new Map<string, string>([
+  ...Object.values(SPEECH_LANGUAGE_NAMES).map((code): [string, string] => [code.toLowerCase(), code]),
+  ...Object.entries(SPEECH_LANGUAGE_NAMES),
+]);
+
+/**
+ * The language setting is free text. Null when it names no code Google
+ * documents: the system instruction carries the person's own words.
+ */
+function speechLanguageCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim().toLowerCase().replaceAll("_", "-");
+  // "fr-ca" and "french (canada)" have no code of their own, so the language alone goes.
+  return SPEECH_LANGUAGE_CODES.get(text) ?? SPEECH_LANGUAGE_CODES.get(text.split(/ ?[-(,]/)[0]!) ?? null;
+}
+
 export function buildGeminiLiveInteractionBody(args: {
   systemInstruction?: unknown;
   tools?: unknown;
@@ -70,7 +107,7 @@ export function buildGeminiLiveInteractionBody(args: {
     ? args.systemInstruction.trim().slice(0, DAEX_VOICE_MAX_SYSTEM_INSTRUCTION_CHARS)
     : "";
   const voice = sanitizeGeminiVoiceName(args.voice);
-  const language = typeof args.language === "string" ? args.language.trim().slice(0, 32) : "";
+  const language = speechLanguageCode(args.language);
   const tools = sanitizeVoiceTools(args.tools);
 
   const speechConfig: Record<string, unknown> = { voice };

@@ -915,12 +915,20 @@ rules as the rest of DAEX:
 - **PostHog:** Desktop emits `ade_feature_used` (`feature: "chat"`) for
   `voice_conversation_started` (at mint time, with exact `mode`:
   `daex_voice` | `daex_voice_byo` | `codex_voice`, plus failed `reason`) and
-  `voice_conversation_ended` (at hangup, with `mode`, closed `reason`,
+  `voice_conversation_ended` (at hangup or a failed connect, with `mode`, closed `reason`,
   optional fallback `cause`, `duration_ms`, lookup/handoff counts, and token
   totals). The Worker emits `ade_daex_voice` for `/voice/session` and
-  `/voice/usage` with hourly per-account refusal deduplication and deterministic
-  session UUIDs. Three managed insights in `dashboard-spec.mjs` track adoption
-  by engine, end reasons, and server mint/refusal outcomes.
+  `/voice/usage`, and for a failed `/voice/webrtc` connect, with hourly
+  per-account refusal deduplication and deterministic session UUIDs. Three
+  managed insights in `dashboard-spec.mjs` track adoption by engine, end
+  reasons, and server mint/refusal outcomes.
+- **Worker answers that hide a failure:** `/voice/webrtc` answers 200 with
+  Google's status inside, and `/voice/revoke` always answers `ok`. Both still
+  pass a reason, so a refused offer or a failed revoke reaches Sentry and the
+  `daex_voice_request` log line. A usage line also carries `elapsedSeconds`
+  (mint to report): far more than `durationSeconds` hints at an under-reported
+  call. A call that never reports counts its $0.25 hold as spend 5 minutes after
+  its token expired, about 17 minutes after it started.
 
 ### Dashboards and surveys
 
