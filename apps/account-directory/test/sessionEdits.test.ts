@@ -109,6 +109,30 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect([...box.r2.store.keys()].some((key) => /\/(main|child|grandchild)~/.test(key))).toBe(false);
   });
 
+  it("leaves a subagent of another project its own delete, which that project does when it next opens", async () => {
+    const box = await sleepingComputer();
+    await box.save("elsewhere", { parentChatId: "main", spawnKind: "subagent", projectKey: "github.com/acme/other" });
+    await box.call("POST", "", { sessionIds: ["main"], edit: { deleted: true } });
+    const [main, ...others] = await box.pending();
+    expect(others).toEqual([]);
+    // As a computer does it: the copies of the ones it deleted go first, then it answers.
+    for (const id of ["grandchild", "child", "main"]) {
+      const url = new URL(`https://dir.test/cloud/chats/mk-1/${id}`);
+      expect((await routeSavedChats(new Request(url, { method: "DELETE" }), url, url.pathname, box.env, "user-1", NOW + 1500)).status).toBe(200);
+    }
+    await box.call("POST", "/applied", { applied: [{ sessionId: "main", updatedAt: main!.updatedAt }] });
+    const [waiting, ...rest] = await box.pending();
+    expect(waiting).toMatchObject({ sessionId: "elsewhere", deleted: true });
+    expect(rest).toEqual([]);
+    expect([...box.r2.store.keys()].some((key) => key.includes("elsewhere"))).toBe(false);
+    // Saved once more before its project did the delete: still in no list.
+    await box.save("elsewhere", { parentChatId: "main", spawnKind: "subagent", projectKey: "github.com/acme/other" });
+    expect(await box.ids()).toEqual(["peer", "stray"]);
+    await box.call("POST", "/applied", { applied: [{ sessionId: "elsewhere", updatedAt: waiting!.updatedAt }] });
+    expect(await box.pending()).toEqual([]);
+    expect(await box.ids()).toEqual(["peer", "stray"]);
+  });
+
   it("hides and removes the old computer's copies too when the chat's lane moved to a new one", async () => {
     const box = await sleepingComputer();
     box.exec("update cloud_chat_copies set machine_key = 'mk-old'");
