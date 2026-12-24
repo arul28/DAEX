@@ -473,6 +473,9 @@ export async function precheckUntrackedSize(cwd: string): Promise<void> {
   }
 }
 
+/** Work that a bundle can never carry. Any other error of the check is git's own, and may pass. */
+export class UnportableWorkError extends Error {}
+
 /**
  * Paths in `git --raw -z` output (":<old mode> <new mode> <old sha> <new sha>
  * <status>\0<path>\0", possibly with empty separators between commits),
@@ -489,7 +492,7 @@ function rawChangedPaths(raw: string): string[] {
     if (!relative) continue;
     const [oldMode, newMode] = meta.slice(1).split(" ");
     if (oldMode === GITLINK_MODE || newMode === GITLINK_MODE) {
-      throw new Error("Submodule changes can't travel; commit and push them first.");
+      throw new UnportableWorkError("Submodule changes can't travel; commit and push them first.");
     }
     changed.push(relative);
   }
@@ -508,7 +511,7 @@ async function refuseLfsPaths(cwd: string, commit: string, paths: string[]): Pro
     // -z: "<path>\0filter\0<value>\0" per path.
     const parts = (await gitRaw(topLevel, ["check-attr", "--cached", "-z", "--stdin", "filter"], env, `${[...new Set(paths)].join("\0")}\0`)).split("\0");
     for (let index = 0; index + 2 < parts.length; index += 3) {
-      if (parts[index + 2] === "lfs") throw new Error("Git LFS files can't travel; push them first.");
+      if (parts[index + 2] === "lfs") throw new UnportableWorkError("Git LFS files can't travel; push them first.");
     }
   } finally {
     removeTempDir(tempDir);

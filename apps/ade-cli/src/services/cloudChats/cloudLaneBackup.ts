@@ -98,6 +98,7 @@ import {
   readSavedTreeSha,
   readStagedVersionCommit,
   refuseUnportablePaths,
+  UnportableWorkError,
   stagedBranchName,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
@@ -434,10 +435,12 @@ export async function packLaneBackup(lane: BackupLane, read: LaneWorkRead): Prom
   let files = 0;
   try {
     // A stash is a merge, and git lists no files for one: they are what it changes in the commit it was made on.
-    if (lane.stash) await refuseUnportablePaths(cwd, tip, null, read.base.shas);
+    // Its staged version and its untracked files are commits with `.gitattributes` of their own.
+    if (lane.stash) for (const part of [tip, ...(await git(cwd, ["rev-parse", `${tip}^@`])).split("\n")]) await refuseUnportablePaths(cwd, part, null, read.base.shas);
     files = (await (lane.stash ? refuseUnportablePaths(cwd, `${tip}^1`, tip, read.base.shas) : refuseUnportablePaths(cwd, tip, snapshot, read.base.shas))).length;
   } catch (error) {
-    throw new LaneBackupRefused(`${error instanceof Error ? error.message : String(error)} ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`, "failed");
+    if (!(error instanceof UnportableWorkError)) throw error;
+    throw new LaneBackupRefused(`${error.message} ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`, "failed");
   }
   const head = snapshot ?? tip;
   // The commits only this lane has, and the GitHub commits they build on (the bundle's prerequisites).
@@ -778,8 +781,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     await upload(lane.laneId, read.fingerprint, await packLaneBackup(lane, read));
   };
   const fail = (lane: BackupLane, report: CloudBackupLaneReport, error: unknown): void => {
-    if (lane.stash && !(error instanceof CloudApiError && !isFinal(error))) {
-      // Another try changes nothing, and a stash alone never keeps a computer.
+    if (lane.stash && isFinal(error)) {
+      // Another try changes nothing, and such a stash alone never keeps a computer.
       reports.splice(reports.indexOf(report), 1);
       logger.warn("cloud.stash_not_saved", { laneId: lane.laneId, error: errorText(error).slice(0, 200) });
       return;

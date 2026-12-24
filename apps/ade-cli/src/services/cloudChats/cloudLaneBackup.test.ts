@@ -644,8 +644,21 @@ describe("lane backups", () => {
     write(source, "big.bin", "version https://git-lfs.github.com/spec/v1\n");
     git(source, "add", ".gitattributes");
     git(source, "-c", "filter.lfs.clean=cat", "stash", "push", "-q", "-u", "-m", "can't be stored");
+    // The same with the rule only in the staged version.
+    write(source, ".gitattributes", "*.bin filter=lfs\n");
+    write(source, "big.bin", "version https://git-lfs.github.com/spec/v1\n");
+    git(source, "-c", "filter.lfs.clean=cat", "add", "-A");
+    write(source, ".gitattributes", "# none\n");
+    write(source, "big.bin", "a plain file\n");
+    git(source, "stash", "push", "-q", "-m", "can't be stored either");
 
-    expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", saved: 2, failed: 0 });
+    // One that can't be read for a moment is not stored yet, so the computer stays until it is.
+    const staged = git(source, "rev-parse", "stash@{2}^2");
+    const object = path.join(source, ".git/objects", staged.slice(0, 2), staged.slice(2));
+    fs.renameSync(object, `${object}.away`);
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "failed", saved: 1, failed: 1 });
+    fs.renameSync(`${object}.away`, object);
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", saved: 1, unchanged: 1, failed: 0 });
     // The patch starts at the commit it was made on, not at an empty project.
     expect([...server.rows.values()].map((row) => row.baseSha)).toEqual([git(source, "rev-parse", "main"), git(source, "rev-parse", "main")]);
     expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", unchanged: 2 });
@@ -655,11 +668,11 @@ describe("lane backups", () => {
     git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
     const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
     await restore();
-    expect(list(target)).toEqual(list(source).slice(1));
+    expect(list(target)).toEqual(list(source).slice(2));
     git(target, "stash", "pop", "-q", "--index");
     expect([git(target, "show", ":README.md"), fs.readFileSync(path.join(target, "README.md"), "utf8"), fs.readFileSync(path.join(target, "two.txt"), "utf8")]).toEqual(["two staged", "two edited\n", "two untracked\n"]);
     await restore();
-    expect(list(target)).toEqual(list(source).slice(2));
+    expect(list(target)).toEqual(list(source).slice(3));
   }, TEST_TIMEOUT_MS);
 
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {
