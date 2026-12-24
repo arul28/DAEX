@@ -28456,6 +28456,7 @@ function AgentChatPaneContent({
             pendingInput={composerPendingInput}
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
+            pendingInputLoading={composerSessionId != null && !pendingInputsBySession[composerSessionId]}
             approvalResponding={pendingInput ? respondingApprovalIds.has(pendingInput.itemId) : false}
             pendingInputError={pendingInput ? pendingInputInlineErrorFor(pendingInput.itemId) : null}
             pendingInputRestoredDraft={pendingInput

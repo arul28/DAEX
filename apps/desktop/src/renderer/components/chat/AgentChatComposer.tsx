@@ -2670,6 +2670,7 @@ function AgentChatComposerImpl({
   pendingInput,
   pendingInputQueue,
   onSelectPendingInput,
+  pendingInputLoading = false,
   approvalResponding,
   pendingInputError,
   pendingInputRestoredDraft,
@@ -3010,6 +3011,8 @@ function AgentChatComposerImpl({
    */
   pendingInputQueue?: readonly PendingInputStackEntry[];
   onSelectPendingInput?: (itemId: string) => void;
+  /** This chat is still loading, so a card may be open that `pendingInput` does not show yet. */
+  pendingInputLoading?: boolean;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -8427,11 +8430,14 @@ function AgentChatComposerImpl({
     }
     const saved = draftsSetAsideForQuestion.get(questionOwnerId);
     if (saved === undefined) return;
+    // Back in a chat whose question may still be open: the text in the editor is
+    // the answer left there. Letting go now would set that aside as a message.
+    if (pendingInputLoading) return;
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
     if (saved.length && !getComposerDraft().trim().length) writeAnswerDraft(saved);
-  }, [askQuestionActive, getComposerDraft, questionOwnerId, writeAnswerDraft]);
+  }, [askQuestionActive, getComposerDraft, pendingInputLoading, questionOwnerId, writeAnswerDraft]);
 
   /**
    * Keyboard for the editor in its question-card home.
