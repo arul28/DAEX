@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
+import { SAVED_STASHES_LINE_ID, type CloudBackupReport, type CloudLaneBackup, type CloudLaneBackupFacts } from "../../../../account-directory/src/cloud/contract";
 import { pushCloudComputerWork, saveStashesAfterPush, withStashLine } from "../power/cloudPushWork";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
@@ -672,7 +672,13 @@ describe("lane backups", () => {
     const target = copyBranchClone(origin);
     git(target, "switch", "-q", "main");
     git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
-    const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    // The lane had no chat and nothing else saved: only this computer's record names the old one, which counts once that is gone.
+    const computers = [{ id: "key-new", metadata: { ade_lane_id: LANE, ade_kept_lane_machine_key: "key-old" } }, { id: "old", metadata: { ade_machine_key: "key-old" } }];
+    server.api.listComputers = async () => computers as never;
+    const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, projectRoot: target, logger });
+    await restore();
+    expect(list(target)).toEqual([]);
+    computers.pop();
     await restore();
     expect(list(target)).toEqual(list(source).slice(2));
     git(target, "stash", "pop", "-q", "--index");
@@ -687,12 +693,18 @@ describe("lane backups", () => {
     git(source, "stash", "push", "-q");
     const project = { projectRoot: source, laneService: { invalidateListCache: () => {}, list: async () => [] }, gitService: {} };
     const tally = await pushCloudComputerWork({ projects: [async () => project as never] });
-    expect(tally).toMatchObject({ stashes: 1, failed: 0 });
+    expect(tally).toMatchObject({ stashes: [git(source, "rev-parse", "stash@{0}")], failed: 0 });
     const end = (state: string) => saveStashesAfterPush(tally, Date.now(), async () => ({ backups: { state } }));
-    expect(await end("current")).toEqual(tally);
+    const line = () => withStashLine(tally).lanes.at(-1);
     expect(await end("failed")).toMatchObject({ failed: 1 });
-    // The server's free knows the line by this id.
-    expect(withStashLine(tally).lanes.at(-1)).toMatchObject({ laneId: "branch:stash-all", laneName: "1 stash, only on this computer", state: "unpushed" });
+    expect(line()).toMatchObject({ laneId: "stashes", laneName: "1 stash, only on this computer", state: "unpushed" });
+    expect(await end("current")).toEqual(tally);
+    // Only this id lets the server's free go on.
+    expect(line()).toMatchObject({ laneId: SAVED_STASHES_LINE_ID });
+    // With no stash here, the save still runs (the copy of one taken out goes), and its failure stops nothing.
+    let saves = 0;
+    expect(await saveStashesAfterPush({ ...tally, stashes: [] }, Date.now(), async () => { saves += 1; return { backups: null }; })).toMatchObject({ failed: 0 });
+    expect(saves).toBe(1);
   }, TEST_TIMEOUT_MS);
 
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {

@@ -10,7 +10,7 @@ import {
   type PushWorkLane,
 } from "./computerCommands";
 import { notMarkerSql } from "./adPrice";
-import type { CloudFreeRecord, CloudFreeState } from "./contract";
+import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
 import { JOB_RECORD_TTL_MS, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
@@ -279,8 +279,8 @@ async function recheck(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Ste
   const github = githubFailure(tally.lanes);
   if (github) return github;
   if (tally.failed > 0) return { kind: "fail", error: "DAEX couldn't read every project on this computer, so it stays. Try again." };
-  // The computer saved its stashes with the push, so they don't keep it.
-  const left = tally.lanes.filter((lane) => (lane.state === "unpushed" || lane.state === "failed") && !lane.laneId.startsWith("branch:stash-"));
+  // The computer saved these stashes with the push, so they don't keep it. A newer one has another id.
+  const left = tally.lanes.filter((lane) => (lane.state === "unpushed" || lane.state === "failed") && lane.laneId !== SAVED_STASHES_LINE_ID);
   const lanes = left.filter((lane) => !isBranchWithoutLane(lane));
   if (left.length > 0 && lanes.length === 0) return { kind: "fail", error: branchesWithoutLaneError(left) };
   if (left.length > 0) return { kind: "fail", error: `Work changed on this computer while DAEX pushed it${laneNamesOf(lanes)}, so it stays. Try again.` };

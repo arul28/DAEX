@@ -664,6 +664,7 @@ export const LANE_NOT_ON_COMPUTER_MESSAGE = "This lane isn't on the computer (it
 const COPY_DROPPED_METADATA: ReadonlySet<string> = new Set([
   CLOUD_MACHINE_KEY_METADATA,
   CLOUD_FORMER_MACHINE_KEYS_METADATA,
+  "ade_kept_lane_machine_key",
   "ade_made_by_chat",
   "ade_made_by_agent",
   "ade_request_id",

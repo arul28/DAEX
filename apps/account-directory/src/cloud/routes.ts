@@ -75,6 +75,7 @@ import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, rea
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
 import { IDLE_REWOKEN_ACTION, idleSleepBusy, noteIdleRefused, queuedDuringIdleSleep } from "./idleSleep";
 import {
+  CLOUD_KEPT_LANE_MACHINE_KEY_METADATA,
   CLOUD_BLOCKED_READ_ROUTES,
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_COMMANDS,
@@ -1567,6 +1568,11 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   }
 
   try {
+    // The adoption ends the lane's kept record, so the new computer is told where the lane's work was saved.
+    const kept = lane.laneId && !isMove
+      ? await env.DB.prepare("select former_machine_key as machine_key from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, lane.laneId).first<{ machine_key: string | null }>()
+      : null;
+    if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
     let usedSnapshot = Boolean(repoSnapshot);
     let instance: CloudInstance | null = null;
     let createEnv = clientEnv;

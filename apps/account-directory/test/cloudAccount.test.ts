@@ -7036,6 +7036,8 @@ describe("ADE Cloud without a computer", () => {
     expect(sent.status).toBe(201);
     const { wake } = (await sent.json()) as { wake: { launchId: string } };
     expect([harness.row("select size_id from cloud_launches where launch_id = ?", wake.launchId).size_id, keptRow()]).toEqual(["medium", []]);
+    // The record is gone, so the new computer holds the key that the lane's branches and stashes were saved under.
+    expect([...harness.net.instances.values()].map(({ metadata }) => metadata)).toContainEqual(expect.objectContaining({ ade_lane_id: LANE, ade_kept_lane_machine_key: "key-gone" }));
 
     await end(wake.launchId);
     expect(harness.rows("select instance_id from cloud_computers where user_id = ? and deleted_at is null", OWNER)).toEqual([]);
@@ -10302,11 +10304,12 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     expect(await keptLanes()).toEqual([expect.objectContaining({ laneId: "lane-1", branchRef: "ade/fix-login" })]);
   });
 
-  it("frees a computer whose stashes were saved with the push", async () => {
-    shell.check = JSON.stringify({ pushed: 0, failed: 0, skipped: 0, stashes: 1, lanes: [lane("clean"), lane("unpushed", { laneId: "branch:stash-all", laneName: "1 stash, only on this computer", branchRef: "", dirty: true })] });
+  it.each([["saved with the push", "saved-stashes", "done"], ["made after it", "stashes", "failed"]])("a free with stashes %s", async (_label, laneId, state) => {
+    shell.check = JSON.stringify({ pushed: 0, failed: 0, skipped: 0, lanes: [lane("clean"), lane("unpushed", { laneId, laneName: "1 stash, only on this computer", branchRef: "", dirty: true })] });
     expect((await start()).status).toBe(201);
     await drive();
-    expect(await record()).toEqual(expect.objectContaining({ state: "done", laneKept: true, error: null }));
+    expect(await record()).toMatchObject({ state, error: state === "done" ? null : expect.stringContaining("1 stash, only on this computer") });
+    expect(harness.net.instances.has(INSTANCE)).toBe(state !== "done");
   });
 
   it("deleting the kept lane deletes its chats under every computer they were filed under, and no other lane's", async () => {
