@@ -25,8 +25,12 @@ describe("moveGitLinks cross-platform symlink contracts", () => {
     fs.writeFileSync(path.join(newData, "marker.txt"), "ok\n");
 
     const linkPath = path.join(newRoot, ".ade");
-    const oldTarget = path.join(oldRoot, "data");
-    fs.symlinkSync(oldTarget, linkPath, process.platform === "win32" ? "junction" : "dir");
+    const chainedLinkPath = path.join(newRoot, ".a-chain");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(path.join(oldRoot, "data"), linkPath, linkType);
+    // Chained link (`.a-chain` -> `oldRoot/.ade` -> `oldRoot/data`) sorts before
+    // `.ade` so it is repaired first and must still resolve as a directory junction.
+    fs.symlinkSync(path.join(oldRoot, ".ade"), chainedLinkPath, linkType);
 
     const result = await relinkAbsoluteSymlinks({
       copyRoot: newRoot,
@@ -34,9 +38,11 @@ describe("moveGitLinks cross-platform symlink contracts", () => {
       oldSpellings: rootSpellings(oldRoot),
     });
 
-    expect(result).toEqual({ count: 1, failed: [] });
+    expect(result).toEqual({ count: 2, failed: [] });
     expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(chainedLinkPath).isSymbolicLink()).toBe(true);
     expect(fs.readFileSync(path.join(linkPath, "marker.txt"), "utf8")).toBe("ok\n");
+    expect(fs.readFileSync(path.join(chainedLinkPath, "marker.txt"), "utf8")).toBe("ok\n");
     expect(fs.readdirSync(newRoot).filter((name) => name.includes(".ade-move-"))).toEqual([]);
   });
 
@@ -61,7 +67,7 @@ describe("moveGitLinks cross-platform symlink contracts", () => {
     vi.useFakeTimers();
     const root = path.join(tmp, "stalled");
     fs.mkdirSync(root, { recursive: true });
-    vi.spyOn(fs.promises, "readdir").mockImplementation(() => new Promise(() => {}));
+    vi.spyOn(fs.promises, "readdir").mockImplementation(() => new Promise<never>(() => {}));
 
     const pending = listSymlinks(root, { timeoutMs: 50 }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(60);

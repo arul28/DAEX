@@ -247,14 +247,48 @@ function removeSymlinkPath(linkPath: string): void {
   }
 }
 
-function windowsLinkType(linkPath: string, nextTarget: string): fs.symlink.Type | undefined {
+function windowsLinkType(
+  linkPath: string,
+  rawTarget: string,
+  nextTarget: string,
+  oldSpellings: string[],
+  finalRoot: string,
+): fs.symlink.Type | undefined {
   if (process.platform !== "win32") return undefined;
+  // Follow any chained links whose targets still point into the old root so a
+  // junction pointing at an unrepaired sibling junction resolves to its final
+  // target before choosing between "junction" and "file".
+  let probe = nextTarget;
+  const seen = new Set<string>();
+  for (let hop = 0; hop < 16 && !seen.has(probe); hop += 1) {
+    seen.add(probe);
+    try {
+      const lstat = fs.lstatSync(probe);
+      if (lstat.isSymbolicLink()) {
+        const hopTarget = fs.readlinkSync(probe);
+        if (path.isAbsolute(hopTarget)) {
+          probe = remapUnderRoot(hopTarget, oldSpellings, finalRoot) ?? hopTarget;
+          continue;
+        }
+        probe = path.resolve(path.dirname(probe), hopTarget);
+        continue;
+      }
+      return lstat.isDirectory() ? "junction" : "file";
+    } catch {
+      break;
+    }
+  }
   for (const candidate of [nextTarget, linkPath]) {
     try {
-      if (fs.statSync(candidate).isDirectory()) return "junction";
+      return fs.statSync(candidate).isDirectory() ? "junction" : "file";
     } catch {
-      // Dangling or inaccessible target: fall through to check the other side or default to file.
+      // Dangling or inaccessible target: fall through.
     }
+  }
+  // NTFS directory junctions retain a trailing separator from `fs.readlinkSync`
+  // even when dangling.
+  if (rawTarget.endsWith("\\") || rawTarget.endsWith("/")) {
+    return "junction";
   }
   return "file";
 }
@@ -290,7 +324,7 @@ export async function relinkAbsoluteSymlinks(args: {
     const next = remapUnderRoot(target, args.oldSpellings, args.finalRoot);
     if (next === null) continue;
     const temp = `${link}.ade-move-${process.pid}`;
-    const linkType = windowsLinkType(link, next);
+    const linkType = windowsLinkType(link, target, next, args.oldSpellings, args.finalRoot);
     try {
       try {
         removeSymlinkPath(temp);
