@@ -1449,17 +1449,19 @@ extension SyncService {
     guard !trimmed.isEmpty else {
       throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer isn't there. Send a text message to start a new computer.")
     }
+    let tooMany = BotRegistryRefusal(message: "At most \(BotsStore.maxHeldFirstMessagesPerBot) messages can wait while the computer starts.")
+    guard BotsStore.shared.canWait(clientSendId, for: bot.id) else { throw tooMany }
     let launchId = UUID().uuidString.lowercased()
     try await BotsStore.shared.write(BotRegistryWrite(
       part: .home,
       botId: bot.id,
       value: BotHome.cloud(instanceId: nil, deviceId: nil, machineKey: nil, name: nil, chosenAt: BotRegistry.nowISO()).json
     ))
-    BotsStore.shared.holdFirstMessage(trimmed, for: bot.id, launchId: launchId, clientSendId: clientSendId)
+    guard BotsStore.shared.holdFirstMessage(trimmed, for: bot.id, launchId: launchId, clientSendId: clientSendId) else { throw tooMany }
+    BotsStore.shared.noteNewFirstMessageStart(launchId: launchId, for: bot.id)
     do {
       let record = try await startBotCloudComputer(bot, launchId: launchId, clientSendId: clientSendId)
       BotsStore.shared.updateFirstMessageLaunchId(record.launchId, for: bot.id)
-      BotsStore.shared.noteFirstMessageFailure(nil, for: bot.id)
     } catch {
       if case .computerLimit(let limit)? = error as? CloudServerClient.Failure {
         CloudLaneActions.shared.showComputerLimit(limit)
@@ -1916,6 +1918,7 @@ final class BotsStore: ObservableObject {
     registry = BotRegistry.parse(rows)
     restoredFromCache = fromCache
     guard !fromCache else { return }
+    dropDeliveredSentMessages()
     scheduleCacheSave()
     // A home may have changed or resolved the scout locally: open scout chats
     // recheck their link and re-subscribe any empty-live stream.
@@ -2212,17 +2215,13 @@ final class BotsStore: ObservableObject {
         owner: owner,
         botId: botId,
         text: text,
-        heldAt: BotRegistry.nowISO(),
+        heldAt: existing.heldAt,
         launchId: nonEmptyTrimmed(launchId) ?? existing.launchId,
         clientSendId: stableSendId,
         failureMessage: nil
       )
     } else {
-      let currentCount = next.filter { $0.botId == botId && $0.owner == owner }.count
-        + sentFirstMessages.filter {
-          $0.botId == botId && $0.owner == owner && !Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId)
-        }.count
-      guard currentCount < Self.maxHeldFirstMessagesPerBot else { return false }
+      guard canWait(stableSendId, for: botId) else { return false }
       let inheritedLaunchId = nonEmptyTrimmed(launchId)
         ?? next.first(where: { $0.botId == botId && $0.owner == owner })?.launchId
       next.append(HeldFirstMessage(
@@ -2282,8 +2281,7 @@ final class BotsStore: ObservableObject {
   @discardableResult
   func noteFirstMessageSent(_ text: String, for botId: String, launchId: String? = nil, clientSendId: String? = nil) -> Bool {
     guard let owner = currentHeldOwner else { return false }
-    let dayAgo = Date().addingTimeInterval(-24 * 60 * 60)
-    var next = sentFirstMessages.filter { Self.heldDate($0.heldAt).map { $0 > dayAgo } ?? false }
+    var next = sentFirstMessages.filter(Self.isFromLastDay)
     let stableSendId = nonEmptyTrimmed(clientSendId) ?? UUID().uuidString.lowercased()
     if let index = next.firstIndex(where: { Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId) }) {
       let existing = next[index]
@@ -2297,11 +2295,7 @@ final class BotsStore: ObservableObject {
         failureMessage: nil
       )
     } else {
-      let currentCount = next.filter { $0.botId == botId && $0.owner == owner }.count
-        + heldFirstMessages.filter {
-          $0.botId == botId && $0.owner == owner && !Self.matchesHeld($0, botId: botId, owner: owner, messageId: stableSendId)
-        }.count
-      guard currentCount < Self.maxHeldFirstMessagesPerBot else { return false }
+      guard canWait(stableSendId, for: botId) else { return false }
       let inheritedLaunchId = nonEmptyTrimmed(launchId)
         ?? next.first(where: { $0.botId == botId && $0.owner == owner })?.launchId
       next.append(HeldFirstMessage(
@@ -2345,6 +2339,61 @@ final class BotsStore: ObservableObject {
     if sentChanged { persistHeld(sentFirstMessages, key: Self.sentKey) }
   }
 
+  /// A new start of the scout's computer: every waiting message waits for it
+  /// now, also one whose earlier start failed.
+  func noteNewFirstMessageStart(launchId: String, for botId: String) {
+    updateFirstMessageLaunchId(launchId, for: botId)
+    noteFirstMessageFailure(nil, for: botId)
+  }
+
+  /// A message whose start failed on a brain is on no computer. This phone
+  /// holds it from here, in its old place, so its next delivery takes it along.
+  func holdFailedSentMessages(for botId: String) {
+    guard let owner = currentHeldOwner else { return }
+    let heldIds = Set(heldFirstMessages(for: botId).map(\.id))
+    let failed = takeFailedSentMessages(for: botId).filter { !heldIds.contains($0.id) }
+    guard !failed.isEmpty else { return }
+    let mine = (failed + heldFirstMessages(for: botId)).sorted { $0.heldAt < $1.heldAt }
+    heldFirstMessages = heldFirstMessages.filter { $0.botId != botId || $0.owner != owner } + mine
+    persistHeld(heldFirstMessages)
+  }
+
+  /// Fewer than the limit wait for this scout, the message itself not counted.
+  func canWait(_ messageId: String, for botId: String) -> Bool {
+    pendingFirstMessages(for: botId).filter { $0.id != messageId }.count < Self.maxHeldFirstMessagesPerBot
+  }
+
+  /// The messages a brain did not take, which leave the list.
+  func takeFailedSentMessages(for botId: String) -> [HeldFirstMessage] {
+    guard let owner = currentHeldOwner else { return [] }
+    let failed = sentFirstMessages.filter {
+      $0.botId == botId && $0.owner == owner && $0.failureMessage != nil && Self.isFromLastDay($0)
+    }
+    guard !failed.isEmpty else { return [] }
+    sentFirstMessages.removeAll { failed.contains($0) }
+    persistHeld(sentFirstMessages, key: Self.sentKey)
+    return failed
+  }
+
+  /// The scout's chat exists on its computer: what a brain took for it is in the chat now.
+  private func chatExists(_ botId: String) -> Bool {
+    guard let bot = bot(botId) else { return false }
+    if case let .cloud(instanceId, deviceId, machineKey, _, _) = bot.home,
+       nonEmptyTrimmed(instanceId) == nil, nonEmptyTrimmed(deviceId) == nil, nonEmptyTrimmed(machineKey) == nil {
+      return false
+    }
+    return nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0
+  }
+
+  /// Taken messages leave the list with the scout's chat, so a later new
+  /// computer of the same scout never shows them as waiting again.
+  private func dropDeliveredSentMessages() {
+    let left = sentFirstMessages.filter { $0.failureMessage != nil || !chatExists($0.botId) }
+    guard left != sentFirstMessages else { return }
+    sentFirstMessages = left
+    persistHeld(left, key: Self.sentKey)
+  }
+
   /// Records or clears the failure sentence on one message (when `messageId` is set)
   /// or all held/brain-sent first messages for this scout.
   func noteFirstMessageFailure(_ message: String?, for botId: String, messageId: String? = nil) {
@@ -2372,24 +2421,11 @@ final class BotsStore: ObservableObject {
   func pendingFirstMessages(for botId: String) -> [HeldFirstMessage] {
     guard let owner = currentHeldOwner else { return [] }
     let held = heldFirstMessages.filter { $0.botId == botId && $0.owner == owner }
-    let chatExists: Bool = {
-      guard let bot = bot(botId) else { return false }
-      let hasAssignedComputer: Bool = {
-        guard case let .cloud(instanceId, deviceId, machineKey, _, _) = bot.home else { return true }
-        return nonEmptyTrimmed(instanceId) != nil || nonEmptyTrimmed(deviceId) != nil || nonEmptyTrimmed(machineKey) != nil
-      }()
-      return hasAssignedComputer && (nonEmptyTrimmed(bot.status?.sessionId) != nil || (bot.status?.lastReplySeq ?? 0) > 0)
-    }()
     let sent: [HeldFirstMessage]
-    if chatExists {
+    if chatExists(botId) {
       sent = []
     } else {
-      let dayAgo = Date().addingTimeInterval(-24 * 60 * 60)
-      sent = sentFirstMessages.filter { entry in
-        entry.botId == botId
-          && entry.owner == owner
-          && (Self.heldDate(entry.heldAt).map { $0 > dayAgo } ?? false)
-      }
+      sent = sentFirstMessages.filter { $0.botId == botId && $0.owner == owner && Self.isFromLastDay($0) }
     }
     if sent.isEmpty { return held }
     if held.isEmpty { return sent }
@@ -2404,6 +2440,10 @@ final class BotsStore: ObservableObject {
     let pending = pendingFirstMessages(for: botId)
     guard !pending.isEmpty else { return nil }
     return heldFirstMessage(for: botId)?.failureMessage != nil || pending.allSatisfy { $0.failureMessage != nil }
+  }
+
+  private static func isFromLastDay(_ entry: HeldFirstMessage) -> Bool {
+    heldDate(entry.heldAt).map { $0 > Date().addingTimeInterval(-24 * 60 * 60) } ?? false
   }
 
   /// `BotRegistry.nowISO()` writes fractional seconds.

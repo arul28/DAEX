@@ -982,7 +982,8 @@ extension CloudAccountRequestTests {
   }
 
   /// Contract: multiple held first messages for one scout stay in send order,
-  /// clear individually by id, and stop at the 20-message cap.
+  /// clear individually by id, and stop at the 20-message cap. One that a brain
+  /// did not take is held again in its old place, never lost.
   @MainActor
   func testHeldFirstMessagesPreserveOrderAndCap() {
     let store = BotsStore(testingOwner: "user-test")
@@ -1001,6 +1002,15 @@ extension CloudAccountRequestTests {
     }
     XCTAssertEqual(store.heldFirstMessages(for: botId).count, BotsStore.maxHeldFirstMessagesPerBot)
     XCTAssertFalse(store.holdFirstMessage("Overflow", for: botId, clientSendId: "send-22"))
+
+    let refused = "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb"
+    XCTAssertTrue(store.noteFirstMessageSent("First", for: refused, clientSendId: "refused-1"))
+    store.noteFirstMessageFailure("No computer", for: refused, messageId: "refused-1")
+    XCTAssertTrue(store.holdFirstMessage("Second", for: refused, clientSendId: "refused-2"))
+    store.holdFailedSentMessages(for: refused)
+    XCTAssertTrue(store.holdFirstMessage("First", for: refused, clientSendId: "refused-1"))
+    XCTAssertEqual(store.heldFirstMessages(for: refused).map(\.text), ["First", "Second"])
+    XCTAssertEqual(store.pendingFirstMessages(for: refused).map(\.text), ["First", "Second"])
   }
 
   /// Contract: an HTTP 404 on a scout chat queue send only means `.botComputerGone`

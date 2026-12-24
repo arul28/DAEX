@@ -410,6 +410,7 @@ struct BotScreen: View {
         // Resting: the saved copy, read from the account. Nothing wakes.
         syncService.setBotChatScope(sessionId: sessionId, botId: bot.id, homeFleetKey: chatKey)
         live.sessionId = sessionId
+        cloudStart.carryUnsentWords(to: sessionId, botId: bot.id, store: store)
         phase = .chat(botRegistrySummary(bot, sessionId: sessionId, resting: true))
         return
       }
@@ -504,7 +505,9 @@ struct BotScreen: View {
   private func show(_ summary: AgentChatSessionSummary, bot: BotSummary, fleetKey: String) {
     syncService.setBotChatScope(sessionId: summary.sessionId, botId: bot.id, homeFleetKey: fleetKey)
     live.sessionId = summary.sessionId
-    if phase != .chat(summary) { phase = .chat(summary) }
+    guard phase != .chat(summary) else { return }
+    cloudStart.carryUnsentWords(to: summary.sessionId, botId: bot.id, store: store)
+    phase = .chat(summary)
   }
 
   // MARK: Header
