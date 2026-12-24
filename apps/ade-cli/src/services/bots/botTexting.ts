@@ -351,6 +351,9 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── Questions ── */
 
+  const leftByRestart = (host: BotTextingHost, request: PendingInputRequest): boolean =>
+    host.chat.isPendingInputLeftByRestart({ sessionId: host.sessionId, itemId: pendingInputItemId(request) });
+
   /**
    * The question the scout's chat waits on. Not a card a restart left open
    * that a text can't answer (its subagent stopped, or it needs the app): the
@@ -359,7 +362,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   const openRequest = (host: BotTextingHost): PendingInputRequest | null =>
     host.chat.listPendingInputs({ sessionId: host.sessionId }).requests.find((request) =>
       !((mustBeInApp(request) || request.kind === "plan_approval" || request.subagent)
-        && host.chat.isPendingInputLeftByRestart({ sessionId: host.sessionId, itemId: pendingInputItemId(request) }))) ?? null;
+        && leftByRestart(host, request))) ?? null;
 
   const ask = async (botId: BotId, request: PendingInputRequest, index: number, answers: string[]): Promise<void> => {
     const itemId = pendingInputItemId(request);
@@ -561,7 +564,10 @@ export function createBotTexting(deps: BotTextingDeps) {
       if (words && await takeAnswer(botId, host, request, words, event.id)) return;
       if (isRedirectablePendingRequest(request) && !mustBeInApp(request)) {
         // As in the chat: a message instead of a yes declines the card and says what to do.
-        await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
+        // One a restart left open is closed by the message itself, with no "no" to the agent.
+        if (!leftByRestart(host, request)) {
+          await host.chat.respondToInput({ sessionId: host.sessionId, itemId: pendingInputItemId(request), decision: "decline" });
+        }
         state.asked = null;
       } else if (request.blocking !== false) {
         // The chat takes no message until this is answered: ask it (if it wasn't), and send this after.
