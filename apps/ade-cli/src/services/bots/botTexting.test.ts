@@ -45,8 +45,10 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
   let row: Row = { botId: SCOUT, at: "1" };
   /** What the account says, before this computer has heard it. */
   let news: Row = null;
+  let run = 1;
   const start = () => {
     const texting = createBotTexting({
+      runId: `run-${run}`,
       texting: () => row,
       pull: async () => { if (news) row = news; return true; },
       isHere: (botId) => botId === SCOUT,
@@ -104,6 +106,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
       for (const event of events) texting.noteEvent({ sessionId: CHAT, timestamp: "", event: event as unknown as AgentChatEvent });
     },
     restart() {
+      run += 1;
       texting.dispose();
       texting = start();
     },
@@ -141,6 +144,30 @@ describe("texting a scout from its home computer", () => {
       text("Nine closed.", "m9"), done("turn-4"),
     );
     await vi.waitFor(() => expect(scout.words().slice(2)).toEqual(["Three open.", "Nine closed."]));
+
+    // Claude can end the turn with a text unread and answer it in a turn of its own, which it says by starting on it.
+    // A turn nobody texted for stays in the app.
+    const started = (steerId: string) => ({ type: "command_lifecycle", commandUuid: `u-${steerId}`, steerId, status: "started" });
+    await scout.arrive({ id: "t5", text: "how many merged?" });
+    await scout.arrive({ id: "t6", text: "and today?" });
+    scout.emit(
+      read("t5"), { ...read("t6"), steerId: "s3", deliveryState: "inline" }, text("Forty merged.", "m10"), done("turn-5"),
+      started("s3"), text("Two today.", "m11"), done("turn-6"),
+      started("s3"), text("A background check ended.", "m12"), done("turn-7"),
+    );
+    await vi.waitFor(() => expect(scout.words().slice(4)).toEqual(["Forty merged.", "Two today."]));
+
+    // The computer restarts while one still waits in Claude's queue, which ends with it: the person hears so, once.
+    await scout.arrive({ id: "t7", text: "and this week?" });
+    await scout.arrive({ id: "t8", text: "who did most?" });
+    scout.emit(read("t7"), { ...read("t8"), steerId: "s4", deliveryState: "inline" }, { ...started("s4"), status: "queued" });
+    scout.restart();
+    await vi.waitFor(() => expect(scout.words().slice(6)).toEqual(["I missed your last text. Can you send it again?"]));
+    scout.emit(text("Nine this week.", "m13"), done("turn-8"));
+    scout.restart();
+    await scout.arrive({ id: "t9", text: "who did most?" });
+    scout.emit(read("t9"), text("Moss did.", "m14"), done("turn-9"));
+    await vi.waitFor(() => expect(scout.words().slice(7)).toEqual(["Nine this week.", "Moss did."]));
   });
 
   it("goes by Codex's own labels, whose messages can share an id, and keeps an answer whole while a command reports", async () => {

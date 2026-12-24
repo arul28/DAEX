@@ -18,6 +18,7 @@
  *   (`texting.json`), so a restart or a bad connection still answers.
  * - Raw errors are never texted.
  */
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import { CLOUD_SCOUT_TEXT_CHOICES, CLOUD_SCOUT_TEXT_FILE_MAX_BYTES, CLOUD_SCOUT_TEXTS_PER_DAY, type CloudScoutTextEvent, type CloudScoutTextSend } from "../../../../account-directory/src/cloud/contract";
@@ -70,6 +71,8 @@ export type BotTextingDeps = {
   relayBaseUrl: () => string;
   fetchImpl: typeof fetch;
   stateDir: string;
+  /** Which run of DAEX this is; a test names its own. */
+  runId?: string;
   logger: Logger;
   now: () => number;
 };
@@ -99,6 +102,20 @@ type Asked = {
 type Written = { key: string; itemId: string; phase?: AgentChatTextPhase; text: string; worked: boolean; owed: boolean };
 const NOTHING_WRITTEN: Written = { key: "", itemId: "", text: "", worked: true, owed: false };
 
+/** Names this run of DAEX in what it saves (`Handed.waiting`): Claude's queue ends with the process, not with this service. */
+const PROCESS_RUN = randomUUID();
+
+/** A text handed to the scout, until Claude says it started on it (`command_lifecycle`). The other providers never say. */
+type Handed = {
+  /** Its message in the chat. */
+  id: string;
+  textId: string;
+  /** The turn it was handed to is over: starting on it now is a turn of its own, whose last message answers it. */
+  left?: true;
+  /** The run of this service in which it waits in Claude's own queue. That queue ends with the run. */
+  waiting?: string;
+};
+
 type State = {
   v: 1;
   botId: BotId | null;
@@ -112,6 +129,7 @@ type State = {
   owed: boolean;
   /** How many more texts it read. Each can have an answer of its own before that last message. */
   more: number;
+  handed: Handed[];
   asked: Asked | null;
   /** Texts that came while a question the person must answer first was open. */
   held: TextEvent[];
@@ -123,6 +141,7 @@ type State = {
 const STATE_FILE = "texting.json";
 const SEEN_MAX = 200;
 const STARTED_WORK_MAX = 1_000;
+const HANDED_MAX = 50;
 /** An answer still unsent after this is old news. The server keeps a key for a day. */
 const OUTGOING_KEEP_MS = 6 * 60 * 60_000;
 const OUTGOING_RETRY_MS = 5 * 60_000;
@@ -141,6 +160,7 @@ const SEND_RETRY_MS = [2_000, 8_000, 30_000] as const;
 const HANDLE_TRIES = 3;
 const HANDLE_RETRY_MS = 15_000;
 const QUESTION_CHARS = 1_200;
+const MISSED = "I missed your last text. Can you send it again?";
 /** How often an open setup card asks the account server whether the first text is in. */
 const SETUP_POLL_MS = 3_000;
 
@@ -152,7 +172,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
 const freshState = (botId: BotId | null): State =>
-  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, asked: null, held: [], outgoing: [], seen: [] });
+  ({ v: 1, botId, sessionId: null, lastFrom: "app", lastTextAt: 0, unread: [], owed: false, more: 0, handed: [], asked: null, held: [], outgoing: [], seen: [] });
 
 /** A texted file's extension, for its name on disk. */
 const EXTENSIONS: Record<string, string> = {
@@ -224,6 +244,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let turnReports = false;
   /** Commands, edits and searches already seen to start: they report again while they run. */
   const startedWork = new Set<string>();
+  const runId = deps.runId ?? PROCESS_RUN;
   let releasing = false;
   /** What this computer last managed to text, and why the last try didn't go, for the scout's own check. */
   let lastSentAt: number | null = null;
@@ -652,6 +673,13 @@ export function createBotTexting(deps: BotTextingDeps) {
 
   /* ── The scout's chat, as it happens ── */
 
+  const noteRead = (botId: BotId): void => {
+    if (state.owed) state.more += 1;
+    state.owed = true;
+    save();
+    startTyping(botId);
+  };
+
   const noteUserMessage = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>): void => {
     const metadata: AgentChatEventMetadata | null | undefined = event.metadata;
     const read = event.steerId ? steerReachedModel(event.deliveryState) : event.deliveryState !== "queued";
@@ -671,19 +699,29 @@ export function createBotTexting(deps: BotTextingDeps) {
         // The turn ended before the scout read it. In DAEX the row offers to send it again; a text can't.
         state.unread = state.unread.filter((id) => id !== textId);
         save();
-        void say(botId, "I missed your last text. Can you send it again?", `missed:${textId}`);
+        void say(botId, MISSED, `missed:${textId}`);
         return;
       }
       if (!read || !state.unread.includes(textId)) return;
       state.unread = state.unread.filter((id) => id !== textId);
-      if (state.owed) state.more += 1;
-      state.owed = true;
-      save();
-      startTyping(botId);
+      const messageId = event.steerId ?? event.messageId;
+      if (messageId) state.handed = [...state.handed, { id: messageId, textId }].slice(-HANDED_MAX);
+      noteRead(botId);
     } else if (read && !metadata?.pendingInputAnswer && isPersonAuthoredUserMessage(metadata) && state.lastFrom !== "app") {
       state.lastFrom = "app";
       save();
     }
+  };
+
+  /** Texts still in Claude's queue when this computer's last run ended went with it: the scout never saw them. */
+  const askAgainForLost = (botId: BotId): void => {
+    const lost = state.handed.filter(({ waiting }) => waiting && waiting !== runId);
+    if (!lost.length) return;
+    state.handed = state.handed.filter((entry) => !lost.includes(entry));
+    // Counted as read when they were handed over.
+    state.more = Math.max(0, state.more - lost.length);
+    logger.info("bots.text_lost_in_restart", { botId, count: lost.length });
+    void say(botId, lost.length > 1 ? `I missed your last ${lost.length} texts. Can you send them again?` : MISSED, `missed:${lost[0]!.textId}`);
   };
 
   const settled = (): void => {
@@ -715,6 +753,12 @@ export function createBotTexting(deps: BotTextingDeps) {
   const noteDone = (botId: BotId, event: Extract<AgentChatEventEnvelope["event"], { type: "done" }>, key: string): void => {
     // Written after a restart for a turn that only waited on an answer.
     if (event.waitedOnPerson) return;
+    for (const handed of state.handed) {
+      handed.left = true;
+      // Stopped in DAEX by the person: they know. One from before a restart is still theirs to hear about.
+      if (event.status === "interrupted" && handed.waiting === runId) delete handed.waiting;
+    }
+    if (state.handed.length) save();
     const words = message.text.trim();
     const emoji = reaction;
     message = NOTHING_WRITTEN;
@@ -754,6 +798,18 @@ export function createBotTexting(deps: BotTextingDeps) {
       case "user_message":
         noteUserMessage(botId, event);
         return;
+      case "command_lifecycle": {
+        const handed = state.handed.find(({ id }) => id === event.steerId || id === event.commandUuid);
+        if (!handed) return;
+        if (event.status === "queued") handed.waiting = runId;
+        else state.handed = state.handed.filter((entry) => entry !== handed);
+        save();
+        if (event.status !== "started" || !handed.left) return;
+        if (snagTimer) clearTimeout(snagTimer);
+        snagTimer = null;
+        noteRead(botId);
+        return;
+      }
       case "text": {
         const id = event.messageId ?? event.itemId ?? "";
         if (event.phase === "partial_answer" && id.startsWith(CTO_INTERIM_REPLY_ID_PREFIX)) {
@@ -792,6 +848,14 @@ export function createBotTexting(deps: BotTextingDeps) {
         startedWork.add(event.itemId);
         noteWork(botId);
         return;
+      case "system_notice": {
+        // "Queued message cancelled.": the person took it back in DAEX.
+        const handed = event.steerId ? state.handed.find(({ id }) => id === event.steerId) : undefined;
+        if (!handed?.waiting) return;
+        delete handed.waiting;
+        save();
+        return;
+      }
       case "user_message_reaction":
         reaction = event.emoji;
         return;
@@ -852,6 +916,7 @@ export function createBotTexting(deps: BotTextingDeps) {
       logger.info("bots.texting_connected", { botId });
       drain.start();
       flushOutgoing(botId);
+      askAgainForLost(botId);
       // The chat this scout has now: its turns may already owe an answer from before a restart.
       if (state.owed || state.asked || state.unread.length || state.held.length) state.sessionId = (await deps.host(botId)).sessionId;
       // A restart can close a question, or ask it again before this line is up: ask what is open now, or send what waited behind it.

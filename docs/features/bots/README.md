@@ -675,6 +675,10 @@ once those are taken.
   goes too. `daex scouts text "…" [--file <path>]`, from the scout's own chat,
   sends a picture or something sooner. An answer that couldn't go out is kept on
   the home (`texting.json`) and tried every 5 minutes for 6 hours.
+  Claude can end a turn with a text unread and answer it in the next one; it says so
+  when it starts on it (`command_lifecycle`), and that turn's last message goes out too.
+  A text still in Claude's queue when the home restarts is lost with it, so the scout
+  texts "I missed your last text. Can you send it again?".
 - **Questions** go out one at a time with choices to tap. A card only the person
   may answer (`isUserOnlyConsentCard`), or one that asks for a secret, is never
   asked or answered by text: the text links to the scout in DAEX.
