@@ -208,7 +208,10 @@ describe("cross-machine read-only desktop capability discovery", () => {
     const socketPath = localTestSocketPath(dir, "caps.sock");
     const roster = [
       { machineKey: "k-here", name: "MacBook Pro", online: true, isThisMachine: true, platform: process.platform },
-      { machineKey: "k-win", name: "Windows PC", online: true, platform: "win32", projects: [{ projectId: "p-win", name: "app", exists: true, lastOpenedAt: 100 }] },
+      ...["k-win", "k-locked", "k-disconnected"].map((machineKey) => ({
+        machineKey, name: machineKey === "k-win" ? "Windows PC" : machineKey, online: true, platform: "win32",
+        projects: [{ projectId: "p-" + machineKey, name: "app", exists: true, lastOpenedAt: 100 }],
+      })),
       { machineKey: "k-linux", name: "Linux Box", online: true, platform: "linux", projects: [{ projectId: "p-lin", name: "app", exists: true, lastOpenedAt: 100 }] },
       { machineKey: "k-cloud-mac", name: "Cloud Mac Lane", online: true, platform: "darwin", projects: [{ projectId: "p-cm", name: "app", exists: true, lastOpenedAt: 100 }] },
       { machineKey: "k-cloud-linux", name: "Cloud Linux Lane", online: true, platform: "linux", projects: [{ projectId: "p-cl", name: "app", exists: true, lastOpenedAt: 100 }] },
@@ -235,6 +238,14 @@ describe("cross-machine read-only desktop capability discovery", () => {
           privateUnavailableReason: null,
           seatMode: null,
         },
+      },
+      "k-locked": {
+        platform: "win32", supported: true, display: { seatMode: "private" }, stream: { running: true },
+        windowsDesktop: { state: "locked", locked: true, privateAvailable: false, privateUnavailableReason: "locked" },
+      },
+      "k-disconnected": {
+        platform: "win32", supported: true, display: { seatMode: "shared" },
+        windowsDesktop: { state: "not_console_session", hostIsConsoleSession: false, privateAvailable: false },
       },
       "k-linux": {
         platform: "linux",
@@ -405,6 +416,14 @@ describe("cross-machine read-only desktop capability discovery", () => {
       input: { state: "unknown" },
       streaming: { state: "unknown", ownerSharing: "unknown" },
     });
+
+    // Both kinds of display can survive a lock or loss of the console session.
+    for (const key of ["k-locked", "k-disconnected"]) {
+      const lane = byKey.get(key)!.agentLane;
+      expect(lane.viewing).toMatchObject({ state: "blocked", active: true });
+      expect(lane.input).toMatchObject({ state: "blocked", active: true });
+      expect(lane.streaming).toMatchObject({ state: "blocked", active: key === "k-locked" });
+    }
 
     // Remote Linux with missing H.264 encoder: viewing & input available, streaming blocked, personal unsupported.
     const linux = byKey.get("k-linux")!;

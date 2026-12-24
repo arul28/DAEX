@@ -16,7 +16,7 @@
  *   by an older runtime, or no cross-machine read interface exists (such as
  *   another Mac/Windows machine's personal screen-sharing consent).
  */
-import { desktopProductName, describeDesktopSeat } from "../../desktop/src/shared/desktopSeat";
+import { desktopProductName, describeDesktopSeat, WINDOWS_DESKTOP_NEXT_STEP } from "../../desktop/src/shared/desktopSeat";
 import { isCloudMacInstanceId } from "../../desktop/src/shared/cloudMac";
 import { remoteMachineHostPlatform } from "../../desktop/src/shared/machineIdentity";
 import {
@@ -195,6 +195,16 @@ function asPermissionState(value: unknown): "granted" | "denied" | "unknown" {
   return value === "granted" || value === "denied" ? value : "unknown";
 }
 
+// A display can outlive its usable console session. These two restrictions
+// apply even to an existing shared seat, unlike private-seat setup or ownership.
+function windowsConsoleBlock(host: WindowsDesktopStatus): string | null {
+  // Older status replies can carry the state without the corresponding flags.
+  if (host.hostIsConsoleSession === false || host.state === "not_console_session") {
+    return WINDOWS_DESKTOP_NEXT_STEP.not_console_session;
+  }
+  return host.locked || host.state === "locked" ? WINDOWS_DESKTOP_NEXT_STEP.locked : null;
+}
+
 // The stored owner preference doesn't prove a signed-in phone is authorized,
 // or that the physical helper can capture. Lane permissions are separate.
 function personalCapabilities(input: MachineCapabilityInput, environment: MachineEnvironmentKind): PersonalDesktopCapabilities {
@@ -366,6 +376,7 @@ export function buildMachineDesktopCapabilities(input: MachineCapabilityInput): 
       agentLane = { product, seat, viewing, input: laneInput, streaming };
     }
   } else if (environment === "local_windows") {
+    const consoleBlock = windowsDesktop && windowsConsoleBlock(windowsDesktop);
     if (!windowsDesktop) {
       const reason = driverState === "starting"
         ? firstSentence(driverMessage ?? "Windows Desktop helper is starting; host status unknown")
@@ -376,6 +387,15 @@ export function buildMachineDesktopCapabilities(input: MachineCapabilityInput): 
         viewing: { state: "unknown", reason, active: laneActive },
         input: { state: "unknown", reason, active: laneActive, realInput: "unknown" },
         streaming: { state: "unknown", reason, active: streamActive },
+      };
+    } else if (consoleBlock) {
+      const blocked = { state: "blocked", reason: consoleBlock, active: laneActive } as const;
+      agentLane = {
+        product,
+        seat: display?.seatMode ?? windowsDesktop.seatMode ?? null,
+        viewing: blocked,
+        input: { ...blocked, realInput: "unknown" },
+        streaming: { ...blocked, active: streamActive },
       };
     } else if (display?.seatMode === "shared") {
       // Active shared seat on the user's main Windows desktop (distinguished from private).

@@ -416,8 +416,14 @@ export function useMacDesktopPanelController({
     && isAdeAvailable(window.ade.macDesktop?.requestPermission);
   const [grantAttempt, setGrantAttempt] = useState<MacDesktopPermissionKind | null>(null);
   useEffect(() => { setGrantAttempt(null); }, [laneId, runtimePin?.key]);
+  // A handoff accepted in chat bypasses the picture's Take control button.
+  // Keep the grant steps visible until this window can drive the held screen.
+  const heldFromHere = useToolHoldTakenHere(sessionId, laneId, "screen");
+  const heldId = heldFromHere?.hold.holdId ?? null;
   const showPermissionHelp = missingPermissions.length > 0 && (
-    !askOnUse || (Boolean(display) && missingPermissions.includes("screenRecording")) || (grantAttempt !== null && missingPermissions.includes(grantAttempt))
+    !askOnUse || heldId !== null
+    || (Boolean(display) && missingPermissions.includes("screenRecording"))
+    || (grantAttempt !== null && missingPermissions.includes(grantAttempt))
   );
 
   // Start needs only a picture. Ask for Accessibility on Take control, even
@@ -723,8 +729,6 @@ export function useMacDesktopPanelController({
    * (the row above the pane, or the chat's card) drives the picture too, once,
    * and its hand back ends that.
    */
-  const heldFromHere = useToolHoldTakenHere(sessionId, laneId, "screen");
-  const heldId = heldFromHere?.hold.holdId ?? null;
   const drivenHoldRef = useRef<string | null>(null);
   const canDrive = Boolean(display) && live.status === "playing" && !takeoverBlocked && !cloudMacScreen.active;
   useEffect(() => {
@@ -1231,7 +1235,14 @@ export function useMacDesktopPanelController({
    * itself. A refusal is reported rather than swallowed: a dead "Open System
    * Settings" button is exactly how this control broke the last time.
    */
-  const openSettingsPane = useCallback((paneId: SystemSettingsPaneId) => {
+  const openSettingsPane = useCallback(async (kind: MacDesktopPermissionKind) => {
+    if (!laneHostIsLocal || checkingPermissions) return;
+    // On a first handoff, Start or Take control may never have requested this
+    // permission. Only the local Settings click may prompt macOS here.
+    if (heldId !== null && askOnUse && grantAttempt !== kind) {
+      const pin = pinRef.current;
+      if (await askForGrant(kind) || pinRef.current?.key !== pin?.key) return;
+    }
     const failed = () => {
       setStatusError("Could not open System Settings. Open Privacy & Security yourself.");
     };
@@ -1240,10 +1251,10 @@ export function useMacDesktopPanelController({
       failed();
       return;
     }
-    void open(paneId).then((result) => {
+    void open(SETTINGS_PANE[kind]).then((result) => {
       if (!result?.opened) failed();
     }, failed);
-  }, [setStatusError]);
+  }, [askForGrant, askOnUse, checkingPermissions, grantAttempt, heldId, laneHostIsLocal, setStatusError]);
 
   /**
    * "Check again": re-probe the grants and say what it found. It never starts
@@ -1347,7 +1358,7 @@ export function useMacDesktopPanelController({
     cloudMacEmbed,
     cursorPoint, contentBox, lastFrame, handoverFrame, returnToAgent, takeOverPicture, realInput, recording,
     toggleRecording, saveScreenshot, openReceipt, nowTick, recordingRunning, present, refreshClaimable, claimWindow,
-    releaseWindow, releaseWindowById, openApp, closeWindowById, selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, SETTINGS_PANE,
+    releaseWindow, releaseWindowById, openApp, closeWindowById, selectWindow, openSettingsPane, checkAgain, readAgain, stopNow,
   };
 }
 

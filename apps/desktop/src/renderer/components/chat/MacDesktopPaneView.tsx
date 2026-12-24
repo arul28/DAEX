@@ -174,7 +174,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
     connectSlow, videoDetailsOpen, setVideoDetailsOpen, laneHostIsLocal, laneNames, live,
     cursorPoint, contentBox, lastFrame, handoverFrame, returnToAgent, takeOverPicture, realInput, recording, toggleRecording,
     saveScreenshot, openReceipt, nowTick, present, refreshClaimable, claimWindow, releaseWindowById, openApp, closeWindowById,
-    selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, SETTINGS_PANE, desktopTool, hostPlatform, seatKind, owner,
+    selectWindow, openSettingsPane, checkAgain, readAgain, stopNow, desktopTool, hostPlatform, seatKind, owner,
     cloudMacEmbed,
   } = controller;
   // A scout's own screen is a lane's in every way but the word.
@@ -345,7 +345,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
           machineName={machineFacts.machineName}
           checking={checkingPermissions}
           lastCheck={permissionCheck}
-          onOpenSettings={(kind) => openSettingsPane(SETTINGS_PANE[kind])}
+          onOpenSettings={openSettingsPane}
           onCheckAgain={() => void checkAgain()}
           onStartAnyway={missingPermissions.includes("screenRecording") ? null : () => void start()}
         />
@@ -943,7 +943,7 @@ export function MacDesktopPaneView({ controller }: { controller: MacDesktopPanel
       machineName={machineFacts.machineName}
       checking={checkingPermissions}
       lastCheck={permissionCheck}
-      onOpenSettings={(kind) => openSettingsPane(SETTINGS_PANE[kind])}
+      onOpenSettings={openSettingsPane}
       onCheckAgain={() => void checkAgain()}
     />
   ) : null);
