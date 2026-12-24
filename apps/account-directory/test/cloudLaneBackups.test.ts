@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
-import { routeLaneBackups } from "../src/cloud/laneBackups";
+import { deleteBackupsForLane, routeLaneBackups } from "../src/cloud/laneBackups";
 import type { CloudEnv } from "../src/cloud/store";
+import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -75,5 +76,18 @@ describe("a backup delete that an upload overtakes", () => {
     expect([await afterComputerDeleted(env, COMPUTER, true), await left()]).toEqual([false, ["key-a", "key-b"]]);
     uploading = false;
     expect([await afterComputerDeleted(env, COMPUTER, true), await left()]).toEqual([true, []]);
+  });
+
+  it("takes the lane's staged version along with a deleted lane, and leaves the branches no lane names and other lanes", async () => {
+    uploading = false;
+    for (const laneId of ["lane-1", stagedVersionId("lane-1"), stagedVersionId("lane-2"), unownedBranchId("/w/web", "old")]) {
+      exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, saved_at, updated_at) values ('user-1', 'key-b', ?, 'upload-0', ?, ?)", laneId, NOW, NOW);
+    }
+    const lanes = async () => (await env.DB.prepare("select lane_id from cloud_lane_backups").all<{ lane_id: string }>()).results.map((row) => row.lane_id).sort();
+    // A lane that moved to the person's own machine: a staged copy that is still here is one that machine couldn't take.
+    await deleteBackupsForLane(env, "user-1", "lane-1", false);
+    expect(await lanes()).toContain(stagedVersionId("lane-1"));
+    await deleteBackupsForLane(env, "user-1", "lane-1");
+    expect(await lanes()).toEqual([unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
   });
 });

@@ -775,7 +775,8 @@ for the current branch tips.
   deleted) is work too, while it has commits that no branch or pull request on
   GitHub, no lane's own branch and no squash merge holds (`unownedBranches.ts`,
   a fixed number of git calls a round). The save makes one more entry for it,
-  `branch:<hash>`, before the lanes. The work check (`cloudPushWork.ts`) and the
+  `branch:<hash>`, after the lanes: the time can end during a long list of old
+  branches. The work check (`cloudPushWork.ts`) and the
   dashboard name it; a free never pushes it. When GitHub doesn't say which pull
   requests it has, or git can't tell, the branch counts as not saved.
 - **A staged version that was edited further** (`git add`, then another edit) is
@@ -783,14 +784,19 @@ for the current branch tips.
   `staged:<hash>`: one commit on the lane's last commit, the same one in each
   round (`readStagedVersionCommit`). The lane's own backup does not change, so
   an older DAEX restores it. The lane is saved only when this entry is. It comes
-  back as the branch `<branch>-staged`, and never moves a branch that exists.
+  back with its own lane only, as the branch `<branch>-staged` (`-staged-2` when
+  that name is taken), and never moves a branch that exists. Files with a merge
+  conflict have no staged version; the others beside them do. When the person
+  deletes the lane, its staged copy goes too; a `branch:` copy stays in Settings.
   DAEX never pushes it: the work check names it, and a free puts it on that
   branch before it commits the files. A deleted lane's save keeps it too, and a
   move keeps the old computer.
-- **A save never lets go of the only copy.** It deletes backups only in a round
-  that read every project and saved all it found. It doesn't replace a backup
-  with commits that are still on a local branch until GitHub or another backup
-  of the same round has them.
+- **A save never lets go of the only copy** of work that a local branch has: a
+  commit, or a file with the same content. When an upload would replace it, the
+  save first stores it as `branch:kept-<hash>`, which comes back as
+  `<branch>-kept` and goes once GitHub or another backup has the work. In a round
+  that didn't read or save everything, only backups that pass the same check are
+  deleted, so an edit the person undid doesn't come back.
 - **A lane whose folder left its branch** is clean only when the branch and the
   folder's commit are both on GitHub.
 - **A new file staged past the ignore rules** (`git add -f`) stays staged after a

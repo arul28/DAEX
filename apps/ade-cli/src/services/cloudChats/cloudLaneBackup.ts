@@ -29,10 +29,13 @@
  * - **When:** in every rest save (`cloudRestSave.ts`): the idle step, in
  *   `prepare-stop` (so also the 0-hours stop) and in `save-for-rest`. A lane
  *   whose work is the same as its last backup (`fingerprint`: HEAD and the
- *   working tree) uploads nothing. A lane with nothing off GitHub deletes its
- *   backup, but only in a round that read and saved everything. A save never
- *   replaces a backup whose commits are still on a local branch when neither
- *   GitHub nor another backup has them.
+ *   working tree) uploads nothing. The lanes are saved before the branches no
+ *   lane names. A lane with nothing off GitHub deletes its backup.
+ * - **The only copy:** before an upload replaces a backup, what only that
+ *   backup holds of a local branch (a commit, or a file with the same content)
+ *   is stored as an entry of its own, `branch:kept-<hash>`, so no later save
+ *   has to succeed for it. It goes when another backup or GitHub has it. In a
+ *   round that didn't save everything, a delete asks the same question first.
  * - **Restore:** when a lane starts on a computer (`restoreLaneBackupIfNeeded`,
  *   from the lane launch), the newest backup of that lane from another
  *   machine is applied when the lane lacks it, and never over newer local
@@ -122,6 +125,11 @@ const SNAPSHOT_IDENTITY: NodeJS.ProcessEnv = {
 const READ_ENV: NodeJS.ProcessEnv = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
 
 /** An entry of its own for work that no lane's backup carries. It comes back as a branch. */
+/**
+ * Commits of a local branch that only a copy had which a save then replaced: an entry of their own, named by the
+ * commit, so nothing ever replaces it. It goes once GitHub or another entry has them.
+ */
+const KEPT_COMMITS_ID_PREFIX = `${UNOWNED_BRANCH_ID_PREFIX}kept-`;
 const isBranchCopy = (laneId: string): boolean => laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) || laneId.startsWith(STAGED_VERSION_ID_PREFIX);
 
 /** One lane the save backs up. */
@@ -169,6 +177,8 @@ export class LaneBackupRefused extends Error {
 async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, maxOutputBytes?: number, stdin?: string): Promise<string> {
   const result = await runGit(args, { cwd, timeoutMs: GIT_TIMEOUT_MS, env: { ...READ_ENV, ...(env ?? {}) }, ...(maxOutputBytes ? { maxOutputBytes } : {}), ...(stdin != null ? { stdin } : {}) });
   if (result.exitCode !== 0 || result.timedOut) throw new Error((result.stderr || result.stdout || `git ${args[0]} failed`).trim().slice(0, 300));
+  // An answer that was cut off is "can't tell", never "nothing".
+  if (result.stdoutTruncated) throw new Error(`git ${args[0]} listed more than ${BRAND.NAME} can read.`);
   return result.stdout.trim();
 }
 
@@ -309,6 +319,14 @@ async function readBranchWork(cwd: string, laneRef: string, base: GithubBase): P
     if (await hasLocalBranch(cwd, name)) throw new Error(`${BRAND.NAME} couldn't read this lane's branch.`);
   }
   return tip ? await readCommitWork(cwd, branch, tip, base) : null;
+}
+
+/** The files `to` has with another content than `from`, or that `from` lacks. */
+async function filesChanged(cwd: string, from: string, to: string): Promise<Array<{ file: string; blob: string }>> {
+  const fields = (await git(cwd, ["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--diff-filter=d", "-z", from, to], GIT_NO_LAZY_FETCH_ENV, 64 * 1024 * 1024)).split("\0");
+  const files: Array<{ file: string; blob: string }> = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) files.push({ blob: fields[index]!.split(" ")[3]!, file: fields[index + 1]! });
+  return files;
 }
 
 /** The commits up to `tip`, with no files on them. */
@@ -495,7 +513,6 @@ function capRefusal(error: unknown): CloudBackupLaneReport["state"] | null {
 const FOLDER_NOT_A_WORKTREE_SENTENCE = `This lane's folder is no longer a Git checkout of its own. Copy what you need out of it, then delete the lane. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`;
 const WORK_ON_TWO_BRANCHES_SENTENCE = `This lane's folder is not on the lane's branch, and both have work that isn't on GitHub. Push the branch, or switch the folder back to it. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`;
 const FILES_SET_ASIDE_SENTENCE = `${BRAND.NAME} set files of this lane aside when it freed the lane's space. Restore or remove them in Recently deleted. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`;
-const ONLY_COPY_SENTENCE = `The saved copy of this lane is the only one of commits on another branch here, so ${BRAND.NAME} kept it and didn't replace it. It saves both at a later rest.`;
 const FOLDER_GONE_FILES_SAVED_SENTENCE = `This lane's folder is gone, and its saved copy holds files that were never committed. Push the lane's branch to keep both. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`;
 
 /** Between the two tries of a call that failed for the moment. */
@@ -533,7 +550,7 @@ type LaneList = {
 };
 
 /**
- * One backup round over every branch no lane names and every lane, then the
+ * One backup round over every lane, then every branch no lane names, then the
  * report. An entry the round could not finish counts as not saved, so the
  * report is current only when every one is clean or saved.
  */
@@ -606,69 +623,124 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     }
     return await base;
   };
-  // The branches no lane names come first: a lane that left one may hold its only copy.
-  const branches: BackupLane[] = [];
+  let branches: BackupLane[] = [];
   /** Local branches with nothing on them that is only here, by repository; none for one that couldn't be read. */
   const settled = new Map<string, (name: string) => boolean>();
-  for (const project of listed.projects ?? []) {
-    try {
-      const base = await baseOf(project.rootPath);
-      // GitHub didn't answer: nothing can say what a branch holds. The lanes say why, and every copy of a local branch stays.
-      if (!base.verified) throw new Error(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE);
-      const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas });
-      const atRisk = new Set([...found.map(({ name }) => name), ...project.laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref))]);
-      settled.set(await commonDirOf(project.rootPath), (name) => !atRisk.has(name));
-      for (const { name, ...unowned } of found) {
-        branches.push({ laneId: unownedBranchId(project.rootPath, name), laneName: name, worktreePath: project.rootPath, folderGone: true, branch: `refs/heads/${name}`, projectKey: project.projectKey, unowned });
+  let branchesRead: Promise<void> | null = null;
+  /** The branches no lane names, once a round and not before something needs them: with many old ones it takes a while. */
+  const readBranches = (): Promise<void> => branchesRead ??= (async () => {
+    for (const project of listed.projects ?? []) {
+      try {
+        if (!deps.mayGoOn()) throw new Error(CLOUD_BACKUP_SAVE_STOPPED_SENTENCE);
+        const base = await baseOf(project.rootPath);
+        // GitHub didn't answer: nothing can say what a branch holds. The lanes say why, and every copy of a local branch stays.
+        if (!base.verified) throw new Error(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE);
+        const found = await readUnownedBranches({ cwd: project.rootPath, laneRefs: project.laneRefs, onGithub: base.shas, mayGoOn: deps.mayGoOn });
+        const atRisk = new Set([...found.map(({ name }) => name), ...project.laneRefs.flatMap((ref) => localBranchNamesOfLaneRef(ref))]);
+        settled.set(await commonDirOf(project.rootPath), (name) => !atRisk.has(name));
+        branches = [...branches, ...found.map(({ name, ...unowned }): BackupLane => (
+          { laneId: unownedBranchId(project.rootPath, name), laneName: name, worktreePath: project.rootPath, folderGone: true, branch: `refs/heads/${name}`, projectKey: project.projectKey, unowned }
+        ))];
+      } catch (error) {
+        complete = false;
+        logger.warn("cloud.lane_backup_branches_unread", { error: errorText(error).slice(0, 200) });
       }
-    } catch (error) {
-      complete = false;
-      logger.warn("cloud.lane_backup_branches_unread", { error: errorText(error).slice(0, 200) });
     }
-  }
-  /** The commits the server has from this round's entries, by repository. */
-  const savedTips = new Map<string, string[]>();
-  const noteSaved = async (folder: string, tip: string): Promise<void> => {
-    const common = await commonDirOf(folder);
-    savedTips.set(common, [...(savedTips.get(common) ?? []), tip]);
-  };
+  })();
   const folders = listed.projects?.map((project) => project.rootPath) ?? listed.lanes.map((lane) => lane.worktreePath);
+  /** Entries with an upload or a delete that got no answer: the server may have done it, so nothing may count on their copies. */
+  const unsure = new Set<string>();
+  /** `own` and `restoredHere` stay what the server holds: every upload and delete of the round goes through these two. */
+  const upload = async (laneId: string, fingerprint: string, pack: LaneBackupPack): Promise<void> => {
+    unsure.add(laneId);
+    const stored = await twice(() => uploadLaneBackup(api, { machineKey, instanceId, laneId, fingerprint, pack }));
+    unsure.delete(laneId);
+    own.set(laneId, stored);
+    restoredHere.delete(laneId);
+  };
+  const drop = async (laneId: string): Promise<void> => {
+    unsure.add(laneId);
+    await twice(() => api.deleteLaneBackup(machineKey, laneId, instanceId));
+    unsure.delete(laneId);
+    own.delete(laneId);
+    restoredHere.delete(laneId);
+  };
+  type OnlyCopy = { folder: string; tip: string; branch: string };
   /**
-   * Whether a save of `lane` at `tip` would replace the only copy of commits
-   * that a local branch still has: GitHub lacks them, and neither this save
-   * nor an entry saved in this round holds them. True when git can't say.
+   * What would go for good with this computer's copies of `laneId`, each as the
+   * commit to keep and a local branch that has work of it. That is a commit of
+   * the branch, or a file the branch has with the same content (an edit that was
+   * saved uncommitted and is committed there now), when GitHub lacks it and
+   * neither `saving` (what replaces the copies) nor another stored copy holds
+   * it. Throws when git can't say.
    */
-  const replacesOnlyCopy = async (lane: BackupLane, tip: string): Promise<boolean> => {
-    await readAllOf(lane.laneId);
-    const backup = own.get(lane.laneId);
-    const copies = [...(backup ? [backup] : []), ...(restoredHere.get(lane.laneId) ?? [])];
-    if (copies.length === 0) return false;
-    try {
-      const seen = new Set<string>();
-      for (const cwd of [...folders, lane.worktreePath]) {
-        // Another project's folder that git can't read keeps the round incomplete already; it does not stop this save.
-        const common = cwd === lane.worktreePath ? await commonDirOf(cwd) : await commonDirOf(cwd).catch(() => null);
-        if (!common || seen.has(common)) continue;
-        seen.add(common);
-        const types = (await git(cwd, ["cat-file", "--batch-check=%(objecttype)"], GIT_NO_LAZY_FETCH_ENV, undefined, `${copies.map((copy) => copy.headSha).join("\n")}\n`)).split("\n");
-        const heads = copies.filter((_, index) => types[index] === "commit").map((copy) => copy.headSha);
-        if (heads.length === 0) continue;
-        const base = await baseOf(cwd);
-        if (!base.verified) return true;
-        const kept = [...base.shas, ...(savedTips.get(common) ?? []), ...(await commonDirOf(lane.worktreePath) === common ? [tip] : [])].map((sha) => `^${sha}`);
-        const only = async (tips: string[]): Promise<string[]> =>
-          tips.length ? (await git(cwd, ["rev-list", "--stdin"], undefined, 64 * 1024 * 1024, `${[...tips, ...kept].join("\n")}\n`)).split("\n").filter((sha) => sha && sha !== FIRST_COMMIT.oid) : [];
-        const lost = new Set(await only(heads));
-        if (lost.size === 0) continue;
-        const local = (await git(cwd, ["for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads"], GIT_NO_LAZY_FETCH_ENV)).split("\n").filter(Boolean);
-        const atRisk = local.filter((line) => settled.get(common)?.(line.slice(line.indexOf(" ") + 1)) !== true).map((line) => line.slice(0, line.indexOf(" ")));
-        if ((await only(atRisk)).some((sha) => lost.has(sha))) return true;
+  const onlyCopiesOf = async (laneId: string, saving?: { folder: string; tip: string }): Promise<OnlyCopy[]> => {
+    await readAllOf(laneId);
+    const backup = own.get(laneId);
+    const copies = [...(backup ? [backup] : []), ...(restoredHere.get(laneId) ?? [])];
+    const others = [...own.values()].filter((copy) => copy.laneId !== laneId && !unsure.has(copy.laneId));
+    const only: OnlyCopy[] = [];
+    const seen = new Set<string>();
+    for (const folder of copies.length ? [...folders, ...(saving ? [saving.folder] : [])] : []) {
+      // Another project's folder that git can't read keeps the round incomplete already; it does not stop this save.
+      const common = folder === saving?.folder ? await commonDirOf(folder) : await commonDirOf(folder).catch(() => null);
+      if (!common || seen.has(common)) continue;
+      seen.add(common);
+      const cwd = await git(folder, ["rev-parse", "--show-toplevel"]);
+      // A commit the server has can be gone from this clone (`git gc`), and git answers no question that names it.
+      const named = [...new Set([...copies, ...others].flatMap((copy) => [copy.headSha, copy.baseSha, ...(copy.snapshotSha ? [copy.snapshotSha] : [])]))];
+      const types = (await git(cwd, ["cat-file", "--batch-check=%(objecttype)"], GIT_NO_LAZY_FETCH_ENV, undefined, `${named.join("\n")}\n`)).split("\n");
+      const here = new Set(named.filter((_, index) => types[index] === "commit"));
+      const risky = copies.filter((copy) => here.has(copy.headSha));
+      if (risky.length === 0) continue;
+      const base = await baseOf(cwd);
+      if (!base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
+      const list = async (args: string[], shas: readonly string[], without: readonly string[], paths?: readonly string[]): Promise<string[]> => (shas.length === 0 ? [] : (await git(
+        cwd, ["--literal-pathspecs", "rev-list", ...args, "--stdin"], GIT_NO_LAZY_FETCH_ENV, 64 * 1024 * 1024,
+        `${[...shas, ...without.map((sha) => `^${sha}`), ...(paths ? ["--", ...paths] : [])].join("\n")}\n`,
+      )).split("\n").filter(Boolean));
+      // A copy that starts at a commit GitHub dropped can't be used by another computer, so it counts for nothing.
+      const dropped = new Set(await list([], others.map((copy) => copy.baseSha).filter((sha) => here.has(sha)), base.shas));
+      const elsewhere = [
+        ...base.shas,
+        ...others.filter((copy) => here.has(copy.headSha) && (copy.baseSha === EMPTY_TREE_SHA || (here.has(copy.baseSha) && !dropped.has(copy.baseSha)))).map((copy) => copy.headSha),
+        ...(saving && await commonDirOf(saving.folder) === common ? [saving.tip] : []),
+      ];
+      const local = (await git(cwd, ["for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads"], GIT_NO_LAZY_FETCH_ENV)).split("\n").filter(Boolean)
+        .map((line) => ({ sha: line.slice(0, line.indexOf(" ")), name: line.slice(line.indexOf(" ") + 1) }));
+      /** The first local branch with work that is only here for which `has` holds. All at once first: most often none has. */
+      const branchWith = async (has: (shas: string[]) => Promise<boolean>): Promise<string | null> => {
+        if (!(await has(local.map(({ sha }) => sha)))) return null;
+        await readBranches();
+        for (const { sha, name } of local) if (settled.get(common)?.(name) !== true && await has([sha])) return name;
+        return null;
+      };
+      for (const copy of risky) {
+        const commits = new Set((await list([], [copy.headSha], elsewhere)).filter((sha) => sha !== FIRST_COMMIT.oid));
+        const byCommit = commits.size ? await branchWith(async (shas) => (await list([], shas, elsewhere)).some((sha) => commits.has(sha))) : null;
+        const end = copy.snapshotSha && here.has(copy.snapshotSha) ? copy.snapshotSha : copy.headSha;
+        const files = copy.baseSha === EMPTY_TREE_SHA || here.has(copy.baseSha) ? await filesChanged(cwd, copy.baseSha, end) : [];
+        const contents = new Set(files.map(({ blob }) => blob));
+        // Asked by path: git then lists only these files. A very long list is slower than none, and a name with a line break can't be in one.
+        const paths = files.length <= 1_000 && !files.some(({ file }) => file.includes("\n")) ? files.map(({ file }) => file) : undefined;
+        const byContent = files.length ? await branchWith(async (shas) => (await list(["--objects"], shas, elsewhere, paths)).some((line) => contents.has(line.split(" ", 1)[0]!))) : null;
+        const branch = byContent ?? byCommit;
+        if (branch) only.push({ folder, tip: byContent ? end : copy.headSha, branch });
       }
-      return false;
-    } catch (error) {
-      logger.warn("cloud.lane_backup_copy_check_failed", { laneId: lane.laneId, error: errorText(error).slice(0, 200) });
-      return true;
     }
+    return only;
+  };
+  /** Stores what only a copy about to be replaced has, before that copy goes: no later save of this round has to succeed for it. */
+  const keepCommits = async ({ folder, tip, branch }: OnlyCopy, projectKey: string | null): Promise<void> => {
+    const base = await baseOf(folder);
+    const lane: BackupLane = {
+      laneId: `${KEPT_COMMITS_ID_PREFIX}${refKey(`${await commonDirOf(folder)}\0${tip}`)}`, laneName: branch, worktreePath: folder, folderGone: true, branch: `${branch}-kept`,
+      projectKey: listed.projects?.find((project) => project.rootPath === folder)?.projectKey ?? projectKey,
+    };
+    const stored = await ownOf(lane.laneId);
+    if (stored && await startsOnGithub(folder, stored, base)) return;
+    const read = await readCommitWork(folder, `${branch}-kept`, tip, base);
+    await upload(lane.laneId, read.fingerprint, await packLaneBackup(lane, read));
   };
   const fail = (lane: BackupLane, report: CloudBackupLaneReport, error: unknown): void => {
     if (error instanceof LaneBackupRefused) {
@@ -682,13 +754,10 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     summary.failed += 1;
     logger.warn("cloud.lane_backup_failed", { laneId: lane.laneId, state: report.state, error: errorText(error).slice(0, 200) });
   };
-  /** Clean lanes with backups to delete, once everything of this round is saved. */
-  const leaving: Array<{ lane: BackupLane; report: CloudBackupLaneReport }> = [];
+  /** Clean lanes with backups to delete, at the end of the round. */
+  const leaving: Array<{ lane: BackupLane; report: CloudBackupLaneReport; saving: { folder: string; tip: string } }> = [];
   const reportOf = (lane: BackupLane): CloudBackupLaneReport => ({ laneId: lane.laneId, laneName: lane.laneName, state: "failed" });
-  type QueueEntry = { lane: BackupLane; report: CloudBackupLaneReport; again?: true };
-  const queue: QueueEntry[] = [...branches, ...listed.lanes].map((lane) => ({ lane, report: reportOf(lane) }));
-  // The lanes' own lines first: the reasons a person sees are the first few.
-  reports.push(...queue.slice(branches.length).map(({ report }) => report), ...queue.slice(0, branches.length).map(({ report }) => report));
+  type Entry = { lane: BackupLane; report: CloudBackupLaneReport };
   /** Lanes read in this round that have no staged version of their own any more. */
   const noStaged = new Set<string>();
   const stagedReports = new Map<string, CloudBackupLaneReport>();
@@ -704,11 +773,12 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       report = reportOf(entry);
       stagedReports.set(laneId, report);
       reports.push(report);
-      await saveEntry({ lane: entry, report, again: true });
+      await saveEntry({ lane: entry, report });
     }
     return report.state !== "failed" && report.state !== "too_large";
   };
-  const saveEntry = async (entry: QueueEntry): Promise<void> => {
+  /** Saves one entry. `later` takes one that would replace the only copy of commits, since an entry after it may save them; without it, those commits are kept first. */
+  const saveEntry = async (entry: Entry, later?: Entry[]): Promise<void> => {
     const { lane, report } = entry;
     if (!deps.mayGoOn()) {
       report.reason = CLOUD_BACKUP_SAVE_STOPPED_SENTENCE;
@@ -718,7 +788,6 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     try {
       const backup = await ownOf(lane.laneId);
       if (lane.unowned && backup && backup.headSha === lane.unowned.tip && lane.unowned.ahead <= backup.commits && !lane.unowned.offGithub(backup.baseSha)) {
-        await noteSaved(lane.worktreePath, backup.headSha);
         report.state = "unchanged";
         report.fingerprint = backup.fingerprint;
         summary.unchanged += 1;
@@ -740,7 +809,6 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       const onlyBranchLeft = lane.folderGone === true && (!read || read.workingTree === read.tipTree);
       // It stays while the branch has nothing it lacks. Commits GitHub dropped since are something it lacks.
       if (onlyBranchLeft && backup && (!read || read.clean || (read.tip === backup.headSha && read.ahead <= backup.commits && await startsOnGithub(read.cwd, backup, base)))) {
-        if (read) await noteSaved(lane.worktreePath, backup.headSha);
         counted("unchanged", backup.fingerprint);
         return;
       }
@@ -751,38 +819,43 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       // GitHub didn't answer: nothing here can say what it holds, so every backup stays and the lane is not saved.
       if (!base.verified) throw new LaneBackupRefused(CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE, "failed");
       if (backup?.fingerprint === read.fingerprint) {
-        await noteSaved(lane.worktreePath, backup.headSha);
         counted("unchanged", backup.fingerprint);
         return;
       }
       // A save of the branch alone would replace the only copy of files that were never committed.
       if (onlyBranchLeft && backup?.snapshotSha) throw new LaneBackupRefused(FOLDER_GONE_FILES_SAVED_SENTENCE, "failed");
       if (read.clean) {
-        // All on GitHub: its backup, and any backup of the lane it restored, go at the end of a round that saved
-        // everything. After any other round they stay, and a restore can bring back edits the person undid:
-        // that is better than the loss of an only copy.
+        // All on GitHub: its backup, and any backup of the lane it restored, go at the end of the round. One that stays
+        // could bring back edits the person undid, so only one that holds the only copy of commits may.
         counted("clean");
-        if (!lane.folderGone && (backup || restoredHere.has(lane.laneId))) leaving.push({ lane, report });
+        if (!lane.folderGone && (backup || restoredHere.has(lane.laneId))) leaving.push({ lane, report, saving: { folder: read.cwd, tip: read.tip } });
         return;
       }
-      // The server lets go of the copies this one replaces. Two branches that swapped names would wait for each other
-      // for good: at its second try a branch goes on. Its old commits are still here, and their own entry follows,
-      // unless something couldn't be saved in this round: then that entry may be the one.
-      if (!(entry.again && lane.unowned && summary.failed === 0) && await replacesOnlyCopy(lane, read.tip)) {
-        if (entry.again) throw new LaneBackupRefused(leftOut ?? ONLY_COPY_SENTENCE, "failed");
-        // A lane further on may save those commits: once more after the others.
-        queue.push({ ...entry, again: true });
+      // The server lets go of the copies this one replaces. What only they hold is stored first.
+      const only = await onlyCopiesOf(lane.laneId, { folder: read.cwd, tip: read.tip });
+      if (only.length && later) {
+        later.push(entry);
         return;
       }
       const pack = await packLaneBackup(lane, read);
-      await twice(() => uploadLaneBackup(api, { machineKey, instanceId, laneId: lane.laneId, fingerprint: read.fingerprint, pack }));
-      await noteSaved(lane.worktreePath, read.tip);
+      for (const kept of only) await keepCommits(kept, lane.projectKey);
+      await upload(lane.laneId, read.fingerprint, pack);
       counted("saved", read.fingerprint);
     } catch (error) {
       fail(lane, report, error);
     }
   };
-  for (const entry of queue) await saveEntry(entry);
+  const saveAll = async (lanes: readonly BackupLane[]): Promise<void> => {
+    const entries = lanes.map((lane): Entry => ({ lane, report: reportOf(lane) }));
+    reports.push(...entries.map(({ report }) => report));
+    const later: Entry[] = [];
+    for (const entry of entries) await saveEntry(entry, later);
+    for (const entry of later) await saveEntry(entry);
+  };
+  // The lanes first: the time can end during a long list of old branches, and today's work is in the lanes.
+  await saveAll(listed.lanes);
+  await readBranches();
+  await saveAll(branches);
   // A lane with neither a folder nor a known branch is saved only by the backup it has; without one, the report isn't current.
   for (const laneId of listed.missing ?? []) {
     const backup = await ownOf(laneId).catch((error: unknown) => {
@@ -795,12 +868,18 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     if (backup) summary.unchanged += 1;
     else summary.failed += 1;
   }
-  // Backups go only in a round that read everything and saved all it found: each local commit is then on GitHub
-  // or in a backup of this round. In any other round, one of these may be the only copy.
+  // In a round that read everything and saved all it found, each local commit is on GitHub or in a backup of this
+  // round. After any other round, a backup can be the only copy, so git is asked, and "can't tell" keeps it.
   const allSaved = complete && summary.failed === 0;
-  for (const { lane, report } of allSaved ? leaving : []) {
+  const mayGo = async (laneId: string, saving?: { folder: string; tip: string }): Promise<boolean> =>
+    allSaved || await onlyCopiesOf(laneId, saving).then((only) => only.length === 0, (error: unknown) => {
+      logger.warn("cloud.lane_backup_copy_check_failed", { laneId, error: errorText(error).slice(0, 200) });
+      return false;
+    });
+  for (const { lane, report, saving } of leaving) {
+    if (!(await mayGo(lane.laneId, saving))) continue;
     try {
-      await twice(() => api.deleteLaneBackup(machineKey, lane.laneId, instanceId));
+      await drop(lane.laneId);
     } catch (error) {
       summary.clean -= 1;
       fail(lane, report, error);
@@ -809,16 +888,24 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   // A lane gone from a complete list was deleted on the computer: its backup goes too.
   // A lane ADE still has with its folder missing is not deleted: its backup may be the only copy.
   // A branch that is no longer listed was deleted or is on GitHub now: so do the copies this computer restored it from.
-  if (allSaved) {
-    const lanesHere = [...queue.map(({ lane }) => lane.laneId), ...(listed.missing ?? [])];
+  const prune = async (laneId: string): Promise<void> => {
+    await drop(laneId).catch((error: unknown) => {
+      logger.warn("cloud.lane_backup_prune_failed", { laneId, error: errorText(error) });
+    });
+  };
+  if (!allSaved) {
+    // Commits kept for a branch that has them in its own copy now, and a staged version that is no more.
+    for (const laneId of [...own.keys()]) {
+      if ((laneId.startsWith(KEPT_COMMITS_ID_PREFIX) || noStaged.has(laneId)) && await mayGo(laneId)) await prune(laneId);
+    }
+  } else {
+    const lanesHere = [...listed.lanes, ...branches].map((lane) => lane.laneId).concat(listed.missing ?? []);
     // A lane's staged version stays too, until the lane was read without one.
     const here = new Set([...lanesHere, ...lanesHere.map(stagedVersionId).filter((id) => !noStaged.has(id))]);
     for (const laneId of new Set([...own.keys(), ...[...restoredHere.keys()].filter(isBranchCopy)])) {
       // With a lane's folder gone, its project's may be too, and then nobody could list the branches.
       if (here.has(laneId) || (isBranchCopy(laneId) && listed.missing?.length)) continue;
-      await twice(() => api.deleteLaneBackup(machineKey, laneId, instanceId)).catch((error: unknown) => {
-        logger.warn("cloud.lane_backup_prune_failed", { laneId, error: errorText(error) });
-      });
+      await prune(laneId);
     }
   }
   // The server refuses a longer list whole. A branch the server has a copy of needs no line in it, then a clean lane.
@@ -1111,6 +1198,12 @@ export async function prepareLaneBranchFromBackup(args: {
   return { created: true, branch };
 }
 
+/** Whether a local branch has this commit. False when the commit is not here. */
+async function isOnLocalBranch(cwd: string, commit: string): Promise<boolean> {
+  const read = await runGit(["for-each-ref", "--count=1", "--format=%(refname)", `--contains=${commit}`, "refs/heads"], { cwd, timeoutMs: 30_000, env: { ...READ_ENV, ...GIT_NO_LAZY_FETCH_ENV } });
+  return read.exitCode === 0 && Boolean(read.stdout.trim());
+}
+
 /** Makes the local branch `branch`, which is not here, at the backup's commits. Never moves one that appeared meanwhile. */
 async function makeBranchFromBackup(args: { api: CloudApiClient; cwd: string; backup: CloudLaneBackup; branch: string }): Promise<void> {
   const { cwd, backup } = args;
@@ -1177,20 +1270,32 @@ export async function restoreUnownedBranches(args: {
     ].filter((key): key is string => Boolean(key) && key !== args.machineKey));
     const projectKeys = new Set([normalizeGitRemoteIdentity(readGitOriginUrl(cwd)) || null, former?.projectKey ?? null].filter(Boolean));
     for (const oldKey of oldKeys) {
-      // The lane's own staged version is known by its id, also when its save couldn't read the project's address.
-      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => entry.machineKey === oldKey && isBranchCopy(entry.laneId)
-        && (projectKeys.has(entry.projectKey) || entry.laneId === stagedVersionId(laneId)));
+      // The lane's own staged version is known by its id, also when its save couldn't read the project's address. That
+      // of another lane waits for that lane: a computer that took it would let go of the copy the lane still needs.
+      const isKept = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(KEPT_COMMITS_ID_PREFIX);
+      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => entry.machineKey === oldKey
+        && (entry.laneId === stagedVersionId(laneId) || (entry.laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) && projectKeys.has(entry.projectKey))))
+        // Kept commits last: the branch that has them may be back by then.
+        .sort((a, b) => Number(isKept(a)) - Number(isKept(b)));
       for (const backup of copies) {
         try {
-          const branch = backup.branchRef;
-          if (!branch) continue;
-          const local = await resolveCommit(cwd, `refs/heads/${branch}`);
-          if (!local && await hasLocalBranch(cwd, branch)) throw new Error(`${BRAND.NAME} couldn't read the branch ${branch}.`);
-          if (local && local !== backup.headSha && (await isAncestor(cwd, backup.headSha, local)) !== true) {
+          if (!backup.branchRef) continue;
+          const isPerson = !isKept(backup) && backup.laneId !== stagedVersionId(laneId);
+          let branch: string | null = null;
+          let isHere = isKept(backup) && await isOnLocalBranch(cwd, backup.headSha);
+          // A name DAEX gave gets a number while a branch with other commits has it. A person's own branch keeps its name or stays stored.
+          for (let count = 1; !isHere && !branch && count <= (isPerson ? 1 : 50); count += 1) {
+            const name = count === 1 ? backup.branchRef : `${backup.branchRef}-${count}`;
+            const local = await resolveCommit(cwd, `refs/heads/${name}`);
+            if (!local && await hasLocalBranch(cwd, name)) throw new Error(`${BRAND.NAME} couldn't read the branch ${name}.`);
+            if (!local) branch = name;
+            else isHere = local === backup.headSha || (await isAncestor(cwd, backup.headSha, local)) === true;
+          }
+          if (!isHere && !branch) {
             logger.info("cloud.branch_restore_skipped", { laneId: backup.laneId, why: "branch_differs" });
             continue;
           }
-          if (!local) await makeBranchFromBackup({ api, cwd, backup, branch });
+          if (branch) await makeBranchFromBackup({ api, cwd, backup, branch });
           if (args.instanceId) await api.markLaneBackupRestored(oldKey, backup.laneId, args.instanceId, backup.fingerprint);
           else await api.forgetLaneBackup(oldKey, backup.laneId);
           logger.info("cloud.branch_restored", { laneId: backup.laneId, commits: backup.commits });

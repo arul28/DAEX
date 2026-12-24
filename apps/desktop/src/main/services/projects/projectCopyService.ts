@@ -112,7 +112,9 @@ async function matches(folder: string, aliases: Set<string>) {
   const { url: address, lookupFailed } = resolveCanonicalGitOrigin(url);
   const origin = parseCodeHostRemote(address);
   if (!origin || !aliases.has(origin.repoKey)) {
-    if (lookupFailed) throw new Error("ssh gave no answer.");
+    // An ssh alias stands for a host, never for another owner or name: an address with neither of this project's is another project.
+    const repo = /([^/:]+\/[^/:]+?)(?:\.git)?\/*$/.exec(url)?.[1]?.toLowerCase();
+    if (lookupFailed && (!repo || [...aliases].some((alias) => alias.toLowerCase().endsWith(`/${repo}`)))) throw new Error("ssh gave no answer.");
     return false;
   }
   return await hasCompleteCheckout(folder, undefined, true) || await isCopyOfEmptyProject(folder);
@@ -121,6 +123,8 @@ async function matches(folder: string, aliases: Set<string>) {
 async function findNearby(parents: Set<string>, aliases: Set<string>) {
   const found = new Set<string>();
   let incomplete = false;
+  /** A folder that gave no answer. */
+  let unread: string | null = null;
   const seen = new Set<string>();
   for (const parent of parents) {
     if (isInsideTempFolder(parent) || pathKey(parent) === pathKey(os.homedir()) || path.dirname(parent) === parent) continue;
@@ -139,12 +143,12 @@ async function findNearby(parents: Set<string>, aliases: Set<string>) {
       await Promise.all(Array.from({ length: 4 }, async () => {
         while (children.length) {
           const dir = children.pop()!;
-          if (await matches(dir, aliases).catch(() => { incomplete = true; return false; })) found.add(dir);
+          if (await matches(dir, aliases).catch(() => { incomplete = true; unread ??= dir; return false; })) found.add(dir);
         }
       }));
     } catch { incomplete = true; }
   }
-  return { found: [...found], incomplete };
+  return { found: [...found], incomplete, unread };
 }
 
 function validName(name: string) {
@@ -253,7 +257,9 @@ export function createProjectCopyService(deps: {
       if (scan.found.length > 1) return finish("choose", target, scan.found, "Choose an existing project folder.");
       if (unavailable || scan.incomplete) return finish("blocked", target, [], unavailable
         ? "The existing folder is unavailable. Check the drive or choose a folder."
-        : "More folders may exist. Choose a folder to continue.");
+        : scan.unread
+          ? `Couldn't read the Git address of ${scan.unread}, so it may be this project. Repair or move that folder, or choose a folder to continue.`
+          : "More folders may exist. Choose a folder to continue.");
     }
     let next = target;
     for (let suffix = 2; await stat(next); suffix++) {

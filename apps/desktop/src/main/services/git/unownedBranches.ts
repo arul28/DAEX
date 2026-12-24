@@ -74,6 +74,8 @@ export async function readUnownedBranches(args: {
   laneRefs: ReadonlyArray<string | null | undefined>;
   /** The commits GitHub's branches are at, as asked just now (all here). Without it, the remote-tracking refs say. */
   onGithub?: readonly string[];
+  /** False once the caller's time is up: the branches not checked for a squash merge by then count as not saved. */
+  mayGoOn?: () => boolean;
 }): Promise<UnownedBranch[]> {
   const { cwd } = args;
   const listed = await wholeAnswer(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)", "refs/heads", ...(args.onGithub ? DEFAULT_BRANCH_REFS : ["refs/remotes"])]);
@@ -127,6 +129,7 @@ export async function readUnownedBranches(args: {
   const changesFiles = async (sha: string) =>
     (await runGit(["diff", "--quiet", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", `${base!}...${sha}`], { cwd, timeoutMs: SQUASH_CHECK_TIMEOUT_MS, env: READ_ENV })).exitCode === 1;
   for (const { sha, name } of base ? branches.slice(0, SQUASH_CHECKS) : []) {
+    if (args.mayGoOn?.() === false) break;
     if (!(await conflicts(sha)) && await changesFiles(sha) && await changesAlreadyIn(cwd, base!, sha, SQUASH_CHECK_TIMEOUT_MS)) merged.add(name);
   }
   return branches.filter(({ name }) => !merged.has(name)).map(({ name, sha }) => ({ name, tip: sha, ahead: missingFrom([sha]).size, offGithub: (commit) => missing.has(commit) }));

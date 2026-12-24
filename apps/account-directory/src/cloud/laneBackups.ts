@@ -20,6 +20,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { callingComputer, segmentsAfter } from "./sessionCopies";
 import { sweep, sweepStatement, type SweepTarget } from "./storageSweeps";
 import { logCloud, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
+import { sha256Hex } from "../githubApp/seal";
 import { readBoundedBytes } from "../sinkUtils";
 
 /**
@@ -743,12 +744,20 @@ async function deleteBackupsForMachines(env: CloudEnv, userId: string, machineKe
   return removed;
 }
 
-/** Every backup of one lane, on every machine key, goes (the person deleted the lane). */
-export async function deleteBackupsForLane(env: CloudEnv, userId: string, laneId: string): Promise<number> {
+/** The id a computer gives the staged version of a lane (`stagedVersionId` in `unownedBranches.ts`). */
+const stagedVersionIdOf = async (laneId: string): Promise<string> => `staged:${(await sha256Hex(laneId)).slice(0, 32)}`;
+
+/**
+ * Every backup of one lane, on every machine key, goes, and with `staged` the
+ * ones of its staged version (the person deleted the lane). Copies of branches
+ * that no lane names (`branch:`) are not a lane's, and stay.
+ */
+export async function deleteBackupsForLane(env: CloudEnv, userId: string, laneId: string, staged = true): Promise<number> {
+  const ids = [laneId, staged ? await stagedVersionIdOf(laneId) : laneId];
   let removed = 0;
   for (;;) {
-    const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and lane_id = ? limit 500")
-      .bind(userId, laneId).all<BackupRow>()).results ?? [];
+    const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and lane_id in (?, ?) limit 500")
+      .bind(userId, ...ids).all<BackupRow>()).results ?? [];
     await deleteBackups(env, rows);
     removed += rows.length;
     if (rows.length < 500) break;

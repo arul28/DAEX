@@ -396,7 +396,8 @@ export const stagedBranchName = (branch: string | null): string => `${branch || 
  * The staged version of a folder as one commit on its last commit, when it
  * holds a file's content that neither that commit nor the files on disk hold
  * (`git add`, then a further edit). Null when nothing would be lost without
- * it, and with a merge conflict, where the index holds no version of its own.
+ * it. A file with a merge conflict has no staged version of its own and is
+ * read as `head` has it; the other files count as always.
  * Read through a private copy of the index, with what
  * `readHandoffWorkingTreeSha` leaves out left out too. The same version gives
  * the same commit each time. No ref names it. Throws when git can't say.
@@ -417,7 +418,8 @@ export async function readStagedVersionCommit(args: { worktreePath: string; head
     const indexPath = path.join(tempDir, "index");
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
     copyGitIndex(realIndex, indexPath);
-    if (await gitOut(topLevel, ["ls-files", "--unmerged"], env)) return null;
+    const unmerged = new Set((await gitFiles(topLevel, ["ls-files", "--unmerged", "-z"], env)).map((line) => line.slice(line.indexOf("\t") + 1)));
+    if (unmerged.size) await gitOut(topLevel, ["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", head], env, `${[...unmerged].join("\0")}\0`);
     const notOnDisk = new Set(await gitFiles(topLevel, ["diff", "--name-only", "--no-renames", "--ignore-submodules=dirty", "-z"], env));
     if (notOnDisk.size === 0) return null;
     const holdsMore = async (tree: string): Promise<boolean> =>
@@ -494,6 +496,25 @@ function rawChangedPaths(raw: string): string[] {
   return changed;
 }
 
+/** The rules `commit` has for these paths of its repository, not those of the folder: a branch no folder is on brings its own `.gitattributes`. */
+async function refuseLfsPaths(cwd: string, commit: string, paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const topLevel = await gitOut(cwd, ["rev-parse", "--show-toplevel"]);
+  const tempDir = makeTempDir();
+  try {
+    // Through an index of its own: `check-attr --source` is not in every Git.
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: path.join(tempDir, "index") };
+    await gitOut(topLevel, ["read-tree", commit], env);
+    // -z: "<path>\0filter\0<value>\0" per path.
+    const parts = (await gitRaw(topLevel, ["check-attr", "--cached", "-z", "--stdin", "filter"], env, `${[...new Set(paths)].join("\0")}\0`)).split("\0");
+    for (let index = 0; index + 2 < parts.length; index += 3) {
+      if (parts[index + 2] === "lfs") throw new Error("Git LFS files can't travel; push them first.");
+    }
+  } finally {
+    removeTempDir(tempDir);
+  }
+}
+
 /**
  * A bundle carries Git objects only. A submodule pointer would arrive naming a
  * commit the other machine may never get, and an LFS file would arrive as a
@@ -511,21 +532,8 @@ export async function refuseUnportablePaths(cwd: string, tip: string, snapshot: 
     ? await gitOut(cwd, ["log", "--raw", "-z", "--no-renames", "--format=", "--stdin"], undefined, `${[tip, ...githubShas.map((sha) => `^${sha}`)].join("\n")}\n`)
     : await gitOut(cwd, ["log", "--raw", "-z", "--no-renames", "--format=", tip, "--not", "--remotes=origin"]);
   const commitPaths = rawChangedPaths(carried);
-  const checked = [...new Set([...snapshotPaths, ...commitPaths])];
-  if (checked.length) {
-    const attrs = await runGit(["check-attr", "-z", "--stdin", "filter"], {
-      cwd,
-      timeoutMs: 30_000,
-      stdin: `${checked.join("\0")}\0`,
-    });
-    if (attrs.exitCode === 0) {
-      // -z: "<path>\0filter\0<value>\0" per path.
-      const parts = attrs.stdout.split("\0");
-      for (let index = 0; index + 2 < parts.length; index += 3) {
-        if (parts[index + 2] === "lfs") throw new Error("Git LFS files can't travel; push them first.");
-      }
-    }
-  }
+  await refuseLfsPaths(cwd, tip, commitPaths);
+  if (snapshot) await refuseLfsPaths(cwd, snapshot, snapshotPaths);
   return snapshotPaths;
 }
 
