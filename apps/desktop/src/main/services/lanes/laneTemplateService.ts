@@ -42,6 +42,12 @@ function assertTemplateForm(template: LaneTemplate, before: LaneTemplate | null)
   }
 }
 
+/** An old template can hold an install command as plain text. A lane runs it as Settings shows it: the words of one command. */
+function installSteps(saved: unknown): LaneEnvInitConfig["dependencies"] {
+  const words = (command: unknown) => (typeof command === "string" ? command.split(/\s+/).filter(Boolean) : command);
+  return saved == null ? undefined : [saved].flat().map((step) => (isObject(step) ? { ...step, command: words(step.command) } : { command: words(step) })) as LaneEnvInitConfig["dependencies"];
+}
+
 /**
  * Lane templates and the default one.
  *
@@ -81,7 +87,7 @@ export function createLaneTemplateService({
     return {
       envFiles: template.envFiles,
       docker: template.docker,
-      dependencies: template.dependencies,
+      dependencies: installSteps(template.dependencies),
       mountPoints: template.mountPoints,
       copyPaths: template.copyPaths,
       // Carried into env init so the configured setup script actually runs;

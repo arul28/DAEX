@@ -153,7 +153,9 @@ const SENTENCE_REFUSAL_CODES: ReadonlySet<string> = new Set([CLOUD_COMPUTER_MOVI
  * out of the text (`personErrorText`, `ipcErrorMessage`,
  * `chatLaunchErrorMessage`); the code stays on the error itself.
  */
-export function withoutRefusalCode(text: string): string {
+export function withoutRefusalCode(raw: string): string {
+  // The runtime client puts a refusal's code behind its sentence, for logs.
+  const text = raw.replace(/ Details: \{"code":"[\w.-]+"\}$/, "");
   const parsed = parseCodedErrorMessage(text);
   return parsed.code && SENTENCE_REFUSAL_CODES.has(parsed.code) ? parsed.message : text;
 }

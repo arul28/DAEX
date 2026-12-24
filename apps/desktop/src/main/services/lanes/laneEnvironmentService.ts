@@ -912,6 +912,11 @@ export function createLaneEnvironmentService({
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
         break;
       }
+      // An old template can hold any form here.
+      if (!Array.isArray(dep.command) || !dep.command.every((part) => typeof part === "string")) {
+        failures.push("An install step can't be read. Open the template in Settings > Lanes and write its install command again.");
+        continue;
+      }
       if (!dep.command[0]?.trim()) {
         failures.push("An install step has no command.");
         continue;
