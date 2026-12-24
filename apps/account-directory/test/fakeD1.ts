@@ -490,6 +490,10 @@ export class FakeD1Database {
       const row = normalized.includes("where id = ?")
         ? this.modelRegistrySnapshots.find((snapshot) => snapshot.id === Number(values[0]))
         : this.modelRegistrySnapshots.at(-1);
+      if (row && normalized.includes("json_type(body, '$.listings')")) {
+        const { listings } = JSON.parse(row.body) as { listings?: object };
+        return { generated_at: row.generated_at, listings_type: listings ? "object" : null } as T;
+      }
       return (row ? { ...row } : null) as T | null;
     }
     if (normalized.includes("from model_registry_refresh_claim")) {

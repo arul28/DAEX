@@ -302,6 +302,7 @@ function RestingPane({
                 modelId={modelId}
                 reasoningEffort={brain.reasoningEffort}
                 availableModelIds={brain.availableModelIds}
+                modelsFromAccount
                 catalogScopeKey={brain.catalogScopeKey}
                 disabled={brain.switchingModel || brain.loadingModels || brain.availableModelIds.length === 0}
                 emptyLabel={brain.availableModelIds.length ? "Not chosen yet" : "No models listed"}

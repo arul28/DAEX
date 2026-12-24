@@ -752,7 +752,7 @@ it.
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
-  `openCodeAssumed`, so the tab's machine is never probed, and the sign-in
+  `modelsFromAccount`, so the tab's machine is never probed, and the sign-in
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run

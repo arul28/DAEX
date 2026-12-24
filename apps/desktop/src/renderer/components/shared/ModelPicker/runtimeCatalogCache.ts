@@ -136,11 +136,16 @@ let nextRuntimeCatalogScopeSerial = 1;
 // surface that started it. Versions come from one counter and outlive their
 // bucket, so an evicted-then-recreated bucket never repeats a version.
 let runtimeCatalogVersionCounter = 0;
+/** The version of the last change that every bucket reads (`setAccountModelDescriptors` with no scope). */
+let everyScopeVersion = 0;
 const runtimeCatalogVersions = new Map<string, number>();
-const runtimeCatalogListeners = new Set<(scopeKey: string) => void>();
+const runtimeCatalogListeners = new Set<(scopeKey: string | null) => void>();
 
-function notifyRuntimeCatalogChanged(scopeKey: string): void {
-  runtimeCatalogVersions.set(scopeKey, ++runtimeCatalogVersionCounter);
+/** `null`: every bucket changed. */
+function notifyRuntimeCatalogChanged(scopeKey: string | null): void {
+  runtimeCatalogVersionCounter += 1;
+  if (scopeKey === null) everyScopeVersion = runtimeCatalogVersionCounter;
+  else runtimeCatalogVersions.set(scopeKey, runtimeCatalogVersionCounter);
   for (const listener of runtimeCatalogListeners) {
     try {
       listener(scopeKey);
@@ -153,11 +158,11 @@ function notifyRuntimeCatalogChanged(scopeKey: string): void {
 
 /** This bucket's change version; moves on every catalog write or invalidation. */
 export function runtimeCatalogScopeVersion(scopeKey: string): number {
-  return runtimeCatalogVersions.get(scopeKey) ?? 0;
+  return Math.max(runtimeCatalogVersions.get(scopeKey) ?? 0, everyScopeVersion);
 }
 
-/** Hear every bucket change (the key that changed). Returns the unsubscribe. */
-export function subscribeRuntimeCatalog(listener: (scopeKey: string) => void): () => void {
+/** Hear every bucket change (the key that changed, or null when all did). Returns the unsubscribe. */
+export function subscribeRuntimeCatalog(listener: (scopeKey: string | null) => void): () => void {
   runtimeCatalogListeners.add(listener);
   return () => {
     runtimeCatalogListeners.delete(listener);
@@ -312,7 +317,48 @@ export function rememberRuntimeCatalogScopeParse(
   runtimeCatalogScope(scopeKey).parsedCatalog = parsed;
 }
 
+// ── Models the account knows ───────────────────────────────────────────────
+//
+// Names and effort levels from the account server, for a model that no live
+// catalog names. They are never a catalog: no freshness, no availability, and
+// a live answer always wins. A bucket's own rows are what a DAEX Cloud
+// computer saved before it went to sleep. The rows with no bucket are DAEX
+// Cloud's list for every computer (`GET /cloud/models`).
+const MAX_ACCOUNT_MODEL_SCOPES = 20;
+const accountModels = new Map<string | null, { source: object; descriptors: ReadonlyMap<string, ModelDescriptor> }>();
+
+/** `source`: the list the descriptors were made from. The same list again changes nothing (`accountModelsAreFrom`). */
+export function setAccountModelDescriptors(scopeKey: string | null, source: object, descriptors: ReadonlyMap<string, ModelDescriptor>): void {
+  accountModels.delete(scopeKey);
+  accountModels.set(scopeKey, { source, descriptors });
+  if (accountModels.size > MAX_ACCOUNT_MODEL_SCOPES) {
+    for (const oldest of accountModels.keys()) {
+      if (oldest === null) continue;
+      accountModels.delete(oldest);
+      break;
+    }
+  }
+  notifyRuntimeCatalogChanged(scopeKey);
+}
+
+export function accountModelsAreFrom(scopeKey: string | null, source: object): boolean {
+  return accountModels.get(scopeKey)?.source === source;
+}
+
+/** What this bucket's own computer saved for the model (null: DAEX Cloud's row for every computer). */
+export function accountModelDescriptor(scopeKey: string | null, modelId: string): ModelDescriptor | undefined {
+  return accountModels.get(scopeKey)?.descriptors.get(modelId);
+}
+
+/** A sign-out or another account: the rows were the last account's. */
+export function clearAccountModelDescriptors(): void {
+  if (!accountModels.size) return;
+  accountModels.clear();
+  notifyRuntimeCatalogChanged(null);
+}
+
 export function resetModelPickerRuntimeCatalogForTests(): void {
+  accountModels.clear();
   runtimeCatalogScopes.clear();
   sharedRuntimeCatalogRequests.clear();
   runtimeCatalogVersions.clear();

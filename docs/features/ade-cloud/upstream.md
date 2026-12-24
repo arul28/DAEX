@@ -67,8 +67,9 @@ together with the first release of that page.
   issues header, and issue launch dock.
 - **OpenCode models on DAEX Cloud.** `GET /cloud/models` (`cloud/models.ts`)
   lists OpenCode Go and paid OpenCode Zen models from the newest `models.dev`
-  snapshot so web, desktop, and iPhone pickers can select them before a computer
-  exists; on desktop, `useUpstreamLaunchSetup` also merges non-local, non-free
+  snapshot (its `listings`: only the models OpenCode sells now, with their own
+  names and efforts) so web, desktop, and iPhone pickers can select them before
+  a computer exists; on desktop, `useUpstreamLaunchSetup` also merges non-local, non-free
   OpenCode models from the local runtime catalog and buckets `providerRoute ===
   "opencode"` under `"opencode"` auth.
 - **An open pull request is not work.** When the agent is done and the project

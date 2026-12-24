@@ -128,11 +128,13 @@ import type {
 import type { CloudComputerSignInAnswer, CloudLaneMovedRequest, CloudLaneWithoutComputer, CloudMacViewLink, CloudMacViewRequest } from "../../../account-directory/src/cloud/contract";
 import type { CloudScoutTexts, CloudScoutTextsConnected, CloudScoutTextSend, CloudScoutTextSent, CloudScoutTextsSetup } from "../../../account-directory/src/cloud/contract";
 import { cloudInstanceMacViewPath, cloudScoutTextFilePath, cloudScoutTextsOffPath } from "../../../account-directory/src/cloud/contract";
+import type { CloudMentionModelsAnswer } from "../../../account-directory/src/cloud/contract";
 import { cloudMacViewLinkOf } from "./cloudMac";
 import type { CloudSignInAsk } from "./cloudMachineActions";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
   CLOUD_EDGE_PATHS,
+  CLOUD_MENTIONS_PART_QUERY,
   CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER,
   CLOUD_LAUNCH_ZEN_QUERY,
@@ -186,6 +188,8 @@ import { cloudClientHeaders } from "./cloudClientHeaders";
 
 export type CloudApiFetch = (input: string, init?: RequestInit) => Promise<Response>;
 export type { CloudBootstrapResponse };
+/** What `GET /cloud/mentions/:machine` answers: the whole copy, or with `part=models` its models. */
+export type CloudMentionAnswer = CloudMentionModelsAnswer | { unchanged?: false; snapshot: CloudMentionSnapshot };
 
 export type CloudApiClientOptions = {
   /** The account directory's origin (`https://…`), no trailing path. */
@@ -848,13 +852,15 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /**
      * The `@` menu a computer saved at rest for one project (`cloudMentionSnapshot.ts`), with only `laneId`'s
      * files when given. `since` (the copy held) answers `{ unchanged: true }` when it is still the newest.
-     * Null when it saved none, or from an older server.
+     * `part: "models"`: only its models, in the compact form; an older server answers the whole copy
+     * (`expandCloudSavedModels` reads both). Null when it saved none, or from an older server.
      */
-    mentionSnapshot: (machineKey: string, query: { projectKey: string; laneId?: string | null; since?: number | null }) => {
+    mentionSnapshot: (machineKey: string, query: { projectKey: string; laneId?: string | null; since?: number | null; part?: "models" }) => {
       const params = new URLSearchParams({ project: query.projectKey });
       if (query.laneId) params.set("lane", query.laneId);
       if (query.since != null) params.set("since", String(query.since));
-      return orNullOn404(() => request<{ unchanged: true; savedAt: number } | { unchanged?: false; snapshot: CloudMentionSnapshot }>(
+      if (query.part) params.set(CLOUD_MENTIONS_PART_QUERY, query.part);
+      return orNullOn404(() => request<CloudMentionAnswer>(
         "GET",
         `${cloudMentionsPath(machineKey)}?${params.toString()}`,
       ));

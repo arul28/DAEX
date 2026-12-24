@@ -4172,8 +4172,9 @@ export function getDefaultModelDescriptor(
     return pickDefaultCursorDescriptorFromCliList([createDynamicCursorCliModelDescriptor("auto", "Auto")]);
   }
   if (provider === "droid" && models.length === 0) {
+    // Droid's own list names this id, and so does models.dev (2026-12-24).
     return pickDefaultDroidDescriptorFromCliList([
-      createDynamicDroidCliModelDescriptor("claude-sonnet-4-5-20250929"),
+      createDynamicDroidCliModelDescriptor("claude-sonnet-5"),
     ]);
   }
   return pickDefaultModelForProvider(provider, models);
