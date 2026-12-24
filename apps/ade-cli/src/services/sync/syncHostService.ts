@@ -1293,6 +1293,8 @@ type PendingChangesetBatch = {
 type LargeChangesetStep = {
   /** The peer's cursor while the step is on its way. */
   fromDbVersion: number;
+  /** Where to start reading; past the cursor when the steps between hold nothing for the peer. */
+  readFromDbVersion: number;
   /** The step's version; null until its first page is read. */
   dbVersion: number | null;
   /** Changes read and not yet acknowledged, whole rows only. The rest stays in the database. */
@@ -7439,17 +7441,23 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     finishChangesetPriorityDeferral(peer, "no_changes", nowMs);
   }
 
-  /** Send the next part of the step after the peer's cursor (see {@link LargeChangesetStep}). */
+  /**
+   * Send the next part of the first step after `readFromDbVersion` (see {@link LargeChangesetStep}).
+   * Steps between the peer's cursor and that one hold nothing for the peer. The parts still name the
+   * cursor: after a failed batch a phone refuses every batch that starts after its own.
+   */
   async function pumpLargeChangesetStep(
     peer: PeerState,
     scanThroughDbVersion: number,
     chatFirst: boolean,
     nowMs: number,
+    readFromDbVersion = peer.lastKnownServerDbVersion,
   ): Promise<void> {
     const fromDbVersion = peer.lastKnownServerDbVersion;
     const exportFn = args.db.sync.exportChangesSinceOffThread ?? args.db.sync.exportChangesSince;
     const step: LargeChangesetStep = peer.largeChangesetStep ??= {
       fromDbVersion,
+      readFromDbVersion,
       dbVersion: null,
       changes: [],
       readThrough: null,
@@ -7465,7 +7473,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // Read on until more is there than this part takes, or the step ends: only
     // then is it known whether this part is the last.
     while (!step.readAll && part.rows === step.changes.length) {
-      const page = await exportFn(fromDbVersion, {
+      const page = await exportFn(step.readFromDbVersion, {
         throughDbVersion: scanThroughDbVersion,
         versionGroupPage: { maxRows: LARGE_CHANGESET_STEP_PAGE_ROWS, after: step.readThrough ?? undefined },
       });
@@ -7761,7 +7769,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         return;
       }
       if (peerReceivesChangesetRows(peer) && startsWithLargeChangesetStep(changes)) {
-        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs);
+        const beforeStep = Number(changes[0].db_version) - 1;
+        await pumpLargeChangesetStep(peer, scanThroughDbVersion, chatLimits != null, nowMs, beforeStep);
         return;
       }
       const pending = sendNextChangesetBatch(
