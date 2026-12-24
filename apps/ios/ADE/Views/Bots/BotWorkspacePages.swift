@@ -14,9 +14,16 @@ struct BotMovePage: View {
   @State private var busy = false
   @State private var error: String?
   @State private var note: String?
+  @State private var cloudSizeId = cloudDefaultStartSizeId
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
 
   private var choices: [BotHomeChoice] {
     fixtureHomes ?? syncPublishes.service.botHomeChoices(fleet: machineFleet).filter { $0.live || $0.isCloud }
+  }
+
+  /// Moved off DAEX Cloud before, and its computer is still there: it goes back to that one.
+  private var keptComputer: CloudServerInstance? {
+    bot.home?.isCloud == true ? nil : bot.cloudComputer(in: syncPublishes.service.cloudServerInstances)
   }
 
   private func isCurrent(_ choice: BotHomeChoice) -> Bool {
@@ -85,6 +92,18 @@ struct BotMovePage: View {
       ) {
         ADESettingsRows {
           ForEach(choices) { choice in choiceRow(choice) }
+          if picked?.isCloud == true, let keptComputer {
+            BotCloudSizeKept(computer: keptComputer)
+          } else if picked?.isCloud == true, !cloudPhoneTiers(cloudStore.account?.catalog).isEmpty {
+            BotCloudSizePick(sizeId: cloudSizeId) { cloudSizeId = $0 }
+              .disabled(busy)
+          }
+        }
+      }
+
+      if bot.home?.isCloud == true {
+        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
+          BotCloudSizeRow(bot: bot)
         }
       }
 
@@ -102,7 +121,7 @@ struct BotMovePage: View {
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: tint))
-        .disabled(picked == nil || busy)
+        .disabled(picked == nil || busy || (picked?.isCloud == true && keptComputer == nil && cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil))
       }
     }
   }
@@ -160,14 +179,14 @@ struct BotMovePage: View {
     busy = true
     error = nil
     defer { busy = false }
-    let next = picked.home()
+    let next = picked.home(cloudSizeId: keptComputer?.cloudTier(cloudStore.account?.catalog)?.id ?? cloudSizeId)
     let previousHome = bot.home
     let fromHome: [String: Any]? = previousHome.map { prior in
       var dict: [String: Any] = [:]
       switch prior {
       case .machine(let deviceId, _, _, _):
         dict["deviceId"] = deviceId
-      case .cloud(let instanceId, let deviceId, let machineKey, _, _):
+      case .cloud(let instanceId, let deviceId, let machineKey, _, _, _):
         if let deviceId { dict["deviceId"] = deviceId }
         if let machineKey { dict["machineKey"] = machineKey }
         if let instanceId { dict["cloudInstanceId"] = instanceId }

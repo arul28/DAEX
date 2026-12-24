@@ -463,6 +463,7 @@
 		B07A5C000000000000000005 /* BotMemoryPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000006 /* BotMemoryPage.swift */; };
 		B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000008 /* BotRoutinesPage.swift */; };
 		B07A5C0000000000000000F1 /* BotTextingPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F2 /* BotTextingPage.swift */; };
+		B07A5C0000000000000001F1 /* BotCloudSize.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001F2 /* BotCloudSize.swift */; };
 		B07A5C0000000000000000F3 /* WorkScoutTextingCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */; };
 		B07A5C0000000000000001D1 /* WorkQuestionOptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001D2 /* WorkQuestionOptions.swift */; };
 		B07A5C0000000000000001D3 /* WorkQuestionAnswers.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001D4 /* WorkQuestionAnswers.swift */; };
@@ -1238,6 +1239,7 @@
 		B07A5C000000000000000006 /* BotMemoryPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotMemoryPage.swift; path = ADE/Views/Bots/BotMemoryPage.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000008 /* BotRoutinesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotRoutinesPage.swift; path = ADE/Views/Bots/BotRoutinesPage.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000000F2 /* BotTextingPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotTextingPage.swift; path = ADE/Views/Bots/BotTextingPage.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000001F2 /* BotCloudSize.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotCloudSize.swift; path = ADE/Views/Bots/BotCloudSize.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkScoutTextingCard.swift; path = ADE/Views/Work/WorkScoutTextingCard.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000001D2 /* WorkQuestionOptions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQuestionOptions.swift; path = ADE/Views/Work/WorkQuestionOptions.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000001D4 /* WorkQuestionAnswers.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkQuestionAnswers.swift; path = ADE/Views/Work/WorkQuestionAnswers.swift; sourceTree = "<group>"; };
@@ -2032,6 +2034,7 @@
 				B07A5C000000000000000006 /* BotMemoryPage.swift */,
 				B07A5C000000000000000008 /* BotRoutinesPage.swift */,
 				B07A5C0000000000000000F2 /* BotTextingPage.swift */,
+				B07A5C0000000000000001F2 /* BotCloudSize.swift */,
 				B07A5C0000000000000000F4 /* WorkScoutTextingCard.swift */,
 				B07A5C0000000000000001D2 /* WorkQuestionOptions.swift */,
 				B07A5C0000000000000001D4 /* WorkQuestionAnswers.swift */,
@@ -3704,6 +3707,7 @@
 				B07A5C000000000000000005 /* BotMemoryPage.swift in Sources */,
 				B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */,
 				B07A5C0000000000000000F1 /* BotTextingPage.swift in Sources */,
+				B07A5C0000000000000001F1 /* BotCloudSize.swift in Sources */,
 				B07A5C0000000000000000F3 /* WorkScoutTextingCard.swift in Sources */,
 				B07A5C0000000000000001D1 /* WorkQuestionOptions.swift in Sources */,
 				B07A5C0000000000000001D3 /* WorkQuestionAnswers.swift in Sources */,

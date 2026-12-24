@@ -4084,9 +4084,9 @@ export type CloudMachineLaunchFacts = {
 };
 
 /**
- * `POST /cloud/launches` with `kind: "bot"`: a bot's own Small computer (DAEX
- * Scouts; `bot` in code). No repository, no lane, no chat: the computer
- * joins, its brain's bots scope restores the bot from its account copy and
+ * `POST /cloud/launches` with `kind: "bot"`: a bot's own computer (DAEX
+ * Scouts; `bot` in code), Small unless `sizeId` names another size. No
+ * repository, no lane, no chat: the computer joins, its brain's bots scope restores the bot from its account copy and
  * writes `bots.home.<botId>`. Every plan may launch one, Free too; a bot
  * computer counts toward the plan's `computerLimit` like any other
  * computer (owner, 2026-12-03). One live computer per bot: a second
