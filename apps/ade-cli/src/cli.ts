@@ -39736,7 +39736,7 @@ async function runServe(
           // A scout that lives elsewhere now never boots here: the message fails, not waits.
           // A message of a project's chat, or of another scout's, is never this scout's.
           const homeBotId = cloudBotHomeId();
-          const othersChat = (message.projectId != null && message.projectId !== scouts.projectId)
+          const othersChat = named != null
             || scouts.syncHost.list().bots.some((bot) => bot.id !== homeBotId && bot.status?.sessionId === message.chatId);
           if (homeBotId && message.targetKind !== "cli" && !othersChat && !scouts.registry.isDeleted(homeBotId)) {
             const scoutChatId = scouts.botsScope.hostedChatId(homeBotId);
