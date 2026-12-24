@@ -228,8 +228,8 @@ function asLaneTemplates(value: unknown): LaneTemplate[] | null {
   if (!Array.isArray(value)) return null;
   return value
     .filter((entry): entry is LaneTemplate => isRecord(entry) && typeof entry.id === "string" && entry.id.trim().length > 0)
-    // One written by hand can lack a name: it shows by its id.
-    .map((entry) => (typeof entry.name === "string" ? entry : { ...entry, name: entry.id }));
+    // One written by hand can have a number as its name, or none: then it shows by its id.
+    .map((entry: Omit<LaneTemplate, "name"> & { name?: unknown }) => ({ ...entry, name: ["string", "number"].includes(typeof entry.name) ? String(entry.name) : entry.id }));
 }
 
 /**

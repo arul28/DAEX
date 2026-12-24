@@ -61,12 +61,13 @@ export function resolveSetupScriptConfig(
   const isMac = platform === "darwin";
   const isLinux = platform === "linux";
 
-  const pickedPath = (isWindows
-    ? (cfg.windowsScriptPath ?? cfg.scriptPath)
-    : ((isMac ? cfg.macosScriptPath : isLinux ? cfg.linuxScriptPath : undefined) ?? cfg.unixScriptPath ?? cfg.scriptPath)
-  )?.trim() || undefined;
-  if (pickedPath === CANT_READ) unreadable.add("the setup script file");
-  const scriptPath = pickedPath === CANT_READ ? undefined : pickedPath;
+  // The most specific one that is set and can be read.
+  const scriptPaths = (isWindows
+    ? [cfg.windowsScriptPath, cfg.scriptPath]
+    : [isMac ? cfg.macosScriptPath : isLinux ? cfg.linuxScriptPath : undefined, cfg.unixScriptPath, cfg.scriptPath]
+  ).filter((file) => file != null);
+  if (scriptPaths[0] === CANT_READ) unreadable.add("the setup script file");
+  const scriptPath = scriptPaths.find((file) => file !== CANT_READ)?.trim() || undefined;
   const macosTool = isLinux ? macosOnlyToolOnLinux(cfg) : null;
 
   const steps: ResolvedSetupStep[] = [];
@@ -114,21 +115,21 @@ function uniqueStepId(base: string, steps: readonly ResolvedSetupStep[]): string
 
 type CommandLists = Pick<LaneSetupStep, "commands" | "unixCommands" | "macosCommands" | "linuxCommands" | "windowsCommands">;
 
-/** The most specific list wins: this OS's own, then macOS/Linux, then any OS. Trimmed, blanks dropped. */
+/**
+ * The most specific list wins: this OS's own, then macOS/Linux, then any OS. Trimmed, blanks dropped.
+ * An empty list means "nothing here"; one where nothing can be read counts as not there.
+ */
 function platformCommandList(lists: CommandLists, platform: NodeJS.Platform, unreadable: Set<string>): string[] {
-  const own = platform === "win32"
-    ? lists.windowsCommands
-    : (platform === "darwin" ? lists.macosCommands : platform === "linux" ? lists.linuxCommands : undefined) ?? lists.unixCommands;
-  const readable = (list: string[] | undefined): string[] => {
-    const kept = (list ?? []).filter((command) => command !== CANT_READ);
-    if (list && kept.length < list.length) unreadable.add(`setupScript.${Object.entries(lists).find(([, value]) => value === list)![0]}`);
-    return kept;
-  };
-  const kept = own && readable(own);
-  // An empty list of its own means "nothing here"; one where nothing can be read falls back, as if it weren't there.
-  return (kept && (kept.length || !own.length) ? kept : readable(lists.commands))
-    .map((command) => command.trim())
-    .filter((command) => command.length > 0);
+  const candidates = platform === "win32"
+    ? [lists.windowsCommands]
+    : [platform === "darwin" ? lists.macosCommands : platform === "linux" ? lists.linuxCommands : undefined, lists.unixCommands];
+  for (const list of [...candidates, lists.commands]) {
+    if (!list) continue;
+    const kept = list.filter((command) => command !== CANT_READ);
+    if (kept.length < list.length) unreadable.add(`setupScript.${Object.entries(lists).find(([, value]) => value === list)![0]}`);
+    if (kept.length || !list.length) return kept.map((command) => command.trim()).filter((command) => command.length > 0);
+  }
+  return [];
 }
 
 function stepLabel(step: LaneSetupStep, commands: string[]): string {

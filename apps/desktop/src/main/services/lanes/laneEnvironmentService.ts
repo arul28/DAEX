@@ -1350,7 +1350,15 @@ export function createLaneEnvironmentService({
       const plan = (entry: Omit<PlannedInitStep, "phase"> & { phase?: LaneSetupStepPhase }) =>
         planned.push({ ...entry, phase: entry.phase ?? "blocking" });
 
-      const envFiles = config.envFiles;
+      const unreadable = [...(options?.unreadableParts ?? [])];
+      // An entry without a destination broke the setup only where its file exists: there it is left out and named.
+      const withDest = <T extends { source: string; dest: string }>(field: string, root: string, files: T[] | undefined): T[] | undefined => {
+        const kept = files?.filter((file) => file.dest || !fs.existsSync(path.resolve(root, file.source)));
+        if (kept && kept.length < files!.length) unreadable.push(field);
+        return kept;
+      };
+
+      const envFiles = withDest("envFiles", projectRoot, config.envFiles);
       if (envFiles && envFiles.length > 0) {
         plan({
           id: "env-files",
@@ -1389,7 +1397,7 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      const mountPoints = config.mountPoints;
+      const mountPoints = withDest("mountPoints", adeDir, config.mountPoints);
       if (mountPoints && mountPoints.length > 0) {
         plan({
           id: "mount-points",
@@ -1433,7 +1441,7 @@ export function createLaneEnvironmentService({
         }
       }
 
-      const unreadable = [...(options?.unreadableParts ?? []), ...(resolvedSetupScript?.unreadable ?? [])];
+      unreadable.push(...(resolvedSetupScript?.unreadable ?? []));
       if (unreadable.length) {
         // Last, also behind background steps: a failed step ends the run, and what can be read must run.
         plan({
@@ -1441,7 +1449,7 @@ export function createLaneEnvironmentService({
           kind: "setup-script",
           label: "Check the template",
           phase: planned.some((entry) => entry.phase === "background") ? "background" : "blocking",
-          run: async () => `This template has parts that can't be read, so they were left out: ${unreadable.join(", ")}. Open it in Settings > Lanes and write them again.`,
+          run: async () => `This template has parts that can't be read, so they were left out: ${[...new Set(unreadable)].join(", ")}. Open it in Settings > Lanes and write them again.`,
         });
       }
 
