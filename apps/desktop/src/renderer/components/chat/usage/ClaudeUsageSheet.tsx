@@ -199,7 +199,7 @@ export const ClaudeUsageSheet = memo(function ClaudeUsageSheet({
             throw new Error("This chat's queue is full. Send the rest when the queue clears.");
           }
         } else {
-          await sendWithCloudWakeMark(sessionId, pinRef.current, () => withChatPin(pinRef.current, (chatPin) => api.send({ sessionId, text }, chatPin)));
+          await sendWithCloudWakeMark(sessionId, pinRef.current, () => withChatPin(pinRef.current, (chatPin) => api.send({ sessionId, text, sentByUser: true }, chatPin)));
         }
         queueBehindTurn = true;
       }

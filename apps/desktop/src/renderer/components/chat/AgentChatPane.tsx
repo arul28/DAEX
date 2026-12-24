@@ -20804,7 +20804,7 @@ function AgentChatPaneContent({
       // The person's message in the continued chat: on a DAEX Cloud computer it is Pricing v3's proof, under the send's own id.
       const clientSendId = newClientSendId();
       try {
-        await sendWithCloudWakeMark(continuation.targetSessionId, pin, () => withChatPin(pin, (chatPin) => window.ade.agentChat.send({ sessionId: continuation.targetSessionId, text, clientSendId }, chatPin)));
+        await sendWithCloudWakeMark(continuation.targetSessionId, pin, () => withChatPin(pin, (chatPin) => window.ade.agentChat.send({ sessionId: continuation.targetSessionId, text, clientSendId, sentByUser: true }, chatPin)));
         noteCloudAdsSentInChat(pin, continuation.targetSessionId, clientSendId);
       } catch (sendError) {
         // ADE Web reaches one machine; a chat elsewhere gets the hand-over.
