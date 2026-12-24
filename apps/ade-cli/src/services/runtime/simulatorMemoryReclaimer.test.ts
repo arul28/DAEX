@@ -98,19 +98,27 @@ describe("resourcePressureBreach macOS critical swap escalation", () => {
       ),
     ).toEqual({ kinds: ["swap"], severity: "critical" });
 
-    // 8 GB and 128 GB Macs: >40% swap escalates to critical even when pressure is normal.
+    // 8 GB and 128 GB Macs: >40% swap alone (normal pressure, memory available) stays "warn".
     expect(
       resourcePressureBreach(
         makeSample("darwin", { totalMb: 8_192, availableMb: 2_500, pressure: "normal", swapUsedMb: 3_400 }),
         { hotCpuTicks: 0, lastWalMaxMb: null },
       ),
-    ).toEqual({ kinds: ["swap"], severity: "critical" });
+    ).toEqual({ kinds: ["swap"], severity: "warn" });
     expect(
       resourcePressureBreach(
         makeSample("darwin", { totalMb: 131_072, availableMb: 40_000, pressure: "normal", swapUsedMb: 54_000 }),
         { hotCpuTicks: 0, lastWalMaxMb: null },
       ),
-    ).toEqual({ kinds: ["swap"], severity: "critical" });
+    ).toEqual({ kinds: ["swap"], severity: "warn" });
+
+    // The same swap with under 10% of RAM available is critical.
+    expect(
+      resourcePressureBreach(
+        makeSample("darwin", { totalMb: 8_192, availableMb: 700, pressure: "normal", swapUsedMb: 3_400 }),
+        { hotCpuTicks: 0, lastWalMaxMb: null },
+      ),
+    ).toEqual({ kinds: ["memory", "swap"], severity: "critical" });
 
     // 36 GB Mac: 35% swap with normal pressure stays gentle "warn".
     expect(

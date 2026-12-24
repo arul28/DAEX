@@ -266,6 +266,7 @@ import {
   makeAbortError,
   raceWithAbort,
   sharedXcodeBuildGate,
+  type XcodeBuildGateOwner,
 } from "./xcodeBuildGate";
 import { runStreamedCommand, StalledCommandError } from "./xcodebuildProcess";
 import {
@@ -6091,6 +6092,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
+  /** A build that has no progress steps says in the log that it waits behind another `xcodebuild`. */
+  const logXcodeBuildWaiting = (build: string, laneId: string | null) => (active: XcodeBuildGateOwner): void => {
+    args.logger.info("apple.xcode_build_waiting", { build, laneId, behind: active.label });
+  };
+
   const buildProjectApp = async (
     target: ResolvedLaunchTarget,
     device: IosSimulatorDevice,
@@ -6101,7 +6107,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     derivedDataPath: string,
     buildOptions: {
       signal?: AbortSignal;
-      onWaiting?: () => void;
+      onWaiting?: (active: XcodeBuildGateOwner) => void;
     } = {},
   ): Promise<string | null> => {
     if (!target.projectPath || !target.scheme) {
@@ -10405,7 +10411,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         configuration,
         configurationNamed || installArgs.build === false,
         derivedDataPath,
-        { signal: installController.signal },
+        { signal: installController.signal, onWaiting: logXcodeBuildWaiting("install", runtime.key) },
       );
       assertInstallActive();
       if (!appBundle) {
@@ -10627,6 +10633,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         kind: "test",
         label,
         signal: testSignal,
+        onWaiting: logXcodeBuildWaiting("test", runtime.key),
       });
       // xcodebuild installs the app under test; on an attached device it is
       // ADE's to remove later only when it was not there before.
@@ -10785,6 +10792,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   const isBusyHere = (udid: string, options: { onlyWatchedStreams?: boolean } = {}): boolean => {
     if (activeTestUdids.has(udid)) return true;
+    // An install boots its device first, then builds or waits for the Xcode gate, maybe for longer than the idle limit.
+    for (const install of laneInstallControllers.values()) {
+      if (install.deviceUdid === udid) return true;
+    }
     const activeHelperPid = helperClient?.pid() ?? null;
     for (const runtime of runtimes.values()) {
       const localStreaming = runtime.streamStatus.running && runtime.streamStatus.deviceUdid === udid;
@@ -11182,6 +11193,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const appDrop = createAppDropShareService({
     projectRoot: args.projectRoot,
     logger: args.logger,
+    signal: disposeController.signal,
     // An agent's folder: inside its lane's worktree, or (an agent on this
     // computer) the person's own app folder, by the same rule as `launch`.
     // A person's as given.
@@ -11667,7 +11679,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         teamId: runArgs?.teamId ?? null,
         installOnly: runArgs?.installOnly ?? false,
         rememberDevice: runArgs?.rememberDevice,
-      });
+      }, { signal: disposeController.signal, onBuildWaiting: logXcodeBuildWaiting("iphone", runArgs?.laneId ?? null) });
     },
 
     /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client (`appDropShareService.ts`). */

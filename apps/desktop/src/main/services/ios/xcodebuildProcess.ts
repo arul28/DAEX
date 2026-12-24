@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { destroyChildProcessStreams, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
-import { abortErrorFromSignal } from "./xcodeBuildGate";
+import { abortErrorFromSignal, linkAbortSignal, makeAbortError } from "./xcodeBuildGate";
 
 /** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
 const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
@@ -223,6 +223,37 @@ export type RunStreamedCommandOptions = {
   /** Called if bounded `SIGKILL` teardown cannot confirm the process group exited. */
   onUnconfirmedTeardown?: (detail: { pid: number | null; ownGroup: boolean }) => void;
 };
+
+/**
+ * `execFile`'s shape for one build that holds the Xcode gate: a time limit or
+ * an abort ends the whole process group (SIGTERM, then SIGKILL), and the
+ * promise settles only after that, so the gate is never held by, or given away
+ * under, an xcodebuild that ignored SIGTERM.
+ */
+export async function runCommandWithLimit(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal } = {},
+): Promise<{ stdout: string; stderr: string }> {
+  const { timeout, signal, ...rest } = options;
+  const limit = new AbortController();
+  const unlink = signal ? linkAbortSignal(signal, limit) : null;
+  const timer = timeout
+    ? setTimeout(() => limit.abort(makeAbortError(`${command} did not finish in ${Math.round(timeout / 60_000)} minutes and was stopped.`)), timeout)
+    : null;
+  let teardown: Promise<void> | null = null;
+  try {
+    return await runStreamedCommand(command, args, {
+      ...rest,
+      signal: limit.signal,
+      onTeardownPending: (done) => { teardown = done; },
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    unlink?.();
+    await teardown;
+  }
+}
 
 /**
  * Runs a long command, streaming its output to `logPath`, and stops it only

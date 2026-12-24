@@ -410,7 +410,7 @@ power-off (Simulator.app open, or `ps` failed) is reported in `powerOffSkipped`.
 A booted DAEX device untouched for 30 minutes is powered off
 (`ADE_APPLE_IDLE_POWER_OFF_MINUTES`; `0` disables). Use is the latest of:
 `<device dir>/ade-last-activity` (written at most once a minute by any call that
-resolves the lane, and while DAEX streams, records, tests or launches),
+resolves the lane, and while DAEX streams, records, tests, installs or launches),
 CoreSimulator's last-boot time, the app bundle folder's mtime, and any outside
 process whose command line names the udid. A `Booting` device is never idle.
 Nothing is powered off while Simulator.app runs. Attached devices are never
@@ -422,8 +422,8 @@ The reason is written to `<device dir>/ade-powered-off`; the next boot,
 ### Memory guard
 
 The brain's `resourcePressureMonitor.ts` calls the reclaimer during a memory or
-swap episode (escalating severe macOS swap `>= 40%` RAM, or `>= 1/3` RAM with
-`warn` pressure, to `critical`) when simulators hold at least 3 GB and 10% of
+swap episode (macOS swap over 1/3 of RAM is `critical` only with `warn` pressure
+or under 10% of RAM available) when simulators hold at least 3 GB and 10% of
 RAM (macOS only):
 
 1. **Warn** each lane with a booted simulator (plus orphaned DAEX-marked
@@ -434,7 +434,7 @@ RAM (macOS only):
    (`simctl shutdown`, never erase or delete), then wait 60 minutes (15 minutes
    while pressure stays `critical`).
 
-A device stays on if DAEX streams, records, tests or launches on it, a viewer
+A device stays on if DAEX streams, records, tests, installs or launches on it, a viewer
 watches, it was used in the last 15 minutes (5 minutes for DAEX-owned devices
 under `critical` pressure), an outside process names it (including simulator
 `xctest` runners whose `ps -axo pid=,ppid=,command=` parent chain names its

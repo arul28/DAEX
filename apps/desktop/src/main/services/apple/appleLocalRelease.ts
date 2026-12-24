@@ -1606,6 +1606,7 @@ async function runAppleLocalReleaseSerialized(
           kind: "build",
           label: `release archive ${scheme}`,
           signal: runSignal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "release_archive", runId, behind: active.label }),
         });
         await deps.run("xcodebuild", buildArchiveArgs(archivePath, p8Path), {
           cwd: appDir,
@@ -1656,6 +1657,7 @@ async function runAppleLocalReleaseSerialized(
           kind: "build",
           label: `release export ${scheme}`,
           signal: runSignal,
+          onWaiting: (active) => deps.logger.info("apple.xcode_build_waiting", { build: "release_export", runId, behind: active.label }),
         });
         await deps.run("xcodebuild", exportArgs, {
           cwd: appDir,
