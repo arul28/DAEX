@@ -94,7 +94,7 @@ it("a template with a wrong form is refused by the name of its field, and one sa
     [["npm ci"], [["npm ci"]], []],
     [{ steps: "npm ci" }, [["npm ci"]], []],
     [{ steps: [null, ["npm ci"], { commands: ["npm test"], windowsCommands: 42 }], macosCommands: 42 }, [["npm ci"], ["npm test"]], []],
-    [{ commands: "npm ci", steps: 5 }, [["npm ci"]], []],
+    [{ commands: "npm ci", steps: 5 }, [["npm ci"]], ["setupScript.steps"]],
     [{ commands: "npm ci", steps: "" }, [["npm ci"]], []],
     [{ commands: "npm ci", unixCommands: 42 }, [["npm ci"]], ["setupScript.unixCommands"]],
     [{ commands: "npm test", unixCommands: "npm ci", linuxCommands: 42 }, [["npm ci"]], ["setupScript.linuxCommands"]],

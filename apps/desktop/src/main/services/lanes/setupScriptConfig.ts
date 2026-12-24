@@ -3,7 +3,7 @@ import path from "node:path";
 import type { LaneSetupScriptConfig, LaneSetupStep, LaneSetupStepPhase } from "../../../shared/types";
 import { laneSetupScriptHasWork } from "../../../shared/types";
 import { macosOnlyToolOnLinux } from "../../../shared/laneSetupPlatform";
-import { CANT_READ } from "../../../shared/readableLaneTemplate";
+import { CANT_READ, hasSetupCommands } from "../../../shared/readableLaneTemplate";
 
 /** One setup step as it runs on this platform. */
 export type ResolvedSetupStep = {
@@ -56,6 +56,13 @@ export function resolveSetupScriptConfig(
   if (!laneSetupScriptHasWork(cfg && JSON.parse(JSON.stringify(cfg), (_key, value: unknown) => (value === CANT_READ ? null : value)))) return null;
   cfg = cfg!;
   const unreadable = new Set<string>();
+  if (cfg.steps && !cfg.steps.some(hasSetupCommands)) {
+    // No step with commands: the flat ones run, and steps that broke the setup before are named.
+    const inSteps = new Set<string>();
+    resolveSetupSteps(cfg.steps, platform, inSteps);
+    if (inSteps.size) unreadable.add("setupScript.steps");
+    cfg = { ...cfg, steps: undefined };
+  }
 
   const isWindows = platform === "win32";
   const isMac = platform === "darwin";

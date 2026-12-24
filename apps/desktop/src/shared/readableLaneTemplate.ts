@@ -10,6 +10,12 @@ export const hasUnreadable = (value: unknown): boolean => (JSON.stringify(value)
 type Loose = Record<string, unknown>;
 const isObject = (value: unknown): value is Loose => typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Whether a step (already read) has commands for some system. Steps replace the flat commands only when one of them does. */
+export const hasSetupCommands = (step: unknown): boolean => isObject(step) && LANE_SETUP_PLATFORM_FIELDS.some(({ commandsKey }) => {
+  const lines = step[commandsKey];
+  return Array.isArray(lines) && (!lines.length || lines.some((line) => typeof line === "string" && line !== CANT_READ && Boolean(line.trim())));
+});
+
 /**
  * A saved template as Settings shows it. An old one can hold any form: a plain
  * text counts as a list with one entry, and what can't be read says so.
@@ -23,7 +29,7 @@ export function readableLaneTemplate(saved: LaneTemplate, forRun = false): LaneT
   // Set to nothing (`""`, `0`) is not set: made into a path, it would copy the whole project.
   const entries = <T,>(value: unknown, entry: (value: unknown) => T): T[] | undefined => (value ? list(value, entry) : undefined);
   const path = (value: unknown) => (isObject(value)
-    ? { ...value, source: value.source == null && !forRun ? "" : textOnly(value.source), dest: value.dest ? text(value.dest) : undefined }
+    ? { ...value, source: value.source == null && !forRun ? "" : textOnly(value.source), dest: optional(value.dest, text) }
     : { source: forRun && typeof value === "string" && !value.trim() ? CANT_READ : textOnly(value), dest: undefined });
   const install = (value: unknown) => {
     const command = isObject(value) ? value.command : typeof value === "string" || Array.isArray(value) ? value : [CANT_READ];
@@ -40,19 +46,24 @@ export function readableLaneTemplate(saved: LaneTemplate, forRun = false): LaneT
     commands: optional(value.commands, (lines) => list(lines, textOnly)),
   });
   // A lane always passed over such an entry, so it doesn't count as unreadable there.
-  const bare = (value: unknown) => ({ commands: list(value ?? CANT_READ, textOnly).filter((line) => !forRun || line !== CANT_READ) });
+  const bare = (value: unknown): Loose => {
+    const lines = list(value ?? CANT_READ, textOnly).filter((line) => !forRun || line !== CANT_READ);
+    return lines.length ? { commands: lines } : {};
+  };
   const step = (value: unknown) => (isObject(value) ? {
     ...(forRun ? { ...commands(value), id: optional(value.id, text) } : stepCommands(value)),
     label: optional(value.label, text),
     group: optional(value.group, text),
   } : bare(value));
-  // Steps replace the flat commands of a lane only when at least one of them has commands that can be read.
-  const hasCommands = (lines: unknown): boolean => (Array.isArray(lines) ? !lines.length || lines.some((line) => typeof line === "string") : typeof lines === "string" && Boolean(lines.trim()));
-  const countsAsStep = (value: unknown): boolean => (isObject(value) ? LANE_SETUP_PLATFORM_FIELDS.some(({ commandsKey }) => hasCommands(value[commandsKey])) : hasCommands(value));
+  const steps = (value: unknown) => {
+    const read = value ? list(value, step) : undefined;
+    // Not a list, and nothing in it to run: that always broke a lane's setup, so it counts as unreadable.
+    return forRun && read && !Array.isArray(value) && !read.some(hasSetupCommands) ? [{ commands: [CANT_READ] }] : read;
+  };
   const script = (value: unknown) => (isObject(value) ? {
     ...commands(value),
     ...Object.fromEntries(LANE_SETUP_PLATFORM_FIELDS.map(({ scriptKey }) => [scriptKey, optional(value[scriptKey], textOnly)])),
-    steps: forRun && ![value.steps].flat().some(countsAsStep) ? undefined : optional(value.steps, (steps) => list(steps, step)),
+    steps: steps(value.steps),
   } : bare(value));
   const { docker, envVars } = saved as Loose;
   return {
