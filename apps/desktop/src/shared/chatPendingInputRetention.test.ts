@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { APPLE_PLAN_CARD_METADATA_KEY } from "./applePlan";
+import { PURCHASE_CARD_METADATA_KEY } from "./purchaseGuard";
 import type { AgentChatEventEnvelope } from "./types";
 import {
   retainUnresolvedApprovalRequests,
@@ -40,6 +42,101 @@ describe("unresolvedApprovalRequestEnvelopes", () => {
   it("keeps only the newest request for a re-raised item id", () => {
     const events = [request(1, "a"), request(2, "a")];
     expect(unresolvedApprovalRequestEnvelopes(events)).toEqual([events[1]]);
+  });
+
+  it("drops a blocking receiptless card superseded by a later non-silent turn start while sparing cards that outlive turns", () => {
+    const blockingOld = envelope(1, {
+      type: "approval_request",
+      itemId: "old-blocking",
+      kind: "tool_call",
+      turnId: "turn-1",
+      description: "Pick one",
+      detail: { request: { requestId: "old-blocking", itemId: "old-blocking", blocking: true, turnId: "turn-1" } },
+    });
+    const asyncCard = envelope(2, {
+      type: "approval_request",
+      itemId: "async-card",
+      kind: "tool_call",
+      turnId: "turn-1",
+      description: "Optional note",
+      detail: { request: { requestId: "async-card", itemId: "async-card", blocking: false, turnId: "turn-1" } },
+    });
+    const mirroredCard = envelope(3, {
+      type: "approval_request",
+      itemId: "mirrored-card",
+      kind: "tool_call",
+      turnId: null,
+      description: "Child question",
+      detail: {
+        request: {
+          requestId: "mirrored-card",
+          itemId: "mirrored-card",
+          blocking: true,
+          turnId: null,
+          subagent: { key: "child-1", name: "Worker", background: true },
+        },
+      },
+    });
+    const backgroundSubagentCard = envelope(4, {
+      type: "approval_request",
+      itemId: "bg-subagent-card",
+      kind: "tool_call",
+      turnId: "turn-1",
+      description: "Subagent approval",
+      detail: {
+        request: {
+          requestId: "bg-subagent-card",
+          itemId: "bg-subagent-card",
+          blocking: true,
+          turnId: "turn-1",
+          subagent: { key: "agent-2", name: "Researcher", background: true },
+        },
+      },
+    });
+    const applePlanCard = envelope(5, {
+      type: "approval_request",
+      itemId: "apple-plan-card",
+      kind: "tool_call",
+      turnId: "turn-1",
+      description: "Pick Apple plan",
+      detail: {
+        request: {
+          requestId: "apple-plan-card",
+          itemId: "apple-plan-card",
+          blocking: true,
+          turnId: "turn-1",
+          providerMetadata: { [APPLE_PLAN_CARD_METADATA_KEY]: { mode: "simulator" } },
+        },
+      },
+    });
+    const purchaseCard = envelope(6, {
+      type: "approval_request",
+      itemId: "purchase-card",
+      kind: "tool_call",
+      turnId: "turn-1",
+      description: "Buy this?",
+      detail: {
+        request: {
+          requestId: "purchase-card",
+          itemId: "purchase-card",
+          blocking: true,
+          turnId: "turn-1",
+          providerMetadata: { [PURCHASE_CARD_METADATA_KEY]: true },
+        },
+      },
+    });
+    const silentStart = envelope(7, { type: "status", turnStatus: "started", turnId: "turn-silent", silentTurn: true });
+    const nextStart = envelope(8, { type: "status", turnStatus: "started", turnId: "turn-2" });
+
+    const allCards = [blockingOld, asyncCard, mirroredCard, backgroundSubagentCard, applePlanCard, purchaseCard];
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, silentStart])).toEqual(allCards);
+    expect(unresolvedApprovalRequestEnvelopes([...allCards, nextStart])).toEqual([
+      asyncCard,
+      mirroredCard,
+      backgroundSubagentCard,
+      applePlanCard,
+      purchaseCard,
+    ]);
   });
 });
 

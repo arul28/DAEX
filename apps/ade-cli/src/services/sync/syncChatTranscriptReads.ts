@@ -13,7 +13,9 @@ import {
 import {
   readParentTranscriptPage,
   readTranscriptHistoryPageBeforeSequence,
+  scanTranscriptPendingInputEnvelopesBeforeOffset,
 } from "../../../../desktop/src/main/services/chat/chatTranscriptHistoryPager";
+import { resolvePreWindowUnresolvedApprovals } from "../../../../desktop/src/shared/chatPendingInputRetention";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { runWithAbortSignal } from "./abortSignal";
 import { readTurnAlignedTranscriptTail } from "./chatLogResume";
@@ -202,6 +204,38 @@ export async function readFileBackedChatSnapshot(args: {
     signal,
     "Sync operation aborted.",
   );
+  const retainPreTailForPlainSnapshot = async (
+    snapshot: { events: AgentChatEventEnvelope[]; tailStartOffset: number; transcriptSize: number; truncated: boolean },
+    hasOlderHistory: boolean,
+  ): Promise<FileBackedChatSnapshot> => {
+    if (snapshot.tailStartOffset <= 0) {
+      return { ...snapshot, pinnedEvents: [], hasOlderHistory };
+    }
+    const preTail = await runWithAbortSignal(
+      () => scanTranscriptPendingInputEnvelopesBeforeOffset({
+        transcriptPath,
+        sessionId,
+        beforeOffset: snapshot.tailStartOffset,
+        ...(signal ? { signal } : {}),
+      }),
+      signal,
+      "Sync operation aborted.",
+    ).then(
+      (result) => result.envelopes,
+      (error) => {
+        if (signal?.aborted) throw error;
+        return [];
+      },
+    );
+    const surviving = resolvePreWindowUnresolvedApprovals(preTail, snapshot.events)
+      .filter(isParentVisibleTranscriptEnvelope);
+    return {
+      ...snapshot,
+      events: surviving.length > 0 ? [...surviving, ...snapshot.events] : snapshot.events,
+      pinnedEvents: [],
+      hasOlderHistory,
+    };
+  };
   if (tail.events.length === 0 && tail.tailStartOffset > 0) {
     // The byte tail held no complete parent row. Page past any private
     // output to the newest visible row, even if it exceeds the budget.
@@ -212,16 +246,17 @@ export async function readFileBackedChatSnapshot(args: {
       maxBytes,
       ...(signal ? { signal } : {}),
     });
-    return {
-      events: page.envelopes,
-      pinnedEvents: [],
-      transcriptSize: tail.transcriptSize,
-      truncated: page.hasMore,
-      tailStartOffset: page.startOffset,
-      hasOlderHistory: page.hasMore,
-    };
+    return await retainPreTailForPlainSnapshot(
+      {
+        events: page.envelopes,
+        transcriptSize: tail.transcriptSize,
+        truncated: page.hasMore,
+        tailStartOffset: page.startOffset,
+      },
+      page.hasMore,
+    );
   }
-  return { ...tail, pinnedEvents: [], hasOlderHistory: tail.tailStartOffset > 0 };
+  return await retainPreTailForPlainSnapshot(tail, tail.tailStartOffset > 0);
 }
 
 /**

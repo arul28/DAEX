@@ -10363,6 +10363,41 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             const replayEvents = peerWantsSlimChat(peer)
               ? foldSubagentProgressForSnapshot(resumeRead.events).events
               : resumeRead.events;
+            // Pre-window open cards live in memory on iOS (not persisted in its
+            // ChatLogStore, which avoids leaving a sequence hole). Re-send any
+            // still-unresolved cards at or before `sinceSequence` on sequence
+            // resume so reopening from cached rows never drops the card.
+            let resumePinnedEvents: AgentChatEventEnvelope[] = [];
+            let resumePinnedAuthoritative = false;
+            if (chatLogV2Requested && args.agentChatService?.listUnresolvedPendingInputEnvelopes) {
+              try {
+                const unresolved = await runWithAbortSignal(
+                  () => args.agentChatService!.listUnresolvedPendingInputEnvelopes(sessionId, { signal }),
+                  signal,
+                  "Sync operation aborted.",
+                );
+                const preSince = unresolved.filter((event) =>
+                  isParentVisibleTranscriptEnvelope(event)
+                  && (typeof event.sequence !== "number" || event.sequence <= sinceSequence),
+                );
+                if (preSince.length > 0) {
+                  resumePinnedEvents = prepareChatSnapshotEventsForPeer({
+                    events: [],
+                    pinnedEvents: preSince,
+                    capabilities: peer.metadata?.capabilities,
+                    sessionId,
+                    logger: args.logger,
+                  }).pinnedEvents;
+                }
+                resumePinnedAuthoritative = true;
+              } catch (error) {
+                signal?.throwIfAborted();
+                args.logger.warn("sync_host.chat_sequence_resume_pinned_failed", {
+                  sessionId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
+            }
             const resumeAck: SyncChatSubscribeSnapshotPayload = {
               sessionId,
               capturedAt: nowIso(),
@@ -10372,10 +10407,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               resumeKind: "sequence",
               historyGeneration: chatLogState.historyGeneration,
               maxSequence: Math.max(chatLogState.maxSequence, resumeRead.maxSequence),
+              // Always include `pinnedEvents` (even empty) on an authoritative
+              // chatLogV2 sequence resume so clients replace stale in-memory
+              // pinned cards (e.g. answered while offline or mirrored child
+              // cards with fresh timestamps).
+              ...(resumePinnedAuthoritative ? { pinnedEvents: resumePinnedEvents } : {}),
               ...(await resolveLiveStatusFields()),
             };
             sendRequired(peer, "chat_subscribe", resumeAck, envelope.requestId);
             hydrationSucceeded = true;
+            for (const event of resumePinnedEvents) markChatEventSent(peer, event);
             // Required sends: a durable log must never be left with a silent
             // hole. If the socket cannot take a row it is closed, and the
             // client resumes again from its last row on reconnect.

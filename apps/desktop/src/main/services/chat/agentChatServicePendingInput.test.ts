@@ -4,10 +4,12 @@ import {
   createAgentChatService,
   createService,
   flushAllQueuedTranscriptWrites,
+  fs,
   installRealTranscriptParser,
   mockState,
   path,
   readPersistedChatState,
+  tmpRoot,
   waitForEvent,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
@@ -1532,6 +1534,344 @@ describe("createAgentChatService", () => {
       const summary = await service.getSessionSummary(session.id);
       expect(summary?.steeringInput).not.toBe(true);
       expect(summary?.awaitingInput).not.toBe(true);
+    });
+
+    it("recovers and answers a restart-preserved question buried >2MB behind subagent traffic across desktop, web, and iOS snapshots", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const cardItemId = "deep-question-card-1";
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const baseMs = Date.parse("2026-12-23T08:15:00.000Z");
+      const padding = "p".repeat(650);
+      const lines: string[] = [
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs).toISOString(),
+          sequence: 1,
+          event: { type: "user_message", text: "Audit audio", turnId: "turn-deep-1" },
+        }),
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 1_000).toISOString(),
+          sequence: 2,
+          event: { type: "status", turnStatus: "started", turnId: "turn-deep-1" },
+        }),
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 2_000).toISOString(),
+          sequence: 3,
+          event: {
+            type: "approval_request",
+            itemId: cardItemId,
+            kind: "tool_call",
+            requestKind: "structured_question",
+            description: "Which fix should land first?",
+            detail: {
+              request: {
+                requestId: cardItemId,
+                itemId: cardItemId,
+                source: "codex",
+                kind: "structured_question",
+                title: "Questions",
+                description: "Which fix should land first?",
+                questions: [{ id: "scope", header: "Scope", question: "Which fix should land first?", allowsFreeform: true }],
+                allowsFreeform: true,
+                blocking: true,
+                canProceedWithoutAnswer: false,
+                turnId: "turn-deep-1",
+              },
+            },
+            turnId: "turn-deep-1",
+          },
+        }),
+      ];
+      // >2.4 MB of subagent_progress after the card — past both the 256 KB
+      // desktop/web/iOS snapshot window and the 2 MB transcript tail cap.
+      for (let i = 0; i < 3_000; i += 1) {
+        lines.push(JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + (i + 3) * 1_000).toISOString(),
+          sequence: i + 4,
+          event: {
+            type: "subagent_progress",
+            taskId: "wf-audit",
+            summary: `step ${i}: ${padding}`,
+            turnId: "turn-deep-1",
+          },
+        }));
+      }
+      lines.push(
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 3_005_000).toISOString(),
+          sequence: 3_004,
+          event: { type: "status", turnStatus: "completed", turnId: "turn-deep-1" },
+        }),
+        JSON.stringify({
+          sessionId: session.id,
+          timestamp: new Date(baseMs + 3_006_000).toISOString(),
+          sequence: 3_005,
+          event: { type: "done", status: "completed", turnId: "turn-deep-1", waitedOnPerson: true },
+        }),
+      );
+      fs.writeFileSync(path.join(transcriptDir, `${session.id}.jsonl`), `${lines.join("\n")}\n`, "utf8");
+      writePersistedChatState(session.id, {
+        ...readPersistedChatState(session.id),
+        awaitingInput: true,
+        eventSequence: 3_005,
+      });
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+
+      // Summary, Desktop (256 KB), Web (128 KB), and iOS (220 KB, separatePinnedEvents)
+      // all agree on the open card immediately after restart.
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({
+        awaitingInput: true,
+        pendingInputItemId: cardItemId,
+      });
+      const desktopSnap = await restarted.getChatEventHistory(session.id, {
+        maxEvents: 250,
+        maxBytes: 256 * 1024,
+        includeLeadingMessage: true,
+      });
+      expect(desktopSnap.events.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(true);
+      const webSnap = await restarted.getChatEventHistory(session.id, {
+        maxEvents: 512,
+        maxBytes: 128 * 1024,
+        includeLeadingMessage: true,
+      });
+      expect(webSnap.events.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(true);
+      const iosSnap = await restarted.getChatEventHistory(session.id, {
+        maxEvents: 2_000,
+        maxBytes: 220 * 1024,
+        turnBoundaryAligned: true,
+        separatePinnedEvents: true,
+      });
+      expect(iosSnap.pinnedEvents?.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(true);
+      expect(iosSnap.events.some((e) => e.event.type === "approval_request" && e.event.itemId === cardItemId)).toBe(false);
+
+      // Answering the card after restart reaches the agent as a hidden message
+      // with an accepted receipt and clears awaitingInput.
+      await restarted.respondToInput({
+        sessionId: session.id,
+        itemId: cardItemId,
+        decision: "accept",
+        answers: { scope: "Audio route first" },
+      });
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({
+          type: "user_message",
+          text: expect.stringContaining("Audio route first"),
+          metadata: { pendingInputAnswer: { itemId: cardItemId } },
+        }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: cardItemId, resolution: "accepted" }),
+      }));
+      await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
+
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
+    it("closes a superseded restart-preserved card with a receipt when a new turn starts, and clears stale awaitingInput when no card exists", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const superseded = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const gone = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const cardId = "superseded-card-1";
+      fs.writeFileSync(
+        path.join(transcriptDir, `${superseded.id}.jsonl`),
+        [
+          {
+            sessionId: superseded.id,
+            timestamp: "2026-12-23T08:15:00.000Z",
+            sequence: 1,
+            event: { type: "approval_request", itemId: cardId, kind: "tool_call", requestKind: "structured_question", description: "Pick one", turnId: "turn-1" },
+          },
+          {
+            sessionId: superseded.id,
+            timestamp: "2026-12-23T08:15:05.000Z",
+            sequence: 2,
+            event: { type: "done", status: "completed", turnId: "turn-1", waitedOnPerson: true },
+          },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        "utf8",
+      );
+      writePersistedChatState(superseded.id, { ...readPersistedChatState(superseded.id), awaitingInput: true, eventSequence: 2 });
+
+      // Gone card: already resolved, yet persisted state and DB attention still claim awaitingInput.
+      fs.writeFileSync(
+        path.join(transcriptDir, `${gone.id}.jsonl`),
+        [
+          {
+            sessionId: gone.id,
+            timestamp: "2026-12-23T08:15:00.000Z",
+            sequence: 1,
+            event: { type: "approval_request", itemId: "already-gone", kind: "tool_call", description: "Done", turnId: "turn-1" },
+          },
+          {
+            sessionId: gone.id,
+            timestamp: "2026-12-23T08:15:02.000Z",
+            sequence: 2,
+            event: { type: "pending_input_resolved", itemId: "already-gone", resolution: "accepted", turnId: "turn-1" },
+          },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        "utf8",
+      );
+      writePersistedChatState(gone.id, { ...readPersistedChatState(gone.id), awaitingInput: true, eventSequence: 2 });
+      const goneRow = first.sessionService.get(gone.id);
+      if (goneRow) {
+        goneRow.attentionSource = "provider_structured";
+        goneRow.attentionMessage = "Waiting on you";
+        goneRow.attentionRequestedAt = "2026-12-23T08:15:00.000Z";
+      }
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+
+      // Stale awaitingInput with no unresolved card clears immediately across summary, roster, and attention.
+      await expect(restarted.getSessionSummary(gone.id)).resolves.not.toMatchObject({ awaitingInput: true });
+      const roster = await restarted.listRosterLiveSessions();
+      expect(roster.find((entry) => entry.sessionId === gone.id)?.awaitingInput).not.toBe(true);
+      expect(first.sessionService.get(gone.id)?.attentionSource).not.toBe("provider_structured");
+
+      // Starting a new turn (e.g. side-chat delivery) closes the superseded card cleanly with a receipt.
+      await restarted.sendMessage({ sessionId: superseded.id, text: "Side chat update: proceed anyway." }, { awaitDispatch: true });
+      await waitForEvent(afterEvents, (event): event is AgentChatEventEnvelope =>
+        event.sessionId === superseded.id && event.event.type === "status" && event.event.turnStatus === "started");
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: superseded.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: cardId, resolution: "cancelled" }),
+      }));
+      await expect(restarted.getSessionSummary(superseded.id)).resolves.not.toMatchObject({ awaitingInput: true });
+
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
+    it("tracks multiple restart-preserved cards independently: cancelling one keeps the other, answering one closes the superseded one, and a new turn closes both", async () => {
+      installRealTranscriptParser();
+      const first = createService();
+      const transcriptDir = path.join(tmpRoot, ".ade", "transcripts", "chat");
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const makeQuestionCard = (sessionId: string, seq: number, itemId: string, question: string) => ({
+        sessionId,
+        timestamp: `2026-12-23T08:15:0${seq}.000Z`,
+        sequence: seq,
+        event: {
+          type: "approval_request",
+          itemId,
+          kind: "tool_call",
+          requestKind: "structured_question",
+          description: question,
+          detail: {
+            request: {
+              requestId: itemId,
+              itemId,
+              source: "codex",
+              kind: "structured_question",
+              title: "Questions",
+              description: question,
+              questions: [{ id: "q1", header: "Choice", question, allowsFreeform: true }],
+              allowsFreeform: true,
+              blocking: true,
+              canProceedWithoutAnswer: false,
+              turnId: "turn-multi-1",
+            },
+          },
+          turnId: "turn-multi-1",
+        },
+      });
+      const seedTwoCards = async (prefix: string) => {
+        const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+        const olderId = `${prefix}-older`;
+        const newerId = `${prefix}-newer`;
+        fs.writeFileSync(
+          path.join(transcriptDir, `${session.id}.jsonl`),
+          [
+            makeQuestionCard(session.id, 1, olderId, "First question?"),
+            makeQuestionCard(session.id, 2, newerId, "Second question?"),
+            {
+              sessionId: session.id,
+              timestamp: "2026-12-23T08:15:05.000Z",
+              sequence: 3,
+              event: { type: "done", status: "completed", turnId: "turn-multi-1", waitedOnPerson: true },
+            },
+          ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+          "utf8",
+        );
+        writePersistedChatState(session.id, { ...readPersistedChatState(session.id), awaitingInput: true, eventSequence: 3 });
+        return { session, olderId, newerId };
+      };
+
+      const cancelOne = await seedTwoCards("cancel");
+      const answerOlder = await seedTwoCards("answer");
+      const newTurn = await seedTwoCards("newturn");
+
+      const afterEvents: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => afterEvents.push(event),
+      }).service;
+
+      // 1. Cancelling the older card keeps the newer card's wait intact.
+      await restarted.respondToInput({ sessionId: cancelOne.session.id, itemId: cancelOne.olderId, decision: "cancel" });
+      await expect(restarted.getSessionSummary(cancelOne.session.id)).resolves.toMatchObject({
+        awaitingInput: true,
+        pendingInputItemId: cancelOne.newerId,
+      });
+
+      // 2. Answering the older card writes its accepted receipt and closes the superseded newer card as cancelled.
+      await restarted.respondToInput({
+        sessionId: answerOlder.session.id,
+        itemId: answerOlder.olderId,
+        decision: "accept",
+        answers: { q1: "Proceed with option A" },
+      });
+      await waitForEvent(afterEvents, (event): event is AgentChatEventEnvelope =>
+        event.sessionId === answerOlder.session.id
+        && event.event.type === "pending_input_resolved"
+        && event.event.itemId === answerOlder.olderId);
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: answerOlder.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: answerOlder.olderId, resolution: "accepted" }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: answerOlder.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: answerOlder.newerId, resolution: "cancelled" }),
+      }));
+
+      // 3. Starting a new turn directly closes BOTH open cards with cancelled receipts.
+      await restarted.sendMessage({ sessionId: newTurn.session.id, text: "Skip both questions and continue." }, { awaitDispatch: true });
+      await waitForEvent(afterEvents, (event): event is AgentChatEventEnvelope =>
+        event.sessionId === newTurn.session.id && event.event.type === "status" && event.event.turnStatus === "started");
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: newTurn.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: newTurn.olderId, resolution: "cancelled" }),
+      }));
+      expect(afterEvents).toContainEqual(expect.objectContaining({
+        sessionId: newTurn.session.id,
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: newTurn.newerId, resolution: "cancelled" }),
+      }));
+
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
     });
   });
 });

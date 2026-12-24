@@ -213,6 +213,7 @@ final class ChatThreadEngineTests: XCTestCase {
     resumeKind: String? = nil,
     gap: Bool = false,
     pinned: [ChatThreadLiveEvent] = [],
+    pinnedAuthoritative: Bool = false,
     hasOlder: Bool? = false,
     tailStartOffset: Int? = nil
   ) -> ChatThreadIngest {
@@ -220,6 +221,7 @@ final class ChatThreadEngineTests: XCTestCase {
       sessionId: sessionId,
       events: events,
       pinnedEvents: pinned,
+      pinnedEventsAuthoritative: pinnedAuthoritative,
       resumed: resumed,
       resumeKind: resumeKind,
       gap: gap,
@@ -450,10 +452,161 @@ final class ChatThreadEngineTests: XCTestCase {
     let engine = makeEngine()
     await engine.ingest(snapshot(
       [user(100, "later", turn: "turn-1"), text(101, "still waiting", turn: "turn-1")],
-      pinned: [approval(5, item: "approval-1")]
+      pinned: [approval(5, item: "approval-1")],
+      hasOlder: true
     ))
     let frame = await engine.flush()
     XCTAssertEqual(frame?.pendingInputs.map(\.itemId), ["approval-1"])
+    // Older paging must start from the contiguous tail window floor (100),
+    // never from the pinned approval's much older sequence (5), or rows 6..99
+    // would be skipped.
+    let olderRequest = await engine.beginOlderHostRequest()
+    XCTAssertEqual(olderRequest, .beforeSequence(100))
+    // Once paging reaches the pinned approval, it stays open once without duplicating.
+    await engine.ingest(.olderPage(ChatThreadOlderPageInput(
+      sessionId: sessionId,
+      events: [approval(5, item: "approval-1"), text(99, "earlier", item: "msg-0", turn: "turn-1")],
+      hasMore: false,
+      startOffset: 0,
+      historyGeneration: 1,
+      sessionFound: true,
+      unavailable: false,
+      failureMessage: nil
+    )))
+    let pagedFrame = await engine.flush()
+    XCTAssertEqual(pagedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
+  }
+
+  func testSequenceResumeFromCachedLogRestoresPinnedApprovalWithoutHole() async {
+    let store = makeStore()
+    // First visit receives a truncated snapshot with an older pinned card.
+    // The pinned card stays in memory so ChatLogStore holds only [100, 101].
+    let first = makeEngine(store: store)
+    await first.ingest(snapshot(
+      [user(100, "later", turn: "turn-1"), text(101, "still waiting", turn: "turn-1")],
+      generation: 1,
+      pinned: [approval(5, item: "approval-1")],
+      hasOlder: true
+    ))
+    _ = await first.flush()
+    await first.flushPersistence()
+    let persisted = await storedSequences(store)
+    XCTAssertEqual(persisted, [100, 101])
+
+    // App relaunches / thread reopens from disk and resumes by sequence.
+    // The resumed ack carries pinnedEvents for pre-window open cards.
+    let reopened = makeEngine(store: store)
+    await reopened.loadCache()
+    let cachedFrame = await reopened.flush()
+    XCTAssertEqual(cachedFrame?.cacheOrigin, .disk)
+
+    await reopened.ingest(snapshot(
+      [],
+      generation: 1,
+      resumed: true,
+      resumeKind: "sequence",
+      pinned: [approval(5, item: "approval-1")],
+      hasOlder: nil
+    ))
+    let resumedFrame = await reopened.flush()
+    XCTAssertEqual(resumedFrame?.pendingInputs.map(\.itemId), ["approval-1"])
+    let olderRequest = await reopened.beginOlderHostRequest()
+    XCTAssertEqual(olderRequest, .beforeSequence(100))
+    await reopened.flushPersistence()
+    let persistedAfter = await storedSequences(store)
+    XCTAssertEqual(persistedAfter, [100, 101])
+  }
+
+  func testOldReceiptlessQuestionSweptWhenLaterTurnStartsUnlessHostClaimsIt() async {
+    let engine = makeEngine()
+    let oldQuestion = event(1, [
+      "type": "approval_request",
+      "itemId": "old-q-1",
+      "kind": "tool_call",
+      "requestKind": "structured_question",
+      "description": "Which route?",
+      "turnId": "turn-1",
+      "detail": [
+        "request": [
+          "requestId": "old-q-1",
+          "itemId": "old-q-1",
+          "source": "claude",
+          "kind": "question",
+          "blocking": true,
+          "turnId": "turn-1",
+          "questions": [
+            ["id": "q1", "question": "Which route?"],
+          ],
+        ],
+      ],
+    ])
+    await engine.ingest(snapshot([
+      oldQuestion,
+      event(2, ["type": "done", "status": "completed", "turnId": "turn-1"]),
+      status(3, "started", turn: "turn-2"),
+      text(4, "Moving on in turn 2", turn: "turn-2"),
+    ]))
+    let frame = await engine.flush()
+    XCTAssertEqual(frame?.pendingInputs.map(\.itemId), [])
+    XCTAssertEqual(frame?.snapshot.pendingInputQueue.resolved(hostPendingInputItemId: "old-q-1").map(\.itemId), ["old-q-1"])
+  }
+
+  func testMirroredSubagentCardSurvivesParentTurnStartAndAuthoritativeResumeReplacesStalePinned() async {
+    let engine = makeEngine()
+    let mirroredCard = event(1, [
+      "type": "approval_request",
+      "itemId": "mirrored-child-1",
+      "kind": "tool_call",
+      "requestKind": "structured_question",
+      "description": "Pick an option",
+      "detail": [
+        "request": [
+          "requestId": "mirrored-child-1",
+          "itemId": "mirrored-child-1",
+          "source": "claude",
+          "kind": "question",
+          "blocking": true,
+          "subagent": [
+            "key": "child-session-1",
+            "name": "Worker",
+            "background": true,
+          ],
+          "questions": [
+            ["id": "q1", "question": "Pick an option"],
+          ],
+        ],
+      ],
+    ])
+    await engine.ingest(snapshot([
+      mirroredCard,
+      status(2, "started", turn: "scout-turn-2"),
+      text(3, "Scout started a new turn", turn: "scout-turn-2"),
+    ]))
+    let frame = await engine.flush()
+    XCTAssertEqual(frame?.pendingInputs.map(\.itemId), ["mirrored-child-1"])
+
+    // Authoritative empty pinnedEvents on sequence resume clears a stale
+    // pre-window pinned card that was answered while offline.
+    await engine.ingest(snapshot(
+      [user(100, "later", turn: "turn-3")],
+      generation: 1,
+      pinned: [approval(5, item: "answered-offline")],
+      hasOlder: true
+    ))
+    let withPinned = await engine.flush()
+    XCTAssertEqual(withPinned?.pendingInputs.map(\.itemId), ["answered-offline"])
+
+    await engine.ingest(snapshot(
+      [],
+      generation: 1,
+      resumed: true,
+      resumeKind: "sequence",
+      pinned: [],
+      pinnedAuthoritative: true,
+      hasOlder: nil
+    ))
+    let afterResume = await engine.flush()
+    XCTAssertEqual(afterResume?.pendingInputs.map(\.itemId), [])
   }
 
   // MARK: - 8. Resolution for an approval not in the window

@@ -4,11 +4,15 @@ import {
   isOmittedHistoryRowNotice,
   readParentTranscriptPage,
   readTranscriptHistoryPage,
+  scanTranscriptPendingInputEnvelopesBeforeOffset,
   SEQUENCE_PROBE_MAX_ROW_BYTES,
 } from "../../../../desktop/src/main/services/chat/chatTranscriptHistoryPager";
 import { readHistoryFileSize, resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { turnAlignedSnapshotStart } from "../../../../desktop/src/shared/chatSnapshotBoundary";
-import { unresolvedApprovalRequestEnvelopes } from "../../../../desktop/src/shared/chatPendingInputRetention";
+import {
+  resolvePreWindowUnresolvedApprovals,
+  unresolvedApprovalRequestEnvelopes,
+} from "../../../../desktop/src/shared/chatPendingInputRetention";
 
 /**
  * Durable chat log reads for the `chatLogV2` sync protocol.
@@ -252,9 +256,19 @@ export async function readTurnAlignedTranscriptTail(args: {
   const windowEvents = events.slice(start);
   const tailStartOffset = offsets[start] ?? beforeOffset;
   const inWindow = new Set(windowEvents);
-  const pinnedEvents = start > 0
+  const preTailUnresolved = beforeOffset > 0
+    ? (await scanTranscriptPendingInputEnvelopesBeforeOffset({
+      transcriptPath: args.transcriptPath,
+      sessionId: args.sessionId,
+      beforeOffset,
+      ...(args.signal ? { signal: args.signal } : {}),
+    })).envelopes
+    : [];
+  const survivingPreTail = resolvePreWindowUnresolvedApprovals(preTailUnresolved, events);
+  const inTailPinned = start > 0
     ? unresolvedApprovalRequestEnvelopes(events).filter((envelope) => !inWindow.has(envelope))
     : [];
+  const pinnedEvents = [...survivingPreTail, ...inTailPinned];
   return {
     events: windowEvents,
     pinnedEvents,

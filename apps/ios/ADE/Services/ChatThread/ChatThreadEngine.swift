@@ -55,6 +55,11 @@ actor ChatThreadEngine {
   }
 
   var sequenced: [LogEntry] = []
+  /// Unresolved approval/question cards delivered via `pinnedEvents` from
+  /// before the contiguous `sequenced` tail window. Kept out of `sequenced`
+  /// and `ChatLogStore` so older paging (`sequenced.first?.sequence`) never
+  /// jumps across the gap between the pinned card and the tail window.
+  var pinned: [LogEntry] = []
   var unsequenced: [LogEntry] = []
   var unsequencedKeys: Set<String> = []
   /// Host stand-ins for rows too large to page (`chatThreadIsOmittedHistoryRowNotice`),
@@ -810,7 +815,14 @@ actor ChatThreadEngine {
 
   func rebuildTranscript() {
     subagentFilter.reset()
-    let entries = sequenced.map(\.envelope) + omittedRowNotices.map(\.envelope) + unsequenced.map(\.envelope)
+    let pinnedOutsideWindow = pinned.filter { entry in
+      guard let seq = entry.sequence, let floor = sequenced.first?.sequence else { return true }
+      return seq < floor
+    }
+    let entries = pinnedOutsideWindow.map(\.envelope)
+      + sequenced.map(\.envelope)
+      + omittedRowNotices.map(\.envelope)
+      + unsequenced.map(\.envelope)
     let admitted = subagentFilter.admit(entries) ?? []
     let mapped = admitted.map(makeWorkChatEnvelope(from:)).sorted(by: workChatEnvelopeOrderedBefore)
     transcript = pruneResolvedQueuedSteerEnvelopes(mergeWorkChatTranscripts(base: [], live: mapped))
@@ -1046,7 +1058,7 @@ actor ChatThreadEngine {
     let loadState: WorkChatTranscriptLoadState
     if let loadFailure, snapshot.timeline.isEmpty {
       loadState = .failed(loadFailure)
-    } else if sequenced.isEmpty && unsequenced.isEmpty && !hostSnapshotReceived && overlays.localEchoMessages.isEmpty,
+    } else if sequenced.isEmpty && pinned.isEmpty && unsequenced.isEmpty && !hostSnapshotReceived && overlays.localEchoMessages.isEmpty,
               kept == nil {
       loadState = .loading
     } else {
