@@ -1352,10 +1352,13 @@ import {
   DEVICE_PLACE_CLOUD_LINUX,
   DEVICE_PLACE_CLOUD_MAC,
   isDevicePickKind,
+  normalizeChatDevicePickHolds,
   normalizeChatDevicePicks,
   placeMachineKey,
+  type ChatDevicePickHolds,
   type ChatDevicePicks,
   type DevicePick,
+  type DevicePickHold,
   type DevicePickKind,
   isDevicePickScope,
   type DevicePickAskArgs,
@@ -3552,6 +3555,8 @@ type PersistedChatState = {
    * (`shared/devicePicks.ts`). Only a person writes it.
    */
   devicePicks?: ChatDevicePicks;
+  /** The person's No or brief closed hold per kind, kept across restarts so a saved wider pick can't bypass a No. */
+  devicePickHolds?: ChatDevicePickHolds;
   /** The chat's open "Where should iPhone work run?" cards: they outlive the brain that asked. */
   openDeviceCards?: PendingInputRequest[];
   /** The newest "iPhone work runs on …" line of each kind. */
@@ -7642,6 +7647,8 @@ type ManagedChatSession = {
   deviceSources?: ChatDeviceSources | null;
   /** See PersistedChatState.devicePicks. */
   devicePicks?: ChatDevicePicks | null;
+  /** See PersistedChatState.devicePickHolds. */
+  devicePickHolds?: ChatDevicePickHolds | null;
   /** See PersistedChatState.openDeviceCards, by item id. Holds a card until it is answered or closed, with or without a live waiter. */
   openDeviceCards: Map<string, PendingInputRequest>;
   /** See PersistedChatState.devicePickLines. */
@@ -28549,6 +28556,7 @@ export function createAgentChatService(args: {
       ...(managed.laneShareMoveFirstSend ? { laneShareMoveFirstSend: managed.laneShareMoveFirstSend } : {}),
       ...(managed.deviceSources && Object.keys(managed.deviceSources).length ? { deviceSources: managed.deviceSources } : {}),
       ...(managed.devicePicks && Object.keys(managed.devicePicks).length ? { devicePicks: managed.devicePicks } : {}),
+      ...(managed.devicePickHolds && Object.keys(managed.devicePickHolds).length ? { devicePickHolds: managed.devicePickHolds } : {}),
       ...(managed.openDeviceCards.size ? { openDeviceCards: [...managed.openDeviceCards.values()] } : {}),
       ...(managed.devicePickLines ? { devicePickLines: managed.devicePickLines } : {}),
       ...((): { remoteWork?: AgentChatRemoteWorkUse[] } => {
@@ -29608,6 +29616,10 @@ export function createAgentChatService(args: {
         ...((): { devicePicks?: ChatDevicePicks } => {
           const devicePicks = normalizeChatDevicePicks(record.devicePicks);
           return devicePicks ? { devicePicks } : {};
+        })(),
+        ...((): { devicePickHolds?: ChatDevicePickHolds } => {
+          const devicePickHolds = normalizeChatDevicePickHolds(record.devicePickHolds);
+          return devicePickHolds ? { devicePickHolds } : {};
         })(),
         ...((): { openDeviceCards?: PendingInputRequest[] } => {
           const cards = Array.isArray(record.openDeviceCards)
@@ -41140,6 +41152,7 @@ export function createAgentChatService(args: {
       laneShareMoveFirstSend: persisted?.laneShareMoveFirstSend ?? null,
       deviceSources: persisted?.deviceSources ?? null,
       devicePicks: persisted?.devicePicks ?? null,
+      devicePickHolds: persisted?.devicePickHolds ?? null,
       openDeviceCards: new Map(persisted?.openDeviceCards?.map((request) => [request.itemId ?? request.requestId, request])),
       devicePickLines: persisted?.devicePickLines,
       // What still waits in the queue was read when it was written.
@@ -112381,6 +112394,23 @@ ${schedule.prompt}`
     persistChatState(managed, { fsync: true });
   };
 
+  /** The person's active No or closed hold for one kind on this chat, across restarts. */
+  const getChatDevicePickHold = (sessionId: string, kind: DevicePickKind): DevicePickHold | null => {
+    const managed = managedSessions.get(sessionId);
+    return (managed ? managed.devicePickHolds : readPersistedStateReadOnly(sessionId)?.devicePickHolds)?.[kind] ?? null;
+  };
+
+  /** Persist (or, with null, clear) a No or closed hold for one chat across restarts. */
+  const setChatDevicePickHold = (sessionId: string, kind: DevicePickKind, hold: DevicePickHold | null): void => {
+    if (!isDevicePickKind(kind)) throw new Error("kind must be ios, android or mac.");
+    const managed = deviceSourcesSession(sessionId);
+    const next: ChatDevicePickHolds = { ...(managed.devicePickHolds ?? {}) };
+    if (hold) next[kind] = hold;
+    else delete next[kind];
+    managed.devicePickHolds = Object.keys(next).length ? next : null;
+    persistChatState(managed, { fsync: true });
+  };
+
   /**
    * The remote-work record saved in a chat's state file (empty when the file
    * has none), or null when there is no readable file: missing, unreadable or
@@ -113238,6 +113268,8 @@ ${schedule.prompt}`
     },
     getChatDevicePick,
     setChatDevicePick,
+    getChatDevicePickHold,
+    setChatDevicePickHold,
     closeStaleDeviceCards,
     openDeviceCards,
     getDevicePickLine,

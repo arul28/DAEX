@@ -52,6 +52,7 @@ import {
   sameDevicePlace,
   type DevicePickAskArgs,
   type DevicePickAskResult,
+  type DevicePickHold,
   type DevicePickKind,
   type DevicePickPanel,
   type DevicePickPlace,
@@ -138,6 +139,9 @@ export type DevicePickServiceDeps = {
     postLine(chatSessionId: string, card: AdeCardPayload): Promise<void>;
     /** The newest line this chat shows for one kind, read from the chat itself. Null when it has none. */
     lastLine(chatSessionId: string, kind: DevicePickKind): AdeCardPayload | null;
+    /** Persisted No / closed hold for this chat across restarts. */
+    holdOf?(chatSessionId: string, kind: DevicePickKind): DevicePickHold | null;
+    saveHold?(chatSessionId: string, kind: DevicePickKind, hold: DevicePickHold | null): void;
   };
   /** Saves a simulator model chosen on a restored card after a restart. */
   saveSimulatorModel?: ((line: ApplePlanSimulatorModel, modelId: string) => void) | null;
@@ -184,11 +188,41 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (map.size > 400) map.delete(map.keys().next().value!);
   };
 
-  const hold = (key: string, value: Hold) => remember(holds, key, value);
-  const heldAnswer = (key: string): Hold | null => {
-    const known = holds.get(key);
-    if (known && known.until <= now()) holds.delete(key);
-    return holds.get(key) ?? null;
+  const persistHold = (root: string, kind: DevicePickKind, value: DevicePickHold | null): void => {
+    try {
+      chats.saveHold?.(root, kind, value);
+    } catch (error) {
+      deps.warn("device_pick.hold_save_failed", { root, kind, error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const setHold = (root: string, kind: DevicePickKind, value: Hold): void => {
+    remember(holds, keyOf(root, kind), value);
+    persistHold(root, kind, { state: value.state, until: Number.isFinite(value.until) ? value.until : null });
+  };
+  const clearHold = (root: string, kind: DevicePickKind): void => {
+    const had = holds.delete(keyOf(root, kind));
+    if (had || chats.holdOf?.(root, kind)) persistHold(root, kind, null);
+  };
+  const heldAnswer = (root: string, kind: DevicePickKind): Hold | null => {
+    const key = keyOf(root, kind);
+    let known = holds.get(key) ?? null;
+    if (!known) {
+      const saved = chats.holdOf?.(root, kind) ?? null;
+      if (!saved) return null;
+      const until = saved.state === "no" ? Number.POSITIVE_INFINITY : (saved.until ?? 0);
+      if (until <= now()) {
+        persistHold(root, kind, null);
+        return null;
+      }
+      known = { state: saved.state, until, askers: new Map() };
+      remember(holds, key, known);
+      return known;
+    }
+    if (known.until <= now()) {
+      clearHold(root, kind);
+      return null;
+    }
+    return known;
   };
   const heldOutcome = (kind: DevicePickKind, state: Hold["state"]): { state: Hold["state"]; message: string } =>
     ({ state, message: state === "no" ? devicePickNoMessage(kind) : devicePickClosedMessage(kind) });
@@ -370,9 +404,9 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const key = keyOf(entry.root, entry.kind);
     open.delete(key);
     deps.track?.(outcome.state === "waiting" ? "closed" : outcome.state, entry.kind);
-    if (outcome.state === "no") hold(key, { state: "no", until: Number.POSITIVE_INFINITY, askers: entry.askers });
-    else if (outcome.state === "closed") hold(key, { state: "closed", until: now() + CLOSED_HOLD_MS, askers: entry.askers });
-    else holds.delete(key);
+    if (outcome.state === "no") setHold(entry.root, entry.kind, { state: "no", until: Number.POSITIVE_INFINITY, askers: entry.askers });
+    else if (outcome.state === "closed") setHold(entry.root, entry.kind, { state: "closed", until: now() + CLOSED_HOLD_MS, askers: entry.askers });
+    else clearHold(entry.root, entry.kind);
     for (const [chatSessionId, asker] of entry.askers) {
       // Still waiting in the turn that asked: it reads the answer itself. A turn
       // the person stopped, or that ended, left its command with nobody to read it.
@@ -392,7 +426,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   const ask = async (input: DevicePickAsk): Promise<AskOutcome> => {
     const root = store.rootOf(input.chatSessionId);
     const key = keyOf(root, input.kind);
-    const held = heldAnswer(key);
+    const held = heldAnswer(root, input.kind);
     if (held) return heldOutcome(input.kind, held.state);
     const requestChatInput = chats.requestChatInput;
     if (!requestChatInput) return { state: "closed", message: devicePickClosedMessage(input.kind) };
@@ -464,7 +498,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const target = normalizeDevicePlace(input.target, store.selfKey()) ?? input.target;
     const root = store.rootOf(chatSessionId);
     const key = keyOf(root, kind);
-    const held = heldAnswer(key);
+    const held = heldAnswer(root, kind);
     const activeAsk = open.get(key) ?? null;
     const restoredCard = activeAsk ? null : openCard(root, kind);
     const pick = store.resolve(input);
@@ -688,19 +722,21 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       if (before) {
         store.save(target, { place: before.place, label: before.label, price: "price" in before && typeof before.price === "string" ? before.price : null }, "chat", "device-picker");
       }
+      clearHold(root, args.kind);
       const stays = store.resolve(target);
       if (stays) noteUse(target, stays, { inPlace: true, ...(before ? { next: { label: pick.label, scope: args.scope } } : {}) });
       deps.track?.("changed", args.kind);
       return await panel(args.sessionId, args.kind);
     }
-    const held = heldAnswer(key);
-    holds.delete(key);
+    const held = heldAnswer(root, args.kind);
     // An open card asks this same question: this is its answer.
     const card = openCard(root, args.kind);
     if (card?.card.options.some((option) => option.id === chosen.option.id && !option.unavailable)) {
       await chats.answerCard(root, card.itemId, answersFor(chosen.option, args.scope));
+      clearHold(root, args.kind);
     } else {
       const saved = store.save(target, pick, args.scope, "device-picker");
+      clearHold(root, args.kind);
       noteUse(target, saved, { inPlace: true });
       const active = open.get(key);
       if (active?.close) {
@@ -723,7 +759,10 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
   /** `daex devices ask`: the saved pick, or a card. `change` asks for another place, once until the person writes. */
   const askNow = async ({ sessionId, kind, change, why }: DevicePickAskArgs): Promise<DevicePickAskResult> => {
     const target = targetOf(sessionId, kind);
-    const key = keyOf(store.rootOf(sessionId), kind);
+    const root = store.rootOf(sessionId);
+    const key = keyOf(root, kind);
+    const held = heldAnswer(root, kind);
+    if (held) return heldOutcome(kind, held.state);
     const before = store.resolve(target);
     const answer = (pick: ResolvedDevicePick, message: string): DevicePickAskResult =>
       ({ state: "picked", message, pick: { place: pick.place, label: pick.label, scope: pick.scope } });
@@ -749,21 +788,24 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
           : kind === "ios" ? DEVICE_PLACE_CLOUD_IPHONE : DEVICE_PLACE_CLOUD_LINUX;
     if (!place) return;
     const target = targetOf(sessionId, kind);
+    const root = store.rootOf(sessionId);
+    const card = openCard(root, kind);
     const before = store.resolve(target) ?? lastUsed(sessionId, kind);
-    if (before && sameDevicePlace(before.place, place)) return;
+    if (before && sameDevicePlace(before.place, place) && !card) {
+      clearHold(root, kind);
+      return;
+    }
     // Their open card asks the same: a free place they switch to is its answer. A paid one still shows its price.
-    const card = openCard(store.rootOf(sessionId), kind);
     const asked = card?.card.options.find((option) => sameDevicePlace(option.place ?? "", place) && !option.unavailable && !option.requiresSpendConsent);
     if (card && asked) {
-      void chats.answerCard(store.rootOf(sessionId), card.itemId, answersFor(asked, "chat"))
+      void chats.answerCard(root, card.itemId, answersFor(asked, "chat"))
         .catch((error: unknown) => deps.warn("device_pick.switch_answer_failed", { error: error instanceof Error ? error.message : String(error) }));
       return;
     }
     const label = source.kind === "machine" ? source.machineName : CLOUD_PLACE_LABEL[place] ?? "this computer";
     const saved = store.save(target, { place, label, price: null }, "chat", "device-picker");
-    const root = store.rootOf(sessionId);
     const key = keyOf(root, kind);
-    holds.delete(key);
+    clearHold(root, kind);
     const paidOnCard = card?.card.options.some((option) => sameDevicePlace(option.place ?? "", place) && option.requiresSpendConsent) ?? false;
     const active = paidOnCard ? null : open.get(key) ?? null;
     if (active?.close) active.close(saved);
@@ -813,8 +855,8 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const named: Array<() => void> = [];
     for (const kind of DEVICE_PICK_KINDS) {
       const key = keyOf(root, kind);
-      const held = heldAnswer(key);
-      holds.delete(key);
+      const held = heldAnswer(root, kind);
+      clearHold(root, kind);
       settled.delete(key);
       const card = openCard(root, kind);
       if (card) {
@@ -859,15 +901,19 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const where = card?.where;
     if (!card || !where) return;
     const asker = where.askerChatId ?? sessionId;
-    const root = store.rootOf(asker);
+    const root = store.rootOf(sessionId);
     const key = keyOf(root, where.kind);
-    const target: DevicePickTarget = { kind: where.kind, chatSessionId: asker, laneId: chats.laneOf(asker) };
+    const target: DevicePickTarget = {
+      kind: where.kind,
+      chatSessionId: store.rootOf(asker) === root ? asker : root,
+      laneId: chats.laneOf(asker) ?? chats.laneOf(root),
+    };
     const cardPlaces = card.options
       .filter((option): option is ApplePlanCardOption & { place: DevicePlaceId } => Boolean(option.place))
       .map((option) => ({ place: option.place, priceKey: option.priceKey ?? null, option }));
     if (answers === "no" || answers === "closed") {
       if (cardPlaces.length) remember(lastAsked, key, { places: cardPlaces, at: now(), laneId: target.laneId });
-      hold(key, { state: answers, until: answers === "no" ? Number.POSITIVE_INFINITY : now() + CLOSED_HOLD_MS, askers: new Map() });
+      setHold(root, where.kind, { state: answers, until: answers === "no" ? Number.POSITIVE_INFINITY : now() + CLOSED_HOLD_MS, askers: new Map() });
       if (chats.canTell(asker)) {
         if (answers === "no") chats.tell(asker, devicePickNoMessage(where.kind));
         else chats.note(asker, devicePickClosedMessage(where.kind));
@@ -890,6 +936,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       deps.saveSimulatorModel?.(card.simulatorModel, firstAnswer(answers, APPLE_PLAN_SIM_MODEL_QUESTION_ID));
     }
     const pick = savePick(target, { place: option.place, priceKey: option.priceKey ?? null, option }, scopeOf(answers, card));
+    clearHold(root, where.kind);
     noteUse(target, pick, { fresh: true });
     if (chats.canTell(asker)) chats.tell(asker, devicePickPickedMessage(pick, where.kind, null));
   };

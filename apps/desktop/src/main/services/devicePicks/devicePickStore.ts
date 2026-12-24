@@ -2,10 +2,11 @@
  * Where a person's device picks are kept, and which one covers a chat
  * (`shared/devicePicks.ts`).
  *
- * Nearest first: the chat, the chats that started it (a helper follows its
- * parent), its lane, those chats' lanes, the project, then everywhere. Only a
- * person writes: every save comes from a card answer, the Change panel or the
- * person's own message, never from an agent's call.
+ * Root-first: the conversation the person talks to governs its helpers, so
+ * resolution checks chat picks from root down, then lane picks from the root
+ * chat's lane down (matching where `save` writes), then project, then
+ * everywhere. Only a person writes: every save comes from a card answer, the
+ * Change panel or the person's own message, never from an agent's call.
  */
 import type { ApplePlanPrefSlot, ApplePlanWriterKind } from "../../../shared/applePlan";
 import {
@@ -62,8 +63,9 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
 
   const rootOf = (chatSessionId: string): string => chainOf(chatSessionId).at(-1) ?? chatSessionId;
 
+  /** Root conversation's lane first, down to this chat/lane so helpers follow their parent conversation's lane pick. */
   const lanesOf = (chain: readonly string[], laneId: string | null): string[] => [...new Set(
-    [laneId?.trim() || null, ...chain.map((id) => deps.chats.laneOf(id))].filter((id): id is string => Boolean(id)),
+    [...[...chain].reverse().map((id) => deps.chats.laneOf(id)), laneId?.trim() || null].filter((id): id is string => Boolean(id)),
   )];
 
   /** The pick as this computer reads it; one that names nothing it knows is no pick. */
@@ -80,7 +82,7 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
 
   const resolve = ({ kind, chatSessionId, laneId }: DevicePickTarget): ResolvedDevicePick | null => {
     const chain = chainOf(chatSessionId);
-    for (const id of chain) {
+    for (const id of [...chain].reverse()) {
       const pick = asRead(deps.chats.pickOf(id, kind), "chat");
       if (pick) return pick;
     }
@@ -128,7 +130,8 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     const kept: DevicePick = { ...pick, place: pick.place === DEVICE_PLACE_HERE && self ? machinePlace(self) : pick.place, at };
     const chain = chainOf(chatSessionId);
     const root = chain.at(-1) ?? null;
-    const lane = (root ? deps.chats.laneOf(root) : null) ?? laneId?.trim() ?? null;
+    const lanes = lanesOf(chain, laneId);
+    const lane = lanes[0] ?? null;
     const reach = scopesFor(target);
     if (scope === "chat" && !reach.includes("chat")) {
       throw new Error("This session can’t keep a chat-only pick.");
@@ -152,9 +155,8 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     if (!options.keepChat) {
       for (const id of chain) if (deps.chats.pickOf(id, kind)) deps.chats.savePick(id, kind, null);
     }
-    if (deps.hasProjectStore) {
-      const nearerLanes = lanesOf(chain, laneId).filter((id) => to !== "lane" || id !== lane);
-      for (const id of nearerLanes) if (saved(id, kind)) deps.prefs.clearPreference({ ...prefs, laneId: id }, { writer });
+    if (deps.hasProjectStore && to !== "lane") {
+      for (const id of lanes) if (saved(id, kind)) deps.prefs.clearPreference({ ...prefs, laneId: id }, { writer });
       if (to === "everywhere" && saved(null, kind)) deps.prefs.clearPreference({ ...prefs, laneId: null }, { writer });
     }
     return { ...kept, place: pick.place, scope: to };

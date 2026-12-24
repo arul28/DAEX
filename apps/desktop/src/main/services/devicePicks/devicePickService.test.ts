@@ -18,13 +18,14 @@ import {
   applePlanPriceKey,
   readApplePlanCard,
 } from "../../../shared/applePlan";
-import type { DevicePick, DevicePickKind } from "../../../shared/devicePicks";
+import type { DevicePick, DevicePickHold, DevicePickKind } from "../../../shared/devicePicks";
 import type { PendingInputRequest } from "../../../shared/types/chat";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { createApplePlanResolver } from "../apple/applePlanResolver";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
+import { createDevicePicks } from "./devicePickRuntime";
 import { createDevicePickService, type DevicePickServiceDeps, type WherePlace } from "./devicePickService";
 import { createDevicePickStore } from "./devicePickStore";
 
@@ -47,17 +48,19 @@ type Card = { chat: string; itemId: string; request: PendingInputRequest; answer
 let projects = 0;
 /** One project: `main` in lane `L1` with `helper` under it, `next` in the same lane, `far` in lane `L2`. */
 function setUp(options: {
-  restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; account: Map<DevicePickKind, DevicePick> };
+  restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; chatHolds?: Map<string, DevicePickHold>; account: Map<DevicePickKind, DevicePick> };
   saveSimulatorModel?: DevicePickServiceDeps["saveSimulatorModel"];
   canSavePick?: (id: string) => boolean;
   canTell?: (id: string) => boolean;
   failEverywhereWrite?: boolean;
+  lanes?: Record<string, string>;
 } = {}) {
   const old = options.restartOf;
   const projectId = old?.projectId ?? `picks-${++projects}`;
-  const chatPicks = old?.chatPicks ?? new Map<string, DevicePick>();
-  const account = old?.account ?? new Map<DevicePickKind, DevicePick>();
-  const lane: Record<string, string> = { main: "L1", helper: "L1", next: "L1", far: "L2" };
+  const chatPicks = new Map<string, DevicePick>(old?.chatPicks);
+  const chatHolds = new Map<string, DevicePickHold>(old?.chatHolds);
+  const account = new Map<DevicePickKind, DevicePick>(old?.account);
+  const lane: Record<string, string> = { main: "L1", helper: "L1", next: "L1", far: "L2", ...options.lanes };
   const turns = new Map<string, string>([["main", "t1"], ["helper", "t1"], ["next", "t1"], ["far", "t1"]]);
   const automations = new Set<string>();
   const cards: Card[] = [];
@@ -129,6 +132,8 @@ function setUp(options: {
       isAutomationRun: async (id) => automations.has(id),
       postLine: async (id, card) => { lines.set(`${id}:${card.cardId}`, card); },
       lastLine: () => null,
+      holdOf: (id, kind) => chatHolds.get(`${id}:${kind}`) ?? null,
+      saveHold: (id, kind, hold) => { if (hold) chatHolds.set(`${id}:${kind}`, hold); else chatHolds.delete(`${id}:${kind}`); },
     },
     warn: () => {},
   };
@@ -141,7 +146,7 @@ function setUp(options: {
     await vi.waitFor(() => expect(open(chat)).toHaveLength(1), { timeout: 5_000, interval: 2 });
     return open(chat)[0]!;
   };
-  return { projectId, chatPicks, account, service, store, use, card, open, cards, told, notes, lines, turns, automations, state };
+  return { projectId, chatPicks, chatHolds, account, service, store, use, card, open, cards, told, notes, lines, turns, automations, state };
 }
 
 const pick = (id: string, scope: string, paid = false): Record<string, string[]> => ({
@@ -387,5 +392,75 @@ describe("the person's device pick", () => {
     await expect(afterRestart.service.host.answerAfterRestart("main", restoredReq, {})).rejects.toThrow(/Pick one of the places/);
     await afterRestart.service.host.answerAfterRestart("main", restoredReq, { ...pick("local-mac", "chat"), [APPLE_PLAN_SIM_MODEL_QUESTION_ID]: [PRO.identifier] });
     expect(savedModels).toEqual([PRO.identifier]);
+  });
+
+  it("persists No across restarts over wider picks, keeps root-lane precedence for cross-lane helpers, and inherits parent picks for tracked CLI helpers", async () => {
+    // 1. A No hold survives a restart and blocks even when a wider lane pick exists, until the person writes again.
+    const beforeRestart = setUp();
+    beforeRestart.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+    const ask = beforeRestart.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode outdated" });
+    await (await beforeRestart.card()).answer(null);
+    await expect(ask).resolves.toMatchObject({ state: "no" });
+    const afterRestart = setUp({ restartOf: beforeRestart });
+    await expect(afterRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
+    await expect(afterRestart.use("helper", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
+    await expect(afterRestart.service.host.askNow({ sessionId: "main", kind: "ios" })).resolves.toMatchObject({ state: "no" });
+    afterRestart.service.host.personChose({ sessionId: "main", kind: "ios", source: { kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" } });
+    await expect(afterRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
+    // Re-test clearing via a person message after restart.
+    const afterRestart2 = setUp({ restartOf: beforeRestart });
+    afterRestart2.service.host.onPersonMessage("main", "ok try again");
+    const afterWriteRestart = setUp({ restartOf: afterRestart2 });
+    await expect(afterWriteRestart.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
+
+    // 2. A helper in another lane follows its root conversation's lane pick, not its own lane's older pick.
+    const crossLane = setUp({ lanes: { main: "L1", helper: "L2" } });
+    crossLane.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+    crossLane.store.save({ kind: "ios", chatSessionId: "far", laneId: "L2" }, { place: "cloud-iphone", label: "DAEX Cloud iPhone", price: null }, "lane", "device-picker");
+    expect(crossLane.service.resolve({ kind: "ios", chatSessionId: "helper", laneId: "L2" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
+    await expect(crossLane.use("helper", "cloud-iphone")).resolves.toBe("device_pick_elsewhere");
+
+    // 3. A tracked CLI helper inherits its parent chat's pick via session.orchestrationParentSessionId even when chat state has no entry for the CLI helper.
+    const parentPicks = new Map<string, DevicePick>([
+      ["main:ios", { place: `machine:${STUDIO}`, label: "Mac Studio", price: null, at: new Date().toISOString() }],
+    ]);
+    const sessions: Record<string, { laneId: string; toolType: string; orchestrationParentSessionId?: string }> = {
+      main: { laneId: "L1", toolType: "claude-chat" },
+      "cli-helper": { laneId: "L1", toolType: "claude-cli", orchestrationParentSessionId: "main" },
+    };
+    const runtime = createDevicePicks({
+      projectId: `runtime-cli-${++projects}`,
+      db,
+      chats: {
+        getSessionOrchestrationParentId: () => null,
+        getChatDevicePick: (id: string, kind: DevicePickKind) => parentPicks.get(`${id}:${kind}`) ?? null,
+        setChatDevicePick: (id: string, kind: DevicePickKind, value: DevicePick | null) => { if (value) parentPicks.set(`${id}:${kind}`, value); else parentPicks.delete(`${id}:${kind}`); },
+        getChatDevicePickHold: () => null,
+        setChatDevicePickHold: () => {},
+        closeStaleDeviceCards: () => {},
+        openDeviceCards: () => [],
+        respondToDaexCard: async () => ({}),
+        tellAgentAnswer: () => {},
+        queueAgentNote: () => {},
+        getActiveTurnId: () => null,
+        getSessionSummary: async () => null,
+        emitAdeCard: async () => {},
+        getDevicePickLine: () => null,
+        setDevicePickHost: () => {},
+      } as unknown as Parameters<typeof createDevicePicks>[0]["chats"],
+      session: (id) => sessions[id] ?? null,
+      requestChatInput: null,
+      accountSettings: null,
+      selfKey: () => SELF,
+      computers: async () => [],
+      cloudStatus: async () => null,
+      ownCloud: async () => ({ linux: null, mac: null }),
+      androidHere: async () => null,
+      iphonePlaces: async () => [],
+      analytics: null,
+      warn: () => {},
+    });
+    expect(runtime.resolve({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "chat" });
+    await expect(runtime.authorize({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1", target: "here" })).rejects.toThrow(new RegExp(`--machine ${STUDIO}`));
   });
 });

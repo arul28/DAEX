@@ -169,6 +169,40 @@ export function normalizeChatDevicePicks(value: unknown): ChatDevicePicks | unde
   return Object.keys(out).length ? out : undefined;
 }
 
+/** A person's No (until they write again) or closed card (briefly), kept with the chat across restarts. */
+export type DevicePickHold = {
+  state: "no" | "closed";
+  /** Epoch ms when a closed hold expires; null for No (holds until the person writes again). */
+  until: number | null;
+};
+
+export type ChatDevicePickHolds = Partial<Record<DevicePickKind, DevicePickHold>>;
+
+export function readDevicePickHold(value: unknown): DevicePickHold | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (raw.state !== "no" && raw.state !== "closed") return null;
+  const until = raw.state === "no"
+    ? null
+    : typeof raw.until === "number" && Number.isFinite(raw.until)
+      ? raw.until
+      : null;
+  if (raw.state === "closed" && until === null) return null;
+  return { state: raw.state, until };
+}
+
+/** A chat's stored device-pick holds read back: unknown kinds and broken entries are dropped. */
+export function normalizeChatDevicePickHolds(value: unknown): ChatDevicePickHolds | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: ChatDevicePickHolds = {};
+  for (const [kind, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!isDevicePickKind(kind)) continue;
+    const hold = readDevicePickHold(entry);
+    if (hold) out[kind] = hold;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** The words in a price key ("5 credits/min"), or null when it names no price. */
 export function devicePickPriceWords(key: string | null | undefined): string | null {
   return key?.split("|").slice(2).join("|").trim() || null;

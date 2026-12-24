@@ -19,7 +19,7 @@ import { createDevicePickService, type DevicePickService, type WherePlace } from
 import { createDevicePickStore } from "./devicePickStore";
 
 type ChatService = Pick<ReturnType<typeof createAgentChatService>,
-  | "getSessionOrchestrationParentId" | "getChatDevicePick" | "setChatDevicePick" | "closeStaleDeviceCards"
+  | "getSessionOrchestrationParentId" | "getChatDevicePick" | "setChatDevicePick" | "getChatDevicePickHold" | "setChatDevicePickHold" | "closeStaleDeviceCards"
   | "openDeviceCards" | "respondToDaexCard" | "tellAgentAnswer" | "queueAgentNote" | "getActiveTurnId"
   | "getSessionSummary" | "emitAdeCard" | "getDevicePickLine" | "setDevicePickHost">;
 
@@ -27,7 +27,7 @@ type DevicePickRuntimeHost = {
   projectId: string;
   db: ApplePlanPrefsDb | null;
   chats: ChatService | null;
-  session: (sessionId: string) => { laneId?: string | null; toolType?: string | null } | null;
+  session: (sessionId: string) => { laneId?: string | null; toolType?: string | null; orchestrationParentSessionId?: string | null } | null;
   requestChatInput: CardRequestChatInput | null;
   accountSettings: { get(scope: string, key: string): unknown; set(scope: string, key: string, value: unknown): boolean; remove(scope: string, key: string): boolean } | null;
   /** This computer's account key. */
@@ -77,7 +77,9 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
       : null,
     chats: {
       parentOf: (sessionId) => {
-        const parent = chats?.getSessionOrchestrationParentId(sessionId) ?? null;
+        const parent = chats?.getSessionOrchestrationParentId(sessionId)?.trim()
+          || host.session(sessionId)?.orchestrationParentSessionId?.trim()
+          || null;
         // Its starter can be on another computer: the card then shows in this chat.
         return parent && host.session(parent) ? parent : null;
       },
@@ -178,6 +180,10 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
         if (isChatHere(sessionId)) await chats!.emitAdeCard({ sessionId, card });
       },
       lastLine: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getDevicePickLine(sessionId, kind) : null),
+      holdOf: (sessionId, kind) => (isChatHere(sessionId) ? chats!.getChatDevicePickHold(sessionId, kind) : null),
+      saveHold: (sessionId, kind, hold) => {
+        if (isChatHere(sessionId)) chats!.setChatDevicePickHold(sessionId, kind, hold);
+      },
     },
     saveSimulatorModel: (line, modelId) => saveSimulatorModelPick({ prefs, projectId: host.projectId, line, modelId }),
     track: (action: keyof typeof OUTCOME, kind: DevicePickKind) => captureFeatureUsedAnalytics({
