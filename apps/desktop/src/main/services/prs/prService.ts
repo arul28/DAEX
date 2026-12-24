@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { supportsPullRequests } from "../../../shared/codeHost";
 import { codedError } from "../../../shared/codedError";
-import { readLocalProjectOrigin } from "../projects/projectRepoOrigin";
+import { inspectLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import type {
   AgentChatSessionSummary,
   BranchPullRequest,
@@ -9351,9 +9351,13 @@ export function createPrService({
     // Local-only, DAEX-hosted and non-GitHub remotes fail fast, before
     // `adoptWorktreeBranch` or `git push`. Git itself answers when the config
     // file alone can't (an include, a per-worktree config, an SSH alias).
+    // Without an answer from Git, the person is asked to try again.
     if (recorded.worktreePath && fs.existsSync(path.join(recorded.worktreePath, ".git"))) {
-      const originUrl = await readLocalProjectOrigin(recorded.worktreePath, logger);
-      if (!supportsPullRequests(originUrl)) {
+      const origin = await inspectLocalProjectOrigin(recorded.worktreePath, logger);
+      if (!supportsPullRequests(origin.url)) {
+        if (origin.unknown) {
+          throw markExpected(codedError(`${BRAND.NAME} could not read this project's Git address. Try again.`, "git_address_unreadable"), "environment");
+        }
         const currentBranch = branchNameFromRef(recorded.branchRef) || recorded.name;
         throw markExpected(
           codedError(
