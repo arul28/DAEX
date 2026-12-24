@@ -1312,9 +1312,24 @@ final class CloudAtRestStore: ObservableObject {
   }
 
   /// The pull requests saved for one lane: under this computer's key, else
-  /// under the key of the lane's other computer (a replaced one).
-  func lanePrs(machineKey: String, laneId: String) -> [CloudLanePr] {
-    (lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.prs ?? []
+  /// under the key of the lane's other computer (a replaced one), plus any
+  /// pull request on another lane that explicitly links `sessionId`.
+  func lanePrs(machineKey: String, laneId: String, sessionId: String? = nil) -> [CloudLanePr] {
+    var result = (lane(machineKey: machineKey, laneId: laneId) ?? lane(machineKey: nil, laneId: laneId))?.prs ?? []
+    guard let sessionId = nonEmptyTrimmed(sessionId) else { return result }
+    var seen = Set(result.map { "\($0.repoOwner.lowercased())/\($0.repoName.lowercased())#\($0.number)" })
+    for overview in overviews.values {
+      for other in overview.lanes where other.laneId != laneId {
+        guard let prs = other.prs else { continue }
+        for pr in prs where pr.crossLaneChatSessionIds?.contains(sessionId) == true {
+          let key = "\(pr.repoOwner.lowercased())/\(pr.repoName.lowercased())#\(pr.number)"
+          if seen.insert(key).inserted {
+            result.append(pr)
+          }
+        }
+      }
+    }
+    return result
   }
 
   /// The branch one lane is on: the one its computer saved beside its pull

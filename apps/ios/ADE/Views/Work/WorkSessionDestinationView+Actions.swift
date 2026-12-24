@@ -2271,7 +2271,10 @@ extension WorkSessionDestinationContent {
           savedCloudCopyAccountKey != nil,
           let shown = lanePrTag, shown.githubUrl == asked.githubUrl
     else { return }
-    let fresh = workChatLanePrTag(shown, updatedFrom: detail.pull)
+    let candidate = workChatLanePrTag(shown, updatedFrom: detail.pull)
+    // Never let an older in-flight GitHub read overwrite a newer state or undo a merge.
+    guard !workChatPrTagIsNewer(shown, than: candidate) else { return }
+    let fresh = candidate
     if lanePrTag != fresh { lanePrTag = fresh }
     // The rows the tag came from say the same, or the next list puts it back.
     if var row = laneOpenPr, row.githubPrNumber == fresh.githubPrNumber, row.state != fresh.state {
@@ -2889,7 +2892,7 @@ struct WorkSavedLanePrs: Hashable {
     let store = CloudAtRestStore.shared
     let laneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
     return WorkSavedLanePrs(
-      prs: store.lanePrs(machineKey: accountKey, laneId: laneId),
+      prs: store.lanePrs(machineKey: accountKey, laneId: laneId, sessionId: sessionId),
       laneBranch: store.laneBranch(machineKey: accountKey, laneId: laneId) ?? lane?.branchRef,
       sessionId: sessionId
     )

@@ -36,6 +36,7 @@ import { GitHubStackBadge } from "../prs/shared/GitHubStackBadge";
 import { PrWatchPill } from "./PrWatchPill";
 import { withChatPin } from "./chatMachinePin";
 import { useMachineEntryForBinding } from "../../state/crossMachineLanes";
+import { useTabCopyPin } from "../../state/repositoryScope";
 import { restingPr } from "../../state/savedPullRequests";
 import { useElementOffScreen } from "../../lib/parkedSurface";
 import { keepEmptyArray, orKeepEmptyArray } from "../../lib/stableIdentity";
@@ -202,7 +203,9 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   // answers, while it is offline or its live read fails, the header shows these.
   const pinMachine = useMachineEntryForBinding(runtimePin);
   // The tab's own machine has its connection state elsewhere; its slice can lag.
+  const tabCopyPin = useTabCopyPin();
   const pinMachineOnline = foreignPin ? pinMachine?.online ?? null : null;
+  const tabRemoteResting = scope.isActiveBinding && scope.isRemote && (tabCopyPin == null || pinMachine?.online === false);
   const useSavedRows = liveRead === "failed" || (liveRead === "pending" && pinMachine?.online === false);
   const savedPinPrs = useSavedRows ? pinMachine?.prs ?? null : null;
   const savedPr = useMemo(
@@ -214,7 +217,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   // Nobody but GitHub can say what became of an open pull request while its
   // computer rests: one small read a minute with the account's own sign-in,
   // only while this header is on screen. It wakes nothing.
-  const prRests = knownPr != null && (!liveLinkedPr || pinMachineOnline === false);
+  const prRests = knownPr != null && (!liveLinkedPr || pinMachineOnline === false || tabRemoteResting);
   const readsGithub = prRests && (knownPr.state === "open" || knownPr.state === "draft");
   const [toolbarElement, setToolbarElement] = useState<HTMLDivElement | null>(null);
   const toolbarOffScreen = useElementOffScreen(toolbarElement);
