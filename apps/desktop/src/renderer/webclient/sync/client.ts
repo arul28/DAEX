@@ -1055,16 +1055,26 @@ export class AdeSyncClient {
     return await promise;
   }
 
-  subscribeChat(sessionId: string, opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> = {}, handlers: ChatHandlers = {}): () => void {
+  /**
+   * `firstMaxBytes`: the size of the snapshot this call asks for, when a history read right after it brings the rows.
+   * A subscribe that goes out later (after a reconnect) has no such read, so it asks for `maxBytes`.
+   * `fromStart`: ask for a snapshot, and do not continue after the last row that came in.
+   */
+  subscribeChat(
+    sessionId: string,
+    opts: Omit<SyncChatSubscribePayload, "sessionId" | "sinceSeq"> & { firstMaxBytes?: number; fromStart?: boolean } = {},
+    handlers: ChatHandlers = {},
+  ): () => void {
     const existing = this.chatSubscriptions.get(sessionId);
+    const { firstMaxBytes, fromStart, ...payload } = opts;
     const subscription: ChatSubscription = {
-      payload: { ...opts, sessionId },
+      payload: { ...payload, sessionId },
       handlers,
-      sinceSeq: existing?.sinceSeq ?? null,
+      sinceSeq: fromStart ? null : existing?.sinceSeq ?? null,
       bindsActiveProject: opts.projectId == null && opts.chatScope !== "personal" && opts.chatScope !== "bot",
     };
     this.chatSubscriptions.set(sessionId, subscription);
-    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription);
+    if (!this.streamSubscriptionsPaused) this.sendChatSubscribe(subscription, false, firstMaxBytes);
     return () => this.unsubscribeChat(sessionId);
   }
 
@@ -2004,7 +2014,7 @@ export class AdeSyncClient {
     else pending.reject(new AdeSyncError(payload.message ?? "Project switch failed.", "project_switch_failed", payload));
   }
 
-  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false): void {
+  private sendChatSubscribe(subscription: ChatSubscription, throwOnFailure = false, maxBytes = subscription.payload.maxBytes): void {
     if (!this.connection.isConnected()) return;
     try {
       this.connection.send({
@@ -2014,6 +2024,7 @@ export class AdeSyncClient {
           : subscription.payload.projectId ?? null,
         payload: {
           ...subscription.payload,
+          ...(maxBytes != null ? { maxBytes } : {}),
           ...(subscription.sinceSeq != null ? { sinceSeq: subscription.sinceSeq } : {}),
         },
       });

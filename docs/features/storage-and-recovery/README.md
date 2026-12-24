@@ -430,7 +430,7 @@ Removing it costs one counted read per resource; a damaged file is recreated.
 
 ### Lane lifecycle rules
 
-Project → Disk space → Rules (`laneCleanup` in `local.yaml`,
+Project → Disk space → Rules (`laneCleanup` in this computer's `local.yaml`,
 `resolveLaneCleanupPolicy` in `shared/laneCleanup.ts`, all in days):
 `archiveIdleAfterDays` (off by default), `freeUpSpaceAfterDays` (14) with
 `freeUpSpaceMode` (Ask me / Automatically), `deleteArchivedAfterDays` (off;

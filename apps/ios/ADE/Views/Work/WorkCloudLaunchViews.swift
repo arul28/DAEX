@@ -100,21 +100,33 @@ func workCloudLaunchStatusLine(_ entry: AccountCloudLaunchStore.Entry, providerL
   }()
   if entry.isLane {
     if record?.reachedRunning == true { return "Lane ready" }
-    return steps.computer == .done ? "Checking out the branch" : startingWords
+    if steps.computer != .done { return startingWords }
+    return steps.repo == .done && steps.setupPending ? workCloudLaunchSetupActiveLabel : "Checking out the branch"
   }
   if record?.sessionId != nil || steps.send == .done { return "Opening the chat" }
   if steps.computer != .done { return startingWords }
   if steps.repo != .done { return "Cloning the repo" }
+  if steps.setupPending { return workCloudLaunchSetupActiveLabel }
   return "Starting the agent"
+}
+
+/// The lane setup's words, as a launch on your own computer names the same stage.
+private let workCloudLaunchSetupLabel = chatLaunchStageLabel(.environment, kind: .chat, templateName: nil)
+private let workCloudLaunchSetupActiveLabel = chatLaunchStageActiveLabel(.environment, kind: .chat, templateName: nil)
+
+private extension CloudSetupStepStates {
+  /// The lane's setup is next or running.
+  var setupPending: Bool { setup == .todo || setup == .running }
 }
 
 /// The launch's steps as the segmented rail a launching row draws.
 func workCloudLaunchRail(_ entry: AccountCloudLaunchStore.Entry) -> [ChatLaunchRailSegment] {
   let steps = workCloudLaunchSteps(entry)
   let laneReady = entry.record?.reachedRunning == true
+  let setup = steps.setup.map { [("setup", $0)] } ?? []
   let states: [(String, CloudSetupStepState)] = entry.isLane
-    ? [("computer", steps.computer), ("repo", steps.repo), ("lane", laneReady ? .done : steps.send)]
-    : [("computer", steps.computer), ("repo", steps.repo), ("signIn", steps.signIn), ("send", steps.send)]
+    ? [("computer", steps.computer), ("repo", steps.repo)] + setup + [("lane", laneReady ? .done : steps.send)]
+    : [("computer", steps.computer), ("repo", steps.repo), ("signIn", steps.signIn)] + setup + [("send", steps.send)]
   return states.map { id, state in
     let status = workCloudStageStatus(state)
     return ChatLaunchRailSegment(id: id, status: status, fill: chatLaunchRailFill(status: status, percent: nil))
@@ -572,6 +584,7 @@ struct WorkCloudLaunchSetupCard: View {
   @Environment(\.scenePhase) private var scenePhase
   @State private var busy: String?
   @State private var cancelError: String?
+  @State private var startAnywayError: String?
   @State private var cancelConfirmationPresented = false
   @State private var detailsExpanded = false
   @State private var openedGitHubInstallURL = false
@@ -668,6 +681,7 @@ struct WorkCloudLaunchSetupCard: View {
           if entry.isLane {
             stepLine("arrow.triangle.branch", "Check out the branch", steps.repo)
             WorkChatLaunchHairline()
+            setupLine
             stepLine("checkmark", "Lane ready", running ? .done : steps.send)
           } else {
             stepLine("icloud.and.arrow.down", "Clone repository", steps.repo)
@@ -675,6 +689,7 @@ struct WorkCloudLaunchSetupCard: View {
             stepLine("person.badge.key", "Sign in to \(providerLabel)", steps.signIn,
                      detail: steps.signIn == .waiting ? "Waiting for you" : nil)
             WorkChatLaunchHairline()
+            setupLine
             stepLine("sparkles", "Start agent", steps.send)
           }
         }
@@ -749,6 +764,13 @@ struct WorkCloudLaunchSetupCard: View {
         .buttonStyle(ADEKitButtonStyle())
         .disabled(busy != nil)
         .padding(.top, 8)
+      }
+      if let startAnywayError {
+        Text(startAnywayError)
+          .font(.caption)
+          .foregroundStyle(ADEColor.warningText)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 8)
       }
       if let cancelError {
         Text("\(entry.isLane ? "The computer wasn't stopped." : "The chat wasn't cancelled.") \(cancelError)")
@@ -948,6 +970,14 @@ struct WorkCloudLaunchSetupCard: View {
       .accessibilityElement(children: .combine)
   }
 
+  @ViewBuilder
+  private var setupLine: some View {
+    if let setup = steps.setup {
+      stepLine("wrench.and.screwdriver", workCloudLaunchSetupLabel, setup)
+      WorkChatLaunchHairline()
+    }
+  }
+
   // MARK: Actions
 
   /// While a cloud launch is actively starting, Cancel lives quietly inline
@@ -966,34 +996,51 @@ struct WorkCloudLaunchSetupCard: View {
       VStack(alignment: .leading, spacing: 0) {
         WorkChatLaunchHairline()
           .padding(.top, 8)
-        HStack(spacing: 6) {
-          Spacer(minLength: 0)
-          if canOpen {
-            WorkChatLaunchCapsuleButton(
-              title: opening ? "Opening…" : "Open chat",
-              symbol: "bubble.left.and.bubble.right",
-              primary: true,
-              busy: opening,
-              action: onOpenChat
-            )
-          }
-          if canRetry {
-            WorkChatLaunchCapsuleButton(title: "Retry", symbol: "arrow.clockwise", primary: true, busy: busy == "retry") {
-              busy = "retry"
-              Task {
-                await launches.retry(entry.launchId, using: syncService)
-                busy = nil
-              }
-            }
-            .disabled(entry.body == nil && record?.request == nil)
-          }
-          if canHide {
-            WorkChatLaunchCapsuleButton(title: "Hide", symbol: "eye.slash") { launches.hide(entry.launchId) }
-          }
+        // Three buttons on a narrow phone or with large type: one per row.
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 6) { footerButtons(canRetry: canRetry, canOpen: canOpen, canHide: canHide) }
+          VStack(alignment: .trailing, spacing: 6) { footerButtons(canRetry: canRetry, canOpen: canOpen, canHide: canHide) }
         }
+        .frame(maxWidth: .infinity, alignment: .trailing)
         .disabled(busy != nil)
         .padding(.top, 6)
       }
+    }
+  }
+
+  @ViewBuilder
+  private func footerButtons(canRetry: Bool, canOpen: Bool, canHide: Bool) -> some View {
+    if canOpen {
+      WorkChatLaunchCapsuleButton(
+        title: opening ? "Opening…" : "Open chat",
+        symbol: "bubble.left.and.bubble.right",
+        primary: true,
+        busy: opening,
+        action: onOpenChat
+      )
+    }
+    if canRetry {
+      WorkChatLaunchCapsuleButton(title: "Retry", symbol: "arrow.clockwise", primary: true, busy: busy == "retry") {
+        busy = "retry"
+        Task {
+          await launches.retry(entry.launchId, using: syncService)
+          busy = nil
+        }
+      }
+      .disabled(entry.body == nil && record?.request == nil)
+      if entry.canStartAnyway {
+        WorkChatLaunchCapsuleButton(title: "Start anyway", symbol: "play.fill", busy: busy == "start") {
+          busy = "start"
+          startAnywayError = nil
+          Task {
+            startAnywayError = await launches.startAnyway(entry.launchId, using: syncService)
+            busy = nil
+          }
+        }
+      }
+    }
+    if canHide {
+      WorkChatLaunchCapsuleButton(title: "Hide", symbol: "eye.slash") { launches.hide(entry.launchId) }
     }
   }
 }

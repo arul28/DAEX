@@ -505,9 +505,13 @@ export function createWebCloudNamespace(
         { fallback: null, idempotent: true, authoritative: true, retainLastRead: false },
       );
     } catch (error) {
-      // A brain too old to have the command leaves the plan and hours to the server.
-      if (error instanceof UnsupportedRemoteCommandError) return await accountOnly(ownAccountRead);
-      throw error;
+      // The account is the server's, so a computer that can't answer never hides it: a brain too old
+      // to have the command, a computer without the project this tab last opened, a drop mid-read.
+      if (!(error instanceof UnsupportedRemoteCommandError)) {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : null;
+        forwardSignalToSentry("web.cloud_list_computer_failed", { code }, "cloud_list_computer_failed", "info");
+      }
+      return await accountOnly(ownAccountRead);
     }
     // A brain too old to answer still leaves the plan and hours to the server.
     const fromComputer = machinesResultOf(answer);

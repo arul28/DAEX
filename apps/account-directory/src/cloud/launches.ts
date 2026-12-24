@@ -1062,7 +1062,7 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   const retry = body.retry === true;
   let restarted = false;
   if (retry) {
-    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now);
+    const taken = await refuseUpstreamRetry(env, userId, parsed.launchId, deps.now, deps.waitUntil);
     if (taken) return taken;
     const answer = await restartFailedLaunch(env, userId, parsed.launchId, deps);
     if (answer instanceof Response) return answer;

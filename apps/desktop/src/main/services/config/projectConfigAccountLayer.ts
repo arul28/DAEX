@@ -5,6 +5,7 @@ import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey, accountRepoScopeKey } from 
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { ProjectConfigAccountNotice, ProjectConfigFile } from "../../../shared/types";
+import { writeFileAtomic } from "../state/durableFile";
 import {
   buildCollectionKeys,
   buildStaticKeys,
@@ -15,15 +16,15 @@ import {
 } from "./projectConfigAccountKeys";
 
 /**
- * Settings in `.ade/local.yaml` that follow the ADE account (account project
+ * Settings in `local.yaml` that follow the ADE account (account project
  * plan, slices Y2 to Y4; the list is in `projectConfigAccountKeys.ts`). Each
  * is one account row under the project's repository (`repo:<origin>`), so
  * every computer that opens the repository uses the same value.
  *
  * - Read: the account row, when there is one, replaces the file's value.
  * - Write: a value a person changed goes to the account; a value they
- *   cleared is deleted there. The file still gets the account's values for
- *   one release, so an older ADE process on this computer sees them too.
+ *   cleared is deleted there. The file gets the account's values too, so they
+ *   still apply on this computer when the person signs out.
  * - Move: once the account has synced, a value only the file has is written
  *   to the account (write-if-absent). A different value already in the
  *   account wins; this computer's value is kept in a notice the person can
@@ -70,6 +71,11 @@ type FirstWrite = { row: string; value: unknown; at: number };
  * its value in a notice instead of losing it.
  */
 const FIRST_WRITE_WATCH_MS = 60 * 60_000;
+/**
+ * What the state file holds for `moved`. An older DAEX wrote `true`, and moved
+ * fewer settings: then all of them are compared with the account's once more.
+ */
+const MOVED = 2;
 type LayerState = {
   /** The account these rows belong to; another account starts afresh. */
   account: string | null;
@@ -390,7 +396,7 @@ export function createProjectConfigAccountLayer(args: {
           state = {
             account: typeof parsed.account === "string" ? parsed.account : null,
             scope: typeof parsed.scope === "string" ? parsed.scope : null,
-            moved: parsed.moved === true,
+            moved: parsed.moved === MOVED,
             conflicts: Array.isArray(parsed.conflicts)
               ? parsed.conflicts.filter((entry): entry is PendingConflict => isRecord(entry) && typeof entry.row === "string")
               : [],
@@ -443,9 +449,7 @@ export function createProjectConfigAccountLayer(args: {
     };
     try {
       fs.mkdirSync(path.dirname(args.statePath), { recursive: true });
-      const tmp = `${args.statePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
-      fs.renameSync(tmp, args.statePath);
+      writeFileAtomic(args.statePath, JSON.stringify({ ...next, moved: next.moved ? MOVED : false }), { mode: 0o600 });
     } catch (error) {
       args.logger.warn("projectConfig.account_move_state_write_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });
     }
@@ -533,7 +537,7 @@ export function createProjectConfigAccountLayer(args: {
      * value. A save from a snapshot read before another computer's change
      * is refused earlier, by the base hash (`fingerprint` is part of it).
      * Returns the config to write to the file, which carries the account's
-     * value for every moved key (the one-release mirror), and the labels of
+     * value for every moved key (the mirror), and the labels of
      * the settings the account store refused: the caller fails the save, as
      * the account's value would hide the change on the next read. A refused
      * row puts back the rows this save already wrote. The caller writes the
@@ -693,10 +697,10 @@ export function createProjectConfigAccountLayer(args: {
             // Not joined (too large, or refused): this computer's list goes
             // to a notice below, before `mirror` replaces it.
           }
-          if (!pending.conflicts.some((entry) => entry.row === key.row)) {
-            pending.conflicts.push({ row: key.row, localValue: local });
-            result.conflicts.push(key.row);
-          }
+          // The newest value: a person can change it, signed out, while an earlier notice waits.
+          const others = pending.conflicts.filter((entry) => entry.row !== key.row);
+          if (others.length === pending.conflicts.length) result.conflicts.push(key.row);
+          pending.conflicts = [...others, { row: key.row, localValue: local }];
         } catch (error) {
           args.logger.warn("projectConfig.account_move_failed", { key: key.row, error: error instanceof Error ? error.name : "unknown" });
         }
@@ -735,8 +739,8 @@ export function createProjectConfigAccountLayer(args: {
 
     /**
      * The file with the account's value for each moved key (and without the
-     * values deleted elsewhere), or null when the file already matches. The
-     * one-release mirror. `commit` records which rows the file now mirrors:
+     * values deleted elsewhere), or null when the file already matches: the
+     * mirror, for a time when nobody is signed in. `commit` records which rows the file now mirrors:
      * the caller calls it after the file write succeeds (or when `file` is
      * null), so a failed write leaves the old marks.
      */

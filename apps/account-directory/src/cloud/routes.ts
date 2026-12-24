@@ -1202,6 +1202,8 @@ async function wokenByAnother(env: CloudEnv, provider: CloudProvider, computer: 
   if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) return { status: seen.status, updated: true };
   const row = await ownedComputer(env, computer.user_id, computer.instance_id);
   if (!row || isUpdateOrRollbackInFlight(row)) return { status: "updating", updated: true };
+  // The provider gave no answer, and the row says it runs: a start or an update now would interrupt it.
+  if (!seen && AWAKE_OR_WAKING_STATUSES.has(row.status)) return { status: row.status, updated: true };
   Object.assign(computer, row);
   return null;
 }
@@ -3551,6 +3553,7 @@ async function todaysOutOfHours(env: CloudEnv, userId: string, response: Respons
 function holdsAccountSecrets(path: string): boolean {
   return path === CLOUD_PATHS.signIns
     || path.startsWith(`${CLOUD_PATHS.signIns}/`)
+    || path === CLOUD_PATHS.upstreamGithubToken
     || path === CLOUD_EDGE_PATHS.limits
     || path === CLOUD_EDGE_PATHS.accountSecrets
     || path === CLOUD_EDGE_PATHS.cto

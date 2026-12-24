@@ -19,10 +19,8 @@ function memoryStore(): NewLaneAccountStore & { rows: Map<string, unknown> } {
 
 function settings(store: NewLaneAccountStore) {
   return createNewLaneSettingsStore({
-    projectRoot: "/repo",
     store,
-    accountBacked: false,
-    readOriginUrl: () => null,
+    readOriginUrl: null,
     legacy: () => ({}),
   });
 }
@@ -32,16 +30,15 @@ describe("keys in lane templates", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-template-secrets-"));
     const store = memoryStore();
     const computer = (name: string) => createNewLaneSettingsStore({
-      projectRoot: "/repo",
       store,
-      readOriginUrl: () => null,
+      readOriginUrl: null,
       legacy: () => ({}),
       templateSecrets: createLaneTemplateSecrets(path.join(dir, `${name}.json`)),
     });
     const template = (name: string, envVars: Record<string, string>): LaneTemplate => ({ id: "t1", name, envVars });
     const keys = (lanes: ReturnType<typeof computer>) => lanes.getTemplates()[0]?.envVars;
     const laptop = computer("laptop");
-    store.set("all", [...(laptop.setTemplates([]), store.rows.keys())].find((key) => key.includes("lanes.templates"))!.slice("all|".length), [template("Web", { API_TOKEN: "old" })]);
+    store.set("here", "lanes.templates", [template("Web", { API_TOKEN: "old" })]);
 
     laptop.setTemplates([{ ...laptop.getTemplates()[0]!, name: "Web app" }]);
     expect(keys(computer("desktop"))).toEqual({ API_TOKEN: "old" });

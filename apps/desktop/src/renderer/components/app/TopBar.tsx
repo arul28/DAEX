@@ -19,7 +19,6 @@ import {
   Folder,
   FolderOpen,
   GearSix,
-  GitFork,
   Plus,
   Plugs,
   TextT,
@@ -205,6 +204,7 @@ import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
+import { UpstreamMark } from "../upstream/UpstreamMark";
 
 /** What the window shows in front: the binding, and whether Home covers it. */
 /** Main refused the open because the ADE Cloud computer is asleep (`CloudComputerAsleepError`; Electron keeps the name in the text). */
@@ -3462,7 +3462,7 @@ export function TopBar({
                   }}
                   closeTitle={`Close ${BRAND.UPSTREAM_TAB_LABEL}`}
                 >
-                  <GitFork size={15} weight="duotone" className="shrink-0 text-accent" />
+                  <UpstreamMark size={16} />
                   <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.UPSTREAM_TAB_LABEL}</span>
                 </ShellNavTab>
               ) : null}

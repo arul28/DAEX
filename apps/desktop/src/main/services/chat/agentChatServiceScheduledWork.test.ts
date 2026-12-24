@@ -27,6 +27,7 @@ import {
 } from "./agentChatService.testHarness";
 import { BACKGROUND_WORK_LOST_RESUME_PROMPT, RESTART_RESUME_PROMPT } from "../../../shared/chatAutoResume";
 import { recordCliSessionsToReopen } from "../pty/cliReopenAfterRestart";
+import { TIMER_NOTES_COMPLETE_FILE } from "./timersStartedHere";
 import { computerBootedAtMs } from "../processes/processStartTime";
 import { brainRunEndpointKey, recordBrainRunStart } from "../runtime/brainUnplannedRestart";
 import { describe, expect, it, test, vi } from "vitest";
@@ -1518,6 +1519,42 @@ describe("createAgentChatService", () => {
           terminalAt: expect.any(Number),
         }),
       ]);
+      service.forceDisposeAll();
+    });
+
+    it("shows a chat with timers from another computer as paused, tells its agent once, and starts them on Resume", async () => {
+      const scheduledWork = createScheduledWorkDb();
+      const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-other-computer", responseText: "Done." });
+      const computer = (name: string) =>
+        createService({ db: scheduledWork.db, projectHomeDir: path.join(path.dirname(tmpRoot), name) }).service;
+      const other = computer("other-home");
+      const session = await other.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const { item } = await other.createScheduledWork({ sessionId: session.id, cron: "0 9 * * *", prompt: "Text of the timer" });
+      await expect(other.getSessionSummary(session.id)).resolves.toMatchObject({ scheduledWorkPaused: false, nextWakeAt: item.nextRunAt });
+      other.forceDisposeAll();
+
+      const complete = path.join(path.dirname(tmpRoot), "this-home", TIMER_NOTES_COMPLETE_FILE);
+      fs.mkdirSync(path.dirname(complete), { recursive: true });
+      fs.writeFileSync(complete, "");
+      const service = computer("this-home");
+      await expect(service.getSessionSummary(session.id)).resolves.toMatchObject({
+        scheduledWorkPaused: true,
+        nextWakeAt: null,
+        scheduledWork: [expect.objectContaining({ paused: true, status: "paused" })],
+      });
+
+      await service.runSessionTurn({ sessionId: session.id, text: "First message." });
+      await service.runSessionTurn({ sessionId: session.id, text: "Second message." });
+      const sent = send.mock.calls.map(([message]) => JSON.stringify(message));
+      const told = sent.filter((message) => message.includes("made on another computer"));
+      expect(told).toEqual([expect.stringContaining("First message.")]);
+      expect(told[0]).not.toContain("Text of the timer");
+
+      await expect(service.setScheduledWorkPaused({ sessionId: session.id, paused: false })).resolves.toEqual({
+        sessionId: session.id,
+        paused: false,
+        nextWakeAt: item.nextRunAt,
+      });
       service.forceDisposeAll();
     });
 

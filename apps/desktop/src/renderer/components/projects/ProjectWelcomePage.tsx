@@ -15,7 +15,6 @@ import {
   Desktop,
   Eye,
   FolderOpen,
-  GitFork,
   GitMerge,
   Globe,
   Laptop,
@@ -117,6 +116,7 @@ import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { captureHomeLandingSeen } from "../home/homeAnalytics";
+import { UpstreamMark } from "../upstream/UpstreamMark";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
 // someone customizes the page, never on the boot path.
@@ -1210,7 +1210,7 @@ export function ProjectWelcomePage() {
               {/* Focus view has no row of actions, so DAEX Upstream's button is here. */}
               {upstreamReaches && homeMode === "chat" ? (
                 <button type="button" className="ade-home-action ade-home-customize ade-home-corner-link" onClick={() => navigate(UPSTREAM_ROUTE)}>
-                  <GitFork size={16} aria-hidden />
+                  <UpstreamMark size={16} />
                   {BRAND.UPSTREAM_TAB_LABEL}
                 </button>
               ) : null}
@@ -1438,7 +1438,7 @@ export function ProjectWelcomePage() {
                         title={BRAND.UPSTREAM_TAB_LABEL}
                         onClick={() => navigate(UPSTREAM_ROUTE)}
                       >
-                        <GitFork size={17} aria-hidden />
+                        <UpstreamMark size={18} />
                       </button>
                     ) : null}
                     {/* The desktop's own browser and Apple Music, each a tab of its

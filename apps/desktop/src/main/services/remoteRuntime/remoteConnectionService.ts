@@ -856,6 +856,8 @@ export class RemoteConnectionService {
       this.dialTelemetry.noteConnected(targetId, result.route);
       // The machine is back, whoever dialed it.
       this.hostReturnWatches.stop(targetId);
+      // A sleep question from before this link is out of date: its answer must not close the link.
+      if (!result.hostGoingAway) this.asleepChecks.noteAlive(targetId);
       // A connect() in flight ends the hold when it writes "connected";
       // ending it here showed its "connecting" for a moment first.
       if (this.statusById.get(targetId)?.state !== "connecting") this.endDropRecovery(targetId);
@@ -3217,7 +3219,6 @@ export class RemoteConnectionService {
   ): Promise<void> {
     if (this.maintainingTargetIds.has(target.id)) return;
     this.maintainingTargetIds.add(target.id);
-    const connectClicks = this.connectClicks(target.id);
     try {
       if (!shouldAutoconnectTarget(target)) return;
       if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) return;
@@ -3239,6 +3240,7 @@ export class RemoteConnectionService {
       const status = this.statusById.get(target.id);
       if (status?.state === "connecting") return;
       if (status?.state === "connected") {
+        let isCurrentLink = () => true;
         try {
           // The ping has its own wait and one quick retry: a link that stays
           // silent through both is down (`remoteLinkLiveness.ts`). Both pings
@@ -3265,7 +3267,8 @@ export class RemoteConnectionService {
           // it. When that check finds the link down, it closes the connection
           // and the eviction listener takes the drop from there; so does a
           // close between this check's two pings.
-          const { check, started } = this.pool.shareLinkCheck(target.id, start);
+          const { check, started, current } = this.pool.shareLinkCheck(target.id, start);
+          isCurrentLink = current;
           const verdict = await check;
           if (!verdict.alive && (!started || this.statusById.get(target.id)?.state !== "connected")) return;
           if (!verdict.alive) throw verdict.error;
@@ -3294,10 +3297,13 @@ export class RemoteConnectionService {
           this.maybeLogLinkSummary(target.id);
           return;
         } catch (error) {
-          if (await this.asleepAfterFailure(target.id, error)) return;
-          if (!isImplicitConnectionFailure(error)) return;
-          // The person connected it again meanwhile: the ping was on the old link.
-          if (this.connectClicks(target.id) !== connectClicks) return;
+          // A newer link took over, before or during the sleep question: the ping
+          // says nothing about it. A click on Connect that kept this link does not
+          // save it: it is just as dead for that click.
+          if (!isCurrentLink()) return;
+          // While a person's Connect wakes the computer, "asleep" is old news.
+          if (!this.isPersonConnecting(target.id) && await this.asleepAfterFailure(target.id, error)) return;
+          if (!isImplicitConnectionFailure(error) || !isCurrentLink()) return;
           this.pool.disconnect(target.id);
           // Without the 30 s maintenance (a dev app, after a wake) the
           // redials for a dropped link bring it back instead of one dial.

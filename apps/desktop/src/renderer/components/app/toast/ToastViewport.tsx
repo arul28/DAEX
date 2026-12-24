@@ -4,7 +4,7 @@ import { AnimatePresence, motion, useAnimationControls } from "motion/react";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { AppSuggestionCard, useVisibleAppSuggestion } from "../../ui/notice/AppSuggestionStack";
 import { TOAST_MOTION_PROPS, ToastStack } from "./ToastStack";
-import { pickNoticeCorner, setNoticeCornerHeld, useBrowserPageRects, type NoticeCorner } from "./cornerNoticeDock";
+import { pickNoticeCorner, setNoticeCornerHeld, useBrowserPageRects, useMainButtonRect, type NoticeCorner } from "./cornerNoticeDock";
 
 /** Distance from the content area's bottom and side edges. */
 export const TOAST_VIEWPORT_INSET_PX = 12;
@@ -21,6 +21,7 @@ const NO_SLOTS: ReadonlyArray<{ key: string; node: ReactNode }> = [];
  */
 function useNoticeCorner(viewportRef: React.RefObject<HTMLDivElement | null>, stackHeight: number): NoticeCorner {
   const pages = useBrowserPageRects();
+  const button = useMainButtonRect();
   const [windowSize, setWindowSize] = useState(0);
   useEffect(() => {
     const onResize = () => setWindowSize((value) => value + 1);
@@ -42,8 +43,8 @@ function useNoticeCorner(viewportRef: React.RefObject<HTMLDivElement | null>, st
       inset: TOAST_VIEWPORT_INSET_PX,
       width: Math.min(MAX_WIDTH_PX, Math.max(0, box.width - TOAST_VIEWPORT_INSET_PX * 2)),
       height: stackHeight,
-    }));
-  }, [pages, stackHeight, viewportRef, windowSize]);
+    }, button));
+  }, [button, pages, stackHeight, viewportRef, windowSize]);
   return corner;
 }
 

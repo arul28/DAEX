@@ -4,7 +4,6 @@ import type {
 } from "../../../shared/types";
 
 import type { Logger } from "../logging/logger";
-import type { createProjectConfigService } from "../config/projectConfigService";
 import { restoreHiddenLaneTemplateSecrets } from "./laneTemplateSecrets";
 import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
 
@@ -13,31 +12,17 @@ import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
  *
  * A project's own templates and its default template live in the project's
  * new-lane settings (account settings for the repository when the host has
- * them), so they follow the user to every computer. Templates committed in the
- * shared `.ade/ade.yaml` still appear for everyone.
+ * them), so they follow the user to every computer.
  */
 export function createLaneTemplateService({
-  projectConfigService,
   logger,
   newLaneSettings,
 }: {
-  projectConfigService: ReturnType<typeof createProjectConfigService>;
   logger: Logger;
   newLaneSettings: NewLaneSettingsStore;
 }) {
 
-  /** Templates from the shared `.ade/ade.yaml`, which no account copy replaces. */
-  function sharedTemplates(): LaneTemplate[] {
-    const snapshot = projectConfigService.get();
-    const localIds = new Set((snapshot.local.laneTemplates ?? []).map((template) => template.id));
-    return (snapshot.effective.laneTemplates ?? []).filter((template) => !localIds.has(template.id));
-  }
-
-  function listTemplates(): LaneTemplate[] {
-    const own = newLaneSettings.getTemplates();
-    const ownIds = new Set(own.map((template) => template.id));
-    return [...sharedTemplates().filter((template) => !ownIds.has(template.id)), ...own];
-  }
+  const listTemplates = (): LaneTemplate[] => newLaneSettings.getTemplates();
 
   function getTemplate(templateId: string): LaneTemplate | null {
     const templates = listTemplates();

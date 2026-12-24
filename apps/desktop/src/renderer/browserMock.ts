@@ -8730,8 +8730,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       localHash: "mock",
     },
     paths: {
-      sharedPath: "/tmp/.ade/ade.yaml",
-      localPath: "/tmp/.ade/local.yaml",
+      sharedPath: "/tmp/daex-home/project-data/demo/ade.yaml",
+      localPath: "/tmp/daex-home/project-data/demo/local.yaml",
     },
   };
 
@@ -10100,9 +10100,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         health: [],
         cleanup: { changed: false, actions: [] },
         config: {
-          sharedPath: `${MOCK_PROJECT.rootPath}/.ade/ade.yaml`,
-          localPath: `${MOCK_PROJECT.rootPath}/.ade/local.yaml`,
-          secretPath: `${MOCK_PROJECT.rootPath}/.ade/local.secret.yaml`,
+          localPath: "/tmp/daex-home/project-data/demo/local.yaml",
+          secretPath: "/tmp/daex-home/project-data/demo/local.secret.yaml",
           trust: {
             sharedHash: "",
             localHash: "",

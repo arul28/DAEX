@@ -4,7 +4,7 @@ import SwiftUI
 /// Settings › Chat: the chat settings that live on the connected machine, in
 /// the desktop Chat tab's order (`ChatSection.tsx`): Speed & spend, Composer,
 /// Next prompt, Smart decisions, Agents and Claude mods, then Scheduled work. Fast mode is
-/// the account's; the rest is the active project's `.ade/local.yaml` on that
+/// the account's; the rest is the active project's `local.yaml` on that
 /// machine, read with `projectConfig.get` and written with `ai.updateConfig`
 /// like the desktop, so a change here shows there. The transcript and
 /// composer looks are how the desktop draws, so they stay on the desktop.
