@@ -9,16 +9,20 @@ struct MachineDesktopActionsMenu: View {
   /// Nil hides the action: no control, or the computer takes no file.
   let onSendFile: (() -> Void)?
   let onOpen: (String) -> Void
-  var onSwitchDisplay: (() -> Void)? = nil
-  let onStop: () -> Void
   var soundSession: MacDesktopLiveSession? = nil
+  var controlling = false
 
   var body: some View {
+    if isPrivate {
+      menu
+    } else if let soundSession {
+      MachineDesktopStreamMenu(session: soundSession, controlling: controlling, menu: menu)
+    }
+  }
+
+  private var menu: some View {
     ADEMenu {
-      if let soundSession { MachineDesktopSoundAction(session: soundSession) }
-      if let onSwitchDisplay {
-        Button("Switch screen…", systemImage: "rectangle.on.rectangle", action: onSwitchDisplay)
-      }
+      if let soundSession { MachineDesktopStreamActions(controlling: controlling, session: soundSession) }
       if isPrivate {
         Section("Open on \(name)") {
           Button("Browser", systemImage: "globe") { onOpen("browser") }
@@ -29,8 +33,6 @@ struct MachineDesktopActionsMenu: View {
           Button("Send a file", systemImage: "square.and.arrow.up", action: onSendFile)
             .disabled(sending)
         }
-      } else {
-        Button("Stop sharing for everyone…", systemImage: "stop.circle", role: .destructive, action: onStop)
       }
     } label: {
       Image(systemName: "ellipsis")
@@ -47,13 +49,35 @@ struct MachineDesktopActionsMenu: View {
   }
 }
 
-private struct MachineDesktopSoundAction: View {
+/// A physical window on an older host may offer neither sound nor display modes.
+private struct MachineDesktopStreamMenu<MenuContent: View>: View {
+  @ObservedObject var session: MacDesktopLiveSession
+  let controlling: Bool
+  let menu: MenuContent
+
+  var body: some View {
+    if session.soundState != .unavailable || (controlling && session.displayMode != nil) {
+      menu
+    }
+  }
+}
+
+private struct MachineDesktopStreamActions: View {
+  let controlling: Bool
   @ObservedObject var session: MacDesktopLiveSession
 
   var body: some View {
+    if controlling, session.displayMode != nil {
+      let virtual = session.displayMode == "virtual"
+      Button(virtual ? "Share Screen" : "Virtual Display",
+             systemImage: virtual ? "display" : "rectangle.expand.diagonal") {
+        session.wantsVirtualDisplay = !virtual
+      }
+      .disabled(session.phase != .live)
+    }
     if session.soundState != .unavailable {
       let playing = session.soundState == .playing
-      Button(playing ? "Mute Mac audio" : "Play Mac audio",
+      Button(playing ? "Mute audio" : "Play audio",
              systemImage: playing ? "speaker.slash" : "speaker.wave.2") {
         Task { await session.toggleSound() }
       }
@@ -226,7 +250,7 @@ private struct MachineDesktopFileSendPreviewHost: View {
         Button("Stop control") {}
         MachineDesktopActionsMenu(
           name: "MacBook", isPrivate: true, sending: send.isSending, onSendFile: { send.pick() },
-          onOpen: { _ in }, onStop: {}
+          onOpen: { _ in }
         )
       }
       .buttonStyle(.glass)

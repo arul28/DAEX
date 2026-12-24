@@ -1,5 +1,8 @@
 #include "capture.h"
 
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+#include <emmintrin.h>
+#endif
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -28,6 +31,18 @@ std::string lastErrorText(const char* what) {
   return text;
 }
 
+void setOpaqueAlphaInPlace(uint8_t* data, size_t bytes) {
+  size_t i = 0;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+  const __m128i alphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+  for (; i + 16 <= bytes; i += 16) {
+    const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i), _mm_or_si128(px, alphaMask));
+  }
+#endif
+  for (; i + 4 <= bytes; i += 4) data[i + 3] = 255;
+}
+
 // Reads a DIB section into a top-down BGRA frame.
 bool readDib(HDC memDc, HBITMAP bitmap, int w, int h, Frame& out) {
   BITMAPINFO bi = {};
@@ -37,11 +52,11 @@ bool readDib(HDC memDc, HBITMAP bitmap, int w, int h, Frame& out) {
   bi.bmiHeader.biPlanes = 1;
   bi.bmiHeader.biBitCount = 32;
   bi.bmiHeader.biCompression = BI_RGB;
-  out.resize(w, h);
+  out.ensureSize(w, h);
   int lines = GetDIBits(memDc, bitmap, 0, h, out.bgra.data(), &bi, DIB_RGB_COLORS);
   if (lines != h) return false;
   // GDI leaves alpha at 0; the encoders and PNG want an opaque frame.
-  for (size_t i = 3; i < out.bgra.size(); i += 4) out.bgra[i] = 255;
+  setOpaqueAlphaInPlace(out.bgra.data(), out.bgra.size());
   return true;
 }
 
@@ -57,62 +72,10 @@ void drawCursorInto(HDC memDc, const RECT& rect) {
   if (ii.hbmColor) DeleteObject(ii.hbmColor);
 }
 
-}  // namespace
-
-// DXGI usually supplies the hardware cursor separately. Only send its
-// clipped patch through GDI, never the whole duplicated desktop.
-void MonitorVideo::drawCursor(const RECT& area) {
-  CURSORINFO cursor = {sizeof(cursor)};
-  if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING)) return;
-  ICONINFO icon = {};
-  if (!GetIconInfo(cursor.hCursor, &icon)) return;
-  BITMAP size = {};
-  GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof(size), &size);
-  const int iconHeight = icon.hbmColor ? size.bmHeight : size.bmHeight / 2;
-  if (icon.hbmColor) DeleteObject(icon.hbmColor);
-  if (icon.hbmMask) DeleteObject(icon.hbmMask);
-  const int x = cursor.ptScreenPos.x - static_cast<int>(icon.xHotspot);
-  const int y = cursor.ptScreenPos.y - static_cast<int>(icon.yHotspot);
-  RECT bounds{x, y, x + size.bmWidth, y + iconHeight}, patch{};
-  if (!IntersectRect(&patch, &bounds, &area)) return;
-  const int w = patch.right - patch.left, h = patch.bottom - patch.top;
-  BITMAPINFO bi = {};
-  bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
-  HDC mem = CreateCompatibleDC(nullptr);
-  if (!mem) return;
-  void* bits = nullptr;
-  HBITMAP dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-  HGDIOBJ old = dib ? SelectObject(mem, dib) : nullptr;
-  if (old && bits) {
-    auto transfer = [&](bool readBack) {
-      for (int row = 0; row < h; ++row) {
-        auto* pixel = frame.bgra.data() + (static_cast<size_t>(patch.top - area.top + row) * frame.width
-                                          + patch.left - area.left) * 4;
-        auto* line = static_cast<uint8_t*>(bits) + row * w * 4;
-        if (readBack) {
-          std::memcpy(underCursor.bgra.data() + static_cast<size_t>(row) * w * 4, pixel, w * 4);
-          std::memcpy(pixel, line, w * 4);
-        } else {
-          std::memcpy(line, pixel, w * 4);
-        }
-      }
-    };
-    transfer(false);
-    if (DrawIconEx(mem, x - patch.left, y - patch.top, cursor.hCursor, size.bmWidth, iconHeight,
-                   0, nullptr, DI_NORMAL) && GdiFlush()) {
-      cursorOrigin = {patch.left - area.left, patch.top - area.top};
-      underCursor.resize(w, h);
-      transfer(true);
-    }
-  }
-  if (old) SelectObject(mem, old);
-  if (dib) DeleteObject(dib);
-  DeleteDC(mem);
-}
-
-bool captureScreenRect(const RECT& rect, Frame& out, bool drawCursor, std::string* error) {
-  int w = rect.right - rect.left;
-  int h = rect.bottom - rect.top;
+bool captureScreenRectWithSurface(GdiSurface& surface, const RECT& rect, Frame& out, bool drawCursor,
+                                  bool setOpaqueAlpha, std::string* error) {
+  const int w = rect.right - rect.left;
+  const int h = rect.bottom - rect.top;
   if (w <= 0 || h <= 0) {
     if (error) *error = "empty capture rectangle";
     return false;
@@ -122,21 +85,203 @@ bool captureScreenRect(const RECT& rect, Frame& out, bool drawCursor, std::strin
     if (error) *error = lastErrorText("GetDC");
     return false;
   }
-  HDC mem = CreateCompatibleDC(screen);
-  HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
-  HGDIOBJ old = SelectObject(mem, bmp);
-  bool ok = BitBlt(mem, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY) != FALSE;
-  if (!ok && error) *error = lastErrorText("BitBlt");
-  if (ok && drawCursor) drawCursorInto(mem, rect);
-  SelectObject(mem, old);
-  if (ok) {
-    ok = readDib(mem, bmp, w, h, out);
-    if (!ok && error) *error = "GetDIBits returned a short frame";
+  if (!surface.ensure(screen, w, h)) {
+    if (error) *error = lastErrorText("CreateDIBSection");
+    ReleaseDC(nullptr, screen);
+    return false;
   }
-  DeleteObject(bmp);
-  DeleteDC(mem);
+  bool ok = BitBlt(surface.dc, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY) != FALSE;
+  if (!ok && error) *error = lastErrorText("BitBlt");
+  if (ok && drawCursor) drawCursorInto(surface.dc, rect);
+  if (ok) {
+    GdiFlush();
+    out.ensureSize(w, h);
+    if (setOpaqueAlpha) {
+      copyBgraOpaque(out.bgra.data(), static_cast<const uint8_t*>(surface.bits), out.bgra.size());
+    } else {
+      std::memcpy(out.bgra.data(), surface.bits, out.bgra.size());
+    }
+  }
   ReleaseDC(nullptr, screen);
   return ok;
+}
+
+}  // namespace
+
+void copyBgraOpaque(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  size_t i = 0;
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+  const __m128i alphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+  for (; i + 16 <= bytes; i += 16) {
+    const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_or_si128(px, alphaMask));
+  }
+#endif
+  for (; i + 4 <= bytes; i += 4) {
+    dst[i] = src[i];
+    dst[i + 1] = src[i + 1];
+    dst[i + 2] = src[i + 2];
+    dst[i + 3] = 255;
+  }
+}
+
+GdiSurface::~GdiSurface() { reset(); }
+
+void GdiSurface::reset() {
+  if (dc && old) SelectObject(dc, old);
+  if (bmp) DeleteObject(bmp);
+  if (dc) DeleteDC(dc);
+  dc = nullptr;
+  bmp = nullptr;
+  old = nullptr;
+  bits = nullptr;
+  width = 0;
+  height = 0;
+}
+
+bool GdiSurface::ensure(HDC referenceDc, int w, int h) {
+  if (w <= 0 || h <= 0) return false;
+  if (dc && bmp && bits && width == w && height == h) return true;
+  reset();
+  dc = CreateCompatibleDC(referenceDc);
+  if (!dc) return false;
+  BITMAPINFO bi = {};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;  // top-down 32bpp BGRA
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!bmp || !bits) {
+    reset();
+    return false;
+  }
+  old = SelectObject(dc, bmp);
+  if (!old) {
+    reset();
+    return false;
+  }
+  width = w;
+  height = h;
+  return true;
+}
+
+bool MonitorVideo::captureGdi(const RECT& area, bool cursor, std::string& error) {
+  return captureScreenRectWithSurface(screenSurface, area, frame, cursor, false, &error);
+}
+
+void MonitorVideo::restoreUnderCursor() {
+  if (!underCursor.empty()) {
+    blit(underCursor, frame, cursorOrigin.x, cursorOrigin.y);
+    underCursor.bgra.clear();
+  }
+  lastCursorInside = false;
+}
+
+bool MonitorVideo::cursorUnchangedFor(const RECT& area, bool refreshIcon) {
+  if (refreshIcon) return false;
+  CURSORINFO cursor = {sizeof(cursor)};
+  if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING)) return !lastCursorInside;
+  if (cursor.hCursor != lastCursorHandle) return false;
+  if (lastCursorInside) {
+    return cursor.ptScreenPos.x == lastCursorPos.x && cursor.ptScreenPos.y == lastCursorPos.y;
+  }
+  if (cursor.hCursor != cachedCursor || cachedIconWidth <= 0 || cachedIconHeight <= 0) return false;
+  const int x = cursor.ptScreenPos.x - cachedHotspotX;
+  const int y = cursor.ptScreenPos.y - cachedHotspotY;
+  RECT bounds{x, y, x + cachedIconWidth, y + cachedIconHeight}, patch{};
+  return !IntersectRect(&patch, &bounds, &area);
+}
+
+// DXGI usually supplies the hardware cursor separately. Only send its
+// clipped patch through GDI, never the whole duplicated desktop.
+void MonitorVideo::drawCursor(const RECT& area, bool refreshIcon) {
+  CURSORINFO cursor = {sizeof(cursor)};
+  if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING)) {
+    lastCursorInside = false;
+    lastCursorHandle = nullptr;
+    return;
+  }
+  if (refreshIcon || cursor.hCursor != cachedCursor || cachedIconWidth <= 0 || cachedIconHeight <= 0) {
+    ICONINFO icon = {};
+    if (!GetIconInfo(cursor.hCursor, &icon)) {
+      cachedCursor = nullptr;
+      cachedIconWidth = 0;
+      cachedIconHeight = 0;
+      lastCursorInside = false;
+      return;
+    }
+    BITMAP size = {};
+    const bool gotBitmap = GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof(size), &size) != 0;
+    const int iconHeight = icon.hbmColor ? size.bmHeight : size.bmHeight / 2;
+    if (icon.hbmColor) DeleteObject(icon.hbmColor);
+    if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    if (!gotBitmap || size.bmWidth <= 0 || iconHeight <= 0) {
+      cachedCursor = nullptr;
+      cachedIconWidth = 0;
+      cachedIconHeight = 0;
+      lastCursorInside = false;
+      return;
+    }
+    cachedCursor = cursor.hCursor;
+    cachedIconWidth = size.bmWidth;
+    cachedIconHeight = iconHeight;
+    cachedHotspotX = static_cast<int>(icon.xHotspot);
+    cachedHotspotY = static_cast<int>(icon.yHotspot);
+  }
+  // Screen positions and icon metadata are always in native monitor pixels.
+  // Clip and save the patch in the delivered frame's coordinates.
+  const int width = area.right - area.left, height = area.bottom - area.top;
+  const int x = MulDiv(cursor.ptScreenPos.x - area.left - cachedHotspotX, frame.width, width);
+  const int y = MulDiv(cursor.ptScreenPos.y - area.top - cachedHotspotY, frame.height, height);
+  const int iconW = std::max(1, MulDiv(cachedIconWidth, frame.width, width));
+  const int iconH = std::max(1, MulDiv(cachedIconHeight, frame.height, height));
+  RECT bounds{x, y, x + iconW, y + iconH}, patch{}, surface{0, 0, frame.width, frame.height};
+  lastCursorPos = cursor.ptScreenPos;
+  lastCursorHandle = cursor.hCursor;
+  if (!IntersectRect(&patch, &bounds, &surface)) {
+    lastCursorInside = false;
+    return;
+  }
+  const int w = patch.right - patch.left, h = patch.bottom - patch.top;
+  const int dibW = std::max(std::max(w, 64), cursorSurface.width);
+  const int dibH = std::max(std::max(h, 64), cursorSurface.height);
+  if (!cursorSurface.ensure(nullptr, dibW, dibH)) {
+    lastCursorInside = false;
+    return;
+  }
+  const size_t dibStride = static_cast<size_t>(cursorSurface.width) * 4;
+  const size_t patchBytes = static_cast<size_t>(w) * 4;
+  auto transfer = [&](bool readBack) {
+    for (int row = 0; row < h; ++row) {
+      auto* pixel = frame.bgra.data() + (static_cast<size_t>(patch.top + row) * frame.width
+                                         + patch.left) * 4;
+      auto* line = static_cast<uint8_t*>(cursorSurface.bits) + static_cast<size_t>(row) * dibStride;
+      if (readBack) {
+        std::memcpy(underCursor.bgra.data() + static_cast<size_t>(row) * patchBytes, pixel, patchBytes);
+        std::memcpy(pixel, line, patchBytes);
+      } else {
+        std::memcpy(line, pixel, patchBytes);
+      }
+    }
+  };
+  transfer(false);
+  if (DrawIconEx(cursorSurface.dc, x - patch.left, y - patch.top, cursor.hCursor, iconW, iconH,
+                 0, nullptr, DI_NORMAL) && GdiFlush()) {
+    cursorOrigin = {patch.left, patch.top};
+    underCursor.ensureSize(w, h);
+    transfer(true);
+    lastCursorInside = true;
+  } else {
+    cachedCursor = nullptr;
+    lastCursorInside = false;
+  }
+}
+
+bool captureScreenRect(const RECT& rect, Frame& out, bool drawCursor, std::string* error) {
+  thread_local GdiSurface surface;
+  return captureScreenRectWithSurface(surface, rect, out, drawCursor, true, error);
 }
 
 bool captureWindow(HWND hwnd, Frame& out, std::string* error) {

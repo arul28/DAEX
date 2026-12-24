@@ -37,8 +37,7 @@ extension View {
   func machineViewerHost() -> some View { modifier(MachineViewerHost()) }
 }
 
-/// Only Switch screen opens the chooser. Closing or ending a stream
-/// dismisses the entire viewer, regardless of the current display.
+/// Closing or ending a stream dismisses the entire viewer, regardless of the current display.
 struct MachineDesktopViewerSheet: View {
   private enum Mode {
     case playing(MachineDisplaySession)
@@ -217,7 +216,6 @@ struct MachineDesktopViewerSheet: View {
           initialInputMode: previewInputMode
         ),
         service: service,
-        onSwitchScreen: { openChooser(from: item) },
         close: onCloseToMachine
       )
       .id(item.id)
@@ -243,7 +241,6 @@ struct MachineDesktopViewerSheet: View {
       display: display,
       fileLimits: options?.private.sendFile,
       service: service,
-      onSwitchScreen: { openChooser(from: item) },
       close: onCloseToMachine
     )
     .id(item.id)
@@ -270,23 +267,6 @@ struct MachineDesktopViewerSheet: View {
     pendingSwitch = nil
     previousSession = item
     mode = .playing(item)
-  }
-
-  private func openChooser(from item: MachineDisplaySession) {
-    previousSession = item
-    choosingWindow = false
-    pendingSwitch = nil
-    failure = nil
-    #if DEBUG
-    if !isPreview {
-      options = nil
-      targets = nil
-    }
-    #else
-    options = nil
-    targets = nil
-    #endif
-    mode = .chooser
   }
 
   private var displaysChooser: some View {
@@ -328,7 +308,7 @@ struct MachineDesktopViewerSheet: View {
       get: { pendingSwitch != nil },
       set: { if !$0 { pendingSwitch = nil } }
     ), presenting: pendingSwitch) { request in
-      Button("Switch screen") {
+      Button("Switch") {
         choosingWindow = false
         Task {
           await start(kind: "physical", source: request.source, id: request.id,
@@ -347,12 +327,23 @@ struct MachineDesktopViewerSheet: View {
     }
   }
 
+  private var chooserTitle: String {
+    let platform = options.map { MachineScreensCopy.normalizedPlatform($0, machine: machine) } ?? machine.platform
+    return platform == .windows ? "Choose a screen" : "Displays and windows"
+  }
+
+  private func offersTemporaryDisplay(_ options: MachineDisplayOptions, on platform: SettingsMachinePlatform) -> Bool {
+    guard platform != .windows,
+          (!options.physical.supported && platform != .mac) || targets?.displays.isEmpty == true else { return false }
+    return options.sessions.filter { $0.kind == "private" }.count < options.maxSessions
+  }
+
   private func standardChooser(fold: DuoFold, size: CGSize) -> some View {
     NavigationStack {
       chooserContent(fold: fold, size: size)
         .adeAtmosphericBackground(.ambient)
         .refreshable { await load() }
-        .navigationTitle("Switch screen")
+        .navigationTitle(chooserTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { chooserToolbar }
         .navigationDestination(isPresented: $choosingWindow) {
@@ -377,7 +368,7 @@ struct MachineDesktopViewerSheet: View {
             .accessibilityLabel("Back to current stream")
           }
           Spacer(minLength: 0)
-          Text("Switch screen").font(.headline)
+          Text(chooserTitle).font(.headline)
           Spacer(minLength: 0)
           Button { Task { await load() } } label: {
             Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
@@ -461,13 +452,14 @@ struct MachineDesktopViewerSheet: View {
           MachineScreensSkeletonRow()
         } else if let options {
           let platform = MachineScreensCopy.normalizedPlatform(options, machine: machine)
-          if !options.sessions.isEmpty {
-            openNowSection(options, platform: platform, expanded: true)
+          let sessions = options.viewerSessions(on: platform)
+          if !sessions.isEmpty {
+            openNowSection(sessions, platform: platform, expanded: true)
           } else {
             ADEFlatSectionHeader(machine.title)
               .padding(.bottom, 4)
             note(targets != nil
-              ? "Choose a display or app window below."
+              ? (platform == .windows ? "Choose a screen below." : "Choose a display or app window below.")
               : "No active displays on \(machine.title).")
           }
           if options.physical.supported, targets != nil,
@@ -488,7 +480,7 @@ struct MachineDesktopViewerSheet: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
         if loading && options == nil {
-          ADEFlatSectionHeader("Switch screen")
+          ADEFlatSectionHeader(chooserTitle)
             .padding(.bottom, 6)
           ForEach(0..<2, id: \.self) { index in
             if index > 0 { MachineChoiceDivider() }
@@ -496,9 +488,10 @@ struct MachineDesktopViewerSheet: View {
           }
         } else if let options {
           let platform = MachineScreensCopy.normalizedPlatform(options, machine: machine)
+          let sessions = options.viewerSessions(on: platform)
           if options.physical.supported {
             if targets != nil {
-              ADEFlatSectionHeader(options.sessions.isEmpty ? "Displays" : "Other screens")
+              ADEFlatSectionHeader(sessions.isEmpty ? "Screens" : "Other screens")
                 .padding(.bottom, 10)
             }
             physicalScreens(
@@ -506,13 +499,12 @@ struct MachineDesktopViewerSheet: View {
               compactTiles: true, showsViewOnlyHint: false
             )
           }
-          if (!options.physical.supported && platform != .mac) || targets?.displays.isEmpty == true,
-             options.sessions.filter({ $0.kind == "private" }).count < options.maxSessions {
+          if offersTemporaryDisplay(options, on: platform) {
             chooserTemporaryDisplayRow(options, platform: platform)
               .padding(.top, options.physical.supported ? 16 : 0)
-          } else if !options.physical.supported && options.sessions.isEmpty {
+          } else if !options.physical.supported && sessions.isEmpty {
             note("Update \(Brand.name) on \(machine.title) to share its screen.")
-          } else if !options.physical.supported && !options.sessions.isEmpty {
+          } else if !options.physical.supported && !sessions.isEmpty {
             note("Resume your open screen above, or close it from the player to start another.")
           }
         }
@@ -543,8 +535,9 @@ struct MachineDesktopViewerSheet: View {
           }
         } else if let options {
           let platform = MachineScreensCopy.normalizedPlatform(options, machine: machine)
-          if !options.sessions.isEmpty {
-            openNowSection(options, platform: platform)
+          let sessions = options.viewerSessions(on: platform)
+          if !sessions.isEmpty {
+            openNowSection(sessions, platform: platform)
           }
 
           if options.physical.supported {
@@ -552,15 +545,14 @@ struct MachineDesktopViewerSheet: View {
               options, platform: platform, width: size.width, fold: fold,
               compactTiles: false, showsViewOnlyHint: true
             )
-              .padding(.top, options.sessions.isEmpty ? 0 : 24)
+              .padding(.top, sessions.isEmpty ? 0 : 24)
           }
           // An extra display only solves a missing screen on a headless host.
           // Sharing being off or locked must never start a different session.
-          if (!options.physical.supported && platform != .mac) || targets?.displays.isEmpty == true,
-             options.sessions.filter({ $0.kind == "private" }).count < options.maxSessions {
+          if offersTemporaryDisplay(options, on: platform) {
             chooserTemporaryDisplayRow(options, platform: platform)
               .padding(.top, 16)
-          } else if !options.physical.supported && options.sessions.isEmpty {
+          } else if !options.physical.supported && sessions.isEmpty {
             note("Update \(Brand.name) on \(machine.title) to share its screen.")
           }
         }
@@ -574,16 +566,16 @@ struct MachineDesktopViewerSheet: View {
 
   @ViewBuilder
   private func openNowSection(
-    _ options: MachineDisplayOptions,
+    _ sessions: [MachineDisplaySession],
     platform: SettingsMachinePlatform,
     expanded: Bool = false
   ) -> some View {
     ADEFlatSectionHeader(expanded ? machine.title : "Open now")
       .padding(.bottom, 4)
-    ForEach(options.sessions) { item in
-      if item.id != options.sessions.first?.id { MachineChoiceDivider() }
+    ForEach(sessions) { item in
+      if item.id != sessions.first?.id { MachineChoiceDivider() }
       Button { resume(item) } label: {
-        let title = MachineScreensCopy.sessionDisplayTitle(item, platform: platform)
+        let title = MachineScreensCopy.sessionDisplayTitle(item, platform: platform, targets: targets)
         let detail = MachineScreensCopy.sessionDetail(item, platform: platform)
         if expanded {
           DisplayTile(
@@ -648,7 +640,7 @@ struct MachineDesktopViewerSheet: View {
         if !targets.windows.isEmpty {
           Button { choosingWindow = true } label: {
             DisplayTile(
-              title: "App window",
+              title: "Show one window",
               detail: "Choose from \(targets.windows.count) open \(targets.windows.count == 1 ? "window" : "windows")",
               isWindow: true,
               busy: starting == "window",
@@ -715,7 +707,7 @@ struct MachineDesktopViewerSheet: View {
       switch platform {
       case .mac: return "Add display"
       case .windows: return state == .ready ? "Open separate desktop" : "Separate Windows desktop"
-      case .linux: return state == .needsSetup ? "Set up Linux display" : state == .ready ? "Start virtual display" : "Linux display"
+      case .linux: return state == .needsSetup ? "Set up Linux display" : state == .ready ? "Open separate desktop" : "Linux display"
       case .unknown: return "Add display"
       }
     }()

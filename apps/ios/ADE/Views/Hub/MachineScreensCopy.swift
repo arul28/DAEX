@@ -41,14 +41,20 @@ enum MachineScreensCopy {
     max(1, options.idleTimeoutMs / 60_000)
   }
 
-  static func sessionDisplayTitle(_ session: MachineDisplaySession, platform: SettingsMachinePlatform) -> String {
+  static func sessionDisplayTitle(
+    _ session: MachineDisplaySession, platform: SettingsMachinePlatform, targets: MachineDisplayTargets?
+  ) -> String {
+    if platform == .windows, session.kind == "physical" {
+      guard let targets, targets.displays.count > 1, let id = session.target?.id else { return "Shared screen" }
+      return targets.displays.first { $0.id == id }?.name ?? "Shared screen"
+    }
     let raw = session.label.trimmingCharacters(in: .whitespacesAndNewlines)
     if raw.isEmpty || raw.localizedCaseInsensitiveContains("private desktop") {
       if session.kind == "physical" { return "Shared screen" }
       switch platform {
       case .mac: return "Extra display"
       case .windows: return "Windows desktop"
-      case .linux: return "Virtual display"
+      case .linux: return "Separate Linux desktop"
       case .unknown: return "Temporary display"
       }
     }
@@ -68,7 +74,8 @@ enum MachineScreensCopy {
       switch platform {
       case .mac: parts.append("Extra monitor")
       case .windows: parts.append("Temporary session")
-      case .linux, .unknown: parts.append("Temporary display")
+      case .linux: parts.append("Separate desktop")
+      case .unknown: parts.append("Temporary display")
       }
     }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -95,7 +102,10 @@ enum MachineScreensCopy {
       return ("Screen unavailable", "Sign in directly on the PC and open \(Brand.name) there.")
     }
     if physical.enabled == false {
-      return ("Screen sharing off", "On this \(platform == .windows ? "PC" : "Mac"), open \(Brand.name) → Connections → Phone → Screen Sharing.")
+      if platform == .windows {
+        return ("Screen sharing off", "In \(Brand.name) on the PC, press Ctrl + Shift + F12 and choose View Only or View and Control.")
+      }
+      return ("Screen sharing off", "On this Mac, open \(Brand.name) → Connections → Phone → Screen Sharing.")
     }
     if platform == .mac, physical.needsScreenRecording || physical.setupRequired == true || lower.contains("screen recording") {
       if physical.requestablePermission(for: .screenRecording, platform: platform) != nil {
@@ -110,6 +120,9 @@ enum MachineScreensCopy {
     _ physical: MachineDisplayOptions.Availability,
     platform: SettingsMachinePlatform
   ) -> String {
+    if platform == .windows {
+      return "In \(Brand.name) on the PC, press Ctrl + Shift + F12 and choose View and Control."
+    }
     if platform == .mac,
        physical.needsAccessibility || physical.reason?.localizedCaseInsensitiveContains("accessibility") == true {
       if physical.requestablePermission(for: .accessibility, platform: platform) != nil {

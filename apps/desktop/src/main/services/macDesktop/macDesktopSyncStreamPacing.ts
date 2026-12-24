@@ -21,6 +21,8 @@ import {
  */
 export type MacDesktopSyncStreamReader = {
   onChunk(callback: (chunk: Buffer) => void): void;
+  /** A physical source locked. Invalidate unsent images without disconnecting. */
+  onReset?(callback: () => void): void;
   onEnd(callback: () => void): void;
   onError(callback: (message: string) => void): void;
   close(): void;
@@ -109,15 +111,34 @@ export const MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_FPS = 2;
 export const MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS = 30;
 export const MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_BITRATE_KBPS = 200;
 export const MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_BITRATE_KBPS = 4_000;
+/**
+ * Upper adaptive cap ceiling for interactive `highRefresh` streams before
+ * releasing the cap completely. Prevents a 2–3x bitrate cliff when uncapping
+ * high-resolution encoders (e.g. 1440p30 default ~8.8 Mbps) on 6–12 Mbps links.
+ */
+const HIGH_REFRESH_ADAPTIVE_MAX_BITRATE_KBPS = 10_000;
+const HIGH_REFRESH_UNCAP_BITRATE_KBPS = 8_500;
+/** Small transient non-video writes on a shared socket (e.g. 24 kHz PCM audio packets) below real backlog. */
+const SHARED_SOCKET_NOISE_BYTES = 8 * 1024;
+/** Initial quiet period before probing 60 fps, with backoff after failed fast probes. */
+const FAST_PROBE_INITIAL_QUIET_MS = 1_500;
+const FAST_PROBE_MAX_QUIET_MS = 30_000;
+const FAST_PROBE_STABLE_MS = 10_000;
+const FAST_JITTER_EXIT_STREAK = 3;
+const SEND_RATE_WINDOW_MS = 500;
 
 /** Minimum spacing between adaptive encoder step-downs. */
 const RATE_CAP_LOWER_INTERVAL_MS = 1_000;
 /** Wait after a bitrate cap before concluding the driver is FPS-only and tightening FPS further. */
 const RATE_CAP_BITRATE_SETTLE_MS = 1_500;
 /** Sustained clean quiet period before probing upward, with backoff on re-congestion. */
-const RATE_CAP_RAISE_QUIET_MS = 8_000;
+const RATE_CAP_RAISE_QUIET_MS = 4_000;
 const RATE_CAP_RAISE_MAX_QUIET_MS = 30_000;
-const RATE_CAP_RAISE_INTERVAL_MS = 6_000;
+const RATE_CAP_RAISE_INTERVAL_MS = 3_000;
+/** Delay after a rate cap change before sampling post-cap frame sizes for FPS-only detection. */
+const RATE_CAP_SAMPLE_SETTLE_MS = 500;
+/** Minimum post-cap deltas required before concluding the encoder ignores bitrate caps. */
+const FPS_ONLY_MIN_DELTA_SAMPLES = 4;
 /** Fraction of measured link capacity allocated to video (leaves ~28% for control + chat). */
 const LINK_VIDEO_SHARE = 0.72;
 /** Base64 (4/3) + JSON envelope expansion from raw H.264 bytes to WebSocket wire bytes. */
@@ -128,6 +149,14 @@ const STREAM_RECORD_ENVELOPE_OVERHEAD_BYTES = 192;
 const ACK_RTT_WINDOW_MS = 5_000;
 const ACK_THROUGHPUT_MIN_MS = 150;
 const ACK_THROUGHPUT_MIN_BYTES = 8 * 1024;
+/** Large single-burst threshold (e.g. a 1440p IDR on a fast WAN link) that can seed capacity faster. */
+const ACK_FAST_BURST_MIN_MS = 40;
+const ACK_FAST_BURST_MIN_BYTES = 64 * 1024;
+/** Excess queueing delay above RTT floor required before treating an ACK window as link-saturated. */
+const ACK_SATURATED_EXCESS_DELAY_MS = 80;
+/** Excess delay for a single un-backlogged burst (e.g. isolated IDR) to count as link-saturated. */
+const ACK_SATURATED_BURST_DELAY_MS = 150;
+const ACK_SATURATED_BURST_MIN_BYTES = 32 * 1024;
 const ACK_THROUGHPUT_MAX_AGE_MS = 10_000;
 const ACK_MAX_INFLIGHT_RECORDS = 512;
 /** Cold-start inflight ceiling before throughput is measured (allows a 20 Mbps LAN IDR + deltas without false drops). */
@@ -136,6 +165,8 @@ const ACK_COLD_START_INFLIGHT_BYTES = 384 * 1024;
 const ACK_MAX_INFLIGHT_BYTES = 1024 * 1024;
 export const MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS = 350;
 export const MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS = 120;
+/** Reporting interval for periodic `mac_desktop.stream_delivery` diagnostics. */
+const DELIVERY_REPORT_INTERVAL_MS = 5_000;
 
 /** Estimated wire bytes of a `macDesktop.streamRecord` envelope (base64 + JSON). */
 export function estimateMacDesktopRecordWireBytes(payloadBytes: number): number {
@@ -150,6 +181,43 @@ function bitrateTierFps(bitrateKbps: number): number {
   return MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS;
 }
 
+export type MacDesktopSyncStreamDeliveryMetrics = {
+  /** Elapsed duration of this reporting window (ms). */
+  windowMs: number;
+  /** Target capture/encoder FPS cap currently requested (not actual delivered FPS). */
+  targetFps: number;
+  /** Active encoder bitrate cap in kbps, or null when uncapped. */
+  capBitrateKbps: number | null;
+  /** Actual video frames received from the upstream encoder in this window. */
+  receivedFrames: number;
+  /** Actual video frames sent onto the sync transport in this window. */
+  sentFrames: number;
+  /** Actual video frames/sec sent onto the sync transport in this window. */
+  sentFps: number;
+  /** Keyframes sent onto the sync transport in this window. */
+  sentKeyframes: number;
+  /** Video frames dropped by pacing/backpressure in this window. */
+  droppedFrames: number;
+  /** Keyframes deferred due to backpressure in this window. */
+  deferredKeyframes: number;
+  /** On-demand keyframe recovery requests issued in this window. */
+  keyframeRequests: number;
+  /** ACK receipts observed in this window. */
+  ackedRecords: number;
+  /** Actual ACKed records/sec in this window. */
+  ackedFps: number;
+  /** Mean and peak end-to-end ACK RTT (ms) across `ackedRecords`, or null if 0 ACKs. */
+  meanAckMs: number | null;
+  maxAckMs: number | null;
+  /** Baseline RTT floor (ms) and oldest-unacked excess lag (ms) at report time. */
+  rttFloorMs: number | null;
+  ackLagMs: number;
+  /** Current unacked wire bytes, adaptive inflight budget, and estimated link kbps. */
+  inflightBytes: number;
+  ackLimitBytes: number;
+  estLinkKbps: number | null;
+};
+
 export type MacDesktopSyncStreamPacerConfig = {
   pendingLimitBytes: number;
   minPendingLimitBytes: number;
@@ -157,7 +225,7 @@ export type MacDesktopSyncStreamPacerConfig = {
   targetQueueMs: number;
   acknowledgements?: boolean;
   highRefresh?: boolean;
-  onTiming?: (metrics: { samples: number; meanAckMs: number; maxAckMs: number; fps: number }) => void;
+  onTiming?: (metrics: MacDesktopSyncStreamDeliveryMetrics) => void;
   siblingCount: () => number;
   onRateCap?: (cap: { fps: number | null; bitrateKbps: number | null }) => void;
 };
@@ -168,11 +236,17 @@ export type MacDesktopSyncStreamPacer = {
   readonly ackInflightBytes: number;
   effectivePendingBytes(socketPendingBytes: number): number;
   ackLagMs(nowMs: number): number;
+  isWithinKeyframeDrain(nowMs: number): boolean;
+  isSocketStalled(socketPendingBytes: number): boolean;
   observePending(socketPendingBytes: number, nowMs: number): number;
   notePostSend(socketPendingBytes: number, nowMs: number): void;
   recordAckedSend(ackId: number, wireBytes: number, nowMs: number): void;
   acknowledge(ackId: number, socketPendingBytes: number, nowMs: number): boolean;
   noteFrameReceived(keyframe: boolean, wireBytes: number, nowMs: number): void;
+  noteFrameSent(keyframe: boolean, nowMs: number): void;
+  noteFrameDropped(nowMs: number): void;
+  noteKeyframeDeferred(nowMs: number): void;
+  noteKeyframeRequested(nowMs: number): void;
   noteKeyframeSent(wireBytes: number, nowMs: number, ackId?: number): void;
   effectivePendingLimitBytes(nowMs?: number): number;
   effectiveResumePendingBytes(nowMs?: number): number;
@@ -216,6 +290,7 @@ export function createMacDesktopSyncStreamPacer(
   let busyAckedBytes = 0;
   let ackThroughputBytesPerMs: number | null = null;
   let ackThroughputAtMs: number | null = null;
+  let saturatedLowCount = 0;
 
   const compactInflight = (): void => {
     if (inflightHead === 0) return;
@@ -267,8 +342,12 @@ export function createMacDesktopSyncStreamPacer(
     return Math.max(config.minPendingLimitBytes, Math.min(ACK_MAX_INFLIGHT_BYTES, target));
   };
 
+  const resumeFraction = config.pendingLimitBytes > 0
+    ? Math.min(0.25, Math.max(0, config.resumePendingBytes / config.pendingLimitBytes))
+    : 0.25;
+
   const ackResumeBytes = (nowMs?: number): number =>
-    Math.min(config.resumePendingBytes, Math.floor(ackInflightLimitBytes(nowMs) * 0.25));
+    Math.floor(ackInflightLimitBytes(nowMs) * resumeFraction);
 
   const effectivePendingLimitBytes = (nowMs?: number): number => {
     if (acknowledgements) return ackInflightLimitBytes(nowMs);
@@ -279,7 +358,8 @@ export function createMacDesktopSyncStreamPacer(
     Math.min(config.resumePendingBytes, Math.floor(drain.effectivePendingLimitBytes() * 0.25));
 
   let avgKeyframeWireBytes: number | null = null;
-  let avgDeltaWireBytes: number | null = null;
+  let postCapDeltaWireBytes: number | null = null;
+  let postCapDeltaCount = 0;
   let lastKeyframeAtMs: number | null = null;
   let avgKeyframeIntervalMs = 2_000;
   let lastSentKeyframeAtMs: number | null = null;
@@ -297,55 +377,171 @@ export function createMacDesktopSyncStreamPacer(
   // An uncapped physical stream starts at 30. Probe 60 only after a
   // sustained run of prompt receipts. Congestion caps always win.
   let fast = false;
+  let fastEnteredAtMs: number | null = null;
+  let fastProbeQuietMs = FAST_PROBE_INITIAL_QUIET_MS;
+  let fastJitterStreak = 0;
   let clearSince: number | null = null;
   let clearReceipts = 0;
   let lastReceipt = 0;
+  let sendRateWindowStartMs: number | null = null;
+  let sendRateWindowBytes = 0;
+  let recentSendBytesPerMs: number | null = null;
   let receiptCount = 0;
+  let ackedRecordCount = 0;
   let receiptTotal = 0;
   let receiptPeak = 0;
+  let windowReceivedFrames = 0;
+  let windowSentFrames = 0;
+  let windowSentKeyframes = 0;
+  let windowDroppedFrames = 0;
+  let windowDeferredKeyframes = 0;
+  let windowKeyframeRequests = 0;
   let lastReport: number | null = null;
 
-  const resetFast = (): void => {
+  const maybeEmitDeliveryReport = (nowMs: number): void => {
+    if (!config.onTiming || (!config.highRefresh && !acknowledgements)) return;
+    if (lastReport === null) {
+      lastReport = nowMs;
+      return;
+    }
+    const windowMs = nowMs - lastReport;
+    if (windowMs < DELIVERY_REPORT_INTERVAL_MS) return;
+    const rate = measuredRateBytesPerMs(nowMs);
+    const floor = rttFloor();
+    config.onTiming({
+      windowMs: Math.round(windowMs),
+      targetFps: fast ? 60 : appliedCapFps ?? MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS,
+      capBitrateKbps: appliedCapBitrateKbps,
+      receivedFrames: windowReceivedFrames,
+      sentFrames: windowSentFrames,
+      sentFps: Number(((windowSentFrames * 1_000) / windowMs).toFixed(1)),
+      sentKeyframes: windowSentKeyframes,
+      droppedFrames: windowDroppedFrames,
+      deferredKeyframes: windowDeferredKeyframes,
+      keyframeRequests: windowKeyframeRequests,
+      ackedRecords: ackedRecordCount,
+      ackedFps: Number(((ackedRecordCount * 1_000) / windowMs).toFixed(1)),
+      meanAckMs: receiptCount > 0 ? Math.round(receiptTotal / receiptCount) : null,
+      maxAckMs: receiptCount > 0 ? Math.round(receiptPeak) : null,
+      rttFloorMs: floor !== null ? Math.round(floor) : null,
+      ackLagMs: Math.round(currentAckLagMs(nowMs)),
+      inflightBytes: inflightWireBytes,
+      ackLimitBytes: ackInflightLimitBytes(nowMs),
+      estLinkKbps: rate !== null ? Math.round(rate * 8) : null,
+    });
+    lastReport = nowMs;
+    receiptCount = 0;
+    ackedRecordCount = 0;
+    receiptTotal = 0;
+    receiptPeak = 0;
+    windowReceivedFrames = 0;
+    windowSentFrames = 0;
+    windowSentKeyframes = 0;
+    windowDroppedFrames = 0;
+    windowDeferredKeyframes = 0;
+    windowKeyframeRequests = 0;
+  };
+
+  const resetFast = (nowMs?: number, penalize = false): void => {
     clearSince = null;
     clearReceipts = 0;
+    fastJitterStreak = 0;
     if (fast) {
+      if (penalize || (nowMs !== undefined && fastEnteredAtMs !== null && nowMs - fastEnteredAtMs < FAST_PROBE_STABLE_MS)) {
+        fastProbeQuietMs = Math.min(FAST_PROBE_MAX_QUIET_MS, Math.max(4_000, Math.round(fastProbeQuietMs * 2)));
+      }
       fast = false;
+      fastEnteredAtMs = null;
       config.onRateCap?.({ fps: null, bitrateKbps: null });
     }
   };
 
-  const observeReceipt = (rtt: number, pending: number, nowMs: number): void => {
-    if (!config.highRefresh || !config.onRateCap) return;
-    lastReport ??= nowMs;
-    receiptCount++;
+  const observeReceipt = (rtt: number, ackedCount: number, pending: number, nowMs: number): void => {
+    receiptCount += 1;
+    ackedRecordCount += ackedCount;
     receiptTotal += rtt;
     receiptPeak = Math.max(receiptPeak, rtt);
-    if (nowMs - lastReport >= 5_000) {
-      config.onTiming?.({ samples: receiptCount, meanAckMs: Math.round(receiptTotal / receiptCount),
-        maxAckMs: receiptPeak, fps: fast ? 60 : appliedCapFps ?? 30 });
-      lastReport = nowMs;
-      receiptCount = receiptTotal = receiptPeak = 0;
-    }
+    maybeEmitDeliveryReport(nowMs);
+    if (!config.highRefresh || !config.onRateCap) return;
     const gap = nowMs - lastReceipt;
     lastReceipt = nowMs;
     const jitter = rtt - (rttFloor() ?? rtt);
-    if (appliedCapFps !== null || appliedCapBitrateKbps !== null || config.siblingCount() > 1
-        || gap > 500 || rtt > (fast ? 180 : 125) || jitter > (fast ? 55 : 25)
-        || pending > socketResumeBytes() || currentAckLagMs(nowMs) > 50
-        || (lastCongestionAtMs !== null && nowMs - lastCongestionAtMs < raiseQuietMs)) {
-      resetFast();
+    const ackLag = currentAckLagMs(nowMs);
+    const hardInvalid = appliedCapFps !== null || appliedCapBitrateKbps !== null || config.siblingCount() > 1
+      || gap > 500 || rtt > (fast ? 180 : 125)
+      || pending > socketResumeBytes()
+      || (lastCongestionAtMs !== null && nowMs - lastCongestionAtMs < raiseQuietMs);
+    if (hardInvalid) {
+      resetFast(nowMs, rtt > 180 || pending > socketResumeBytes());
+      return;
+    }
+    if (fast) {
+      if (ackLag > MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS) {
+        resetFast(nowMs, true);
+        return;
+      }
+      // Periodic IDR serialization briefly raises RTT/lag without indicating
+      // sustained 60 fps saturation; don't thrash capture configuration for it.
+      if (isWithinKeyframeDrain(nowMs)) {
+        fastJitterStreak = 0;
+        return;
+      }
+      if (jitter > 55 || ackLag > 50) {
+        if (++fastJitterStreak >= FAST_JITTER_EXIT_STREAK) {
+          resetFast(nowMs, true);
+        }
+        return;
+      }
+      fastJitterStreak = 0;
+      if (fastEnteredAtMs !== null && nowMs - fastEnteredAtMs >= FAST_PROBE_STABLE_MS) {
+        fastProbeQuietMs = FAST_PROBE_INITIAL_QUIET_MS;
+      }
+      return;
+    }
+    if (jitter > 25 || ackLag > 50) {
+      clearSince = null;
+      clearReceipts = 0;
+      return;
+    }
+    const rate = measuredRateBytesPerMs(nowMs);
+    if (rate !== null && recentSendBytesPerMs !== null && recentSendBytesPerMs * 1.8 > rate * LINK_VIDEO_SHARE) {
+      clearSince = null;
+      clearReceipts = 0;
       return;
     }
     clearSince ??= nowMs;
-    if (!fast && ++clearReceipts >= 24 && nowMs - clearSince >= 1_500) {
+    if (++clearReceipts >= 24 && nowMs - clearSince >= fastProbeQuietMs) {
       fast = true;
+      fastEnteredAtMs = nowMs;
+      fastJitterStreak = 0;
       config.onRateCap({ fps: 60, bitrateKbps: null });
     }
   };
 
+  const isWithinKeyframeDrain = (nowMs: number): boolean => {
+    if (!acknowledgements || lastSentKeyframeAtMs === null) return false;
+    const elapsedMs = Math.max(0, nowMs - lastSentKeyframeAtMs);
+    const floor = rttFloor() ?? 0;
+    const rate = measuredRateBytesPerMs(nowMs);
+    const kfStillUnacked = lastSentKeyframeAckId !== null && lastAckedId < lastSentKeyframeAckId;
+    if (rate !== null && rate > 0) {
+      const expectedKfDrainMs = lastSentKeyframeWireBytes / rate + floor + 150;
+      if (elapsedMs > expectedKfDrainMs) return false;
+      if (kfStillUnacked) return true;
+      // Right after a large IDR ACKs, deltas queued directly behind it may
+      // still be finishing their burst drain for a brief tail window.
+      const oldest = inflight[inflightHead];
+      return oldest !== undefined
+        && oldest.sentAtMs <= lastSentKeyframeAtMs + lastSentKeyframeWireBytes / rate + 50;
+    }
+    if (!kfStillUnacked) return false;
+    const coldStartWindowMs = (rttFloor() ?? 150) + MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS;
+    return elapsedMs <= coldStartWindowMs;
+  };
+
   const effectiveResumePendingBytes = (nowMs?: number): number => {
-    const limit = effectivePendingLimitBytes(nowMs);
-    return Math.min(config.resumePendingBytes, Math.floor(limit * 0.25));
+    if (acknowledgements) return ackResumeBytes(nowMs);
+    return socketResumeBytes();
   };
 
   const applyCap = (
@@ -356,14 +552,15 @@ export function createMacDesktopSyncStreamPacer(
   ): void => {
     if (!config.onRateCap) return;
     if (fps === appliedCapFps && bitrateKbps === appliedCapBitrateKbps) return;
-    const bitrateChanged = bitrateKbps !== appliedCapBitrateKbps;
     appliedCapFps = fps;
     appliedCapBitrateKbps = bitrateKbps;
     lastRateCapChangeAtMs = nowMs;
     lastChangeWasRaise = raised;
-    if (bitrateChanged && bitrateKbps !== null) {
+    postCapDeltaWireBytes = null;
+    postCapDeltaCount = 0;
+    if (bitrateKbps !== null) {
       rateCapEpochAtMs = nowMs;
-    } else if (bitrateKbps === null) {
+    } else {
       rateCapEpochAtMs = null;
     }
     config.onRateCap({ fps, bitrateKbps });
@@ -381,13 +578,26 @@ export function createMacDesktopSyncStreamPacer(
 
     ackLagMs: currentAckLagMs,
 
+    isWithinKeyframeDrain,
+
+    isSocketStalled(socketPendingBytes) {
+      if (!drain.isStalled) return false;
+      return !acknowledgements || socketPendingBytes > socketResumeBytes();
+    },
+
     observePending(socketPendingBytes, nowMs) {
-      drain.observe(socketPendingBytes, nowMs);
+      const drainPending = acknowledgements && socketPendingBytes <= SHARED_SOCKET_NOISE_BYTES
+        ? 0
+        : socketPendingBytes;
+      drain.observe(drainPending, nowMs);
       return effectivePendingBytes(socketPendingBytes);
     },
 
     notePostSend(socketPendingBytes, nowMs) {
-      drain.notePostSend(socketPendingBytes, nowMs);
+      const drainPending = acknowledgements && socketPendingBytes <= SHARED_SOCKET_NOISE_BYTES
+        ? 0
+        : socketPendingBytes;
+      drain.notePostSend(drainPending, nowMs);
     },
 
     recordAckedSend(ackId, wireBytes, nowMs) {
@@ -395,6 +605,19 @@ export function createMacDesktopSyncStreamPacer(
       const wasIdle = inflightHead >= inflight.length;
       lastIssuedAckId = ackId;
       const bytes = Math.max(0, wireBytes);
+      if (sendRateWindowStartMs === null) {
+        sendRateWindowStartMs = nowMs;
+        sendRateWindowBytes = bytes;
+      } else {
+        sendRateWindowBytes += bytes;
+        const sendDt = nowMs - sendRateWindowStartMs;
+        if (sendDt >= SEND_RATE_WINDOW_MS) {
+          const sample = sendRateWindowBytes / sendDt;
+          recentSendBytesPerMs = recentSendBytesPerMs === null ? sample : recentSendBytesPerMs * 0.5 + sample * 0.5;
+          sendRateWindowStartMs = nowMs;
+          sendRateWindowBytes = 0;
+        }
+      }
       inflight.push({ ackId, sentAtMs: nowMs, wireBytes: bytes });
       inflightWireBytes += bytes;
       if (wasIdle) {
@@ -430,9 +653,11 @@ export function createMacDesktopSyncStreamPacer(
 
       let newest: { ackId: number; sentAtMs: number; wireBytes: number } | undefined;
       let ackedBytesNow = 0;
+      let ackedCountNow = 0;
       while (inflightHead <= matchedIndex) {
         newest = inflight[inflightHead]!;
         ackedBytesNow += newest.wireBytes;
+        ackedCountNow += 1;
         inflightWireBytes = Math.max(0, inflightWireBytes - newest.wireBytes);
         inflightHead += 1;
       }
@@ -451,7 +676,7 @@ export function createMacDesktopSyncStreamPacer(
           rttWindowStartedAtMs = nowMs;
         }
         rttMin = rttMin === null ? rtt : Math.min(rttMin, rtt);
-        observeReceipt(rtt, socketPendingBytes, nowMs);
+        observeReceipt(rtt, ackedCountNow, socketPendingBytes, nowMs);
 
         if (busyAnchorAtMs !== null) {
           busyAckedBytes += ackedBytesNow;
@@ -459,12 +684,48 @@ export function createMacDesktopSyncStreamPacer(
           const effectiveDt = busyAnchorIsSend
             ? Math.max(0, rawDt - (priorRttFloor ?? 0))
             : rawDt;
-          if (effectiveDt >= ACK_THROUGHPUT_MIN_MS && busyAckedBytes >= ACK_THROUGHPUT_MIN_BYTES) {
+          const fastBurstReady = busyAnchorIsSend
+            && priorRttFloor !== null
+            && busyAckedBytes >= ACK_FAST_BURST_MIN_BYTES
+            && effectiveDt >= ACK_FAST_BURST_MIN_MS;
+          const windowReady = effectiveDt >= ACK_THROUGHPUT_MIN_MS && busyAckedBytes >= ACK_THROUGHPUT_MIN_BYTES;
+          if (windowReady || fastBurstReady) {
             const sample = busyAckedBytes / effectiveDt;
-            ackThroughputBytesPerMs = ackThroughputBytesPerMs === null
-              ? sample
-              : ackThroughputBytesPerMs * 0.6 + sample * 0.4;
-            ackThroughputAtMs = nowMs;
+            const excessDelayMs = priorRttFloor !== null ? Math.max(0, rtt - priorRttFloor) : 0;
+            const remainingLagMs = currentAckLagMs(nowMs);
+            // A delivery-rate sample only bounds capacity from above when the
+            // link itself is genuinely saturated (local socket backlog above
+            // shared-socket noise such as audio writes, or sustained end-to-end
+            // queueing above WAN jitter — not an app-limited stream).
+            const socketBacklogged = socketPendingBytes > socketResumeBytes();
+            const saturated = socketBacklogged
+              || (priorRttFloor !== null && (
+                (stillBacklogged
+                  && excessDelayMs >= ACK_SATURATED_EXCESS_DELAY_MS
+                  && remainingLagMs >= ACK_SATURATED_EXCESS_DELAY_MS)
+                || (!stillBacklogged
+                  && busyAnchorIsSend
+                  && excessDelayMs >= ACK_SATURATED_BURST_DELAY_MS
+                  && busyAckedBytes >= ACK_SATURATED_BURST_MIN_BYTES)
+              ));
+            const coldStartRate = Math.max(config.pendingLimitBytes, ACK_COLD_START_INFLIGHT_BYTES)
+              / ((rttFloor() ?? 0) + MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS);
+            const previous = ackThroughputBytesPerMs;
+            const faster = sample > (previous ?? coldStartRate);
+            saturatedLowCount = !faster && saturated ? saturatedLowCount + 1 : 0;
+            // One late receipt is common on a relay. Require a second
+            // saturated window unless backlog or an isolated large transfer
+            // already demonstrates the bottleneck.
+            const confirmedSlow = saturated && (
+              socketBacklogged || saturatedLowCount >= 2
+              || remainingLagMs >= MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS
+              || (previous === null && !stillBacklogged && busyAnchorIsSend)
+            );
+            if (faster || confirmedSlow) {
+              const weight = faster ? 0.5 : 0.35;
+              ackThroughputBytesPerMs = previous === null ? sample : previous * (1 - weight) + sample * weight;
+              ackThroughputAtMs = nowMs;
+            }
             busyAnchorAtMs = stillBacklogged ? nowMs : null;
             busyAnchorIsSend = false;
             busyAckedBytes = 0;
@@ -479,11 +740,13 @@ export function createMacDesktopSyncStreamPacer(
           busyAckedBytes = 0;
         }
       }
-      drain.observe(socketPendingBytes, nowMs);
+      const drainPending = socketPendingBytes <= SHARED_SOCKET_NOISE_BYTES ? 0 : socketPendingBytes;
+      drain.observe(drainPending, nowMs);
       return true;
     },
 
     noteFrameReceived(keyframe, wireBytes, nowMs) {
+      windowReceivedFrames += 1;
       if (keyframe) {
         if (lastKeyframeAtMs !== null) {
           const intervalMs = nowMs - lastKeyframeAtMs;
@@ -496,10 +759,35 @@ export function createMacDesktopSyncStreamPacer(
           ? wireBytes
           : avgKeyframeWireBytes * 0.6 + wireBytes * 0.4;
       } else {
-        avgDeltaWireBytes = avgDeltaWireBytes === null
-          ? wireBytes
-          : avgDeltaWireBytes * 0.7 + wireBytes * 0.3;
+        if (rateCapEpochAtMs !== null && nowMs - rateCapEpochAtMs >= RATE_CAP_SAMPLE_SETTLE_MS) {
+          postCapDeltaWireBytes = postCapDeltaWireBytes === null
+            ? wireBytes
+            : postCapDeltaWireBytes * 0.7 + wireBytes * 0.3;
+          postCapDeltaCount += 1;
+        }
       }
+      maybeEmitDeliveryReport(nowMs);
+    },
+
+    noteFrameSent(keyframe, nowMs) {
+      windowSentFrames += 1;
+      if (keyframe) windowSentKeyframes += 1;
+      maybeEmitDeliveryReport(nowMs);
+    },
+
+    noteFrameDropped(nowMs) {
+      windowDroppedFrames += 1;
+      maybeEmitDeliveryReport(nowMs);
+    },
+
+    noteKeyframeDeferred(nowMs) {
+      windowDeferredKeyframes += 1;
+      maybeEmitDeliveryReport(nowMs);
+    },
+
+    noteKeyframeRequested(nowMs) {
+      windowKeyframeRequests += 1;
+      maybeEmitDeliveryReport(nowMs);
     },
 
     noteKeyframeSent(wireBytes, nowMs, ackId) {
@@ -542,18 +830,59 @@ export function createMacDesktopSyncStreamPacer(
 
       const lagMs = currentAckLagMs(nowMs);
       if (lagMs > MAC_DESKTOP_SYNC_STREAM_MAX_QUEUE_WAIT_MS) return false;
+      if (inflightWireBytes > 0 && inflightWireBytes + wireBytes > ACK_MAX_INFLIGHT_BYTES) {
+        return false;
+      }
       const ackLimit = ackInflightLimitBytes(nowMs);
       const kfStillUnacked = lastSentKeyframeAckId !== null
         && lastAckedId < lastSentKeyframeAckId
         && lastSentKeyframeAtMs !== null;
-      if (kfStillUnacked && rate !== null && rate > 0) {
-        const expectedKfAckMs = lastSentKeyframeWireBytes / rate + (rttFloor() ?? 0) + 120;
+      if (kfStillUnacked) {
         const elapsedMs = Math.max(0, nowMs - lastSentKeyframeAtMs!);
-        if (elapsedMs <= expectedKfAckMs) {
-          const nonKfInflight = Math.max(0, inflightWireBytes - lastSentKeyframeWireBytes);
-          const estimatedWaitMs = (inflightWireBytes + wireBytes) / rate;
-          return nonKfInflight + wireBytes <= ackLimit
-            && estimatedWaitMs <= MAC_DESKTOP_SYNC_STREAM_MAX_QUEUE_WAIT_MS;
+        const nonKfInflight = Math.max(0, inflightWireBytes - lastSentKeyframeWireBytes);
+        if (rate !== null && rate > 0) {
+          const expectedKfAckMs = lastSentKeyframeWireBytes / rate + (rttFloor() ?? 0) + 150;
+          if (elapsedMs <= expectedKfAckMs) {
+            // Subtract keyframe bytes already drained onto the wire since send,
+            // mirroring `kfRemaining` in the local socket branch.
+            const kfDrained = Math.min(lastSentKeyframeWireBytes, elapsedMs * rate);
+            const remainingQueueBytes = Math.max(0, inflightWireBytes - kfDrained);
+            const estimatedWaitMs = (remainingQueueBytes + wireBytes) / rate;
+            return nonKfInflight + wireBytes <= ackLimit
+              && estimatedWaitMs <= MAC_DESKTOP_SYNC_STREAM_MAX_QUEUE_WAIT_MS;
+          }
+        } else {
+          // Cold start before throughput is measured: allow deltas behind an
+          // initial high-res IDR while within the first RTT + lag budget so a
+          // fast high-RTT link doesn't drop frame #2 before the first ACK returns,
+          // while capping non-keyframe burst to `pendingLimitBytes` so slow links
+          // stay bounded.
+          const coldStartWindowMs = (rttFloor() ?? 150) + MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS;
+          const coldStartDeltaCap = Math.min(ackLimit, config.pendingLimitBytes);
+          if (elapsedMs <= coldStartWindowMs) {
+            return nonKfInflight + wireBytes <= coldStartDeltaCap;
+          }
+        }
+      } else if (
+        lastSentKeyframeAckId !== null
+        && lastAckedId >= lastSentKeyframeAckId
+        && lastSentKeyframeAtMs !== null
+        && rate !== null
+        && rate > 0
+      ) {
+        // Right after a large IDR finishes ACKing, deltas queued behind it can
+        // momentarily sit past `ACK_LAG_BUDGET_MS` while draining in a burst.
+        const elapsedMs = Math.max(0, nowMs - lastSentKeyframeAtMs);
+        const kfSerializeMs = lastSentKeyframeWireBytes / rate;
+        const oldest = inflight[inflightHead];
+        if (
+          oldest !== undefined
+          && oldest.sentAtMs <= lastSentKeyframeAtMs + kfSerializeMs + 50
+          && elapsedMs <= kfSerializeMs + (rttFloor() ?? 0) + 250
+          && (inflightWireBytes + wireBytes) / rate <= MAC_DESKTOP_SYNC_STREAM_MAX_QUEUE_WAIT_MS
+          && inflightWireBytes + wireBytes <= ackLimit
+        ) {
+          return true;
         }
       }
       if (lagMs > MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS) return false;
@@ -570,13 +899,29 @@ export function createMacDesktopSyncStreamPacer(
         : socketPendingBytes <= socketResume || socketPendingBytes + wireBytes <= socketLimit;
       if (!socketOk) return false;
       if (!acknowledgements) return true;
-      if (currentAckLagMs(nowMs) > MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS) return false;
+      const lagMs = currentAckLagMs(nowMs);
       const ackLimit = ackInflightLimitBytes(nowMs);
       const ackResume = ackResumeBytes(nowMs);
-      return droppingFrames
-        ? inflightWireBytes <= ackResume
-          || (sharedWithSibling && inflightWireBytes <= ackLimit && inflightWireBytes + wireBytes <= ackLimit)
-        : inflightWireBytes <= ackResume || inflightWireBytes + wireBytes <= ackLimit;
+      if (droppingFrames) {
+        if (lagMs > MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS) return false;
+        return inflightWireBytes <= ackResume
+          || (sharedWithSibling && inflightWireBytes <= ackLimit && inflightWireBytes + wireBytes <= ackLimit);
+      }
+      // Healthy periodic keyframe (`droppingFrames === false`): use the steady-state
+      // lag budget (not the recovery low-water mark) so normal WAN jitter or BDP
+      // in-flight deltas never unnecessarily defer an IDR and break the GOP.
+      if (lagMs > MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS) return false;
+      if (inflightWireBytes <= ackResume) return true;
+      if (inflightWireBytes + wireBytes <= ackLimit) return true;
+      if (inflightWireBytes > ackLimit || inflightWireBytes + wireBytes > ACK_MAX_INFLIGHT_BYTES) {
+        return false;
+      }
+      const rate = measuredRateBytesPerMs(nowMs);
+      if (rate !== null && rate > 0) {
+        return lagMs <= MAC_DESKTOP_SYNC_STREAM_ACK_LAG_BUDGET_MS * 0.7
+          && (inflightWireBytes + wireBytes) / rate <= MAC_DESKTOP_SYNC_STREAM_MAX_QUEUE_WAIT_MS;
+      }
+      return lagMs <= MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS;
     },
 
     isDrainedForRecovery(socketPendingBytes, sharedWithSibling, nowMs) {
@@ -593,7 +938,7 @@ export function createMacDesktopSyncStreamPacer(
     },
 
     onCongestion(nowMs) {
-      resetFast();
+      resetFast(nowMs, true);
       lastCongestionAtMs = nowMs;
       if (lastChangeWasRaise) {
         raiseQuietMs = Math.min(RATE_CAP_RAISE_MAX_QUIET_MS, Math.round(raiseQuietMs * 1.75));
@@ -607,8 +952,14 @@ export function createMacDesktopSyncStreamPacer(
       const rate = measuredRateBytesPerMs(nowMs);
       if (rate === null) {
         if (appliedCapFps === null && appliedCapBitrateKbps === null) {
+          // On a solo high-refresh interactive stream with unmeasured capacity,
+          // cut bitrate first and keep 30 fps instead of halving frame rate
+          // before link throughput is known.
+          const fallbackFps = config.highRefresh && siblingCount === 1
+            ? MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS
+            : Math.max(MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_FPS, Math.floor(15 / siblingCount));
           applyCap(
-            Math.max(MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_FPS, Math.floor(15 / siblingCount)),
+            fallbackFps,
             Math.max(MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_BITRATE_KBPS, Math.round(1_200 / siblingCount)),
             nowMs,
             false,
@@ -616,34 +967,63 @@ export function createMacDesktopSyncStreamPacer(
         }
         return;
       }
+      const maxAdaptiveBitrateKbps = config.highRefresh
+        ? HIGH_REFRESH_ADAPTIVE_MAX_BITRATE_KBPS
+        : MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_BITRATE_KBPS;
       const linkKbps = rate * 8;
       const wireBudgetKbps = (linkKbps * LINK_VIDEO_SHARE) / siblingCount;
-      const targetBitrateKbps = Math.max(
+      const rawBudgetKbps = Math.max(
         MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_BITRATE_KBPS,
         Math.min(
-          MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_BITRATE_KBPS,
+          maxAdaptiveBitrateKbps,
           Math.round(wireBudgetKbps / WIRE_OVERHEAD_RATIO),
         ),
       );
-      let targetFps = bitrateTierFps(targetBitrateKbps);
-      // If a bitrate cap has had time to settle and observed frame sizes still
-      // exceed what it predicts (e.g. an FPS-only driver that ignores bitrateKbps),
-      // compute the sustainable FPS directly from measured wire frame sizes.
+      let targetBitrateKbps = rawBudgetKbps;
       const settled = rateCapEpochAtMs !== null && nowMs - rateCapEpochAtMs >= RATE_CAP_BITRATE_SETTLE_MS;
-      if (settled && avgDeltaWireBytes !== null && appliedCapBitrateKbps !== null) {
-        const expectedDeltaWireBytes = ((appliedCapBitrateKbps * 1_000) / 8 / Math.max(1, targetFps))
+      // If congestion persists after a bitrate cap settled (e.g. hardware
+      // encoder motion overshoot), tighten bitrate first instead of collapsing
+      // FPS while leaving the same bitrate spread over fewer, larger frames.
+      if (settled && appliedCapBitrateKbps !== null && targetBitrateKbps >= appliedCapBitrateKbps) {
+        targetBitrateKbps = Math.max(
+          MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_BITRATE_KBPS,
+          Math.round(appliedCapBitrateKbps * 0.75),
+        );
+      }
+      // On a single interactive stream, keep the motion cadence when
+      // bandwidth permits 1 Mbps of video. The temporary bitrate reduction
+      // above absorbs bursts. Applying it to FPS too makes the next frames
+      // larger and prolongs recovery. Still respect an FPS-only driver below.
+      const canKeepCadence = config.highRefresh && siblingCount === 1
+        && wireBudgetKbps >= 1_000 * WIRE_OVERHEAD_RATIO;
+      let targetFps = canKeepCadence
+        ? MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS
+        : bitrateTierFps(config.highRefresh ? rawBudgetKbps : targetBitrateKbps);
+      // If a bitrate cap has settled and post-cap frame sizes still grossly
+      // exceed what `appliedCapBitrateKbps / appliedCapFps` predicts (e.g. an
+      // FPS-only driver that ignores bitrateKbps), compute sustainable FPS from
+      // measured link capacity and observed post-cap delta size.
+      const observedDeltaBytes = postCapDeltaCount >= FPS_ONLY_MIN_DELTA_SAMPLES
+        ? postCapDeltaWireBytes
+        : null;
+      if (settled && observedDeltaBytes !== null && appliedCapBitrateKbps !== null) {
+        const activeFps = Math.max(1, appliedCapFps ?? MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS);
+        const expectedDeltaWireBytes = ((appliedCapBitrateKbps * 1_000) / 8 / activeFps)
           * WIRE_OVERHEAD_RATIO
-          * 1.4;
-        if (avgDeltaWireBytes > expectedDeltaWireBytes) {
+          * 2.0;
+        if (observedDeltaBytes > expectedDeltaWireBytes) {
           const wireBudgetBytesPerSec = (rate * 1_000 * 0.80) / siblingCount;
-          const keyframeIntervalSec = Math.max(0.5, avgKeyframeIntervalMs / 1_000);
+          const keyframeIntervalSec = Math.max(2.0, avgKeyframeIntervalMs / 1_000);
           const kfBytesPerSec = (avgKeyframeWireBytes ?? 0) / keyframeIntervalSec;
-          const deltaBudgetBytesPerSec = Math.max(0, wireBudgetBytesPerSec - kfBytesPerSec);
+          const deltaBudgetBytesPerSec = Math.max(
+            wireBudgetBytesPerSec * 0.4,
+            wireBudgetBytesPerSec - kfBytesPerSec,
+          );
           const sustainableFps = Math.max(
             MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MIN_FPS,
             Math.min(
               MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS,
-              Math.floor(deltaBudgetBytesPerSec / Math.max(512, avgDeltaWireBytes)),
+              Math.floor(deltaBudgetBytesPerSec / Math.max(512, observedDeltaBytes)),
             ),
           );
           targetFps = Math.min(targetFps, sustainableFps);
@@ -659,12 +1039,16 @@ export function createMacDesktopSyncStreamPacer(
     maybeRaise(socketPendingBytes, hasDeferredKeyframe, droppingFrames, nowMs) {
       if (!config.onRateCap) return;
       if (appliedCapFps === null && appliedCapBitrateKbps === null) return;
+      const ackQuietBytes = Math.max(
+        ackResumeBytes(nowMs),
+        Math.floor(ackInflightLimitBytes(nowMs) * 0.5),
+      );
       if (
         droppingFrames
         || hasDeferredKeyframe
         || socketPendingBytes > socketResumeBytes()
         || (acknowledgements && (
-          inflightWireBytes > ackResumeBytes(nowMs)
+          inflightWireBytes > ackQuietBytes
           || currentAckLagMs(nowMs) > MAC_DESKTOP_SYNC_STREAM_ACK_RESUME_LAG_MS
         ))
       ) {
@@ -673,22 +1057,36 @@ export function createMacDesktopSyncStreamPacer(
       if (lastCongestionAtMs !== null && nowMs - lastCongestionAtMs < raiseQuietMs) return;
       if (lastRateCapChangeAtMs !== null && nowMs - lastRateCapChangeAtMs < RATE_CAP_RAISE_INTERVAL_MS) return;
 
-      const currentBitrate = appliedCapBitrateKbps ?? MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_BITRATE_KBPS;
+      const maxAdaptiveBitrateKbps = config.highRefresh
+        ? HIGH_REFRESH_ADAPTIVE_MAX_BITRATE_KBPS
+        : MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_BITRATE_KBPS;
+      const uncapBitrateKbps = config.highRefresh ? HIGH_REFRESH_UNCAP_BITRATE_KBPS : 3_500;
+      const currentBitrate = appliedCapBitrateKbps ?? maxAdaptiveBitrateKbps;
       const currentFps = appliedCapFps ?? MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS;
-      const factor = measuredRateBytesPerMs(nowMs) !== null ? 1.1 : 1.25;
+      const rate = measuredRateBytesPerMs(nowMs);
+      const siblingCount = Math.max(1, config.siblingCount());
+      const measuredBudgetKbps = rate !== null
+        ? ((rate * 8 * LINK_VIDEO_SHARE) / siblingCount) / WIRE_OVERHEAD_RATIO
+        : null;
+      const headroom = measuredBudgetKbps === null || currentBitrate < measuredBudgetKbps * 0.75;
+      const factor = headroom ? 1.25 : 1.15;
       const nextBitrate = Math.round(currentBitrate * factor);
+      const tierFps = bitrateTierFps(nextBitrate);
       const nextFps = Math.min(
         MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS,
-        Math.max(currentFps + 2, Math.round(currentFps * factor)),
+        Math.max(
+          currentFps + (headroom ? 4 : 2),
+          Math.min(tierFps, Math.round(currentFps * factor)),
+        ),
       );
-      if (nextBitrate >= 3_500 && nextFps >= MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS) {
+      if (nextBitrate >= uncapBitrateKbps && nextFps >= MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_FPS) {
         raiseQuietMs = RATE_CAP_RAISE_QUIET_MS;
         applyCap(null, null, nowMs, true);
         return;
       }
       applyCap(
         nextFps,
-        Math.min(MAC_DESKTOP_SYNC_STREAM_ADAPTIVE_MAX_BITRATE_KBPS, nextBitrate),
+        Math.min(maxAdaptiveBitrateKbps, nextBitrate),
         nowMs,
         true,
       );
@@ -706,6 +1104,8 @@ export function createMacDesktopSyncStreamPacer(
       appliedCapFps = null;
       appliedCapBitrateKbps = null;
       rateCapEpochAtMs = null;
+      postCapDeltaWireBytes = null;
+      postCapDeltaCount = 0;
       lastChangeWasRaise = false;
       config.onRateCap({ fps: null, bitrateKbps: null });
     },

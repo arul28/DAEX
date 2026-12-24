@@ -11524,6 +11524,8 @@ struct MacDesktopStopResult: Codable, Equatable {
 struct MacDesktopStreamSubscribeResult: Codable, Equatable {
   var systemAudioAvailable: Bool?
   var orderedInput: Bool?
+  var liveDrag: Bool?
+  var displayMode: String?
   var canSetCursor: Bool?
   var systemAudioEnabled: Bool?
   var ok: Bool

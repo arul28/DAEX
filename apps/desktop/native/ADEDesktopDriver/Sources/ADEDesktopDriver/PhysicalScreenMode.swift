@@ -207,8 +207,10 @@ final class PhysicalScreenSession: NSObject {
                 "protocol": .int(PhysicalScreenMode.protocolVersion),
                 "permissions": .object(Permissions.snapshot()),
                 "fitSupported": .bool(displayHost.isVirtualDisplayAvailable),
+                "liveFitSupported": .bool(displayHost.isVirtualDisplayAvailable),
                 "canRequestPermissions": .bool(true),
                 "canSetCursor": .bool(true),
+                "liveDrag": .bool(true),
                 "locked": .bool(PhysicalScreenMode.sessionLocked()),
             ]
         case "physical.requestPermission":
@@ -234,9 +236,13 @@ final class PhysicalScreenSession: NSObject {
                 try startStream()
                 return try snapshot()
             } catch {
-                if !streaming { try restoreFit() }
-                throw error
+                guard !streaming, fit != nil, !ended else { throw error }
+                try restoreFit()
+                try startStream()
+                return try snapshot()
             }
+        case "physical.stream.display":
+            return try changeDisplay(request)
         case "physical.stream.audio":
             try requireConsent()
             guard case .display = target, streaming, !restarting,
@@ -258,6 +264,7 @@ final class PhysicalScreenSession: NSObject {
             }
             return ["enabled": .bool(capture.audioEnabled)]
         case "physical.stream.stop":
+            input.cleanupLane(laneId: Self.leaseKey)
             streaming = false
             capture.stop()
             try restoreFit()
@@ -291,6 +298,7 @@ final class PhysicalScreenSession: NSObject {
                 holderId: holderId,
                 expiresAtMs: try request.requireDouble("expiresAtMs")
             ))
+            input.leaseChanged(laneId: Self.leaseKey, holderId: holderId)
             if let label = request.string("label"), !label.isEmpty {
                 controller = (holderId, String(label.prefix(64)))
             } else if controller?.holderId != holderId {
@@ -300,12 +308,23 @@ final class PhysicalScreenSession: NSObject {
             try? showNotice()
             return [:]
         case "physical.lease.clear":
+            input.cleanupLane(laneId: Self.leaseKey)
             leases.clear(laneId: Self.leaseKey)
             controller = nil
             try? showNotice()
             return [:]
         case "physical.input":
-            return try post(request)
+            do {
+                return try post(request)
+            } catch {
+                // A rejected move or lift (overlay, geometry change, lock)
+                // must never leave the previous valid press down.
+                if let holder = request.string("holderId"),
+                   input.heldButtons.held(laneId: Self.leaseKey)?.holderId == holder {
+                    input.cleanupLane(laneId: Self.leaseKey)
+                }
+                throw error
+            }
         default:
             throw DriverError(code: DriverErrorCode.unknownOp, message: "Unknown operation \(request.op).")
         }
@@ -454,6 +473,7 @@ final class PhysicalScreenSession: NSObject {
     private func end(_ reason: String, message: String? = nil) {
         guard !ended else { return }
         ended = true
+        input.cleanupLane(laneId: Self.leaseKey)
         leases.clear(laneId: Self.leaseKey)
         capture.stop()
         fit?.restore()
@@ -507,7 +527,12 @@ final class PhysicalScreenSession: NSObject {
         let movedDisplay = current.display != targetDisplay
         let movedWindow = current.frame.origin != frame.origin
         let changed = resized || nowLocked != locked
-        if nowLocked { leases.clear(laneId: Self.leaseKey) }
+        if nowLocked || !consent.control || !AXIsProcessTrusted() {
+            leases.clear(laneId: Self.leaseKey)
+        }
+        if resized || movedDisplay || leases.lease(forLane: Self.leaseKey)?.isValid(now: Date()) != true {
+            input.cleanupLane(laneId: Self.leaseKey)
+        }
         frame = current.frame
         scale = current.scale
         targetDisplay = current.display
@@ -537,6 +562,7 @@ final class PhysicalScreenSession: NSObject {
             "name": targetName.map { .string($0) } ?? .null,
             "locked": .bool(locked),
             "systemAudioAvailable": .bool(capture.supportsAudio),
+            "displayMode": .string(fit?.route.valid == true ? "virtual" : "shared"),
         ]
     }
 
@@ -732,6 +758,44 @@ final class PhysicalScreenSession: NSObject {
         return try snapshot()
     }
 
+    /// Stop reading the old display before removing it. Keep the same login,
+    /// subscription, input lease and audio preference through the transition.
+    private func changeDisplay(_ request: DriverRequest) throws -> [String: JSONValue] {
+        let consent = try requireConsent()
+        guard consent.control, streaming, !restarting, !posting, case .display(let original) = target,
+              let lease = leases.lease(forLane: Self.leaseKey), lease.isValid(now: Date()),
+              lease.holderId == request.string("holderId"), fit?.route.valid != false else {
+            throw notAllowed("Take control of the shared display before resizing.")
+        }
+        try requireUnlocked()
+        try requireAccessibility()
+        try requireScreenRecording()
+        let size = request.object("fit")
+        if size == nil && fit == nil { return try snapshot() }
+        input.cleanupLane(laneId: Self.leaseKey)
+        let audio = capture.audioEnabled
+        streaming = false
+        capture.stop()
+        do {
+            try restoreFit()
+            if let size, lease.isValid(now: Date()),
+               leases.lease(forLane: Self.leaseKey)?.holderId == lease.holderId {
+                try beginFit(original, size: size)
+            }
+            do {
+                try startStream(audio: audio)
+            } catch {
+                guard fit != nil, !ended else { throw error }
+                try restoreFit()
+                try startStream(audio: audio)
+            }
+            return try snapshot()
+        } catch {
+            end("capture_stopped", message: describe(error))
+            throw error
+        }
+    }
+
     private func beginFit(_ original: CGDirectDisplayID, size: [String: JSONValue]) throws {
         guard fit == nil else { return }
         try requireScreenRecording()
@@ -763,7 +827,7 @@ final class PhysicalScreenSession: NSObject {
         try showNotice()
     }
 
-    private func startStream() throws {
+    private func startStream(audio: Bool? = nil) throws {
         try requireConsent()
         guard let target else { throw gone() }
         guard !restarting else {
@@ -775,7 +839,7 @@ final class PhysicalScreenSession: NSObject {
         streaming = true
         defer { restarting = false }
         do {
-            try capture.start(region: region, scale: scale, audio: capture.audioEnabled, consentPath: consentPath)
+            try capture.start(region: region, scale: scale, audio: audio ?? capture.audioEnabled, consentPath: consentPath)
         } catch {
             streaming = false
             throw error
@@ -827,7 +891,9 @@ final class PhysicalScreenSession: NSObject {
         let holderId = request.string("holderId")
         let kind = try request.requireString("kind")
         if kind == "releaseInput" {
-            try input.releaseInput(laneId: Self.leaseKey, holderId: holderId, button: request.string("button"), home: nil)
+            // Lift only our recorded press. A late cancellation must not
+            // synthesize a mouse-up for the person sitting at the Mac.
+            try input.releaseInput(laneId: Self.leaseKey, holderId: holderId, button: nil, home: nil)
             return [:]
         }
         guard try requireConsent().control else { throw notAllowed("This Mac only allows viewing.") }
@@ -851,6 +917,19 @@ final class PhysicalScreenSession: NSObject {
         defer { posting = false }
 
         switch kind {
+        case "mouseDown", "mouseUp":
+            guard streaming, case .display = target, request.string("button") == "left",
+                  (request.stringArray("modifiers") ?? []).isEmpty else {
+                throw notAllowed("Live dragging needs a shared display and the left mouse button.")
+            }
+            let point = try globalPoint(request.fields)
+            try requirePointer(at: point, raise: false, kind: kind)
+            if kind == "mouseDown" {
+                try input.buttonDown(laneId: Self.leaseKey, holderId: holderId, at: point, button: "left", modifiers: [])
+            } else {
+                try input.buttonUp(laneId: Self.leaseKey, holderId: holderId, at: point)
+                refreshPictureSoon()
+            }
         case "move":
             let point = try globalPoint(request.fields)
             try requirePointer(at: point, raise: false, kind: "move")
@@ -954,7 +1033,7 @@ final class PhysicalScreenSession: NSObject {
 
     private static func safeInputKind(_ kind: String) -> String {
         switch kind {
-        case "move", "click", "scroll", "drag", "press", "type", "releaseInput":
+        case "move", "click", "scroll", "drag", "press", "type", "releaseInput", "mouseDown", "mouseUp":
             return kind
         default:
             return "unknown"

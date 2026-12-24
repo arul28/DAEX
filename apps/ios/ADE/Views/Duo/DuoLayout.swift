@@ -31,6 +31,9 @@ enum DuoFold: Equatable {
 /// environment: is there room for desktop-style panes, and is the screen
 /// folded. Set once at the root with `.duoLayoutRoot()`.
 struct DuoLayout: Equatable {
+  /// Full window in points, including space a narrow Settings column doesn't own.
+  var windowSize: CGSize = .zero
+  var windowInsets = EdgeInsets()
   /// Regular width: the Duo's inner display (or an iPad). Panes appear only
   /// here; the outer display and every other iPhone keep the phone layout.
   var isWide = false
@@ -115,6 +118,8 @@ private struct DuoLayoutRootModifier: ViewModifier {
     GeometryReader { proxy in
       content
         .environment(\.duoLayout, DuoLayout(
+          windowSize: proxy.sizeWithSafeAreas,
+          windowInsets: proxy.safeAreaInsets,
           isWide: horizontalSizeClass == .regular,
           fold: fold,
           hingeAngle: hingeAngle,

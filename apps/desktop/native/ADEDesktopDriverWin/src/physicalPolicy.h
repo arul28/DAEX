@@ -36,6 +36,7 @@ constexpr int kPhysicalProtocolVersion = 1;
 constexpr uint32_t kPhysicalVideoMagic = 0xade1f00d;
 constexpr uint8_t kPhysicalVideoTypeConfig = 1;
 constexpr uint8_t kPhysicalVideoTypeAccessUnit = 2;
+constexpr uint8_t kPhysicalVideoTypeSystemAudio = 3;
 constexpr uint8_t kPhysicalVideoFlagKeyframe = 1;
 constexpr size_t kPhysicalVideoHeaderBytes = 12;
 constexpr int kPhysicalMaxCaptureSide = 2560;
@@ -124,6 +125,7 @@ struct PhysicalDisplayPathInfo {
   bool hasPosition = false;
   int32_t posX = 0;
   int32_t posY = 0;
+  bool indirectVirtual = false;
 };
 
 // Strict v1 consent parser matching `machineDesktopPhysicalConsent.ts` and
@@ -147,12 +149,17 @@ std::optional<PhysicalDisplayMode> parsePhysicalDisplayMode(const Json& obj);
 bool isUnclonedPhysicalDisplay(const std::wstring& deviceName,
                                const std::vector<PhysicalDisplayPathInfo>& activePaths);
 
+// Windows must identify the output itself as virtual. A friendly name,
+// a second display, or a USB/indirect wired monitor is insufficient.
+bool isStandaloneVirtualDisplay(const std::wstring& deviceName,
+                                const std::vector<PhysicalDisplayPathInfo>& activePaths);
+
 // Ranks safe supported display modes against `fit` (best first) only when
 // switching genuinely improves aspect/size over `current`. Returns empty when
 // staying on `current` is better or close enough.
 std::vector<PhysicalDisplayMode> rankPhysicalFitCandidates(const PhysicalDisplayMode& current,
                                                            const std::vector<PhysicalDisplayMode>& availableModes,
-                                                           const PhysicalFitSize& fit);
+                                                           const PhysicalFitSize& fit, bool exactOnly = false);
 
 std::optional<PhysicalDisplayMode> selectPhysicalFitMode(const PhysicalDisplayMode& current,
                                                          const std::vector<PhysicalDisplayMode>& availableModes,

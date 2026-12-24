@@ -17,7 +17,7 @@ final class PhysicalRecordPipe {
     /// Past this, deltas are dropped until the next keyframe.
     private static let maxPendingBytes = 4 * 1024 * 1024
     private let handle: FileHandle
-    private let queue = DispatchQueue(label: "com.ade.desktop-driver.physical-pipe")
+    private let queue = DispatchQueue(label: "com.ade.desktop-driver.physical-pipe", qos: .userInitiated)
     private let lock = NSLock()
     private var pendingBytes = 0
     private var awaitingKeyframe = false
@@ -97,6 +97,8 @@ final class PhysicalScreenCapture {
     private let samples = DispatchQueue(label: "com.ade.desktop-driver.physical-samples", qos: .userInitiated)
     private let encoding = DispatchQueue(label: "com.ade.desktop-driver.physical-encode", qos: .userInitiated)
     private var encodeScheduled = false
+    private var encodeInFlight = false
+    private var hasPendingEncode = false
     private var needsKeyframe = false
     private var stream: SCStream?
     private let audioQueue = DispatchQueue(label: "com.ade.desktop-driver.system-audio", qos: .userInitiated)
@@ -118,6 +120,9 @@ final class PhysicalScreenCapture {
     private var fps = 30
     private var showsCursor = true
     private var sampleArrived: UInt64?
+    private var captureCount = 0
+    private var droppedCount = 0
+    private var replayCount = 0
     private var encodeCount = 0
     private var encodeTotalMs = 0.0
     private var queueTotalMs = 0.0
@@ -236,11 +241,16 @@ final class PhysicalScreenCapture {
         self.encoder = nil
         lastBuffer = nil
         sampleArrived = nil
+        captureCount = 0
+        droppedCount = 0
+        replayCount = 0
         encodeCount = 0
         queueTotalMs = 0
         encodeTotalMs = 0
         lastReport = DispatchTime.now().uptimeNanoseconds
         encodeScheduled = false
+        encodeInFlight = false
+        hasPendingEncode = false
         needsKeyframe = false
         size = nil
         region = nil
@@ -310,6 +320,7 @@ final class PhysicalScreenCapture {
 
     func setRate(fps: Int, bitrateKbps: Int?) {
         lock.lock()
+        let previousRate = self.fps
         self.fps = max(1, min(60, fps))
         self.bitrateKbps = bitrateKbps
         let rate = self.fps
@@ -319,7 +330,9 @@ final class PhysicalScreenCapture {
         let region = self.region
         lock.unlock()
         encoder?.setRate(fps: rate, bitrateKbps: bitrateKbps ?? 0)
-        if let stream, let size, let region {
+        // A bitrate-only adjustment belongs to VideoToolbox. Reconfiguring
+        // ScreenCaptureKit for it can interrupt both picture and sound.
+        if previousRate != rate, let stream, let size, let region {
             stream.updateConfiguration(configuration(size: size, fps: rate, region: region)) { [weak self] error in
                 if let error { self?.log("capture rate change failed: \(error.localizedDescription)") }
             }
@@ -369,7 +382,10 @@ final class PhysicalScreenCapture {
         configuration.width = size.width
         configuration.height = size.height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        // Native 4:2:0 YCbCr avoids VideoToolbox's internal BGRA->NV12 transfer
+        // stage, removing multi-frame async encoder buffering and CPU overhead.
+        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
         configuration.showsCursor = showsCursor
         configuration.queueDepth = 3
         configuration.capturesAudio = audioEnabled && region.window == nil
@@ -424,6 +440,7 @@ final class PhysicalScreenCapture {
         lock.lock()
         defer { lock.unlock() }
         guard generation == mine, encoder != nil else { return }
+        captureCount += 1
         lastBuffer = buffer
         sampleArrived = DispatchTime.now().uptimeNanoseconds
         scheduleLocked(forceKeyframe: false)
@@ -434,7 +451,8 @@ final class PhysicalScreenCapture {
     private func scheduleLocked(forceKeyframe: Bool) {
         guard lastBuffer != nil else { return }
         needsKeyframe = needsKeyframe || forceKeyframe
-        guard !encodeScheduled else { return }
+        hasPendingEncode = true
+        guard !encodeScheduled, !encodeInFlight else { return }
         encodeScheduled = true
         let mine = generation
         encoding.async { [weak self] in self?.encodeLatest(generation: mine) }
@@ -444,13 +462,19 @@ final class PhysicalScreenCapture {
         encodeLock.lock()
         defer { encodeLock.unlock() }
         lock.lock()
-        guard generation == mine, let encoder, let buffer = lastBuffer else {
+        guard generation == mine else {
+            lock.unlock()
+            return
+        }
+        encodeScheduled = false
+        guard let encoder, let buffer = lastBuffer, hasPendingEncode else {
             lock.unlock()
             return
         }
         let forceKeyframe = needsKeyframe
         needsKeyframe = false
-        encodeScheduled = false
+        hasPendingEncode = false
+        encodeInFlight = true
         lastEncodedAt = Date()
         // Exclude keepalive replays of an old buffer from latency statistics.
         let arrived = sampleArrived
@@ -460,25 +484,55 @@ final class PhysicalScreenCapture {
         encoder.encode(
             pixelBuffer: buffer,
             presentationTime: CMClockGetTime(CMClockGetHostTimeClock()),
-            forceKeyframe: forceKeyframe
-        ) { [weak self] in
-            guard let self, let arrived else { return }
-            self.noteEncoded(generation: mine, arrived: arrived, submitted: submitted)
-        }
+            forceKeyframe: forceKeyframe,
+            onComplete: { [weak self] emitted in
+                self?.finishEncode(generation: mine, forcedKeyframe: forceKeyframe, emitted: emitted,
+                                   arrived: arrived, submitted: submitted)
+            }
+        )
     }
 
-    private func noteEncoded(generation mine: Int, arrived: UInt64, submitted: UInt64) {
+    private func finishEncode(generation mine: Int, forcedKeyframe: Bool, emitted: Bool,
+                              arrived: UInt64?, submitted: UInt64) {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         defer { lock.unlock() }
         guard generation == mine else { return }
-        queueTotalMs += Double(submitted - arrived) / 1e6
-        encodeTotalMs += Double(now - submitted) / 1e6
-        encodeCount += 1
+        encodeInFlight = false
+        if !emitted {
+            droppedCount += 1
+        } else if let arrived {
+            queueTotalMs += Double(submitted - arrived) / 1e6
+            encodeTotalMs += Double(now - submitted) / 1e6
+            encodeCount += 1
+        } else {
+            replayCount += 1
+        }
+        reportLocked(now: now)
+        if forcedKeyframe && !emitted {
+            // Preserve a pending keyframe request for the next real frame or
+            // keepalive without spinning if VideoToolbox dropped/rejected it.
+            needsKeyframe = true
+        }
+        guard hasPendingEncode, !encodeScheduled, lastBuffer != nil else { return }
+        encodeScheduled = true
+        encoding.async { [weak self] in self?.encodeLatest(generation: mine) }
+    }
+
+    /// Fresh video only. Count idle replays separately and report even
+    /// when the encoder drops every submission in the interval.
+    private func reportLocked(now: UInt64) {
         guard now > lastReport, now - lastReport >= 5_000_000_000 else { return }
-        let count = Double(encodeCount)
-        log(String(format: "physical.video frames=%d meanQueueMs=%.2f meanEncodeMs=%.2f", encodeCount, queueTotalMs / count, encodeTotalMs / count))
+        let count = Double(max(1, encodeCount))
+        let seconds = Double(now - lastReport) / 1e9
+        log(String(format: "physical.video frames=%d meanQueueMs=%.2f meanEncodeMs=%.2f lowLatency=%d captured=%d dropped=%d replays=%d encodedFps=%.1f targetFps=%d capKbps=%d width=%d height=%d",
+                   encodeCount, queueTotalMs / count, encodeTotalMs / count, encoder?.isLowLatency == true ? 1 : 0,
+                   captureCount, droppedCount, replayCount, Double(encodeCount) / seconds, fps, bitrateKbps ?? 0,
+                   size?.width ?? 0, size?.height ?? 0))
         lastReport = now
+        captureCount = 0
+        droppedCount = 0
+        replayCount = 0
         encodeCount = 0
         queueTotalMs = 0
         encodeTotalMs = 0

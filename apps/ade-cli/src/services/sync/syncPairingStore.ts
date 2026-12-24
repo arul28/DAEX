@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { SyncPeerMetadata } from "../../../../desktop/src/shared/types";
+import type { SyncPairingCommitResultPayload, SyncPeerMetadata } from "../../../../desktop/src/shared/types";
 import { nowIso, safeJsonParse, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
 import { markFeatureFound } from "../../../../desktop/src/main/services/onboarding/featureFound";
 import {
@@ -879,3 +879,40 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
 }
 
 export type SyncPairingStore = ReturnType<typeof createSyncPairingStore>;
+
+export type SyncPairingCommitState = {
+  /** Commit negotiation belongs to the socket that requested this re-pair. */
+  pairingCommitOfferedForDeviceId: string | null;
+  /** Set only after this socket authenticates with that staged replacement. */
+  pendingPairingCommitDeviceId: string | null;
+  /** Binds a later commit to the exact rotation this socket authenticated. */
+  pendingPairingCommitSecret: string | null;
+};
+
+/** Both the project host and the projectless brain must answer the phone's final
+ * pairing request. Only promote the rotation proven by this authenticated socket. */
+export function commitPeerPairing(
+  store: SyncPairingStore,
+  peer: SyncPairingCommitState & { pairingRecord: SyncPairingRecord | null },
+  deviceId: string | null,
+): SyncPairingCommitResultPayload {
+  if (!deviceId || peer.pendingPairingCommitDeviceId !== deviceId) {
+    return {
+      ok: false,
+      error: { code: "no_pending_rotation", message: "This connection has no staged pairing to commit." },
+    };
+  }
+  const secret = peer.pendingPairingCommitSecret;
+  peer.pendingPairingCommitDeviceId = null;
+  peer.pendingPairingCommitSecret = null;
+  peer.pairingCommitOfferedForDeviceId = null;
+  const committed = secret ? store.commitPendingRotation(deviceId, secret) : null;
+  if (!committed) {
+    return {
+      ok: false,
+      error: { code: "pairing_commit_failed", message: "The staged pairing expired. Pair this device again." },
+    };
+  }
+  peer.pairingRecord = committed;
+  return { ok: true };
+}

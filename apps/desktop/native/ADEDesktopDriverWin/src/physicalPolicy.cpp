@@ -171,9 +171,18 @@ bool isUnclonedPhysicalDisplay(const std::wstring& deviceName,
   return true;
 }
 
+bool isStandaloneVirtualDisplay(const std::wstring& deviceName,
+                                const std::vector<PhysicalDisplayPathInfo>& activePaths) {
+  if (!isUnclonedPhysicalDisplay(deviceName, activePaths)) return false;
+  for (const auto& path : activePaths) {
+    if (path.gdiDeviceName == deviceName && path.indirectVirtual && path.hasPosition) return true;
+  }
+  return false;
+}
+
 std::vector<PhysicalDisplayMode> rankPhysicalFitCandidates(const PhysicalDisplayMode& current,
                                                            const std::vector<PhysicalDisplayMode>& availableModes,
-                                                           const PhysicalFitSize& fit) {
+                                                           const PhysicalFitSize& fit, bool exactOnly) {
   if (!current.valid() || current.bitsPerPel < 24) return {};
   if (fit.width < kPhysicalFitMinWidth || fit.width > kPhysicalFitMaxWidth || (fit.width % 2) != 0) return {};
   if (fit.height < kPhysicalFitMinHeight || fit.height > kPhysicalFitMaxHeight || (fit.height % 2) != 0) return {};
@@ -198,7 +207,7 @@ std::vector<PhysicalDisplayMode> rankPhysicalFitCandidates(const PhysicalDisplay
   const double curScore = totalScore(curAspectErr, curSizeErr);
 
   // Already close enough in both aspect and size: keep native mode.
-  if (curAspectErr <= 0.08 && curSizeErr <= 0.22) return {};
+  if (!exactOnly && curAspectErr <= 0.08 && curSizeErr <= 0.22) return {};
 
   const uint32_t maxAllowedW = std::max(current.width, static_cast<uint32_t>(kPhysicalFitMaxWidth));
   const uint32_t maxAllowedH = std::max(current.height, static_cast<uint32_t>(kPhysicalFitMaxHeight));
@@ -263,6 +272,12 @@ std::vector<PhysicalDisplayMode> rankPhysicalFitCandidates(const PhysicalDisplay
   std::vector<Scored> qualified;
   for (const auto& kv : bestBySize) {
     const PhysicalDisplayMode& m = kv.second;
+    // Virtual displays must match the phone precisely, even for a small
+    // posture change. Keep all of the colour, refresh and safety checks.
+    if (exactOnly) {
+      if (m.width == static_cast<uint32_t>(fit.width) && m.height == static_cast<uint32_t>(fit.height)) return {m};
+      continue;
+    }
     const double aErr = aspectError(m.width, m.height);
     const double sErr = sizeError(m.width, m.height);
     const double sc = totalScore(aErr, sErr);

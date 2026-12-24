@@ -264,7 +264,7 @@ export {
   visibleFileWorkspacesForPeer,
 };
 import type { DeviceRegistryService } from "./deviceRegistryService";
-import { createSyncPairingStore, isValidDpopPublicKey, type SyncPairingRecord } from "./syncPairingStore";
+import { commitPeerPairing, createSyncPairingStore, isValidDpopPublicKey, type SyncPairingCommitState, type SyncPairingRecord } from "./syncPairingStore";
 import { MACHINE_UPDATE_AND_RESTART_ACTION } from "./machineUpdateRemoteCommands";
 import {
   createPairFailureTracker,
@@ -277,6 +277,7 @@ import {
 import {
   createSyncDpopNonceCache,
   evaluatePairedHelloDpop,
+  syncDpopFailureCode,
   syncDpopFailureMessage,
 } from "./syncDpop";
 import {
@@ -1053,7 +1054,7 @@ type ChatScopeRequest = Pick<
   "chatScope" | "projectId" | "projectRootPath"
 >;
 
-type PeerState = {
+type PeerState = SyncPairingCommitState & {
   ws: WebSocket;
   /** Still parked while chat subscriptions restore. Carry through a second host swap. */
   pendingHandoffFrames?: SyncPeerHandoffSnapshot["bufferedMessages"];
@@ -1076,12 +1077,6 @@ type PeerState = {
   authKind: SyncHostAuthKind;
   pairedDeviceId: string | null;
   pairingRecord: SyncPairingRecord | null;
-  /** Commit negotiation belongs to the socket that requested this re-pair. */
-  pairingCommitOfferedForDeviceId: string | null;
-  /** Set only after this socket authenticates with that staged replacement. */
-  pendingPairingCommitDeviceId: string | null;
-  /** Binds a later commit to the exact rotation this socket authenticated. */
-  pendingPairingCommitSecret: string | null;
   connectedAt: string;
   lastSeenAt: string;
   lastAppliedAt: string | null;
@@ -8942,7 +8937,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               deviceId: pairedAuth.deviceId,
               reason: dpopFailure,
             });
-            return authFail(syncDpopFailureMessage(dpopFailure));
+            return authFail(syncDpopFailureMessage(dpopFailure), syncDpopFailureCode(dpopFailure));
           }
           // evaluatePairedHelloDpop may TOFU-pin the first DPoP key for a
           // legacy keyless record. Reload it before installing Relay refresh;
@@ -9241,37 +9236,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     if (envelope.type === "pairing_commit") {
       const payload = safeObjectValue(envelope.payload);
       const deviceId = toOptionalString(payload?.deviceId);
-      if (!deviceId || peer.pendingPairingCommitDeviceId !== deviceId) {
-        send(peer.ws, "pairing_commit_result", {
-          ok: false,
-          error: {
-            code: "no_pending_rotation",
-            message: "This connection has no staged pairing to commit.",
-          },
-        }, envelope.requestId);
-        return;
-      }
-      const authenticatedSecret = peer.pendingPairingCommitSecret;
-      const committed = authenticatedSecret
-        ? pairingStore.commitPendingRotation(deviceId, authenticatedSecret)
-        : null;
-      if (!committed) {
-        peer.pendingPairingCommitDeviceId = null;
-        peer.pendingPairingCommitSecret = null;
-        send(peer.ws, "pairing_commit_result", {
-          ok: false,
-          error: {
-            code: "pairing_commit_failed",
-            message: "The staged pairing expired. Pair this device again.",
-          },
-        }, envelope.requestId);
-        return;
-      }
-      peer.pairingRecord = committed;
-      peer.pendingPairingCommitDeviceId = null;
-      peer.pendingPairingCommitSecret = null;
-      peer.pairingCommitOfferedForDeviceId = null;
-      send(peer.ws, "pairing_commit_result", { ok: true }, envelope.requestId);
+      send(peer.ws, "pairing_commit_result", commitPeerPairing(pairingStore, peer, deviceId), envelope.requestId);
       return;
     }
 

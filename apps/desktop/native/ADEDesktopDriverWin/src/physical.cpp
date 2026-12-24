@@ -12,6 +12,7 @@
 #include "common.h"
 #include "desk.h"
 #include "physicalPolicy.h"
+#include "physicalAudio.h"
 #include "rdp.h"
 #include "video.h"
 
@@ -261,12 +262,17 @@ struct PhysicalDisplay {
   bool primary = false;
 };
 
-std::vector<PhysicalDisplay> enumeratePhysicalDisplays() {
-  const auto friendlyNames = queryFriendlyDisplayNames();
+enum class DisplayDetails { Full, Input };
+
+std::vector<PhysicalDisplay> enumeratePhysicalDisplays(DisplayDetails details = DisplayDetails::Full) {
+  // Input still validates the live monitor id, bounds and display count.
+  // Avoid querying the display driver for labels and DPI on every mouse move.
+  std::map<std::wstring, std::string> friendlyNames;
+  if (details == DisplayDetails::Full) friendlyNames = queryFriendlyDisplayNames();
   struct Context {
     std::vector<PhysicalDisplay> list;
     const std::map<std::wstring, std::string>* friendly;
-  } ctx{{}, &friendlyNames};
+  } ctx{{}, details == DisplayDetails::Full ? &friendlyNames : nullptr};
 
   EnumDisplayMonitors(
       nullptr, nullptr,
@@ -285,14 +291,16 @@ std::vector<PhysicalDisplay> enumeratePhysicalDisplays() {
         d.bounds = bounds;
         d.workArea = PhysicalRect{info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom};
         if (!d.workArea.valid()) d.workArea = bounds;
-        d.scale = monitorScale(monitor);
         d.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
 
-        auto it = context->friendly->find(d.deviceName);
-        if (it != context->friendly->end() && !it->second.empty()) {
-          d.name = it->second;
-        } else {
-          d.name = d.primary ? "Primary Display" : ("Display " + std::to_string(d.id));
+        if (context->friendly) {
+          d.scale = monitorScale(monitor);
+          auto it = context->friendly->find(d.deviceName);
+          if (it != context->friendly->end() && !it->second.empty()) {
+            d.name = it->second;
+          } else {
+            d.name = d.primary ? "Primary Display" : ("Display " + std::to_string(d.id));
+          }
         }
         context->list.push_back(std::move(d));
         return TRUE;
@@ -354,6 +362,7 @@ std::vector<PhysicalDisplayPathInfo> queryActiveDisplayPaths() {
     info.adapterLow = static_cast<uint32_t>(path.sourceInfo.adapterId.LowPart);
     info.adapterHigh = static_cast<int32_t>(path.sourceInfo.adapterId.HighPart);
     info.sourceId = path.sourceInfo.id;
+    info.indirectVirtual = path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
     const UINT32 modeIdx = path.sourceInfo.modeInfoIdx;
     if (modeIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && modeIdx < modes.size() &&
         modes[modeIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
@@ -593,7 +602,7 @@ class PhysicalDisplayFit {
   // Evaluates candidate modes and switches ONLY if primary, uncloned, a safe
   // mode genuinely improves aspect/size, CDS_TEST succeeds, and the out-of-
   // process restore guard arms cleanly. Returns true iff the mode changed.
-  bool apply(const std::wstring& deviceName, const PhysicalFitSize& fit, const std::function<bool()>& authorized) {
+  bool apply(const std::wstring& deviceName, const PhysicalFitSize& fit, bool exactOnly, const std::function<bool()>& authorized) {
     if (active_ || restorePending_) return false;
     if (deviceName.empty() || !inConsoleSession() || isSessionLocked()) return false;
 
@@ -607,7 +616,7 @@ class PhysicalDisplayFit {
     const bool registryMatchesOriginal = registryMode.has_value() && registryMode->matchesActive(*original);
 
     const auto availableModes = enumerateDisplayModes(deviceName);
-    const auto ranked = rankPhysicalFitCandidates(*original, availableModes, fit);
+    const auto ranked = rankPhysicalFitCandidates(*original, availableModes, fit, exactOnly);
     if (ranked.empty()) return false;
 
     std::optional<PhysicalDisplayMode> chosen;
@@ -957,6 +966,41 @@ void scaleBgra(const Frame& src, Frame& dst, int dstW, int dstH) {
     }
     return;
   }
+#if defined(_M_X64) && !defined(_M_ARM64EC)
+  // 3840x2160 -> 2560x1440. Each 3x3 block produces 2x2 pixels with
+  // bilinear weights 3:1 and 1:3 on both axes. Round only after both passes.
+  if (src.width * 2 == dstW * 3 && src.height * 2 == dstH * 3) {
+    const size_t stride = static_cast<size_t>(src.width) * 4;
+    const size_t outStride = static_cast<size_t>(dstW) * 4;
+    const auto triple = [](__m128i v) { return _mm_add_epi16(v, _mm_slli_epi16(v, 1)); };
+    const auto pair = [&](const uint8_t* row) {
+      // Two overlapping 8-byte loads stay inside the three source pixels.
+      const auto left = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row));
+      const auto right = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + 4));
+      const auto bgra = _mm_unpacklo_epi64(left, right);
+      const auto outer = _mm_shuffle_epi32(bgra, _MM_SHUFFLE(0, 0, 3, 0));
+      const auto inner = _mm_shuffle_epi32(bgra, _MM_SHUFFLE(0, 0, 1, 1));
+      return _mm_add_epi16(triple(_mm_unpacklo_epi8(outer, _mm_setzero_si128())),
+                           _mm_unpacklo_epi8(inner, _mm_setzero_si128()));
+    };
+    const auto write = [&](uint8_t* out, __m128i edge, __m128i middle) {
+      const auto rgb = _mm_srli_epi16(_mm_add_epi16(triple(edge), middle), 4);
+      const auto pixels = _mm_or_si128(_mm_packus_epi16(rgb, rgb), _mm_slli_epi32(_mm_set1_epi32(255), 24));
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(out), pixels);
+    };
+    for (int y = 0; y < dstH; y += 2) {
+      auto* in = src.bgra.data() + (y / 2) * 3 * stride;
+      auto* out = dst.bgra.data() + y * outStride;
+      for (int x = 0; x < dstW; x += 2, in += 12, out += 8) {
+        const auto middle = _mm_add_epi16(pair(in + stride), _mm_set1_epi16(8));
+        write(out, pair(in), middle);
+        write(out + outStride, pair(in + 2 * stride), middle);
+      }
+    }
+    return;
+  }
+#endif
+
   const double scaleX = static_cast<double>(src.width) / static_cast<double>(dstW);
   const double scaleY = static_cast<double>(src.height) / static_cast<double>(dstH);
   // The same horizontal sample positions apply to every scanline.
@@ -1027,6 +1071,32 @@ class PhysicalRecordPipe {
       pendingBytes_ = 0;
       awaitingKeyframe_ = false;
     }
+  }
+
+  // Sound has no frame dependencies. Drop late packets independently so
+  // they cannot trigger a video keyframe wait or crowd out input feedback.
+  void sendAudio(const uint8_t* bytes, size_t size) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_ || broken_ || !outputEnabled_ || pendingBytes_ >= 64 * 1024) return;
+      queue_.push_back(encodePhysicalVideoRecord(kPhysicalVideoTypeSystemAudio, false, bytes, size));
+      pendingBytes_ += queue_.back().size();
+    }
+    cv_.notify_one();
+  }
+
+  void discardAudio() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::erase_if(queue_, [this](const auto& record) {
+      if (record.size() < kPhysicalVideoHeaderBytes || record[4] != kPhysicalVideoTypeSystemAudio) return false;
+      pendingBytes_ -= record.size();
+      return true;
+    });
+  }
+
+  bool needsRecovery() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return awaitingKeyframe_ && pendingBytes_ < kMaxPipePendingBytes / 4;
   }
 
   void send(std::vector<uint8_t> record, bool keyframe, bool config) {
@@ -1750,13 +1820,17 @@ class PhysicalCapture {
 
     const RECT captureRect{rect.left, rect.top, rect.right, rect.bottom};
     MonitorVideo video;
+    video.allowHalfSize = rect.width() == 2 * encW && rect.height() == 2 * encH;
     Frame scaled;
     std::vector<uint8_t> nv12;
     std::string sentCodec;
     int consecutiveErrors = 0;
     auto nextFrameAt = Clock::now();
     auto reportAt = nextFrameAt + std::chrono::seconds(5);
-    int measuredFrames = 0, reusedFrames = 0;
+    auto lastEncode = nextFrameAt;
+    auto nextRecovery = nextFrameAt;
+    auto refreshAt = nextFrameAt + std::chrono::seconds(2);
+    int measuredFrames = 0, reusedFrames = 0, idleSkips = 0;
     double captureMs = 0;
     double scaleMs = 0;
     double convertMs = 0;
@@ -1811,9 +1885,16 @@ class PhysicalCapture {
       }
 
       const int64_t streamTs = (frameStart - startMs) * 10'000;
+      // Consume the wake even when bitrate pacing skips this tick. The
+      // desired cursor state stays latched for the next admitted capture.
+      cursorDirty_.store(false);
+      const auto tick = Clock::now();
+      if (tick >= nextRecovery && pipe_.needsRecovery()) {
+        wantKeyframe_ = true;
+        nextRecovery = tick + std::chrono::milliseconds(500);
+      }
       const bool forceKey = wantKeyframe_.load();
       if (encoder->shouldEncodeFrame(streamTs, forceKey)) {
-        cursorDirty_.store(false);
         const bool includeCursor = drawCursor_.load();
         const auto captureStart = Clock::now();
         std::string capErr;
@@ -1834,8 +1915,13 @@ class PhysicalCapture {
           pipe_.setOutputEnabled(false);
           if (onLocked && isSessionLocked()) onLocked();
           break;
+        } else if (video.unchanged && !nv12.empty() && !sentCodec.empty() && !wantKeyframe_.load() &&
+                   !consecutiveErrors && tick < refreshAt && tick - lastEncode < std::chrono::seconds(1) &&
+                   encoder->canSkipUnchangedFrame()) {
+          // Keep polling for input and new pictures at the requested rate.
+          // As on Mac, send a keepalive once a second on a quiet screen.
+          ++idleSkips;
         } else {
-          consecutiveErrors = 0;
           const auto scaleStart = Clock::now();
           // Conversion already trims a trailing odd row or column.
           const bool reuse = video.unchanged && !nv12.empty();
@@ -1850,7 +1936,12 @@ class PhysicalCapture {
           // without resizing and converting the exact same pixels again.
           if (reuse) ++reusedFrames;
           else bgraToNv12(*inputFrame, nv12);
-          if (wantKeyframe_.exchange(false)) encoder->forceKeyframe();
+          // With idle suppression, a frame-count GOP can take a minute.
+          // Bound decoder recovery in wall time even on a static desktop.
+          if (wantKeyframe_.exchange(false) || tick >= refreshAt) {
+            encoder->forceKeyframe();
+            refreshAt = tick + std::chrono::seconds(2);
+          }
           const int64_t encodeTs = (nowMs() - startMs) * 10'000;
           std::string encErr;
           const auto encodeStart = Clock::now();
@@ -1859,6 +1950,7 @@ class PhysicalCapture {
               [&](const std::vector<uint8_t>& unit, bool key) {
                 if (!running_.load() || !canEmit()) return;
                 if (key) {
+                  refreshAt = Clock::now() + std::chrono::seconds(2);
                   const std::string codec = avcCodecString(unit);
                   if (!codec.empty() && codec != sentCodec) {
                     sentCodec = codec;
@@ -1876,17 +1968,20 @@ class PhysicalCapture {
               },
               &encErr);
           if (encoded) {
+            consecutiveErrors = 0;
             const auto done = Clock::now();
+            lastEncode = done;
             captureMs += std::chrono::duration<double, std::milli>(scaleStart - captureStart).count();
             scaleMs += std::chrono::duration<double, std::milli>(convertStart - scaleStart).count();
             convertMs += std::chrono::duration<double, std::milli>(encodeStart - convertStart).count();
             encodeMs += std::chrono::duration<double, std::milli>(done - encodeStart).count();
             ++measuredFrames;
             if (done >= reportAt) {
-              std::fprintf(stderr, "physical.video frames=%d backend=%s meanCaptureMs=%.2f meanScaleMs=%.2f "
-                           "meanConvertMs=%.2f meanEncodeMs=%.2f reused=%d\n", measuredFrames, video.gpu ? "dxgi" : "gdi", captureMs / measuredFrames,
-                           scaleMs / measuredFrames, convertMs / measuredFrames, encodeMs / measuredFrames, reusedFrames);
-              measuredFrames = reusedFrames = 0;
+              std::fprintf(stderr, "physical.video frames=%d backend=%s encoder=%s meanCaptureMs=%.2f meanScaleMs=%.2f "
+                           "meanConvertMs=%.2f meanEncodeMs=%.2f reused=%d idleSkips=%d\n", measuredFrames, video.backendName(),
+                           encoder->backendName().c_str(), captureMs / measuredFrames,
+                           scaleMs / measuredFrames, convertMs / measuredFrames, encodeMs / measuredFrames, reusedFrames, idleSkips);
+              measuredFrames = reusedFrames = idleSkips = 0;
               captureMs = scaleMs = convertMs = encodeMs = 0;
               reportAt = done + std::chrono::seconds(5);
             }
@@ -2027,6 +2122,9 @@ class PhysicalSession {
       end("revoked");
       return;
     }
+    if (!pressedBy_.empty() &&
+        (!consent->control || !isPhysicalLeaseValid(lease_, pressedBy_, epochNowMs()) ||
+         nowMs() - lastPointerMove_ >= 5000 || notice_.isMenuOpen())) liftPointer();
     if (!consent->control) {
       if (lease_.has_value()) lease_.reset();
       if (fit_.isActive() || fit_.isRestorePending()) {
@@ -2075,6 +2173,10 @@ class PhysicalSession {
     locked_ = false;
     pausedForLock_ = false;
 
+    if (resized) liftPointer();
+    if (streaming_ && wantsAudio_ && !audio_.running() && (unlockedNow || nowMs() - lastAudioAttempt_ >= 3000)) {
+      startAudio();
+    }
     if ((resized || unlockedNow || !capture_.isRunning()) && streaming_) {
       if (!startCaptureLoop()) {
         end("capture_stopped", "The display stream could not resume.");
@@ -2095,6 +2197,8 @@ class PhysicalSession {
     if (backstopThread_.joinable() && backstopThread_.get_id() != std::this_thread::get_id()) {
       backstopThread_.join();
     }
+    liftPointer();
+    stopAudio();
     capture_.stop();
     restoreDisplayFit();
     pipe_.shutdown();
@@ -2127,6 +2231,8 @@ class PhysicalSession {
     const bool wasLocked = locked_;
     locked_ = true;
     pausedForLock_ = true;
+    liftPointer();
+    stopAudio();
     lease_.reset();
     capture_.stop();
     if (!wasLocked && target_.has_value() && !ended_) {
@@ -2164,7 +2270,7 @@ class PhysicalSession {
 
   bool showNotice(const PhysicalConsent& consent) {
     const std::string message = formatPhysicalNoticeMessage(consent.control, viewer_, activeControllerLabel());
-    return notice_.show(message);
+    return notice_.show(wantsAudio_ ? "System audio · " + message : message);
   }
 
   void requireNoticeShown(const PhysicalConsent& consent) {
@@ -2218,6 +2324,28 @@ class PhysicalSession {
     return readConsentFile(consentPath_).has_value();
   }
 
+  bool startAudio() {
+    lastAudioAttempt_ = nowMs();
+    return audio_.start([this](const uint8_t* bytes, size_t size) {
+      if (canEmitVideo()) pipe_.sendAudio(bytes, size);
+    });
+  }
+
+  void stopAudio() {
+    audio_.stop();
+    pipe_.discardAudio();
+  }
+
+  void liftPointer() {
+    if (pressedBy_.empty()) return;
+    INPUT up{};
+    up.type = INPUT_MOUSE;
+    up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    if (SendInput(1, &up, sizeof(INPUT)) == 1 || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+      pressedBy_.clear();
+    }
+  }
+
   bool startCaptureLoop() {
     if (!target_.has_value() || !pipe_.valid()) return false;
     std::string err;
@@ -2233,15 +2361,17 @@ class PhysicalSession {
         &err);
   }
 
-  bool applyDisplayFit(const std::wstring& deviceName, const PhysicalFitSize& fit) {
+  bool applyDisplayFit(const std::wstring& deviceName, const PhysicalFitSize& fit, bool virtualOnly, const std::string& holder) {
     switchingDisplay_ = true;
     struct SwitchGuard {
       bool& flag;
       ~SwitchGuard() { flag = false; }
     } guard{switchingDisplay_};
-    return fit_.apply(deviceName, fit, [this] {
+    return fit_.apply(deviceName, fit, virtualOnly, [&] {
       const auto consent = readConsentFile(consentPath_);
-      return !ended_ && consent && consent->control && notice_.isShowing();
+      return !ended_ && !stdinClosed_ && consent && consent->control && notice_.isShowing() &&
+             (!virtualOnly || (isPhysicalLeaseValid(lease_, holder, epochNowMs()) &&
+                               isStandaloneVirtualDisplay(deviceName, queryActiveDisplayPaths())));
     });
   }
 
@@ -2266,6 +2396,8 @@ class PhysicalSession {
   void end(const std::string& reason, const std::string& message = "") {
     if (ended_.exchange(true)) return;
     streaming_ = false;
+    liftPointer();
+    stopAudio();
     lease_.reset();
     pipe_.setOutputEnabled(false);
     capture_.stop();
@@ -2319,6 +2451,7 @@ class PhysicalSession {
       out["locked"] = locked;
       out["fitSupported"] = true;
       out["canSetCursor"] = true;
+      out["liveDrag"] = true;
       out["permissions"] = Json::Object{{"screenRecording", "granted"}, {"accessibility", "granted"}};
       Json targets = Json::array();
       targets.push("display");
@@ -2407,7 +2540,9 @@ class PhysicalSession {
       return Json::object();
     }
 
-    if (op == "physical.stream.start") {
+    if (op == "physical.stream.start" || op == "physical.stream.display") {
+      const bool changing = op == "physical.stream.display";
+      const std::string holder = req["holderId"].str();
       const auto consent = requireConsent();
       requireConsoleAndUnlocked();
       requireVideoPipe();
@@ -2432,7 +2567,19 @@ class PhysicalSession {
       if (!located.has_value()) fail(physical_code::kTargetGone, "That display is not connected.");
       requireNoticeShown(consent);
 
+      const auto isVirtualTarget = [&] {
+        return located->primary && isStandaloneVirtualDisplay(located->deviceName, queryActiveDisplayPaths());
+      };
+      if (changing) {
+        if (!streaming_ || !consent.control || !isPhysicalLeaseValid(lease_, holder, epochNowMs())) {
+          fail(physical_code::kLeaseRequired, "Take control of this screen first.");
+        }
+        if (!isVirtualTarget()) fail(physical_code::kNotAllowed, "Virtual Display is unavailable on this monitor.");
+      }
+
       // Stop any running capture before switching modes or restarting.
+      stopAudio();
+      liftPointer();
       streaming_ = false;
       capture_.stop();
 
@@ -2484,7 +2631,7 @@ class PhysicalSession {
             requireNoticeShown(consent);
           }
           if (located->primary && notice_.isShowing()) {
-            (void)applyDisplayFit(located->deviceName, *requestedFit);
+            (void)applyDisplayFit(located->deviceName, *requestedFit, changing, holder);
           }
         }
       }
@@ -2507,10 +2654,44 @@ class PhysicalSession {
         fail(code::kDisplayUnavailable, "The Windows display stream could not start.");
       }
       started = true;
-      return snapshot();
+      Json result = snapshot();
+      if (wantsAudio_) startAudio();
+      result["systemAudioAvailable"] = PhysicalAudio::available();
+      if (isVirtualTarget()) {
+        const bool exact = requestedFit && frame_.width() == requestedFit->width && frame_.height() == requestedFit->height;
+        result["displayMode"] = exact ? "virtual" : "shared";
+      }
+      return result;
+    }
+
+    if (op == "physical.stream.audio") {
+      if (!req["enabled"].isBool()) fail(code::kInvalidArgument, "enabled must be a boolean.");
+      const bool enabled = req["enabled"].asBool();
+      if (enabled) {
+        const auto consent = requireConsent();
+        requireConsoleAndUnlocked();
+        if (!streaming_ || locked_ || !capture_.isRunning()) fail(physical_code::kNotAllowed, "Start sharing first.");
+        wantsAudio_ = true;
+        if (!showNotice(consent) || !startAudio()) {
+          wantsAudio_ = false;
+          stopAudio();
+          requireNoticeShown(consent);
+          fail(code::kDisplayUnavailable, "Windows could not share sound from the current playback device.");
+        }
+      } else {
+        wantsAudio_ = false;
+        stopAudio();
+        if (const auto consent = readConsentFile(consentPath_)) requireNoticeShown(*consent);
+      }
+      Json result = Json::object();
+      result["enabled"] = enabled;
+      return result;
     }
 
     if (op == "physical.stream.stop") {
+      liftPointer();
+      wantsAudio_ = false;
+      stopAudio();
       streaming_ = false;
       capture_.stop();
       restoreDisplayFit();
@@ -2574,6 +2755,9 @@ class PhysicalSession {
       } else if (lease_.has_value() && lease_->holderId == holderId) {
         label = lease_->label;
       }
+      if (!pressedBy_.empty() && (pressedBy_ != holderId || !isPhysicalLeaseValid(lease_, holderId, epochNowMs()))) {
+        liftPointer();
+      }
       const auto prevLease = lease_;
       lease_ = PhysicalLease{holderId, label, expiresAtMs};
       if (!showNotice(consent)) {
@@ -2585,6 +2769,7 @@ class PhysicalSession {
     }
 
     if (op == "physical.lease.clear") {
+      liftPointer();
       lease_.reset();
       if (const auto consent = readConsentFile(consentPath_)) {
         if (!showNotice(*consent)) {
@@ -2595,7 +2780,12 @@ class PhysicalSession {
     }
 
     if (op == "physical.input") {
-      return handleInput(req);
+      try {
+        return handleInput(req);
+      } catch (...) {
+        if (req["holderId"].str() == pressedBy_) liftPointer();
+        throw;
+      }
     }
 
     fail(code::kUnknownOp, "Unknown operation " + op + ".");
@@ -2758,9 +2948,7 @@ class PhysicalSession {
       if (lease_.has_value() && lease_->expiresAtMs > epochNowMs() && lease_->holderId != holderId) {
         fail(physical_code::kLeaseRequired, "Someone else is controlling this screen.");
       }
-      if (inConsoleSession() && !isSessionLocked()) {
-        releaseAllButtons();
-      }
+      liftPointer();
       return Json::object();
     }
 
@@ -2773,10 +2961,10 @@ class PhysicalSession {
     if (posting_) fail(physical_code::kBusy, "The last action is still running.");
     if (!target_.has_value()) fail(physical_code::kTargetGone, "That display is gone.");
 
-    const auto displays = enumeratePhysicalDisplays();
+    const auto displays = enumeratePhysicalDisplays(DisplayDetails::Input);
     const auto located = findDisplay(displays, target_->id);
     if (!located.has_value()) fail(physical_code::kTargetGone, "That display is not connected.");
-    if (located->bounds != frame_) {
+    if (located->monitor != targetMonitor_ || located->bounds != frame_) {
       fail(physical_code::kCovered, "The display changed size. Try again.");
     }
     if (!notice_.isShowing()) {
@@ -2793,13 +2981,40 @@ class PhysicalSession {
       ~PostingGuard() { flag = false; }
     } postingGuard{posting_};
 
+    if (kind == "mouseDown" || kind == "mouseUp") {
+      if (!streaming_ || req["button"].str() != "left" || req.has("modifiers")) {
+        fail(code::kInvalidArgument, "Only a live unmodified left drag is supported.");
+      }
+      const PhysicalPoint pt = parseGlobalPoint(req);
+      requirePointerAllowed(pt);
+      const bool down = kind == "mouseDown";
+      if (!down && pressedBy_ != holderId) return Json::object();
+      if (down && (!pressedBy_.empty() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000))) {
+        fail(physical_code::kBusy, "The left mouse button is already down.");
+      }
+      if (!sendMove(pt.x, pt.y)) fail(physical_code::kLocked, "Unable to move the pointer.");
+      if (down) {
+        INPUT press{};
+        press.type = INPUT_MOUSE;
+        press.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        if (SendInput(1, &press, sizeof(INPUT)) != 1) fail(physical_code::kLocked, "Unable to press the mouse button.");
+        pressedBy_ = holderId;
+        lastPointerMove_ = nowMs();
+      } else {
+        liftPointer();
+      }
+      return Json::object();
+    }
+
     if (kind == "move") {
+      if (!pressedBy_.empty()) lastPointerMove_ = nowMs();
       const PhysicalPoint pt = parseGlobalPoint(req);
       requirePointerAllowed(pt);
       if (!sendMove(pt.x, pt.y)) fail(physical_code::kLocked, "This PC is locked. Unlock it at the PC first.");
       return Json::object();
     }
 
+    liftPointer();
     if (kind == "click") {
       const PhysicalPoint pt = parseGlobalPoint(req);
       requirePointerAllowed(pt);
@@ -2882,7 +3097,7 @@ class PhysicalSession {
             fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
           }
         }
-        const auto currentDisplays = enumeratePhysicalDisplays();
+        const auto currentDisplays = enumeratePhysicalDisplays(DisplayDetails::Input);
         requireKeysAllowed(static_cast<int>(currentDisplays.size()));
         const std::wstring chunk = wide.substr(offset, std::min(kTypeChunkChars, wide.size() - offset));
         if (!sendText(chunk, 0)) {
@@ -2906,7 +3121,7 @@ class PhysicalSession {
         if (notice_.isMenuOpen()) {
           fail(physical_code::kCovered, "The sharing menu is open. Nothing was sent.");
         }
-        requireKeysAllowed(static_cast<int>(enumeratePhysicalDisplays().size()));
+        requireKeysAllowed(static_cast<int>(enumeratePhysicalDisplays(DisplayDetails::Input).size()));
         if (!sendKeys("return", {})) {
           fail(physical_code::kLocked, "This PC is locked. Unlock it at the PC first.");
         }
@@ -2922,6 +3137,11 @@ class PhysicalSession {
   LineWriter output_;
   PhysicalRecordPipe pipe_;
   PhysicalCapture capture_;
+  PhysicalAudio audio_;
+  bool wantsAudio_ = false;
+  int64_t lastAudioAttempt_ = 0;
+  std::string pressedBy_;
+  int64_t lastPointerMove_ = 0;
   PhysicalNotice notice_;
   PhysicalDisplayFit fit_;
 

@@ -31,7 +31,10 @@ export class PhysicalDriverError extends Error {
 export type PhysicalDriverEvent = { event: string } & Record<string, unknown>;
 
 export type PhysicalDriver = {
+  /** Startup snapshot only. Query physical.hello again on an existing session. */
+  initialHello?: Record<string, unknown>;
   canSetCursor?: boolean;
+  liveDrag?: boolean;
   request(op: string, fields?: Record<string, unknown>): Promise<Record<string, unknown>>;
   onEvent(listener: (event: PhysicalDriverEvent) => void): void;
   onExit(listener: () => void): void;
@@ -178,7 +181,9 @@ export async function startPhysicalDriver(env: PhysicalDriverEnv): Promise<Physi
     // lane driver: it does not know this op, so it is closed, not used.
     const hello = await driver.request("physical.hello");
     driver.canSetCursor = hello.canSetCursor === true;
+    driver.liveDrag = hello.liveDrag === true;
     if (hello.protocol !== 1) throw new PhysicalDriverError("unknown_op", "protocol");
+    driver.initialHello = hello;
   } catch (error) {
     await driver.close();
     if (error instanceof PhysicalDriverError && error.code === "unknown_op") {

@@ -10,7 +10,8 @@ import Foundation
 /// queued behind it starts until the barrier completes. On an ordered
 /// transport, a caller can opt an event into `followsPipelined` so it may start
 /// once prior pipelined calls have been submitted without waiting for their
-/// replies, while still acting as a barrier for everything queued behind it;
+/// replies, while still acting as a barrier for everything queued behind it.
+/// If also pipelineable, it only needs that barrier when the pipeline is full.
 /// `discardsTrailingPipelined` drops any redundant pending replaceable
 /// pipelined events queued immediately ahead of it.
 ///
@@ -117,11 +118,11 @@ final class LiveInputQueue<Event> {
   private func canStartNext() -> Bool {
     guard let next = events.first else { return false }
     guard !barrierInFlight else { return false }
-    if next.pipelineable && maxPipelinedInFlight > 1 {
-      return inFlightCount < maxPipelinedInFlight
-    }
     if next.followsPipelined && maxPipelinedInFlight > 1 {
       return true
+    }
+    if next.pipelineable && maxPipelinedInFlight > 1 {
+      return inFlightCount < maxPipelinedInFlight
     }
     return inFlightCount == 0
   }
@@ -147,7 +148,9 @@ final class LiveInputQueue<Event> {
     }
     guard canStartNext() else { return }
     let entry = events.removeFirst()
-    let isPipelined = entry.pipelineable && maxPipelinedInFlight > 1
+    // A priority click can follow a full window immediately. In that case
+    // keep it as the one outstanding barrier until its reply arrives.
+    let isPipelined = entry.pipelineable && maxPipelinedInFlight > 1 && inFlightCount < maxPipelinedInFlight
     inFlightCount += 1
     if !isPipelined {
       barrierInFlight = true

@@ -36,6 +36,31 @@ struct Frame {
     height = h;
     bgra.assign(static_cast<size_t>(w) * h * 4, 0);
   }
+  // Resizes storage without zero-filling existing bytes when callers overwrite all pixels.
+  void ensureSize(int w, int h) {
+    width = w;
+    height = h;
+    bgra.resize(static_cast<size_t>(w) * h * 4);
+  }
+};
+
+// Copies BGRA bytes while forcing alpha to 255 in a single pass.
+void copyBgraOpaque(uint8_t* dst, const uint8_t* src, size_t bytes);
+
+// Reusable top-down 32bpp DIB section for GDI capture and cursor patches.
+struct GdiSurface {
+  HDC dc = nullptr;
+  HBITMAP bmp = nullptr;
+  HGDIOBJ old = nullptr;
+  void* bits = nullptr;
+  int width = 0;
+  int height = 0;
+  GdiSurface() = default;
+  ~GdiSurface();
+  GdiSurface(const GdiSurface&) = delete;
+  GdiSurface& operator=(const GdiSurface&) = delete;
+  bool ensure(HDC referenceDc, int w, int h);
+  void reset();
 };
 
 // Captures a rectangle of this session's desktop. Returns an error text on
@@ -62,16 +87,34 @@ struct MonitorVideo {
   ~MonitorVideo();
   // Borrowed until the next read. Null on capture failure.
   const Frame* read(HMONITOR monitor, const RECT& area, bool cursor, std::string& error);
+  const char* backendName() const;
+  // The video consumer can accept either native or exact half resolution.
+  bool allowHalfSize = false;
   bool gpu = false;
   bool unchanged = false;
 
  private:
-  void drawCursor(const RECT& area);
+  bool captureGdi(const RECT& area, bool cursor, std::string& error);
+  bool cursorUnchangedFor(const RECT& area, bool refreshIcon);
+  void drawCursor(const RECT& area, bool refreshIcon);
+  void restoreUnderCursor();
   std::unique_ptr<DesktopCapture> desktop;
   std::future<std::unique_ptr<DesktopCapture>> warmup;
   Frame frame, underCursor;
+  GdiSurface screenSurface;
+  GdiSurface cursorSurface;
+  std::vector<RECT> dirtyScratch;
   POINT cursorOrigin{};
+  POINT lastCursorPos{};
+  HCURSOR lastCursorHandle = nullptr;
+  HCURSOR cachedCursor = nullptr;
+  int cachedIconWidth = 0;
+  int cachedIconHeight = 0;
+  int cachedHotspotX = 0;
+  int cachedHotspotY = 0;
+  bool lastCursorInside = false;
   bool previousCursor = false;
+  bool previousSeparatePointer = false;
 };
 
 // One per lane, serialized by the engine's operation lock. Media and maps

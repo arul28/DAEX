@@ -117,19 +117,36 @@ struct MachineDesktopStreamPolicy: Equatable {
   }
 }
 
+/// Cancelling a SwiftUI task cannot undo a display switch already sent to
+/// the Mac. Finish that call, then let only the still-current layout proceed.
+/// A second request can arrive before the first status or video update.
+@MainActor
+final class MachineDesktopDisplayChanges {
+  private var active: Task<Void, Never>?
+  var isChanging: Bool { active != nil }
+
+  func perform(_ change: @escaping @MainActor () async -> Void) async {
+    while let previous = active {
+      await previous.value
+    }
+    guard !Task.isCancelled else { return }
+    let task = Task { @MainActor in
+      defer { self.active = nil }
+      await change()
+    }
+    active = task
+    await task.value
+  }
+}
+
 /// Why the viewer is leaving or stopping a remote machine display.
 enum MachineDesktopExitIntent: Equatable {
-  /// Explicit Close (`×`): ends a temporary (`private`) display after
-  /// protecting unsaved work; for a physical share, leaves only this viewer.
+  /// Close protects unsaved work on temporary displays. Stop disconnects
+  /// this viewer and ends a physical share when the last viewer leaves.
   case explicitClose
-  /// Switching to the display chooser / another display: keeps the remote
-  /// display running so it can be resumed.
-  case switchDisplay
   /// App moved to the background: pauses stream and releases control, never
   /// ends the remote display.
   case background
-  /// Explicit "Stop desktop" / "Stop sharing" from the actions menu.
-  case stopDisplay
 }
 
 /// One open window reported by `machineDesktop.windows` on a private display.
@@ -143,22 +160,19 @@ struct MachineDesktopUnsavedWorkPrompt: Equatable {
   let title: String
   let message: String
   let endActionTitle: String
-  /// Non-nil on explicit Close of a temporary display so the person can leave
-  /// the viewer without losing open work. Nil on explicit "Stop desktop" /
-  /// "Stop sharing".
   let keepRunningActionTitle: String?
   let openApps: [String]
 }
 
 enum MachineDesktopCloseDecision: Equatable {
-  /// Detach this viewer only; leave the host display or screen share running.
+  /// Detach without ending the display for other viewers.
   case leaveViewerOnly
   /// Confirm before ending so unsaved work is protected with clear actions.
   case confirmUnsavedWork(MachineDesktopUnsavedWorkPrompt)
 }
 
 /// Pure decision rules distinguishing explicit close of a temporary display
-/// from backgrounding, switching displays, and stopping a physical share.
+/// from backgrounding and disconnecting a viewer from a physical share.
 enum MachineDesktopClosePolicy {
   static func decide(
     isPrivate: Bool,
@@ -167,7 +181,7 @@ enum MachineDesktopClosePolicy {
     windows: [MachineDesktopWindowInfo]?
   ) -> MachineDesktopCloseDecision {
     switch intent {
-    case .background, .switchDisplay:
+    case .background:
       return .leaveViewerOnly
     case .explicitClose:
       guard isPrivate, hostConnected else { return .leaveViewerOnly }
@@ -185,17 +199,6 @@ enum MachineDesktopClosePolicy {
         endActionTitle: "End display",
         keepRunningActionTitle: "Keep running",
         openApps: openApps
-      ))
-    case .stopDisplay:
-      if isPrivate {
-        return decide(isPrivate: true, intent: .explicitClose, hostConnected: hostConnected, windows: windows)
-      }
-      return .confirmUnsavedWork(MachineDesktopUnsavedWorkPrompt(
-        title: "Stop sharing for everyone?",
-        message: "This disconnects every viewer. Use × to disconnect just this device.",
-        endActionTitle: "Stop sharing",
-        keepRunningActionTitle: nil,
-        openApps: []
       ))
     }
   }
@@ -292,6 +295,9 @@ final class MachineDesktopPlayerController: ObservableObject {
       hostName: name,
       machineDesktop: target
     )
+    // Windows shares the selected monitor as-is. An existing virtual
+    // monitor can still be fitted explicitly after taking control.
+    if desktop.platform == "win32" { session.wantsVirtualDisplay = false }
   }
 
   // MARK: - Lifecycle binding
@@ -347,10 +353,9 @@ final class MachineDesktopPlayerController: ObservableObject {
     await session.reconnect(using: service)
   }
 
-  /// Detaches the local stream subscription and releases control without
-  /// stopping the remote display on the host.
-  func teardown() {
-    // Switch display detaches before dismissing. The subsequent onDisappear
+  /// Detach locally. Only an explicit Stop asks the host to end the last physical share.
+  func teardown(endIfLast: Bool = false) {
+    // Stop detaches before dismissing. The subsequent onDisappear
     // must not queue a second unsubscribe against a resumed subscription.
     guard !policy.tornDown else { return }
     startTask?.cancel()
@@ -363,13 +368,13 @@ final class MachineDesktopPlayerController: ObservableObject {
     attached = false
     policy.teardown()
     releaseControl()
-    session.stop(using: service)
+    session.stop(using: service, endIfLast: endIfLast)
   }
 
-  // MARK: - Explicit close, switch display, and menu stop
+  // MARK: - Disconnect or close a temporary display
 
-  /// Explicit Close (`×`):
-  /// - Physical share or offline host: leaves this viewer only.
+  /// Explicit Stop or Close:
+  /// - Physical share: ends the share if connected and last to leave.
   /// - Connected temporary (`private`) display: fetches open window names when
   ///   available and always asks to protect unsaved work with explicit
   ///   End display / Keep running / Cancel actions.
@@ -377,7 +382,7 @@ final class MachineDesktopPlayerController: ObservableObject {
     guard !isBusy else { return }
     let connected = currentRoute().isConnected
     if !isPrivate || !connected {
-      teardown()
+      teardown(endIfLast: !isPrivate && connected)
       onDismiss()
       return
     }
@@ -407,17 +412,6 @@ final class MachineDesktopPlayerController: ObservableObject {
     }
   }
 
-  /// A shared physical screen can have other viewers. Only an explicit
-  /// confirmation may disconnect them. Temporary displays use requestClose.
-  func requestStopFromMenu() {
-    guard !isBusy, !isPrivate else { return }
-    if case .confirmUnsavedWork(let prompt) = MachineDesktopClosePolicy.decide(
-      isPrivate: false, intent: .stopDisplay, hostConnected: currentRoute().isConnected, windows: nil
-    ) {
-      closePrompt = prompt
-    }
-  }
-
   func confirmEndDisplay(
     onClosed: @escaping () -> Void,
     onFailure: @escaping (String) -> Void
@@ -434,15 +428,6 @@ final class MachineDesktopPlayerController: ObservableObject {
 
   func dismissClosePrompt() {
     closePrompt = nil
-  }
-
-  /// Leaves the viewer back to the display chooser without ending the display
-  /// on the host so the person can switch displays or resume later.
-  func switchDisplay(onSwitch: @escaping () -> Void) {
-    guard !isBusy else { return }
-    closePrompt = nil
-    teardown()
-    onSwitch()
   }
 
   // MARK: - Internals
@@ -548,7 +533,7 @@ final class MachineDesktopPlayerController: ObservableObject {
   }
 
   private func endDisplay(onFinished: @escaping () -> Void, onFailure: @escaping (String) -> Void) {
-    guard !isBusy else { return }
+    guard isPrivate, !isBusy else { return }
     isBusy = true
     stoppingByUser = true
     releaseControl()

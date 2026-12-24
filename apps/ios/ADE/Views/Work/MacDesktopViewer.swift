@@ -773,14 +773,12 @@ struct MacDesktopViewer: View {
       isRecording: desktop?.recording?.running == true,
       controlDisabled: !cloudMac.inUse && controlBlocker != nil,
       onClose: { close() },
-      onSwitchDisplay: {},
       onTakeControl: { startControlFromChrome() },
       onStopControl: { stopControlFromChrome() },
       onOpenShortcuts: { railShortcutsOpen = true },
       onSelectLaptopMode: { selectLaptopMode($0) },
       onSendFile: {},
-      onOpenApp: { _ in },
-      onStopFromMenu: {}
+      onOpenApp: { _ in }
     )
   }
 

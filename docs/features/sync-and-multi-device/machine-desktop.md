@@ -18,27 +18,51 @@ and lane-share guests reach neither.
 ## Using Machines on iPhone and iPad
 
 Open **Machines** from the Hub or Settings, choose a computer and tap
-**Open screen**. When sharing is enabled this opens the main display of
-the signed-in Mac or PC, or resumes its existing share. **… → Switch screen** switches
-monitors and, on Mac, can show an individual app window. The viewer preserves
+**Start**. When sharing is enabled this opens the main display of
+the signed-in Mac or PC, or resumes its existing share. The viewer preserves
 the desktop’s aspect ratio. Pinch to zoom. The monitor stays on.
 
-When the computer allows control and offers `physical.fitSupported`, the phone
-requests a temporary fit for the primary display. This can resize the desktop
-on the computer even while the phone is watching. In laptop posture, the
-requested size matches the upper panel. The first viewer starts the fit.
-Other viewers share that size. The last viewer leaving triggers restoration.
-Apps can keep their new window positions. A view-only permission, a single
-window, or a secondary or already mirrored display keeps its original size.
+With both DAEX and DAEX Beta installed, open the app you want to test and
+use **Machines → + → Scan a pairing code**. Scanning with Camera can open
+the other app. On Duo, Mac and Windows share the same controls below the
+picture. **Trackpad** uses the full width. **Pad + Keys** splits that space.
+The modifier keys and shortcuts match the computer.
 
-- On Mac, a temporary mirror source gives the existing desktop the requested
-  size. The driver verifies the mirror and original display identities before
-  capturing. WindowServer removes the source if the helper exits.
-- On Windows, the driver looks for an advertised mode that improves the fit.
-  It tests the mode and starts a separate recovery process before switching.
-  If no safe mode is available the display stays at its current size. Recovery
-  checks the monitor identity and mode to avoid undoing a manual change.
-  A locked PC may need to be unlocked for restoration.
+On a Mac that allows control, the phone requests **Virtual Display** for
+the main monitor by default. The Mac sizes the existing desktop for the
+available picture area in points, excluding the trackpad. When the area is
+narrower than 4:3, the desktop stays landscape at 16:10. On an upright phone
+the desktop is centered while watching and the controls sit underneath when
+you take control. In Duo laptop posture the desktop fills the upper panel to
+the fold. Unfolding the inner display in portrait keeps that split and the
+controls above the trackpad. Opening the software keyboard leaves
+the desktop size alone. Other viewers see the same desktop, and the monitor
+at the desk stays visible.
+The last viewer leaving restores the monitor. Apps can keep their new
+window positions.
+
+After taking control, turn or fold the phone to adjust the desktop, or
+choose **… → Share Screen** to restore the original monitor size while
+watching. Choose **… → Virtual Display** to fit it again. The host advertises
+`physical.liveFitSupported` for rotated dimensions. Only a controller with
+an active subscription can send a live change. The subscription reply's
+`displayMode` reports the actual mode. Older hosts may only size at startup.
+
+The Mac verifies the temporary display and original monitor before capture.
+WindowServer removes the temporary display if the helper exits. If fitting
+is unavailable, DAEX shares the original screen and shows a notice. View-only
+shares, individual windows and secondary monitors keep their original size.
+
+On Windows the phone defaults to **Share Screen**. **Choose another screen**
+appears only when multiple monitors are connected. The phone shows the selected
+monitor at its existing resolution and keeps that layout when you take
+control, fold or rotate your phone. The monitor at your desk stays visible.
+Pinch to zoom for a closer look. DAEX creates no extra monitor and requires
+no additional display driver. If your primary monitor is already virtual
+and unmirrored, you can explicitly request **Virtual Display** after taking
+control. Windows must support the exact size.
+
+Linux currently offers a separate desktop only.
 
 If a Mac permission is missing, tap **Open Settings on Mac** on your phone
 and approve the requested permission on the Mac. The phone checks again
@@ -54,19 +78,17 @@ The lower panel switches between **Trackpad**, **Keyboard**, **Pad + Keys** and
 controls on a native stream, including Mac and Linux cloud lanes. The cloud
 Mac’s account viewer remains a fallback when lane streaming is unavailable.
 
-On a shared Mac display, choose **… → Play Mac audio** to hear system sound
-on this phone. **Mute Mac audio** stops it for this viewer. Sound starts off
-for each new connection. The Mac shows when system audio is shared, and
-capture stops when the last listener mutes or disconnects. This does not
-capture the microphone. Single-app windows, private desktops and older hosts
+On a supported shared Mac or Windows display, system sound starts automatically with the
+first picture. **Mute audio** stops it for this viewer, including on reconnect.
+Choose **Play audio** to turn it back on. The computer shows when system audio
+is shared. Capture stops when the last listener mutes or disconnects. DAEX
+leaves the microphone off. Single-app windows, private desktops and older hosts
 without audio support omit the action.
 
-**×** disconnects this viewer and returns to Machines. Other viewers can
-keep watching. To end the physical share on every device, choose
-**… → Stop sharing for everyone** and confirm. The computer stays on.
+**Stop** disconnects this viewer and returns to Machines. If you’re the last
+viewer, the share ends. Other connected viewers can keep watching. The
+computer stays on.
 
-**Switch screen** leaves the current display running. Use **Back** to return
-to it while it’s available.
 When you close a connected temporary display, choose **Keep running** to
 return to your apps later or **End display** to stop it. Save your work before
 ending a display, even if the list of windows looks empty. Closing a shared
@@ -75,8 +97,9 @@ Mac screen leaves the Mac's windows open.
 ## Temporary displays and desktops
 
 macOS creates a virtual display. Linux starts a headless Xvfb session.
-Windows requires a configured private desktop seat and can use only one at
-a time. The Windows helper uses the same DAEX installation and unattended
+The iPhone screen viewer does not offer Windows private seats or their setup.
+Other clients can request one configured Windows private seat at a time.
+The Windows helper uses the same DAEX installation and unattended
 sign-in configuration as lane screens. The machine desktop keeps its own
 session files. A busy seat never falls back to the owner's desktop.
 
@@ -89,15 +112,15 @@ uses the returned display dimensions for input. Turning or folding the phone
 changes the viewer layout and keeps the session and its apps at their original size.
 
 Older hosts use 1080p or 1440p. If Fit becomes unavailable at launch,
-choose a preset from the resolution menu and try again. Windows offers Fit only after
-the user sets up unattended private desktop access at the PC. On Linux the
+choose a preset from the resolution menu and try again. On Linux the
 phone asks before installing missing packages. If setup needs local input,
 the user can copy the suggested command and run it at the computer.
 
 Each input needs the current connection and controller lease. A private Mac
-desktop accepts separate mouse-down and mouse-up events for a live drag.
-Other machine desktops use a complete drag gesture on release. Losing the
-lease releases a held button.
+desktop supports live dragging. A shared Mac or Windows display with `liveDrag` also
+accepts unmodified left-button drags while streaming. The helper lifts the
+button on control loss, idle timeout, lock, display resize or stream end.
+An app window or older helper applies the complete drag on release.
 
 ### Send text or a file
 
@@ -177,18 +200,53 @@ include screen contents or the personal sharing decision of a remote machine.
 
 ### Responsiveness
 
-With one trackpad controller, the phone draws the pointer locally and the
-computer leaves it out of the video. Switching to touch or watch mode or
-adding a second viewer restores the captured pointer. On hosts that process
-input in order, an absolute click can follow submitted moves immediately.
-Held presses, drags, keys and scrolling still wait for preceding actions.
+With one controller, the phone draws the pointer locally in both touch and
+trackpad modes on supported hosts. Releasing control or adding another viewer
+restores the captured pointer. An ordered physical stream allows up to 12
+moves, scrolls, clicks or drag samples in flight. A click carries its own
+position and can follow a full queue immediately. In that case it blocks
+later input until acknowledged. A drag release always follows the last move
+and blocks the next gesture until the computer replies. Windows rechecks
+the monitor and bounds for each input without retrieving names or DPI.
+
+The Mac requests low-latency H.264 when it creates the encoder. If the Mac
+cannot start that encoder, it uses the standard H.264 encoder. Both paths
+compress one frame at a time and keep the newest waiting screen image.
+A keyframe request stays pending if the encoder drops that frame.
+
+The phone reads incoming commands while decoding desktop records in order.
+With three records waiting, it resumes reading as soon as the oldest one
+finishes. Closing the viewer discards late results from that connection.
+If the computer locks, the host discards unsent pictures and suppresses
+audio. After unlock it sends the screen dimensions and a fresh keyframe
+before sending incremental changes. If a busy connection refuses the
+dimensions, the host retries them before the next keyframe.
 
 A physical stream starts at 30 FPS. With prompt delivery acknowledgements
 it can step up to 60 FPS. Delayed acknowledgements or congestion lower the
 rate. For diagnostics, check the host logs for `physical.video` (capture
 queue and compression) and `mac_desktop.stream_delivery` (delivery receipts).
+On Mac, `encodedFps` excludes idle replays. Compare it with `sentFps` and
+`ackedFps` to locate stalls. The requested `targetFps` can be higher than all three.
+A receipt confirms delivery to the app before decoding or presentation.
 On Windows, `physical.video` separates capture, scaling, color conversion and
-encoding. On iOS, `DesktopTiming` reports mean, median and p95 times for input
+encoding. The `backend` field identifies the last capture method in the
+reporting window. If desktop duplication (`dxgi`) returns no initial image
+in three polls, the driver opens a Windows Graphics Capture session (`wgc`)
+for the same monitor. It uses `gdi` during startup or if both methods fail.
+When both dimensions are halved, supported GPUs can scale either the DXGI
+or WGC image before copying it to system memory. For 4K to 1440p, x64
+hosts use a vectorized bilinear filter. Cursor and input coordinates still
+refer to the original monitor.
+
+Windows checks for changes at the requested rate. On an unchanged desktop
+it normally encodes one keepalive per second. A refresh request, cursor
+change or pending encoder output can trigger an earlier frame. `idleSkips`
+counts polls that needed no encoding. Subtract `reused` from `frames` to
+count frames that needed fresh conversion. That count can include cursor
+changes or identical pixels from the OS.
+
+On iOS, `DesktopTiming` reports mean, median and p95 times for input
 queueing, round trip, host processing and frame preparation. Host time is part
 of the round trip. Delivery receipts precede decoding.
 
@@ -253,7 +311,7 @@ A shared window must fit on one display. Moving part of it offscreen or
 across a display boundary ends the share so that touch coordinates always
 match the visible area.
 
-DAEX's own virtual displays, and the windows on them, are never a target.
+Private lane displays and the windows on them are never a sharing target.
 
 ### Platforms
 
@@ -268,5 +326,7 @@ screen can be shared.
 - `machineDesktopFileSend.test.ts`: who can send a file, where it goes, interruption.
 - `machineDesktopPhysical.test.ts`: permission, revoke, input limits, streams.
 - `PhysicalScreenPolicyTests.swift`: the helper's own gates.
+- `physicalPolicy.cpp` in the Windows tests checks permissions and display selection.
 
-No test lists or captures a real screen. Check a real share by hand on a Mac.
+These tests do not capture a real screen. Check physical sharing on both Mac
+and Windows.

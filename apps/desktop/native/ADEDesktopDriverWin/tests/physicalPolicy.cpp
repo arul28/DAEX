@@ -283,6 +283,15 @@ int main() {
     // Cross-adapter clone sharing the same desktop origin -> reject.
     const PhysicalDisplayPathInfo crossAdapterClone{L"\\\\.\\DISPLAY2", 200, 0, 0, true, 0, 0};
     assert(!isUnclonedPhysicalDisplay(L"\\\\.\\DISPLAY1", {p1, crossAdapterClone}));
+
+    auto virtualPath = p1;
+    virtualPath.indirectVirtual = true;
+    assert(!isStandaloneVirtualDisplay(p1.gdiDeviceName, {p1}));
+    assert(isStandaloneVirtualDisplay(p1.gdiDeviceName, {virtualPath, p2}));
+    assert(!isStandaloneVirtualDisplay(p1.gdiDeviceName, {virtualPath, sameSourceClone}));
+    assert(!isStandaloneVirtualDisplay(p1.gdiDeviceName, {virtualPath, crossAdapterClone}));
+    virtualPath.hasPosition = false;
+    assert(!isStandaloneVirtualDisplay(p1.gdiDeviceName, {virtualPath}));
   }
 
   // Fit mode selection: improves aspect/size safely, refuses unsafe or marginal switches.
@@ -291,6 +300,15 @@ int main() {
                      uint32_t fixed = 0, bool hasFixed = false, bool interlaced = false, bool gray = false) {
       return PhysicalDisplayMode{w, h, bpp, freq, orient, fixed, hasFixed, interlaced, gray};
     };
+
+    // A small fold change must resize a virtual monitor exactly, without
+    // letting a close physical mode or an unsafe refresh rate substitute.
+    {
+      const auto current = mkMode(960, 680);
+      const PhysicalFitSize laptop{960, 684};
+      assert(rankPhysicalFitCandidates(current, {mkMode(960, 684)}, laptop, true).size() == 1);
+      assert(rankPhysicalFitCandidates(current, {mkMode(960, 682), mkMode(960, 684, 10)}, laptop, true).empty());
+    }
 
     // Ultrawide 3440x1440 with Duo fit 1688x1200 -> picks 1600x1200 at matching refresh & default fixed output.
     {

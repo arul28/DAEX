@@ -574,6 +574,38 @@ final class MacDesktopStreamContractTests: XCTestCase {
     XCTAssertEqual(delivered, [0, 2, 1])
   }
 
+  @MainActor
+  func testQueuedFramesCannotOvertakeOrReachAReplacementViewer() async throws {
+    let queue = MacDesktopStreamDecodeQueue()
+    var delivered: [Int] = []
+    let frame = try XCTUnwrap(MacDesktopStreamRecordEnvelope([
+      "subscriptionId": "phone", "kind": "frame", "data": "AQ==", "seq": 1,
+    ]))
+    let release = DispatchSemaphore(value: 0)
+    let started = expectation(description: "reading first frame")
+    let stale = queue.decode(subscriptionId: "phone", deliver: { delivered.append($0.seq) }) {
+      started.fulfill()
+      release.wait()
+      return MacDesktopStreamRecord(envelope: frame, data: Data([1]))
+    }
+    await fulfillment(of: [started], timeout: 5)
+    var second = frame
+    second.seq = 2
+    await queue.submit(second, receivedAt: 0) { delivered.append($0.seq) }
+    XCTAssertTrue(delivered.isEmpty)
+    queue.forget(subscriptionId: "phone")
+    release.signal()
+    _ = await stale.value
+
+    for seq in 3...12 {
+      second.seq = seq
+      await queue.submit(second, receivedAt: 0) { delivered.append($0.seq) }
+    }
+    let drained = await queue.drain(subscriptionId: "phone")
+    XCTAssertTrue(drained)
+    XCTAssertEqual(delivered, Array(3...12))
+  }
+
   // MARK: - Viewer label
 
   @MainActor

@@ -39,9 +39,8 @@ final class PhysicalScreenFit {
                 && !VirtualDisplayIdentity.isADEDisplay(original) && allowed()
         }
         guard case .int(let width) = size["width"], case .int(let height) = size["height"],
-              (960...1920).contains(width), (600...1440).contains(height),
+              (960...1920).contains(max(width, height)), (600...1440).contains(min(width, height)),
               width.isMultiple(of: 2), height.isMultiple(of: 2),
-              CGDisplayBounds(original).size != CGSize(width: width, height: height),
               host.isVirtualDisplayAvailable, eligible() else { return nil }
 
         let lane = "screen-fit-" + UUID().uuidString

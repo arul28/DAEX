@@ -17,6 +17,12 @@ final class PhysicalScreenAudio: NSObject, SCStreamOutput {
         consume(sample)
     }
 
+    // The audio output queue is serial. Keep a short tail so even a brief
+    // sound primes the phone's playback buffer. Don't spend 512 kbit/s on
+    // base64 PCM while the desktop is silent.
+    private static let tailBytes = 24_000 * 2 * 120 / 1_000
+    private var silenceRemaining = 0
+
     func consume(_ sample: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sample),
               let format = CMSampleBufferGetFormatDescription(sample),
@@ -36,7 +42,14 @@ final class PhysicalScreenAudio: NSObject, SCStreamOutput {
         }
         guard status == noErr else { return }
         let bytes = Self.pcm(floats, downsample: asbd.mSampleRate == 48000)
-        if !bytes.isEmpty { deliver(bytes) }
+        guard !bytes.isEmpty else { return }
+        if bytes.contains(where: { $0 != 0 }) {
+            silenceRemaining = Self.tailBytes
+        } else {
+            guard silenceRemaining > 0 else { return }
+            silenceRemaining -= bytes.count
+        }
+        deliver(bytes)
     }
 
     static func pcm(_ samples: [Float], downsample: Bool) -> Data {

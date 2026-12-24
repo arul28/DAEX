@@ -205,8 +205,34 @@ final class MacDesktopLiveSession: ObservableObject {
   @Published private(set) var soundState: SoundState = .unavailable
   @Published var soundError: String?
   private var sound: MacDesktopSound?
+  private var wantsSound = true
+  @Published var displayMode: String?
+  @Published var wantsVirtualDisplay = true
+  /// Available space before fitting the video. A new encoder config can
+  /// change the picture's shape, never the room we ask the Mac to fill.
+  @Published var displayViewport: CGSize = .zero
+  @Published var remappingInput = false
+  let displayChanges = MachineDesktopDisplayChanges()
+  private var pendingPictureSize: CGSize?
+  private var receivedPictureConfig = false
+  var requestedFit: CGSize?
+  var fitDeadline: TimeInterval = 0
+
+  // The fitted Mac mirror uses one encoded pixel per desktop point.
+  func hasPictureSize(_ size: CGSize) -> Bool {
+    pictureWidth == Int(size.width) && pictureHeight == Int(size.height)
+  }
+
+  func pictureMatchesAspect(of size: CGSize) -> Bool {
+    guard size.width > 0, size.height > 0, let width = pictureWidth, let height = pictureHeight,
+          width > 0, height > 0 else { return false }
+    return abs(CGFloat(height) - CGFloat(width) * size.height / size.width) <= 2
+  }
+
+  @Published private(set) var displaySubscription: String?
   @Published private(set) var cursorSubscription: String?
   @Published private(set) var orderedInput = false
+  @Published private(set) var liveDrag = false
   private var playback = DesktopTiming()
   private var inputTiming = DesktopTiming()
   private var inputFrames = InputFrameTiming()
@@ -218,10 +244,22 @@ final class MacDesktopLiveSession: ObservableObject {
     soundError = nil
   }
 
+  // Video and the subscribe reply can arrive in either order. Only enable
+  // audio once both have arrived, without holding up the first picture.
+  private func startSoundIfReady() {
+    guard wantsSound, soundState == .muted, phase == .live else { return }
+    let token = generation
+    Task { [weak self] in
+      guard let self, self.generation == token, self.wantsSound, self.soundState == .muted else { return }
+      await self.toggleSound()
+    }
+  }
+
   func toggleSound() async {
     guard let machineDesktop, let service, phase == .live,
           soundState == .muted || soundState == .playing else { return }
     let enable = soundState == .muted
+    wantsSound = enable
     let id = subscriptionId
     let token = generation
     soundState = .changing
@@ -244,11 +282,14 @@ final class MacDesktopLiveSession: ObservableObject {
         "subscriptionId": id, "systemAudioEnabled": false
       ], using: service)
       guard generation == token, soundState == .changing else { return }
+      wantsSound = false
       soundState = .muted
-      soundError = "Mac audio is unavailable. Check the connection and try again."
+      soundError = "System audio is unavailable. Check the connection and try again."
     }
   }
 
+  /// All feeder access (including resets) stays on the same serial queue.
+  private let decodeQueue = DispatchQueue(label: "com.ade.ios.mac-desktop-decode", qos: .userInteractive)
   private let feeder = H264SampleBufferFeeder()
   private var isStarting = false
   /// Bumped by every stop so a subscribe still in flight cannot land its reply
@@ -335,6 +376,7 @@ final class MacDesktopLiveSession: ObservableObject {
     }
     // Always re-register before subscribing so a reconnect after a socket drop
     // or background pause never drops incoming frames on an unregistered id.
+    receivedPictureConfig = false
     registerStreamHandler(using: service)
     let requestedId = subscriptionId
     do {
@@ -370,14 +412,20 @@ final class MacDesktopLiveSession: ObservableObject {
         await unsubscribe(requestedId, using: service)
         return
       }
-      if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+      // The reply gives desktop bounds. An earlier video config already
+      // describes the encoded picture, which can be smaller on an ultrawide.
+      if !receivedPictureConfig, let width = reply.width, let height = reply.height, width > 0, height > 0 {
         pictureWidth = width
         pictureHeight = height
       }
       orderedInput = reply.orderedInput == true
+      liveDrag = orderedInput && reply.liveDrag == true
+      displayMode = reply.displayMode
+      displaySubscription = machineDesktop == nil ? nil : requestedId
       cursorSubscription = reply.canSetCursor == true ? requestedId : nil
       if machineDesktop != nil && reply.systemAudioAvailable == true { soundState = .muted }
       subscribed()
+      startSoundIfReady()
     } catch {
       guard token == generation else { return }
       let code = (error as NSError).userInfo["ADEErrorCode"] as? String
@@ -414,21 +462,21 @@ final class MacDesktopLiveSession: ObservableObject {
         machineKey: machineDesktop.host.key,
         subscriptionId: subscriptionId,
         survivesProjectSwitch: true,
-        onRecord: { [weak self] record in self?.consume(record) },
+        onRecord: { [weak self] record in await self?.consume(record) },
         onEnded: { [weak self] ended in self?.noteEnded(ended) }
       )
     } else if let botScreen {
       service.registerMacDesktopStream(
         machineKey: botScreen.machineKey,
         subscriptionId: subscriptionId,
-        onRecord: { [weak self] record in self?.consume(record) },
+        onRecord: { [weak self] record in await self?.consume(record) },
         onEnded: { [weak self] ended in self?.noteEnded(ended) }
       )
     } else {
       service.registerMacDesktopStream(
         laneId: laneId,
         subscriptionId: subscriptionId,
-        onRecord: { [weak self] record in self?.consume(record) },
+        onRecord: { [weak self] record in await self?.consume(record) },
         onEnded: { [weak self] ended in self?.noteEnded(ended) }
       )
     }
@@ -481,8 +529,14 @@ final class MacDesktopLiveSession: ObservableObject {
     retryPolicy.reset()
     service.unregisterMacDesktopStream(subscriptionId: subscriptionId)
     // A late subscribe reply cleans up its original id, never the resumed stream.
+    displaySubscription = nil
+    pendingPictureSize = nil
+    requestedFit = nil
+    remappingInput = false
+    displayMode = nil
     cursorSubscription = nil
     orderedInput = false
+    liveDrag = false
     playback = DesktopTiming()
     inputTiming = DesktopTiming()
     inputFrames = InputFrameTiming()
@@ -490,22 +544,22 @@ final class MacDesktopLiveSession: ObservableObject {
     subscriptionRequested = false
     self.phase = phase
     hasFrame = false
-    feeder.reset()
+    decodeQueue.async { [feeder] in feeder.reset() }
   }
 
   /// Drops the subscription and the decoder's state. Safe to call twice, and
   /// safe to call when the start never completed.
-  func stop(using service: SyncService) {
+  func stop(using service: SyncService, endIfLast: Bool = false) {
     let id = subscriptionId
     let requested = subscriptionRequested
     resetStream(using: service, phase: .idle)
-    if requested { Task { await unsubscribe(id, using: service) } }
+    if requested { Task { await unsubscribe(id, using: service, endIfLast: endIfLast) } }
   }
 
-  private func unsubscribe(_ id: String, using service: SyncService) async {
+  private func unsubscribe(_ id: String, using service: SyncService, endIfLast: Bool = false) async {
     if let machineDesktop {
       guard machineDesktop.host.connected(service) else { return }
-      await machineDesktop.unsubscribe(id, using: service)
+      await machineDesktop.unsubscribe(id, using: service, endIfLast: endIfLast)
     } else if let botScreen {
       await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: id)
     } else if service.isLaneMachineConnected(laneId: laneId), service.supportsMacDesktopStream(laneId: laneId) {
@@ -518,14 +572,16 @@ final class MacDesktopLiveSession: ObservableObject {
   func attach(_ layer: AVSampleBufferDisplayLayer) {
     layer.videoGravity = .resizeAspect
     layer.backgroundColor = UIColor.clear.cgColor
-    feeder.attach(layer)
+    nonisolated(unsafe) let layer = layer
+    decodeQueue.async { [feeder] in feeder.attach(layer) }
   }
 
   func detach(_ layer: AVSampleBufferDisplayLayer) {
-    feeder.detach(layer)
+    nonisolated(unsafe) let layer = layer
+    decodeQueue.async { [feeder] in feeder.detach(layer) }
   }
 
-  func consume(_ record: MacDesktopStreamRecord) {
+  func consume(_ record: MacDesktopStreamRecord) async {
     guard record.subscriptionId == subscriptionId else { return }
     switch record.kind {
     case .config:
@@ -538,11 +594,11 @@ final class MacDesktopLiveSession: ObservableObject {
         Task { [weak self] in
           guard let self, self.subscriptionId == record.subscriptionId, self.soundState == .playing else { return }
           await self.toggleSound()
-          if self.subscriptionId == record.subscriptionId { self.soundError = "Mac audio playback stopped." }
+          if self.subscriptionId == record.subscriptionId { self.soundError = "System audio playback stopped." }
         }
       }
     case .frame:
-      noteFrame(record)
+      await noteFrame(record)
     }
   }
 
@@ -581,8 +637,16 @@ final class MacDesktopLiveSession: ObservableObject {
       return
     }
     if config.width > 0, config.height > 0 {
-      pictureWidth = config.width
-      pictureHeight = config.height
+      receivedPictureConfig = true
+      if machineDesktop != nil && hasFrame {
+        // The old frame is still on the display layer. Commit the new
+        // aspect and input map only once its first picture reaches the layer.
+        pendingPictureSize = CGSize(width: config.width, height: config.height)
+      } else {
+        pendingPictureSize = nil
+        pictureWidth = config.width
+        pictureHeight = config.height
+      }
     }
     if !hasFrame, phase != .waitingForKeyframe {
       awaitFirstFrame()
@@ -597,16 +661,30 @@ final class MacDesktopLiveSession: ObservableObject {
     }
   }
 
-  private func noteFrame(_ record: MacDesktopStreamRecord) {
-    let start = ProcessInfo.processInfo.systemUptime
-    switch feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq) {
+  private func noteFrame(_ record: MacDesktopStreamRecord) async {
+    // Include the renderer handoff in the subscription's backpressure.
+    // A busy decoder must not leave an unbounded queue of stale frames.
+    let streamGeneration = generation
+    let (outcome, start, now) = await withCheckedContinuation { continuation in
+      decodeQueue.async { [feeder] in
+        let start = ProcessInfo.processInfo.systemUptime
+        let outcome = feeder.feed(annexB: record.data, keyframe: record.keyframe, seq: record.seq)
+        continuation.resume(returning: (outcome, start, ProcessInfo.processInfo.systemUptime))
+      }
+    }
+    guard streamGeneration == generation, record.subscriptionId == subscriptionId else { return }
+    switch outcome {
     case .enqueued:
+      if let size = pendingPictureSize {
+        pendingPictureSize = nil
+        pictureWidth = Int(size.width)
+        pictureHeight = Int(size.height)
+      }
       if record.receivedAt > 0 {
-        let now = ProcessInfo.processInfo.systemUptime
         if let sent = record.hostSentMs { inputFrames.fed(hostMs: sent, at: now) }
         if playback.record("video receive-to-feed/feed/total", (start - record.receivedAt) * 1000,
                            (now - start) * 1000, (now - record.receivedAt) * 1000) {
-          feeder.reportPlayback()
+          decodeQueue.async { [feeder] in feeder.reportPlayback() }
         }
       }
       retryPolicy.frameDecoded(at: Date())
@@ -616,6 +694,7 @@ final class MacDesktopLiveSession: ObservableObject {
       if phase != .live {
         phase = .live
         firstFrameMissed = false
+        startSoundIfReady()
       }
     case .recovering:
       // The decoder lost its references and its picture is gone. The host
@@ -744,7 +823,7 @@ struct MacDesktopLivePicture: View {
         ProgressView()
         Text("Starting the picture…")
       case .ended:
-        Image(systemName: "pause.circle")
+        Image(systemName: "stop.circle")
           .foregroundStyle(ADEColor.textMuted)
         Text("The stream stopped.")
       case .failed(let message):
@@ -912,7 +991,10 @@ final class MacDesktopPointerPump {
 final class MacDesktopControlHolder: ObservableObject {
   let machineDesktop: MachineDesktopTarget?
 
-  init(machineDesktop: MachineDesktopTarget? = nil) {
+  let physicalShare: Bool
+
+  init(machineDesktop: MachineDesktopTarget? = nil, physicalShare: Bool = false) {
+    self.physicalShare = physicalShare
     self.machineDesktop = machineDesktop
   }
 
@@ -1336,8 +1418,10 @@ struct LivePictureZoom: ViewModifier {
       if let external { external.wrappedValue = newValue } else { ownZoom = newValue }
     }
   }
-  /// The last magnification seen, so each update applies only its change.
-  @State private var lastMagnification: CGFloat = 1
+  /// A drag recognizer may also fire during a pinch. Use a fixed baseline
+  /// through the pinch and let only one gesture write the offset at a time.
+  @State private var pinchStart: MacDesktopZoom?
+  @GestureState private var pinching = false
   /// Where the picture was when the current pan began.
   @State private var panStartOffset: CGSize?
   @State private var size: CGSize = .zero
@@ -1366,7 +1450,12 @@ struct LivePictureZoom: ViewModifier {
       .zIndex(zoom.isZoomed ? 1 : 0)
       .contentShape(Rectangle())
       .gesture(zoomGesture, including: enabled ? .all : .subviews)
+      .onChange(of: pinching) { _, active in
+        if !active { pinchStart = nil }
+      }
       .onChange(of: enabled) { _, on in
+        pinchStart = nil
+        panStartOffset = nil
         if !on, resetsWhenDisabled { reset() }
       }
   }
@@ -1387,29 +1476,25 @@ struct LivePictureZoom: ViewModifier {
 
   private var magnify: some Gesture {
     MagnifyGesture()
+      .updating($pinching) { _, active, _ in active = true }
       .onChanged { value in
-        guard enabled, lastMagnification > 0 else { return }
-        let factor = value.magnification / lastMagnification
-        lastMagnification = value.magnification
-        let rawScale = zoom.scale * factor
-        // Past the limits the pinch still gives a little, then springs back.
-        let softScale = min(max(rawScale, MacDesktopZoom.minScale * 0.85), MacDesktopZoom.maxScale * 1.25)
-        let anchored = MacDesktopZoom(scale: zoom.scale, offset: zoom.offset)
-          .magnified(by: softScale / zoom.scale, around: value.startLocation, in: size, viewport: viewport)
-        zoom = MacDesktopZoom(scale: softScale, offset: anchored.offset)
+        guard enabled else { return }
+        let start = pinchStart ?? zoom
+        if pinchStart == nil { pinchStart = start; panStartOffset = nil }
+        zoom = start.magnified(by: value.magnification, around: value.startLocation, in: size, viewport: viewport)
       }
-      .onEnded { _ in
-        lastMagnification = 1
-        withAnimation(Self.settleAnimation) { zoom = zoom.settled(in: size, viewport: viewport) }
+      .onEnded { value in
+        guard let start = pinchStart else { return }
+        pinchStart = nil
+        let final = start.magnified(by: value.magnification, around: value.startLocation, in: size, viewport: viewport)
+        withAnimation(Self.settleAnimation) { zoom = final.afterPinch(in: size, viewport: viewport) }
       }
   }
 
-  /// One finger, or the fingers of a pinch, move a zoomed picture. It starts
-  /// on the first movement, so the picture never jumps to catch up.
   private var pan: some Gesture {
     DragGesture(minimumDistance: 1, coordinateSpace: .local)
       .onChanged { value in
-        guard enabled, zoom.isZoomed else { return }
+        guard enabled, !pinching, pinchStart == nil, zoom.isZoomed else { return }
         let start = panStartOffset ?? zoom.offset
         if panStartOffset == nil { panStartOffset = start }
         let limit = MacDesktopZoom.offsetLimits(scale: zoom.scale, in: size, viewport: viewport)
@@ -1419,6 +1504,7 @@ struct LivePictureZoom: ViewModifier {
         )
       }
       .onEnded { _ in
+        guard panStartOffset != nil else { return }
         panStartOffset = nil
         withAnimation(Self.settleAnimation) { zoom = zoom.settled(in: size, viewport: viewport) }
       }
@@ -1436,7 +1522,7 @@ struct LivePictureZoom: ViewModifier {
 
   private func reset() {
     zoom = .identity
-    lastMagnification = 1
+    pinchStart = nil
     panStartOffset = nil
   }
 }

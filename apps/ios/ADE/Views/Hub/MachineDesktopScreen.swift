@@ -109,8 +109,8 @@ struct MachineDesktopTarget: Hashable {
   }
 
   @MainActor
-  func unsubscribe(_ subscription: String, using service: SyncService) async {
-    _ = try? await host.call("streamUnsubscribe", ["subscriptionId": subscription], using: service)
+  func unsubscribe(_ subscription: String, using service: SyncService, endIfLast: Bool = false) async {
+    _ = try? await call("streamUnsubscribe", ["subscriptionId": subscription, "endIfLast": endIfLast], using: service)
   }
 
   @MainActor
@@ -173,6 +173,7 @@ struct MachineDisplayOptions: Decodable {
     let supported: Bool
     let reason: String?
     let enabled, control, setupRequired, fitSupported: Bool?
+    var liveFitSupported: Bool? = nil
     let targets: [String]?
     var missingPermissions: [String]? = nil
     var canRequestPermissions: Bool? = nil
@@ -239,6 +240,12 @@ struct MachineDisplayOptions: Decodable {
   let idleTimeoutMs: Int
   let `private`, physical: Availability
 
+  // The host can also advertise a private Windows seat for other clients.
+  // On the phone, Windows always means sharing a connected screen.
+  func viewerSessions(on platform: SettingsMachinePlatform) -> [MachineDisplaySession] {
+    platform == .windows ? sessions.filter { $0.kind == "physical" } : sessions
+  }
+
   func replacingPhysical(_ next: Availability) -> MachineDisplayOptions {
     MachineDisplayOptions(
       platform: platform,
@@ -289,14 +296,25 @@ struct MachineDesktopRoom: Equatable {
   var size: CGSize = .zero
   /// The active fold, in the same space.
   var fold: CGRect?
-  var laptopPanel: CGSize?
+  var initialPanel: CGSize?
 
-  /// Match the actual upper panel in laptop posture. The desktop stays fixed
-  /// for the share, so showing the keyboard never moves the desktop.
+  /// Match the available panel. Keep transient keyboard and toolbar
+  /// changes out of the display size so typing never rearranges windows.
   var screenFit: (width: Int, height: Int) {
-    guard let panel = laptopPanel, panel.width >= 960, panel.height >= 600 else { return fit }
-    let scale = min(1, 1920 / panel.width, 1440 / panel.height)
-    return (Self.even(panel.width * scale, in: 960...1920), Self.even(panel.height * scale, in: 600...1440))
+    let panel = initialPanel ?? size
+    guard panel.width > 0, panel.height > 0 else { return fit }
+    // A phone held upright or a narrow panel beside the trackpad must
+    // never turn the remote computer into a portrait or square desktop.
+    let long = panel.width
+    let short = MacDesktopDeckLayout.desktopHeight(in: panel)
+    let minimum = max(960 / long, 600 / short)
+    let maximum = min(1920 / long, 1440 / short)
+    // The Mac takes logical desktop points. Multiplying by the phone's
+    // Retina scale fits more windows by shrinking every control and label.
+    let scale = min(max(minimum, 1), maximum)
+    let wide = Self.even((long * scale / 2).rounded() * 2, in: 960...1920)
+    let narrow = Self.even((short * scale / 2).rounded() * 2, in: 600...1440)
+    return (wide, narrow)
   }
 
   /// One point on this device shows this much of a desktop point at best:
@@ -450,9 +468,11 @@ enum MachineDesktopOperations {
         args["fit"] = ["width": fit.width, "height": fit.height]
       }
     }
-    if kind == "physical", source == "display", options?.physical.fitSupported == true,
+    // Windows' legacy fit changes the physical monitor. Keep Share Screen unchanged there.
+    if kind == "physical", source == "display", options?.platform == "darwin",
+       options?.physical.fitSupported == true,
        options?.physical.control == true, options?.physical.needsAccessibility != true {
-      let fit = room.screenFit
+      let fit = options?.physical.liveFitSupported == true ? room.screenFit : room.fit
       args["resolution"] = "fit"
       args["fit"] = ["width": fit.width, "height": fit.height]
     }
@@ -512,7 +532,6 @@ struct MachineScreensSection: View {
   private var isPreview: Bool { previewScenario != nil }
   #endif
 
-  @Environment(\.displayScale) private var displayScale
   @Environment(\.duoLayout) private var duo
 
   private var room: MachineDesktopRoom {
@@ -520,9 +539,13 @@ struct MachineScreensSection: View {
       ? viewportSize
       : CGSize(width: 393, height: 852)
     var room = MachineDesktopRoom(size: fallbackSize, fold: viewportFold)
-    // The player covers the whole window, even when Settings is in a narrow column.
-    if case .stacked(let hinge) = duo.fold {
-      room.laptopPanel = CGSize(width: hinge.width * displayScale, height: hinge.midY.rounded() * displayScale)
+    // Before the player mounts, use the window that will present it.
+    // The division region is a seam, not a measure of the panel's width.
+    let window = duo.windowSize
+    if window.width > 0, window.height > 0 {
+      room.initialPanel = MacDesktopChromeLayout.initialPicture(in: duo)
+    } else if case .stacked(let hinge) = duo.fold {
+      room.initialPanel = CGSize(width: hinge.width, height: hinge.midY.rounded())
     }
     return room
   }
@@ -642,18 +665,16 @@ struct MachineScreensSection: View {
     host: MachineDesktopHost,
     platform: SettingsMachinePlatform
   ) -> some View {
-    // Keep an existing physical share intact. A temporary display can be
-    // resumed from Displays without displacing the Mac's own screen here.
-    let candidates = options.sessions.filter { $0.kind == "physical" || targets?.mainDisplay == nil }
+    let candidates = options.viewerSessions(on: platform).filter { $0.kind == "physical" || targets?.mainDisplay == nil }
     let active = candidates.filter { $0.state == "running" && $0.display != nil }
     if let running = active.first(where: { $0.kind == "physical" }) ?? active.first {
-      let title = MachineScreensCopy.sessionDisplayTitle(running, platform: platform)
+      let title = MachineScreensCopy.sessionDisplayTitle(running, platform: platform, targets: targets)
       let isViewOnly = running.kind == "physical"
         && (running.viewOnly == true || options.physical.control == false || (platform == .mac && options.physical.needsAccessibility))
-      let detailParts = ["Resume", title, isViewOnly ? "View only" : nil].compactMap { $0 }
+      let detailParts = [title, isViewOnly ? "View only" : nil].compactMap { $0 }
       VStack(alignment: .leading, spacing: 6) {
         MachineOpenScreenButton(
-          title: "Open screen",
+          title: running.kind == "physical" ? "Start" : "Resume separate desktop",
           symbol: running.kind == "physical" ? "display" : "rectangle.on.rectangle",
           detail: detailParts.joined(separator: " · "),
           busy: starting
@@ -665,16 +686,25 @@ struct MachineScreensSection: View {
         }
       }
     } else if !candidates.isEmpty {
-      MachineOpenScreenButton(title: "Open screen", detail: "Starting…", busy: true) {}
+      MachineOpenScreenButton(title: "Start", detail: "Starting…", busy: true) {}
+    } else if platform == .windows && (!options.physical.supported || targets?.displays.isEmpty == true) {
+      MachineScreenHint(
+        title: "Screen unavailable",
+        detail: options.physical.supported
+          ? "Connect a monitor to the PC, then refresh."
+          : "Update \(Brand.name) on this PC to share its screen.",
+        loading: loading
+      ) { Task { await load(host) } }
     } else if platform == .mac || options.physical.supported {
       if let targets {
         if let main = targets.mainDisplay {
-          let detail = options.physical.fitSupported == true && options.physical.control == true
+          let name = platform == .windows && targets.displays.count == 1 ? "Main screen" : main.name
+          let detail = platform == .mac && options.physical.fitSupported == true && options.physical.control == true
             ? "\(main.name) · May resize while you watch"
-            : "\(main.name) · \(main.width) × \(main.height)"
+            : "\(name) · \(main.width) × \(main.height)"
           VStack(alignment: .leading, spacing: 6) {
             MachineOpenScreenButton(
-              title: "Open screen",
+              title: "Start",
               symbol: "display",
               detail: detail,
               busy: starting
@@ -727,6 +757,12 @@ struct MachineScreensSection: View {
     } else {
       headlessOrPrivateEntry(options, host: host, platform: platform, headless: false)
     }
+    if platform == .windows, let targets, targets.displays.count > 1, options.physical.supported {
+      Button("Choose another screen") { openViewer(nil, host: host) }
+        .font(.subheadline)
+        .frame(minHeight: 44)
+        .disabled(starting || loading)
+    }
   }
 
   private func physicalViewOnlyHint(
@@ -763,12 +799,12 @@ struct MachineScreensSection: View {
         if headless { return "No monitor attached · temporary display · closes after \(idleMins) min away" }
         switch platform {
         case .windows: return "Closes after \(idleMins) min away"
-        case .linux: return "Virtual display · closes after \(idleMins) min away"
+        case .linux: return "Separate desktop · closes after \(idleMins) min away"
         case .mac, .unknown: return "Temporary display · closes after \(idleMins) min away"
         }
       }()
       MachineOpenScreenButton(
-        title: platform == .windows ? "Open separate desktop" : "Open screen",
+        title: platform == .windows || platform == .linux ? "Open separate desktop" : "Open temporary display",
         symbol: "rectangle.badge.plus",
         detail: detail,
         busy: starting

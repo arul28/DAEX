@@ -64,7 +64,7 @@ final class RealInput {
     /// this feature actually has: a click that works and a pointer that is
     /// warped back within the same turn of the main queue.
     private func postMouse(_ event: CGEvent) {
-        // Physical shares have no held-button protocol. Private seats still
+        // Physical shares allow only unmodified pointer events. Private seats still
         // send explicit flags for modified clicks and held drags.
         if atomicShortcuts { event.flags = [] }
         event.setIntegerValueField(.eventSourceUserData, value: DriverPointerEventMarker.sourceUserData)

@@ -235,7 +235,21 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
         proxy.sizeWithSafeAreas.height - (usesSafeBounds ? insets.top : 0)
       )
       let foldRect = localFold(proxy, direct: directFold, insets: usesSafeBounds ? insets : EdgeInsets())
-      let initialLayout = MacDesktopDeckLayout.make(
+      // Decide where the trackpad goes independently of the incoming video.
+      // Otherwise resizing the Mac can change the layout and resize it again.
+      let fitsDisplay = session.machineDesktop != nil && session.wantsVirtualDisplay && session.displayMode != nil
+      let fitLayout = MacDesktopDeckLayout.make(
+        container: rawContainer,
+        aspect: rawContainer.width / max(1, rawContainer.height),
+        showsDeck: showsDeckRegion,
+        wantsTrackpad: inputMode == .trackpad,
+        keyboardUp: false,
+        fold: foldRect,
+        trailingInset: trailingDeckSafeInset,
+        unobscuredHeight: unobscuredHeight,
+        fitsVirtualDisplay: fitsDisplay
+      )
+      let initialLayout = fitsDisplay && !isKeyboardOn ? fitLayout : MacDesktopDeckLayout.make(
         container: rawContainer,
         aspect: session.aspectRatio,
         showsDeck: showsDeckRegion,
@@ -265,8 +279,21 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
         width: max(0, layout.picture.width - pictureTrailingInset),
         height: layout.picture.height
       )
+      // A capture restart can briefly hide the trackpad while we still
+      // hold control. That temporary full-width area isn't a new target.
+      let waitingForPicture = lease.controlling && !controlling
+      let stableViewport = !waitingForPicture && (layout.isLaptopFold || !isKeyboardOn)
+      let viewport = stableViewport ? (layout.isLaptopFold ? fitLayout.picture.size : pictureSize) : nil
       ZStack(alignment: .topLeading) {
         pictureRegion(size: pictureSize)
+          .allowsHitTesting(!session.remappingInput)
+          // Report the whole panel before aspect fitting, including while
+          // watching. The laptop keyboard occupies only the lower half.
+          .onChange(of: viewport, initial: true) { _, size in
+            guard session.machineDesktop != nil, let size, size.width > 0, size.height > 0,
+                  session.displayViewport != size else { return }
+            session.displayViewport = size
+          }
           .offset(x: origin.x + layout.picture.minX, y: origin.y + layout.picture.minY)
         if layout.placement != .none {
           if layout.isLaptopFold {
@@ -301,6 +328,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
                   onOpenShortcuts: { shortcutsBinding.wrappedValue = true },
                   onSendText: { keyboardBinding.wrappedValue = false; composingText = true }
                 )
+                .allowsHitTesting(!session.remappingInput)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
               } else {
                 watchingControlHalf()
@@ -336,8 +364,9 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
                   onOpenShortcuts: { shortcutsBinding.wrappedValue = true },
                   onSendText: { keyboardBinding.wrappedValue = false; composingText = true }
                 )
+                .allowsHitTesting(!session.remappingInput)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-              } else if layout.isFoldSplit {
+              } else {
                 watchingControlHalf()
                   .frame(maxWidth: .infinity, maxHeight: .infinity)
               }
@@ -407,8 +436,23 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     .focused($hardwareFocus)
     .onKeyPress(phases: [.down, .repeat]) { press in hardwareKey(press) }
     .onAppear { configure() }
+    .onChange(of: session.liveDrag) { _, supported in input.liveDrag = supported }
     .onChange(of: session.orderedInput) { _, supported in input.orderedClicks = supported }
-    .onChange(of: display) { _, _ in input.display = geometry }
+    .onChange(of: display) { _, _ in
+      input.display = geometry
+      if lease.physicalShare {
+        zoom = .identity
+      }
+    }
+    .onChange(of: session.remappingInput) { _, remapping in
+      if remapping {
+        pictureTouch.resetGesture()
+        input.suspendInput()
+      } else if controlling {
+        input.display = geometry
+        input.begin()
+      }
+    }
     .onChange(of: speedRaw) { _, _ in input.speedMultiplier = speed.multiplier }
     .onChange(of: zoom.scale) { _, scale in input.zoomScale = scale }
     .onChange(of: duo.fold.isStacked) { _, _ in resetSurfaceInput() }
@@ -418,11 +462,11 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     }
     .onChange(of: isKeyboardOn) { _, visible in hardwareFocus = controlling && !visible }
     .onChange(of: controlling) { _, next in controlChanged(next) }
-    .task(id: controlling ? session.cursorSubscription.map { $0 + inputMode.rawValue } : nil) {
+    .task(id: controlling ? session.cursorSubscription : nil) {
       guard !isPreview, controlling, let id = session.cursorSubscription, let target = lease.machineDesktop,
             !Task.isCancelled else { return }
       _ = try? await target.call("streamSubscribe", [
-        "subscriptionId": id, "controllerId": lease.token, "localCursor": inputMode == .trackpad
+        "subscriptionId": id, "controllerId": lease.token, "localCursor": true
       ], using: syncService)
     }
     .onChange(of: inputMode) { _, _ in resetSurfaceInput() }
@@ -493,7 +537,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
       }
     }
     .overlay {
-      if controlling, inputMode == .trackpad, let geometry {
+      if controlling, inputMode == .trackpad || session.cursorSubscription != nil, let geometry {
         MacDesktopPointerMarkView(mark: input.mark, mapping: mapping, display: geometry, dragging: input.dragging)
           .allowsHitTesting(false)
       }
@@ -575,13 +619,15 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
   private func configureLiveInput() {
     let machineDesktop = lease.machineDesktop
     input.orderedClicks = session.orderedInput
+    input.liveDrag = session.liveDrag
     input.configure(laneId: laneId, holder: lease) { [weak session] lane, call in
       let service = SyncMenuSafePublisher.shared.service
       if let machineDesktop {
         // A menu action or queued key can race the SwiftUI phase update.
         // Allow only cleanup while the picture is unavailable.
         let kind = call["kind"] as? String
-        guard session?.phase == .live || kind == "mouseUp" || kind == "releaseInput" else { return }
+        guard (session?.phase == .live && session?.remappingInput == false)
+          || kind == "mouseUp" || kind == "releaseInput" else { return }
         let started = ProcessInfo.processInfo.systemUptime
         let subscription = session?.subscriptionId
         if let timing = try await machineDesktop.input(call, using: service),
@@ -687,6 +733,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     if state.touches.count >= 2 {
       if !state.multi {
         state.multi = true
+        state.lastTap = nil
         state.longPress?.cancel()
         // A second finger makes it a pinch: a press under way comes up.
         if input.isPressing { input.pressCancelled() }
@@ -699,11 +746,13 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     state.pressFrom = point
     state.lastPoint = point
     guard let point else { return }
-    input.send(.move(point))
+    // Click and drag already carry their own coordinates. Wait for intent
+    // so landing a pinch never sends speculative pointer movement.
     state.longPress = Task { @MainActor in
       try? await Task.sleep(for: .milliseconds(520))
       guard !Task.isCancelled, !state.multi, state.travel < MacDesktopTrackpadInterpreter.tapSlop, !state.touches.isEmpty else { return }
       state.longPressFired = true
+      input.markPointer(atGlobal: point)
       ADEHaptics.medium()
       input.send(.press(point, button: "right", count: 1))
     }
@@ -731,17 +780,18 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
       guard pair.count == 2 else { return }
       let distance = max(hypot(pair[0].x - pair[1].x, pair[0].y - pair[1].y), 1)
       let centroid = CGPoint(x: (pair[0].x + pair[1].x) / 2, y: (pair[0].y + pair[1].y) / 2)
-      let boxOrigin = CGPoint(x: (region.width - box.width) / 2, y: (region.height - box.height) / 2)
-      let anchor = CGPoint(x: state.pinchCentroid.x - boxOrigin.x, y: state.pinchCentroid.y - boxOrigin.y)
-      let scaled = state.pinchZoom.magnified(by: distance / state.pinchDistance, around: anchor, in: box, viewport: region)
+      // Translate and magnify together before clamping. Clamping each
+      // separately makes the picture walk away from fingers near an edge.
+      let requested = state.pinchZoom.scale * distance / state.pinchDistance
+      let scale = MacDesktopZoom.clampScale(requested)
+      let ratio = scale / state.pinchZoom.scale
       let moved = CGSize(
-        width: scaled.offset.width + centroid.x - state.pinchCentroid.x,
-        height: scaled.offset.height + centroid.y - state.pinchCentroid.y
+        width: centroid.x - region.width / 2 - (state.pinchCentroid.x - region.width / 2 - state.pinchZoom.offset.width) * ratio,
+        height: centroid.y - region.height / 2 - (state.pinchCentroid.y - region.height / 2 - state.pinchZoom.offset.height) * ratio
       )
-      zoom = MacDesktopZoom(
-        scale: scaled.scale,
-        offset: MacDesktopZoom.clampOffset(moved, scale: scaled.scale, in: box, viewport: region)
-      )
+      zoom = MacDesktopZoom(scale: scale, offset: MacDesktopZoom.clampOffset(moved, scale: scale, in: box, viewport: region))
+      // Reversing at either zoom limit should move the picture immediately.
+      if requested != scale { basePinch() }
       return
     }
     guard let location = samples.first?.location else { return }
@@ -759,9 +809,8 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
         input.pressBegan(atGlobal: from)
       }
       if input.isPressing {
+        input.markPointer(atGlobal: point)
         input.pressMoved(toGlobal: point)
-      } else if !state.dragStarted {
-        input.send(.move(point))
       }
     case .trackpad:
       guard state.travel > MacDesktopTrackpadInterpreter.tapSlop, state.panZoom.isZoomed else { return }
@@ -784,7 +833,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     guard state.touches.isEmpty else { return }
     defer { state.resetGesture() }
     if state.multi {
-      withAnimation(Self.settle) { zoom = zoom.settled(in: box, viewport: region) }
+      withAnimation(Self.settle) { zoom = zoom.afterPinch(in: box, viewport: region) }
       return
     }
     let location = ending ?? state.start
@@ -801,6 +850,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
         if input.isPressing { input.pressCancelled() }
         return
       }
+      input.markPointer(atGlobal: point)
       if input.isPressing {
         input.pressEnded(atGlobal: point)
       } else if !state.dragStarted, state.pressFrom != nil {
@@ -834,7 +884,7 @@ struct MacDesktopTakeoverStage<ControlHalfHeader: View, WatchingControlHalf: Vie
     pictureTouch.resetGesture()
     if inputMode == .touch, input.isPressing { input.pressCancelled() }
     if wasPinching {
-      withAnimation(Self.settle) { zoom = zoom.settled(in: box, viewport: region) }
+      withAnimation(Self.settle) { zoom = zoom.afterPinch(in: box, viewport: region) }
     }
   }
 }
@@ -940,6 +990,12 @@ struct MacDesktopDeckLayout: Equatable {
   /// The picture keeps at least this share of the stage's height in portrait.
   static let pictureMinShare: CGFloat = 0.40
 
+  /// Match wide panels, including the Duo laptop half. For anything
+  /// narrower than 4:3, keep the computer at a conventional 16:10.
+  static func desktopHeight(in panel: CGSize) -> CGFloat {
+    panel.width * 3 < panel.height * 4 ? panel.width * 10 / 16 : panel.height
+  }
+
   static func make(
     container: CGSize,
     aspect: CGFloat,
@@ -948,9 +1004,15 @@ struct MacDesktopDeckLayout: Equatable {
     keyboardUp: Bool,
     fold: CGRect?,
     trailingInset: CGFloat = 0,
-    unobscuredHeight: CGFloat? = nil
+    unobscuredHeight: CGFloat? = nil,
+    fitsVirtualDisplay: Bool = false
   ) -> MacDesktopDeckLayout {
     let whole = CGRect(origin: .zero, size: container)
+    // A flat upright phone has space for controls beneath the desktop.
+    // While watching, leave the whole surface available to center the video.
+    let spareHeight = container.height - desktopHeight(in: container)
+    let upright = fitsVirtualDisplay && fold == nil && !keyboardUp
+      && container.height > container.width && spareHeight >= fullDeckMinHeight
     guard showsDeck, container.width > 0, container.height > 0 else {
       return MacDesktopDeckLayout(picture: whole, deck: .zero, placement: .none, compact: true)
     }
@@ -964,7 +1026,11 @@ struct MacDesktopDeckLayout: Equatable {
       // the split upward or bail out when the software keyboard rises.
       if fold.width >= fold.height, fold.minY > 120, fold.minY < fullHeight,
          fullHeight - fold.maxY >= 126 {
-        let splitY = min(container.height, max(0, fold.midY.rounded()))
+        // The sensor encloses the hinge in whole points. Keep sub-point
+        // movement around center from requesting a new Mac display size.
+        let center = fullHeight / 2
+        let midpoint = fitsVirtualDisplay && abs(fold.midY - center) <= 1 ? center : fold.midY
+        let splitY = min(container.height, max(0, midpoint.rounded()))
         let bottomHeight = max(0, container.height - splitY)
         let foldClearance = max(0, ceil(fold.maxY - splitY))
         return MacDesktopDeckLayout(
@@ -999,6 +1065,8 @@ struct MacDesktopDeckLayout: Equatable {
         compact: compact || clamped < fullDeckMinHeight
       )
     }
+
+    if upright { return below(spareHeight) }
 
     if keyboardUp {
       // Keep the same full-width picture when swapping the pad for the
@@ -1081,6 +1149,7 @@ struct MacDesktopPointerMarkView: View {
           Circle().fill(dragging ? ADEColor.warning : Color.white).frame(width: 3, height: 3)
         }
         .position(spot)
+        .transaction { $0.animation = nil }
       }
     }
   }

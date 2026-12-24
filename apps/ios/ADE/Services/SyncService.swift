@@ -4568,36 +4568,64 @@ func syncPreferredRecoveryActionName(
 
 /// Orders the detached decodes of pushed Mac Desktop stream records.
 ///
-/// The socket receive loop awaits each record in order, but every decode is a
-/// detached suspension point: a keyframe's hundreds of kilobytes can finish
-/// after the P-frames that followed it if two loops ever share a socket or a
-/// caller decodes concurrently. Each submission waits for the one before it on
-/// the same subscription, so delivery order matches arrival order per lane.
+/// Read the next socket message while the current frame decodes. Delivery
+/// stays on the same chain as decoding, so a small delta cannot pass a large
+/// keyframe. At three outstanding records, wait for the oldest one. Waiting
+/// for the whole batch also stalls unrelated input replies on this socket.
 @MainActor
 final class MacDesktopStreamDecodeQueue {
-  private var tails: [String: Task<MacDesktopStreamRecord?, Never>] = [:]
+  @MainActor private final class Chain {
+    var pending: [Task<MacDesktopStreamRecord?, Never>] = []
+  }
+  private var chains: [String: Chain] = [:]
 
-  /// Runs `decode` after every earlier decode for `subscriptionId`.
+  @discardableResult
   func decode(
     subscriptionId: String,
+    deliver: (@MainActor (MacDesktopStreamRecord) async -> Void)? = nil,
     _ work: @escaping @Sendable () async -> MacDesktopStreamRecord?
   ) -> Task<MacDesktopStreamRecord?, Never> {
-    let previous = tails[subscriptionId]
-    let task = Task.detached(priority: .userInitiated) { () -> MacDesktopStreamRecord? in
-      await previous?.value
-      return await work()
+    let chain = chains[subscriptionId] ?? Chain()
+    chains[subscriptionId] = chain
+    let previous = chain.pending.last
+    let task = Task.detached(priority: .userInitiated) { [weak self, weak chain] () -> MacDesktopStreamRecord? in
+      _ = await previous?.value
+      guard let chain else { return nil }
+      let record = await work()
+      await self?.finish(subscriptionId, chain: chain, record: record, deliver: deliver)
+      return record
     }
-    tails[subscriptionId] = task
+    chain.pending.append(task)
     return task
   }
 
-  func forget(subscriptionId: String) {
-    tails.removeValue(forKey: subscriptionId)
+  private func finish(_ id: String, chain: Chain, record: MacDesktopStreamRecord?,
+                      deliver: (@MainActor (MacDesktopStreamRecord) async -> Void)?) async {
+    guard chains[id] === chain else { return }
+    if let record { await deliver?(record) }
+    chain.pending.removeFirst()
   }
 
-  func removeAll() {
-    tails.removeAll()
+  func submit(_ envelope: MacDesktopStreamRecordEnvelope, receivedAt: TimeInterval,
+              deliver: @escaping @MainActor (MacDesktopStreamRecord) async -> Void) async {
+    let id = envelope.subscriptionId
+    decode(subscriptionId: id, deliver: deliver) {
+      Data(base64Encoded: envelope.base64Data).map {
+        MacDesktopStreamRecord(envelope: envelope, data: $0, receivedAt: receivedAt)
+      }
+    }
+    if let chain = chains[id], chain.pending.count >= 3 { _ = await chain.pending.first?.value }
   }
+
+  /// Keep an end marker behind the last picture, unless the viewer changed.
+  func drain(subscriptionId id: String) async -> Bool {
+    guard let chain = chains[id] else { return true }
+    _ = await chain.pending.last?.value
+    return chains[id] === chain
+  }
+
+  func forget(subscriptionId: String) { chains.removeValue(forKey: subscriptionId) }
+  func removeAll() { chains.removeAll() }
 }
 
 /// `chat.getSkillInstructions`: a skill's SKILL.md, or `not_found` when the
@@ -4875,7 +4903,7 @@ final class SyncService: ObservableObject {
   /// record's bytes off the main actor before landing here.
   private var macDesktopStreamMachineKeys: [String: String] = [:]
   private var machineDesktopSubscriptions: Set<String> = []
-  private var macDesktopStreamRecordHandlers: [String: (MacDesktopStreamRecord) -> Void] = [:]
+  private var macDesktopStreamRecordHandlers: [String: (MacDesktopStreamRecord) async -> Void] = [:]
   private var macDesktopStreamEndedHandlers: [String: (MacDesktopStreamEnded) -> Void] = [:]
   /// Serializes each subscription's record decodes so delivery stays in the
   /// order the socket received them.
@@ -22395,7 +22423,7 @@ final class SyncService: ObservableObject {
   func registerMacDesktopStream(
     laneId: String,
     subscriptionId: String,
-    onRecord: @escaping (MacDesktopStreamRecord) -> Void,
+    onRecord: @escaping (MacDesktopStreamRecord) async -> Void,
     onEnded: @escaping (MacDesktopStreamEnded) -> Void
   ) {
     if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
@@ -22403,6 +22431,7 @@ final class SyncService: ObservableObject {
     } else {
       macDesktopStreamMachineKeys.removeValue(forKey: subscriptionId)
     }
+    macDesktopStreamDecodeQueue.forget(subscriptionId: subscriptionId)
     macDesktopStreamRecordHandlers[subscriptionId] = onRecord
     macDesktopStreamEndedHandlers[subscriptionId] = onEnded
   }
@@ -22414,7 +22443,7 @@ final class SyncService: ObservableObject {
     machineKey: String?,
     subscriptionId: String,
     survivesProjectSwitch: Bool = false,
-    onRecord: @escaping (MacDesktopStreamRecord) -> Void,
+    onRecord: @escaping (MacDesktopStreamRecord) async -> Void,
     onEnded: @escaping (MacDesktopStreamEnded) -> Void
   ) {
     if survivesProjectSwitch {
@@ -22427,6 +22456,7 @@ final class SyncService: ObservableObject {
     } else {
       macDesktopStreamMachineKeys.removeValue(forKey: subscriptionId)
     }
+    macDesktopStreamDecodeQueue.forget(subscriptionId: subscriptionId)
     macDesktopStreamRecordHandlers[subscriptionId] = onRecord
     macDesktopStreamEndedHandlers[subscriptionId] = onEnded
   }
@@ -22467,25 +22497,25 @@ final class SyncService: ObservableObject {
   }
 
   /// Records on a roster socket belong only to subscriptions on that machine.
-  func receiveRemoteMacDesktopRecord(
-    _ payload: Any, machineKey: String, acknowledge: ([String: Any]) -> Void, isCurrent: () -> Bool
+  func receiveDesktopRecord(
+    _ payload: Any, machineKey: String?, acknowledge: ([String: Any]) -> Void,
+    isCurrent: @escaping @MainActor () -> Bool
   ) async {
     guard let dict = payload as? [String: Any], let envelope = MacDesktopStreamRecordEnvelope(dict),
-          macDesktopStreamMachineKeys[envelope.subscriptionId] == machineKey else { return }
-    guard isCurrent() else { return }
+          macDesktopStreamMachineKeys[envelope.subscriptionId] == machineKey, isCurrent() else { return }
     let receivedAt = ProcessInfo.processInfo.systemUptime
     if let receipt = envelope.acknowledgement { acknowledge(receipt) }
-    let task = macDesktopStreamDecodeQueue.decode(subscriptionId: envelope.subscriptionId) {
-      Data(base64Encoded: envelope.base64Data).map { MacDesktopStreamRecord(envelope: envelope, data: $0, receivedAt: receivedAt) }
+    guard macDesktopStreamRecordHandlers[envelope.subscriptionId] != nil else { return }
+    await macDesktopStreamDecodeQueue.submit(envelope, receivedAt: receivedAt) { [weak self] record in
+      guard let self, isCurrent(), self.macDesktopStreamMachineKeys[record.subscriptionId] == machineKey else { return }
+      await self.macDesktopStreamRecordHandlers[record.subscriptionId]?(record)
     }
-    guard let record = await task.value, isCurrent(),
-          macDesktopStreamMachineKeys[record.subscriptionId] == machineKey else { return }
-    macDesktopStreamRecordHandlers[record.subscriptionId]?(record)
   }
 
-  func receiveRemoteMacDesktopEnded(_ payload: Any, machineKey: String) {
+  func receiveDesktopEnded(_ payload: Any, machineKey: String?, isCurrent: @MainActor () -> Bool) async {
     guard let dict = payload as? [String: Any], let ended = MacDesktopStreamEnded(dict),
-          macDesktopStreamMachineKeys[ended.subscriptionId] == machineKey else { return }
+          macDesktopStreamMachineKeys[ended.subscriptionId] == machineKey,
+          await macDesktopStreamDecodeQueue.drain(subscriptionId: ended.subscriptionId), isCurrent() else { return }
     macDesktopStreamEndedHandlers[ended.subscriptionId]?(ended)
   }
 
@@ -28368,35 +28398,11 @@ final class SyncService: ObservableObject {
       prsRemoteRevision += 1
       resolve(requestId: requestId, result: .success(payload))
     case "macDesktop.streamRecord":
-      // The pushed records are the whole live picture, so this case is the
-      // only data path: no polling, no request of the phone's own. The base64
-      // access unit decodes off the main actor — a keyframe is hundreds of
-      // kilobytes — through a per-subscription serial chain, so records are
-      // delivered in arrival order even if a decode outlives the next record's
-      // arrival. The generation guard then drops a record that belongs to a
-      // socket which has already been replaced.
-      guard let dict = payload as? [String: Any],
-            let envelope = MacDesktopStreamRecordEnvelope(dict) else { break }
-      guard isCurrentConnectionGeneration(generation), macDesktopStreamMachineKeys[envelope.subscriptionId] == nil else { break }
-      let receivedAt = ProcessInfo.processInfo.systemUptime
-      // Acknowledge delivery on this socket before the base64 and video decoders, as on web.
-      if let receipt = envelope.acknowledgement {
+      await receiveDesktopRecord(payload, machineKey: nil, acknowledge: { receipt in
         sendEnvelope(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
-      }
-      let decodeTask = macDesktopStreamDecodeQueue.decode(subscriptionId: envelope.subscriptionId) {
-        Data(base64Encoded: envelope.base64Data).map {
-          MacDesktopStreamRecord(envelope: envelope, data: $0, receivedAt: receivedAt)
-        }
-      }
-      let record = await decodeTask.value
-      guard isCurrentConnectionGeneration(generation), let record else { break }
-      guard macDesktopStreamMachineKeys[record.subscriptionId] == nil else { break }
-      macDesktopStreamRecordHandlers[record.subscriptionId]?(record)
+      }, isCurrent: { [weak self] in self?.isCurrentConnectionGeneration(generation) == true })
     case "macDesktop.streamEnded":
-      guard let dict = payload as? [String: Any],
-            let ended = MacDesktopStreamEnded(dict) else { break }
-      guard macDesktopStreamMachineKeys[ended.subscriptionId] == nil else { break }
-      macDesktopStreamEndedHandlers[ended.subscriptionId]?(ended)
+      await receiveDesktopEnded(payload, machineKey: nil) { self.isCurrentConnectionGeneration(generation) }
     case "appControl.streamFrame":
       guard isCurrentConnectionGeneration(generation) else { break }
       receiveAppControlFrame(payload, machineKey: nil) { receipt in

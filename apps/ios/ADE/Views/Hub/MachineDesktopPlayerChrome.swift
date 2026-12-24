@@ -3,6 +3,38 @@ import SwiftUI
 /// Shared Duo right-rail posture rules used by `MachineDesktopPlayer` and
 /// fullscreen `MacDesktopViewer`.
 enum MacDesktopChromeLayout {
+  static let barHeight: CGFloat = 46
+
+  /// Keep the desktop above the controls when the inner display opens flat
+  /// in portrait. Changing the viewport here would restart capture on the Mac.
+  /// An active hinge always supplies its own bounds and control clearance.
+  static func machineLayout(in device: DuoLayout) -> DuoLayout {
+    let size = device.windowSize
+    guard device.hasFold, device.fold.frame == nil, size.width > 0,
+          size.height > size.width, size.height >= 2 * MacDesktopDeckLayout.fullDeckMinHeight else {
+      return device
+    }
+    var layout = device
+    layout.fold = .stacked(CGRect(x: 0, y: size.height / 2, width: size.width, height: 0))
+    return layout
+  }
+
+  /// Match the first (watching) frame of the full-screen player. A fold
+  /// moves the controls to the other panel, leaving the picture unobstructed.
+  static func initialPicture(in device: DuoLayout) -> CGSize {
+    let duo = machineLayout(in: device)
+    let window = duo.windowSize
+    let safe = duo.windowInsets
+    let rail = usesVerticalRightRail(size: window, safe: safe, duo: duo)
+    let header = rail || duo.fold.frame != nil ? 0 : barHeight + (duo.hasFold ? 0 : safe.top)
+    let stage = CGSize(width: max(0, window.width - (rail ? safe.trailing : 0)),
+                       height: max(0, window.height - header))
+    return MacDesktopDeckLayout.make(
+      container: stage, aspect: stage.width / max(1, stage.height), showsDeck: duo.fold.frame != nil,
+      wantsTrackpad: false, keyboardUp: false, fold: duo.fold.frame, fitsVirtualDisplay: true
+    ).picture.size
+  }
+
   /// True on iPhone Duo surfaces with a dedicated right safe gutter (inner
   /// flat/book landscape, cover upright, cover landscape). False on laptop fold
   /// and non-Duo iPhones/iPads.
@@ -65,20 +97,20 @@ struct MachineDesktopPlayerChromeModel {
   var controlDisabled: Bool = false
 
   let onClose: () -> Void
-  let onSwitchDisplay: () -> Void
   let onTakeControl: () -> Void
   let onStopControl: () -> Void
   let onOpenShortcuts: () -> Void
   let onSelectLaptopMode: (MacDesktopLaptopMode) -> Void
   let onSendFile: () -> Void
   let onOpenApp: (String) -> Void
-  let onStopFromMenu: () -> Void
   var soundSession: MacDesktopLiveSession? = nil
 
   var flatMode: MacDesktopLaptopMode { laptopMode == .combined ? .trackpad : laptopMode }
   var showsModes: Bool { isControlling && isPlaying && showsInputControls }
+  var stopsShare: Bool { !isTemporaryDisplay && closeAccessibilityLabel == nil }
+  var closeTint: Color { stopsShare ? ADEColor.danger : .white.opacity(0.9) }
   var resolvedCloseLabel: String {
-    closeAccessibilityLabel ?? (isTemporaryDisplay ? "Close temporary display" : "Disconnect and return to Machines")
+    closeAccessibilityLabel ?? (isTemporaryDisplay ? "Close temporary display" : "Stop")
   }
 }
 
@@ -98,9 +130,10 @@ struct MachineDesktopVerticalRail<ActionsMenu: View>: View {
     VStack(spacing: gap) {
       if model.showsClose {
         railButton(
-          systemImage: "xmark",
-          caption: nil,
+          systemImage: model.stopsShare ? "stop.fill" : "xmark",
+          caption: model.stopsShare ? "Stop" : nil,
           size: buttonSize,
+          tint: model.closeTint,
           label: model.resolvedCloseLabel,
           identifier: model.closeIdentifier,
           action: model.onClose
@@ -229,9 +262,8 @@ extension MachineDesktopVerticalRail where ActionsMenu == MachineDesktopActionsM
         sending: model.sendingFile,
         onSendFile: model.canSendFile ? model.onSendFile : nil,
         onOpen: model.onOpenApp,
-        onSwitchDisplay: model.onSwitchDisplay,
-        onStop: model.onStopFromMenu,
-        soundSession: model.soundSession
+        soundSession: model.soundSession,
+        controlling: model.isControlling
       )
     }
   }
@@ -247,9 +279,9 @@ struct MachineDesktopLaptopStrip<ActionsMenu: View>: View {
     HStack(spacing: 6) {
       if model.showsClose {
         Button { model.onClose() } label: {
-          Image(systemName: "xmark")
+          Image(systemName: model.stopsShare ? "stop.fill" : "xmark")
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(model.closeTint)
             .frame(width: 32, height: 32)
             .background(Color.white.opacity(0.10), in: Circle())
             .frame(minWidth: 34, minHeight: 40)
@@ -343,9 +375,8 @@ extension MachineDesktopLaptopStrip where ActionsMenu == MachineDesktopActionsMe
         sending: model.sendingFile,
         onSendFile: model.canSendFile ? model.onSendFile : nil,
         onOpen: model.onOpenApp,
-        onSwitchDisplay: model.onSwitchDisplay,
-        onStop: model.onStopFromMenu,
-        soundSession: model.soundSession
+        soundSession: model.soundSession,
+        controlling: model.isControlling
       )
     }
   }
@@ -364,9 +395,9 @@ struct MachineDesktopHorizontalBar<ActionsMenu: View>: View {
     HStack(spacing: 6) {
       if model.showsClose {
         Button { model.onClose() } label: {
-          Image(systemName: "xmark")
+          Image(systemName: model.stopsShare ? "stop.fill" : "xmark")
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(model.closeTint)
             .frame(width: 32, height: 32)
             .background(Color.white.opacity(0.10), in: Circle())
             .frame(minWidth: 34, minHeight: 40)
@@ -447,7 +478,7 @@ struct MachineDesktopHorizontalBar<ActionsMenu: View>: View {
     }
     .padding(.leading, leadingPad)
     .padding(.trailing, trailingPad)
-    .frame(height: 46)
+    .frame(height: MacDesktopChromeLayout.barHeight)
     .padding(.top, topPad)
     .background(Color(red: 0.055, green: 0.058, blue: 0.068))
     .overlay(alignment: .bottom) {
@@ -474,9 +505,8 @@ extension MachineDesktopHorizontalBar where ActionsMenu == MachineDesktopActions
         sending: model.sendingFile,
         onSendFile: model.canSendFile ? model.onSendFile : nil,
         onOpen: model.onOpenApp,
-        onSwitchDisplay: model.onSwitchDisplay,
-        onStop: model.onStopFromMenu,
-        soundSession: model.soundSession
+        soundSession: model.soundSession,
+        controlling: model.isControlling
       )
     }
   }
@@ -610,7 +640,7 @@ private struct MachineDesktopControlButton: View {
     }
     .buttonStyle(.plain)
     .disabled(model.isControlBusy || model.actionBusy || (!active && model.controlDisabled))
-    .accessibilityLabel(active ? "Stop control and watch" : "Take control")
+    .accessibilityLabel(active ? "Switch to view only" : "Take control")
     .accessibilityIdentifier(active ? "MachineDesktopPlayer.Watch" : "MachineDesktopPlayer.Control")
   }
 }

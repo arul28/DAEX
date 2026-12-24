@@ -56,14 +56,16 @@ type Live = {
   id: string;
   accountOwnerUserId?: string;
   driver: PhysicalDriver;
+  fullDisplay: boolean;
   fit?: MachineDesktopFitSize;
   geometry: MachineDesktopPhysicalGeometry;
   lease: { holderId: string; label: string | null; grantedAtMs: number; expiresAtMs: number } | null;
   owners: Map<string, { fps: number | null; bitrateKbps: number | null } | null>;
   readers: Set<Reader>;
+  lockGeneration: number;
   localCursor: { owner: string; holder: string } | null;
   cursorHidden: boolean;
-  fullMacDisplay: boolean;
+  displayMode?: "virtual" | "shared";
   audioAvailable: boolean;
   audioOwners: Map<string, { sink: MacDesktopSyncStreamSink; subscriptionId: string; seq: number; start: number }>;
   config: Buffer | null;
@@ -78,6 +80,7 @@ type Live = {
 type Reader = {
   push: (chunk: Buffer) => void;
   end: () => void;
+  reset?: () => void;
   configured: boolean;
   awaitingKeyframe: boolean;
 };
@@ -249,6 +252,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
   const ask = async (op: string, fields?: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const driver = await deps.startDriver();
     try {
+      if (windows && op === "physical.hello" && driver.initialHello) return driver.initialHello;
       return await driver.request(op, fields);
     } finally {
       await driver.close();
@@ -315,10 +319,10 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     if (session.ended || session.ending || !session.streaming || session.audioOwners.size) return;
     try {
       const result = await send(session, "physical.stream.audio", { enabled: false });
-      if (result.enabled !== false) throw new Error("Mac audio stop was not confirmed.");
+      if (result.enabled !== false) throw new Error("System audio stop was not confirmed.");
     } catch {
       // Never leave an unconfirmed audio capture running after the last listener leaves.
-      endedByItself(session, "error", "Could not stop Mac audio.");
+      endedByItself(session, "error", "Could not stop system audio.");
     }
   };
 
@@ -336,7 +340,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           try {
             const started = await send(session, "physical.stream.start", fit ? { fit } : {});
             session.geometry = geometryOf(started);
-            session.audioAvailable = session.fullMacDisplay && started.systemAudioAvailable === true;
+            session.displayMode = session.fullDisplay && (started.displayMode === "virtual" || started.displayMode === "shared")
+              ? started.displayMode : undefined;
+            session.audioAvailable = session.fullDisplay && started.systemAudioAvailable === true;
             session.streaming = true;
             await syncCursor(session);
             onChanged(session.id, session.geometry);
@@ -388,7 +394,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       session.readers.add(reader);
       // After the caller has set its handlers.
       setImmediate(() => {
-        if (!session.readers.has(reader)) return;
+        if (!session.readers.has(reader) || session.geometry.locked || !reader.awaitingKeyframe) return;
         if (session.config && !reader.configured) {
           reader.configured = true;
           reader.push(session.config);
@@ -397,6 +403,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       });
       return {
         onChunk: (callback) => { onChunk = callback; },
+        onReset: (callback) => { reader.reset = callback; },
         onEnd: (callback) => { onEnd = callback; },
         onError: () => {},
         close: () => { session.readers.delete(reader); },
@@ -406,19 +413,29 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
 
   const attachVideo = (session: Live): void => {
     const splitter = createVideoRecordSplitter();
+    let partialGeneration = session.lockGeneration;
     session.driver.onVideo((chunk) => {
       if (session.ended) return;
+      // Events and video come from different pipes. Finish parsing a packet
+      // spanning a lock boundary to retain framing, but never forward it.
+      const crossedLock = splitter.pendingBytes() > 0 && partialGeneration !== session.lockGeneration;
       let records;
       try {
         records = splitter.push(chunk);
+        if (records.length || !crossedLock) partialGeneration = session.lockGeneration;
       } catch (error) {
         return endedByItself(session, "error", error instanceof Error ? error.message : String(error));
       }
       for (const record of records) {
+        if (session.ending || session.ended) return;
+        const isConfig = record.type === VIDEO_RECORD_TYPE_CONFIG;
+        // The restarted helper may supply the new dimensions before its
+        // unlock event. Keep only the metadata, never a slice pinning video.
+        if (isConfig) session.config = Buffer.from(record.raw);
+        if (session.geometry.locked || (crossedLock && record === records[0])) continue;
         if (record.type === VIDEO_RECORD_TYPE_SYSTEM_AUDIO) {
           const bytes = record.payload.length;
-          if (!session.audioOwners.size || session.ending || session.geometry.locked ||
-              !bytes || bytes > 4800 || bytes % 2) continue;
+          if (!session.audioOwners.size || !bytes || bytes > 4800 || bytes % 2) continue;
           const consent = currentConsent();
           if (!consent || consent.accountOwnerUserId !== session.accountOwnerUserId) {
             return endedByItself(session, "revoked", null);
@@ -436,14 +453,16 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           }
           continue;
         }
-        const isConfig = record.type === VIDEO_RECORD_TYPE_CONFIG;
         const isKeyframe = !isConfig && (record.flags & VIDEO_RECORD_FLAG_KEYFRAME) !== 0;
-        if (isConfig) session.config = record.raw;
         for (const reader of [...session.readers]) {
           if (isConfig) {
             reader.configured = true;
           } else if (reader.awaitingKeyframe) {
-            if (!isKeyframe || !reader.configured) continue;
+            if (!isKeyframe || !session.config) continue;
+            if (!reader.configured) {
+              reader.configured = true;
+              reader.push(session.config);
+            }
             reader.awaitingKeyframe = false;
           }
           reader.push(record.raw);
@@ -512,11 +531,22 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     };
     // Windows hello reports console availability without enumerating any targets.
     if (!consent && !windows) return on;
-    if (!probe || now() - probe.at > PROBE_KEEP_MS) probe = { at: now(), result: ask("physical.hello") };
+    if (!probe || now() - probe.at > PROBE_KEEP_MS) {
+      const result = windows && live && !live.ended && !live.ending
+        ? live.driver.request("physical.hello")
+        : ask("physical.hello");
+      probe = { at: now(), result };
+    }
+    const currentProbe = probe;
     try {
-      const hello = await probe.result;
-      const available = on.control && hello.fitSupported === true ? { ...on, fitSupported: true as const } : on;
+      const hello = await currentProbe.result;
+      const available = on.control && hello.fitSupported === true ? {
+        ...on, fitSupported: true as const,
+        ...(!windows && hello.liveFitSupported === true ? { liveFitSupported: true as const } : {}),
+      } : on;
       if (windows) {
+        // A retry immediately after unlocking or returning to the console must see the change.
+        if (probe === currentProbe && (hello.inConsoleSession !== true || hello.locked !== false)) probe = null;
         if (hello.inConsoleSession !== true) {
           return { ...on, control: false, targets: [], reason: "DAEX is running in a disconnected or remote session. Open DAEX on this PC’s console." };
         }
@@ -531,7 +561,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       if (on.control && missingAccessibility) missingPermissions.push("accessibility");
       if (missingPermissions.length) {
         // A new helper sees newly granted Screen Recording. Do not cache a denial through the phone's retry window.
-        probe = null;
+        if (probe === currentProbe) probe = null;
         const needsPicture = missingPermissions.includes("screenRecording");
         return {
           ...on, control: false, missingPermissions,
@@ -544,7 +574,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       }
       return available;
     } catch (error) {
-      probe = null;
+      if (probe === currentProbe) probe = null;
       const failure = translated(error);
       return {
         ...on, control: false, targets: [],
@@ -566,13 +596,13 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       const owner = macDesktopSubscriptionKey(sink.connectionId, subscriptionId);
       return queued(session, async () => {
         requireLive(id);
-        if (!session.audioAvailable || !session.owners.has(owner)) refuse(CODES.invalidArgs, "Mac audio is unavailable.");
+        if (!session.audioAvailable || !session.owners.has(owner)) refuse(CODES.invalidArgs, "System audio is unavailable.");
         if (!enabled) {
           if (session.audioOwners.delete(owner) && !session.audioOwners.size) await stopAudio(session);
           return false;
         }
         if (session.geometry.locked || requireConsent().accountOwnerUserId !== session.accountOwnerUserId) {
-          refuse(CODES.physicalNotAllowed, "Unlock the Mac and check screen sharing.");
+          refuse(CODES.physicalNotAllowed, "Unlock the computer and check screen sharing.");
         }
         if (session.audioOwners.has(owner)) return true;
         if (!session.audioOwners.size) {
@@ -587,11 +617,42 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           if (answer.enabled !== true || !session.owners.has(owner) || session.ended || session.ending ||
               session.geometry.locked || !consent || consent.accountOwnerUserId !== session.accountOwnerUserId) {
             await stopAudio(session);
-            refuse(CODES.physicalNotAllowed, "Could not start Mac audio.");
+            refuse(CODES.physicalNotAllowed, "Could not start system audio.");
           }
         }
         session.audioOwners.set(owner, { sink, subscriptionId, seq: 0, start: now() });
         return true;
+      });
+    },
+
+    displayMode(id: string) {
+      return requireLive(id).displayMode;
+    },
+
+    async changeDisplay(id: string, subscriptionId: string, sink: MacDesktopSyncStreamSink, holder: string, fit?: MachineDesktopFitSize) {
+      const session = requireLive(id);
+      const owner = macDesktopSubscriptionKey(sink.connectionId, subscriptionId);
+      return queued(session, async () => {
+        requireLive(id);
+        requireConsent(true);
+        if (!session.streaming || !session.displayMode || session.geometry.locked) {
+          refuse(CODES.fitUnsupported, "This screen cannot change display modes.");
+        }
+        if (!session.owners.has(owner) || leaseState(session)?.holderId !== holder) {
+          refuse(CODES.leaseRequired, "Take control to resize this display.");
+        }
+        if (fit && session.displayMode === "virtual" && session.geometry.width === fit.width && session.geometry.height === fit.height) {
+          return session.displayMode;
+        }
+        const next = await send(session, "physical.stream.display", { holderId: holder, ...(fit ? { fit } : {}) });
+        requireLive(id);
+        session.geometry = geometryOf(next);
+        session.displayMode = next.displayMode === "virtual" ? "virtual" : "shared";
+        // A Windows resize belongs to the current controller. Replaying it
+        // at stream start would hit the old physical monitor fit path.
+        session.fit = !windows && session.displayMode === "virtual" ? fit : undefined;
+        onChanged(id, session.geometry);
+        return session.displayMode;
       });
     },
 
@@ -619,6 +680,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       return !scope || (scope === owner && scope === deps.signedInUserId?.());
     },
 
+    liveDrag: (id: string): boolean => live?.id === id && live.fullDisplay && live.streaming && live.driver.liveDrag === true,
     canSetCursor: (id: string): boolean => live?.id === id && live.driver.canSetCursor === true,
 
     viewOnly: (): boolean => missingAccessibility || currentConsent()?.control !== true,
@@ -654,8 +716,8 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       requireSupported();
       requireConsent();
       try {
-        // The fitted helper alone can map its temporary mirror to the original target.
-        const result = live?.fit && !live.ended && !live.ending
+        // Windows can enumerate on the running helper. A fitted Mac needs its existing mirror mapping.
+        const result = live && (windows || live.fit) && !live.ended && !live.ending
           ? await send(live, "physical.targets")
           : await ask("physical.targets");
         return {
@@ -684,14 +746,15 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         id: args.id,
         accountOwnerUserId,
         driver,
+        fullDisplay: args.target.type === "display",
         fit: args.target.type === "display" && !missingAccessibility && currentConsent()?.control ? args.fit : undefined,
         geometry: { width: 0, height: 0, scale: null, name: null, locked: false },
         lease: null,
         owners: new Map(),
         readers: new Set(),
+        lockGeneration: 0,
         localCursor: null,
         cursorHidden: false,
-        fullMacDisplay: deps.platform === "darwin" && args.target.type === "display",
         audioAvailable: false,
         audioOwners: new Map(),
         config: null,
@@ -711,12 +774,29 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           const reason = typeof event.reason === "string" ? event.reason : "";
           endedByItself(session, ENDED_REASONS[reason] ?? "error", typeof event.message === "string" ? event.message : null);
         } else if (event.event === "physical.changed") {
+          const wasLocked = session.geometry.locked;
           try {
             session.geometry = geometryOf(event);
           } catch {
             return;
           }
-          // The helper drops its lease when the Mac locks; so does this side.
+          if (windows && session.displayMode && (event.displayMode === "shared" || session.geometry.locked)) {
+            session.displayMode = "shared";
+          }
+          if (wasLocked !== session.geometry.locked) {
+            if (windows) probe = null;
+            session.lockGeneration++;
+            if (session.geometry.locked) {
+              for (const reader of session.readers) {
+                reader.configured = false;
+                reader.awaitingKeyframe = true;
+                reader.reset?.();
+              }
+            } else if (session.streaming && session.readers.size) {
+              void session.driver.request("physical.stream.keyframe").catch(() => undefined);
+            }
+          }
+          // The helper drops its lease when the computer locks; so does this side.
           if (session.geometry.locked) {
             session.lease = null;
             session.localCursor = null;

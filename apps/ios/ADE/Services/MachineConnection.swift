@@ -604,7 +604,7 @@ final class MachineConnection {
       }
       do {
         let frame = binaryFrame
-        let preprocessed = try await Task.detached(priority: .utility) {
+        let preprocessed = try await Task.detached(priority: .userInitiated) {
           if let frame { return try syncPreprocessIncomingData(frame) }
           return try syncPreprocessIncoming(text)
         }.value
@@ -704,7 +704,7 @@ final class MachineConnection {
     case "appControl.streamEnded":
       syncService?.receiveAppControlEnded(payload, machineKey: machineKey)
     case "macDesktop.streamRecord":
-      await syncService?.receiveRemoteMacDesktopRecord(
+      await syncService?.receiveDesktopRecord(
         payload, machineKey: machineKey,
         acknowledge: { [weak self] receipt in
           _ = self?.send(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
@@ -712,7 +712,9 @@ final class MachineConnection {
         isCurrent: { [weak self] in self?.generation == frameGeneration && self?.isLive == true }
       )
     case "macDesktop.streamEnded":
-      syncService?.receiveRemoteMacDesktopEnded(payload, machineKey: machineKey)
+      await syncService?.receiveDesktopEnded(payload, machineKey: machineKey) { [weak self] in
+        self?.generation == frameGeneration && self?.isLive == true
+      }
     case "provider_logins_changed":
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()
