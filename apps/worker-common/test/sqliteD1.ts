@@ -98,7 +98,7 @@ export function d1Over(db: SqliteDb) {
         await interruption.act();
       }
       const row = (execute(sql, params).results[0] ?? null) as T | null;
-      const barrier = barriers.find(({ match }) => match.test(sql));
+      const barrier = barriers.find(({ match, missing }) => missing > 0 && match.test(sql));
       if (barrier) {
         barrier.missing -= 1;
         if (barrier.missing === 0) barrier.release();
