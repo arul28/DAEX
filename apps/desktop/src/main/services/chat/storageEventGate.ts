@@ -42,7 +42,7 @@ export type StorageEventGate = {
    * Runs `step` now, or in its place in the line. `event`: the limit drops it,
    * and its loss is a gap in the chat. Else it settles a request, at the limit too.
    */
-  run(step: () => void, options?: { event?: boolean; bytes?: () => number; atLimit?: () => void }): void;
+  run(step: () => void, options?: { event?: boolean; bytes?: () => number; atLimit?: (error: Error) => void }): void;
   /**
    * For a reader that takes its next event only after this one: null when it
    * may go on now, else a promise for its place in the line, which rejects at

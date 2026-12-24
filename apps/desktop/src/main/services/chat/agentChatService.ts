@@ -18814,6 +18814,11 @@ export function createAgentChatService(args: {
   const stopCodexAtLimit = new WeakMap<CodexRuntime, (error: StorageNotAnsweringError) => void>();
   /** Chats whose drive card, or whose Stop, says that a part of the turn is missing. */
   const chatsWithLostEvents = new WeakSet<ManagedChatSession>();
+  /** Stopped chats that say it when the drive answers. A new turn or a teardown leaves their mark. */
+  const lostEventsToTell = new WeakSet<ManagedChatSession>();
+  const forgetLostEvents = (managed: ManagedChatSession): void => {
+    if (!lostEventsToTell.has(managed)) chatsWithLostEvents.delete(managed);
+  };
   const eventGateOf = (managed: ManagedChatSession): StorageEventGate => {
     let gate = eventGates.get(managed);
     if (!gate) {
@@ -18841,8 +18846,8 @@ export function createAgentChatService(args: {
   };
   /**
    * For a Stop while the drive does not answer: what is held runs now, so the
-   * Stop knows the turn and hears the agent. The chat says so once when that
-   * lost something.
+   * Stop knows the turn and hears the agent. When the drive answers, the chat
+   * says once if something of the turn was lost, also what came after the Stop.
    */
   const openEventGate = async (managed: ManagedChatSession): Promise<void> => {
     const gate = eventGateOf(managed);
@@ -18857,19 +18862,23 @@ export function createAgentChatService(args: {
     gate.open();
     await new Promise<void>((resolve) => setImmediate(resolve));
     const turnId = claudeTurnId ?? activeTurnId();
-    if (!chatsWithLostEvents.delete(managed)) return;
-    storageOwed.run(() => emitChatEvent(managed, {
-      type: "system_notice",
-      noticeKind: "warning",
-      severity: "warning",
-      message: "The drive did not answer, so part of this turn is missing.",
-      ...(turnId ? { turnId } : {}),
-    }));
+    lostEventsToTell.add(managed);
+    storageOwed.run(() => {
+      lostEventsToTell.delete(managed);
+      if (!chatsWithLostEvents.delete(managed)) return;
+      emitChatEvent(managed, {
+        type: "system_notice",
+        noticeKind: "warning",
+        severity: "warning",
+        message: "The drive did not answer, so part of this turn is missing.",
+        ...(turnId ? { turnId } : {}),
+      });
+    });
   };
   /** A new turn: what its agent sends waits for the drive, also after a Stop opened the gate. */
   const closeEventGate = (managed: ManagedChatSession): void => {
     eventGates.get(managed)?.close();
-    chatsWithLostEvents.delete(managed);
+    forgetLostEvents(managed);
   };
   /** Null on a normal day, else a promise that lets Claude's reader handle its next message (it rejects at the limit). */
   const holdClaudeReader = (managed: ManagedChatSession): Promise<void> | null => {
@@ -39288,7 +39297,7 @@ export function createAgentChatService(args: {
   ): void => {
     runtimeTeardownEpochs.set(managed, runtimeTeardownEpoch(managed) + 1);
     eventGates.get(managed)?.clear();
-    chatsWithLostEvents.delete(managed);
+    forgetLostEvents(managed);
     flushBufferedReasoning(managed);
     flushBufferedText(managed);
     // Codex command output still on the 100 ms clock is stored before the
@@ -59792,7 +59801,7 @@ export function createAgentChatService(args: {
     // in, and neither has one that only reads Codex's lists for no chat.
     const gate = eventGateOf(managed);
     const holds = (): boolean => gate.isClosed() && codexHostByRuntime.has(runtime) && managedSessions.get(managed.session.id) === managed;
-    const inOrder = (step: () => void, options: { event?: boolean; payload?: unknown; atLimit?: () => void } = {}): void => {
+    const inOrder = (step: () => void, options: { event?: boolean; payload?: unknown; atLimit?: (error: Error) => void } = {}): void => {
       if (holds()) gate.run(step, { ...options, bytes: () => JSON.stringify(options.payload ?? "").length });
       else step();
     };
@@ -59918,7 +59927,13 @@ export function createAgentChatService(args: {
             // The drive's silence is not Codex's: the request gets its full time again after it.
             const startTimer = (): void => {
               timer = setTimeout(() => {
-                if (holds()) inOrder(() => { if (pending.has(key)) startTimer(); }, { atLimit: onTimeout });
+                // At the limit the drive is the reason, not Codex.
+                const atLimit = (error: Error): void => {
+                  if (!pending.delete(key)) return;
+                  host.forgetResponse(id);
+                  reject(error);
+                };
+                if (holds()) inOrder(() => { if (pending.has(key)) startTimer(); }, { atLimit });
                 else onTimeout();
               }, timeoutMs);
               timer.unref?.();
