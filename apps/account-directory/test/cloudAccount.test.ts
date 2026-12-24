@@ -6979,7 +6979,7 @@ describe("ADE Cloud without a computer", () => {
   const v3 = { [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION };
   // A continue's computer takes its lane off the lanes without a computer when it is made. Every delete of it by
   // its launch (before the lane's chat reached it) puts the lane back, with what the next continue starts from.
-  it.each<[string, (launchId: string) => Promise<void>]>([
+  it.each<[string, (launchId: string) => Promise<void>, boolean?]>([
     ["the person cancels the message that started it", async () => {
       expect((await harness.send(OWNER, "DELETE", "/cloud/chats/key-gone/c1/messages/m1")).status).toBe(200);
     }],
@@ -7018,7 +7018,12 @@ describe("ADE Cloud without a computer", () => {
       expect(harness.rows("select lane_id from cloud_lanes_without_computer where user_id = ?", OWNER)).toEqual([]);
       expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${launchId}`)).status).toBe(200);
     }],
-  ])("a continue launch whose computer its launch deletes keeps the lane for the next continue: %s", async (_name, end) => {
+    // No kept row comes back here: the computer that stays holds the lane, so it must know the branch itself.
+    ["the person cancels it after using its computer, which stays", async (launchId) => {
+      harness.exec("update cloud_launches set computer_used_at = ? where launch_id = ?", NOW, launchId);
+      expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${launchId}`)).status).toBe(200);
+    }, true],
+  ])("a continue launch that ends before its lane's chat keeps the lane for the next continue: %s", async (_name, end, computerStays = false) => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
     harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
     harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
@@ -7040,9 +7045,9 @@ describe("ADE Cloud without a computer", () => {
     expect([...harness.net.instances.values()].map(({ metadata }) => metadata)).toContainEqual(expect.objectContaining({ ade_lane_id: LANE, ade_kept_lane_machine_key: "key-gone" }));
 
     await end(wake.launchId);
-    expect(harness.rows("select instance_id from cloud_computers where user_id = ? and deleted_at is null", OWNER)).toEqual([]);
+    expect(harness.rows("select lane_branch from cloud_computers where user_id = ? and deleted_at is null", OWNER)).toEqual(computerStays ? [{ lane_branch: "ade/fix-login" }] : []);
     // The origin as the continue's computer holds it (normalized, as every computer's).
-    expect(keptRow()).toEqual([{ ...kept, project_origin: "github.com/acme/widgets", former_machine_key: "key-gone" }]);
+    expect(keptRow()).toEqual(computerStays ? [] : [{ ...kept, project_origin: "github.com/acme/widgets", former_machine_key: "key-gone" }]);
     // The next send continues on the lane's branch, at its size.
     const next = await harness.send(OWNER, "POST", "/cloud/chats/key-gone/c1/messages", { messageId: "m2", text: "And this." }, v3);
     const { wake: again } = (await next.json()) as { wake: { launchId: string } };
