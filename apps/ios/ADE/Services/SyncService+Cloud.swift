@@ -1338,6 +1338,7 @@ extension SyncService {
     cloudDeletedLaneTicks = [:]
     cloudSavedChatChanges = []
     accountSessionEdits = AccountSessionEdits()
+    sessionEditOrder.forget()
     cloudDeletesWaiting = [:]
     // The last account's chat launches from this phone go too.
     AccountCloudLaunchStore.shared.reset()
@@ -1444,12 +1445,14 @@ extension SyncService {
       && connectionState == .connected
     if hasLiveHost { return false }
     let owner = AccountService.shared.currentPairingAuthorization
+    let number = sessionEditOrder.take()
     guard let client = await cloudServerClient() else { return false }
     let result = try await client.settleSavedChats(machineKey: machineKey, chatIds: [sessionId], settled: settled)
     try requireStillSignedIn(as: owner)
     if result.chatIds.contains(sessionId) {
+      guard sessionEditOrder.shows(number, .settledAt, for: sessionId) else { return true }
       showOnSavedCloudChat(CloudSavedChatChange(machineKey: machineKey, chatId: sessionId, edit: .settled(settled), settledAt: result.settledAt))
-      showAccountEdit(.settled(settled), for: sessionId)
+      showAccountEdit(.settled(settled), for: sessionId, on: machineKey)
       objectWillChange.send()
       resolveCloudMachineKeys()
       return true
@@ -1458,7 +1461,9 @@ extension SyncService {
     // moved. Only an already-asked-for row is handled here; otherwise the live
     // command gets its chance rather than reporting a settle that never landed.
     let already = settled ? row.settledAt != nil : row.settledAt == nil
-    if already { showAccountEdit(.settled(settled), for: sessionId) }
+    if already, sessionEditOrder.shows(number, .settledAt, for: sessionId) {
+      showAccountEdit(.settled(settled), for: sessionId, on: machineKey)
+    }
     return already
   }
 
@@ -1485,6 +1490,7 @@ extension SyncService {
   func editSavedCloudSession(_ rowId: String, _ edit: CloudSessionEdit) async throws -> Bool {
     guard let saved = savedCloudSession(rowId) else { return false }
     let owner = AccountService.shared.currentPairingAuthorization
+    let number = sessionEditOrder.take()
     guard let client = await cloudServerClient() else {
       throw NSError(domain: "ADE", code: 48, userInfo: [NSLocalizedDescriptionKey: cloudSignInProblem("change this while its computer is asleep")])
     }
@@ -1494,8 +1500,9 @@ extension SyncService {
     guard edit.isDelete || changed.contains(saved.sessionId) else {
       throw NSError(domain: "ADE", code: 49, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) has no saved copy of this. Wake its computer and try again."])
     }
+    guard sessionEditOrder.shows(number, edit, for: saved.sessionId) else { return true }
     showSavedCloudSessionEdit(accountKey: saved.accountKey, sessionId: saved.sessionId, edit)
-    showAccountEdit(edit, for: saved.sessionId)
+    showAccountEdit(edit, for: saved.sessionId, on: saved.accountKey)
     return true
   }
 

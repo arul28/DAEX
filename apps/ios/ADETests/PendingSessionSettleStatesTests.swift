@@ -599,14 +599,14 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       let tap = PendingSessionSettleIntent.settle(uptime: ProcessInfo.processInfo.systemUptime, timestamp: "2026-08-10T12:00:00.000Z")
 
       service.beginPendingSessionSettleForTesting(tap, for: "session-1")
-      service.showAccountEdit(.settled(false), for: "session-1")
+      service.showAccountEdit(.settled(false), for: "session-1", on: "m1")
       var row = try await shown()
       XCTAssertNil(row?.settledAt, "an older settle in flight must not hide a newer unsettle")
 
       // The account answers while another project is open.
       database.setActiveProjectId("project-2")
-      service.showAccountEdit(.settled(true), for: "session-1")
-      service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), for: "session-1")
+      service.showAccountEdit(.settled(true), for: "session-1", on: "m1")
+      service.showAccountEdit(.snoozedUntil("2100-01-01T00:00:00.000Z"), for: "session-1", on: "m1")
       database.setActiveProjectId("project-1")
       service.resetSessionOverlaysForTesting()
       service.accountSessionEdits = AccountSessionEdits.saved()
@@ -615,6 +615,18 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       XCTAssertEqual(row?.snoozedUntil, "2100-01-01T00:00:00.000Z")
       XCTAssertEqual(database.currentDbVersion(), dbVersion, "a stored tap would replicate over a newer one")
 
+      // "m1" is the open computer, and back.
+      let open = HostConnectionProfile(
+        hostIdentity: "m1-host", hostName: "M1", port: 8787, authKind: "paired", pairedDeviceId: nil,
+        lastRemoteDbVersion: 0, lastHostDeviceId: "m1-host", lastSuccessfulAddress: "127.0.0.1",
+        savedAddressCandidates: [], discoveredLanAddresses: [], tailscaleAddress: nil
+      )
+      service.configureReconnectProfileForTesting(open, token: "token")
+      defer {
+        service.clearReconnectProfileForTesting(open)
+        service.clearSavedProfilesForTesting()
+      }
+      service.cloudAccountKeyByFleetKey["machine:m1-host"] = "M1"
       service.configureConnectedTransportForTesting()
       try database.executeSqlForTesting("update terminal_sessions set snoozed_until = '2090-01-01T00:00:00.000Z' where id = 'session-1';")
       row = try await shown()
@@ -627,14 +639,20 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
 
       // Its time runs out in another project too, so nothing keeps repainting.
       var edits = AccountSessionEdits()
-      edits.note(.pinned(true), for: "session-1")
+      edits.note(.pinned(true), for: "session-1", on: "M1")
       let copied = try XCTUnwrap(database.fetchSession(id: "session-1"))
-      XCTAssertFalse(edits.prune(against: [copied], live: true, uptime: 100))
+      XCTAssertFalse(edits.prune(against: [copied], liveMachineKey: "m1", uptime: 100))
       XCTAssertTrue(edits.isWaitingForComputer)
-      XCTAssertTrue(edits.prune(against: [], live: true, uptime: 100 + PendingSessionSettleStates.staleAfter))
+      XCTAssertFalse(
+        edits.prune(against: [], liveMachineKey: "m2", uptime: 100 + PendingSessionSettleStates.staleAfter),
+        "it slept again, and another computer's link answers nothing for it"
+      )
+      XCTAssertFalse(edits.isWaitingForComputer)
+      XCTAssertFalse(edits.prune(against: [copied], liveMachineKey: "m1", uptime: 200))
+      XCTAssertTrue(edits.prune(against: [], liveMachineKey: "m1", uptime: 200 + PendingSessionSettleStates.staleAfter))
       XCTAssertFalse(edits.isWaitingForComputer)
 
-      service.showAccountEdit(.settled(true), for: "session-1")
+      service.showAccountEdit(.settled(true), for: "session-1", on: "m1")
       service.beginPendingSessionSettleForTesting(.unsettle(uptime: ProcessInfo.processInfo.systemUptime), for: "session-1")
       row = try await shown()
       XCTAssertNil(row?.settledAt, "an older account settle must not hide a newer live unsettle")
@@ -683,7 +701,7 @@ final class PendingSessionSettleOverlayWiringTests: XCTestCase {
       XCTAssertNotNil(row?.settledAt)
       XCTAssertEqual(row?.title, title)
 
-      service.showAccountEdit(.settled(false), for: "session-1")
+      service.showAccountEdit(.settled(false), for: "session-1", on: "m1")
       row = try await shown()
       XCTAssertNil(row?.settledAt, "this phone's newer tap wins")
       try accountSays(#","title":"Other name","pinned":false"#)

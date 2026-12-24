@@ -2083,6 +2083,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
     defer {
       service.endOutboundEnvelopeCaptureForTesting()
       service.disconnect(clearCredentials: false)
+      UserDefaults.standard.removeObject(forKey: "ade.sync.accountSessionEdits.v1")
       restoreDefaults(defaultsSnapshot, keys: connectionDefaultsKeys)
       database.close()
       try? FileManager.default.removeItem(at: baseURL)
@@ -2104,6 +2105,10 @@ final class SyncRecoveryPolicyTests: XCTestCase {
       snoozedUntil: hostUntil,
       snoozedAt: hostBaseline
     )
+
+    // The account took this one while the computer slept.
+    let accountUntil = "2100-01-01T00:00:00.000Z"
+    service.showAccountEdit(.snoozedUntil(accountUntil), for: "session-1", on: "m1")
 
     // Capture only from here so a post-hello hydration read cannot be mistaken
     // for the lifecycle command.
@@ -2133,6 +2138,8 @@ final class SyncRecoveryPolicyTests: XCTestCase {
     XCTAssertEqual(row.snoozedAt, hostBaseline, "A no-op wake must not clear the early-wake baseline.")
     XCTAssertNil(row.wokeAt, "A no-op wake must not leave a woke marker the machine never wrote.")
     XCTAssertNil(row.wokeReason, "A no-op wake must not leave a wake reason the machine never wrote.")
+    let shown = try await service.fetchSession(id: "session-1")
+    XCTAssertEqual(shown?.snoozedUntil, accountUntil, "A no-op wake must not hide the snooze the account took.")
   }
 
   // MARK: - Result-shape normalization (desktop `sessionLifecycleApplied` parity)
