@@ -131,33 +131,59 @@ ssh -S "$CTL" -O exit root@colab 2>/dev/null || true
 
 ### D. Syncing Files & Directories (macOS-Safe, Secret-Safe)
 
-`colab upload` and `colab download` handle **single files only** (prefer absolute `/content/...` remote paths). For directories/repos, **never upload `.env*`, `*.key`, `*.pem`, or `.ade/` local state** — either stream tracked files via `git archive`, or exclude secrets explicitly.
+`colab upload` and `colab download` handle **single files only** (prefer absolute `/content/...` remote paths). For directories/repos, **never upload `.env*`, `*.key`, `*.pem`, or `.ade/` local state**.
 
-When a `ControlMaster` socket (`$CTL`) is already open, route `rsync` and `ssh` through `-S "$CTL"` instead of opening a second `ProxyCommand` (which hits `HTTP 429`):
+When a `ControlMaster` socket (`$CTL`) is already open, route transfers through `-S "$CTL"` instead of opening a second `ProxyCommand` (which hits `HTTP 429`). For incremental non-git syncs with `rsync`, use `-rlz` (not `-az`, which stamps macOS `501:staff` ownership) with `-e "ssh -S $CTL"` and explicit secret excludes (avoid `--from0`, which stock macOS `openrsync` lacks).
 
 ```bash
 # 1. Sync current working tree (includes uncommitted edits, honors .gitignore AND !exceptions
-#    such as tracked lockfiles, rejects submodule/nested-repo dirs, and keeps local secrets off Colab):
-git ls-files -z --cached --others --exclude-standard \
-  | python3 -c 'import os,sys; [sys.stdout.buffer.write(p+b"\0") for p in sys.stdin.buffer.read().split(b"\0") if p and os.path.lexists(p) and (os.path.islink(p) or not os.path.isdir(p))]' \
-  | rsync -lz --no-recursive --from0 --files-from=- \
-      --exclude='.git' --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' --exclude='.ade' \
-      -e "ssh -S $CTL" ./ root@colab:/content/work/
+#    such as tracked lockfiles, rejects submodule/nested-repo dirs, filters out secrets before
+#    archiving, and works on stock macOS bsdtar + Linux GNU tar without GNU rsync --from0):
+(
+  set -o pipefail
+  git ls-files -z --cached --others --exclude-standard \
+    | python3 -c '
+import fnmatch, os, sys
+def blocked(p):
+    parts = p.split("/")
+    base = parts[-1]
+    return (".git" in parts or ".ade" in parts or base == ".env"
+            or base.startswith(".env.") or fnmatch.fnmatch(base, "*.key")
+            or fnmatch.fnmatch(base, "*.pem"))
+for raw in sys.stdin.buffer.read().split(b"\0"):
+    if not raw:
+        continue
+    p = raw.decode("utf-8", "surrogateescape")
+    if os.path.lexists(p) and (os.path.islink(p) or not os.path.isdir(p)) and not blocked(p):
+        sys.stdout.buffer.write(raw + b"\0")
+' \
+    | COPYFILE_DISABLE=1 tar --no-recursion --null -T - -cf - \
+    | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+)
 
 # 2. Committed snapshot only (`HEAD` — does NOT include uncommitted local edits):
-git archive --format=tar HEAD \
-  | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+(
+  set -o pipefail
+  git archive --format=tar HEAD \
+    | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+)
 
-# 3. Non-git directory tar upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
-#    requires no active ControlMaster if using bare `colab ssh`, or pipe to `ssh -S "$CTL" root@colab`):
-COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
-  --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
-  -C ./my-dir -cf - . \
-  | colab ssh -s "$SESS" -- 'mkdir -p /content/work && tar -C /content/work -xf -'
+# 3. Non-git directory upload from macOS (COPYFILE_DISABLE=1 suppresses Apple xattr warnings;
+#    use `ssh -S "$CTL" root@colab` if a ControlMaster is active, or `colab ssh` if idle):
+(
+  set -o pipefail
+  COPYFILE_DISABLE=1 tar --exclude='.git' --exclude='node_modules' --exclude='.ade' \
+    --exclude='.env' --exclude='.env.*' --exclude='*.key' --exclude='*.pem' \
+    -C ./my-dir -cf - . \
+    | ssh -S "$CTL" root@colab 'mkdir -p /content/work && tar -C /content/work -xf -'
+)
 
 # 4. Pull artifacts back (always create the local directory first so extraction never fails):
 mkdir -p ./local-out
-ssh -S "$CTL" root@colab 'tar -C /content/out -cf - .' | tar -C ./local-out -xf -
+(
+  set -o pipefail
+  ssh -S "$CTL" root@colab 'tar -C /content/out -cf - .' | tar -C ./local-out -xf -
+)
 ```
 
 ### E. Long Background Jobs & Local Port Forwarding
