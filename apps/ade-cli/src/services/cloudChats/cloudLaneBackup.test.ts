@@ -617,6 +617,51 @@ describe("lane backups", () => {
     expect(git(next, "for-each-ref", "--format=%(objectname)", "refs/heads").split("\n")).toEqual(expect.arrayContaining([plain, wide, acute, grave]));
   }, TEST_TIMEOUT_MS);
 
+  it("stashes are stored and come back as stashes, in order; one taken out of the list stays out, and one that can't be stored doesn't stop the round", async () => {
+    const { origin, source } = seedOrigin();
+    git(source, "switch", "-q", "main");
+    const stash = (dir: string, words: string, text: string) => {
+      write(dir, "README.md", `${text} staged\n`);
+      git(dir, "add", "README.md");
+      write(dir, "README.md", `${text} edited\n`);
+      write(dir, `${text}.txt`, `${text} untracked\n`);
+      git(dir, "stash", "push", "-q", "-u", "-m", words);
+    };
+    const list = (dir: string) => git(dir, "stash", "list", "--format=%H %gs").split("\n").filter(Boolean);
+    const roundOf = (dir: string, machineKey: string) => runLaneBackups({
+      api: server.api, instanceId: machineKey, machineKey, logger, mayGoOn: () => true, retryPauseMs: 0,
+      lanes: async () => ({
+        complete: true,
+        lanes: [{ laneId: LANE, laneName: "own", worktreePath: dir, branch: "main", isProjectFolder: true, projectKey: "github.com/acme/web" }],
+        projects: [{ rootPath: dir, projectKey: "github.com/acme/web", laneRefs: ["main"] }],
+      }),
+    });
+    const server = fakeServer();
+    stash(source, "older idea", "one");
+    stash(source, "newer idea", "two");
+    // Git LFS keeps the file itself outside the commit, so a copy would lack it.
+    write(source, ".gitattributes", "*.bin filter=lfs\n");
+    write(source, "big.bin", "version https://git-lfs.github.com/spec/v1\n");
+    git(source, "add", ".gitattributes");
+    git(source, "-c", "filter.lfs.clean=cat", "stash", "push", "-q", "-u", "-m", "can't be stored");
+
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", saved: 2, failed: 0 });
+    // The patch starts at the commit it was made on, not at an empty project.
+    expect([...server.rows.values()].map((row) => row.baseSha)).toEqual([git(source, "rev-parse", "main"), git(source, "rev-parse", "main")]);
+    expect(await roundOf(source, "key-old")).toMatchObject({ state: "current", unchanged: 2 });
+
+    const target = copyBranchClone(origin);
+    git(target, "switch", "-q", "main");
+    git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
+    const restore = () => restoreUnownedBranches({ api: server.api, instanceId: "key-new", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", projectRoot: target, logger });
+    await restore();
+    expect(list(target)).toEqual(list(source).slice(1));
+    git(target, "stash", "pop", "-q", "--index");
+    expect([git(target, "show", ":README.md"), fs.readFileSync(path.join(target, "README.md"), "utf8"), fs.readFileSync(path.join(target, "two.txt"), "utf8")]).toEqual(["two staged", "two edited\n", "two untracked\n"]);
+    await restore();
+    expect(list(target)).toEqual(list(source).slice(2));
+  }, TEST_TIMEOUT_MS);
+
   it("a staged version the files went back from is saved once, stays, and comes back on a new computer as a branch", async () => {
     const { origin, source } = seedOrigin();
     write(source, "edit.txt", "v2 staged\n");
