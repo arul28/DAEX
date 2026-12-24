@@ -2672,6 +2672,7 @@ function AgentChatComposerImpl({
   pendingInput,
   pendingInputQueue,
   onSelectPendingInput,
+  pendingInputLoading = null,
   approvalResponding,
   pendingInputError,
   pendingInputRestoredDraft,
@@ -3012,6 +3013,12 @@ function AgentChatComposerImpl({
    */
   pendingInputQueue?: readonly PendingInputStackEntry[];
   onSelectPendingInput?: (itemId: string) => void;
+  /**
+   * This chat is still loading, so a card may be open that `pendingInput` does
+   * not show yet: nothing of it is read ("unread"), or only what arrived before
+   * its history ("partial").
+   */
+  pendingInputLoading?: "unread" | "partial" | null;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -3092,7 +3099,8 @@ function AgentChatComposerImpl({
   /** Absent hides the Daybreak switch. */
   onCodexDaybreakChange?: (enabled: boolean) => void;
   onCursorCloudServiceTierChange?: (tier: CursorCloudServiceTier | null) => void;
-  onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent) => void;
+  /** `fromBox`: the box rewrote its own text around a chip (a space, a token); the person typed nothing. */
+  onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent, fromBox?: boolean) => void;
   /** Persisted display labels keyed by their canonical mention token. */
   mentionLabels?: Record<string, string>;
   onMentionLabelChange?: (token: string, title: string) => void;
@@ -5516,14 +5524,14 @@ function AgentChatComposerImpl({
     };
   }, [useRichComposer]);
 
-  const emitRichDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent) => {
+  const emitRichDraft = useCallback((value: string, editIntent?: ComposerDraftEditIntent, fromBox = false) => {
     lastSerializedDraftRef.current = value;
     const pending = unackedLocalDraftsRef.current;
     if (pending[pending.length - 1] !== value) {
       pending.push(value);
       if (pending.length > 32) pending.shift();
     }
-    onDraftChange(value, editIntent);
+    onDraftChange(value, editIntent, fromBox);
   }, [onDraftChange]);
 
   const syncRichDraft = useCallback(() => {
@@ -7393,7 +7401,7 @@ function AgentChatComposerImpl({
 
     const next = serializeRichEditor();
     if (next === lastSerializedDraftRef.current) return;
-    emitRichDraft(next);
+    emitRichDraft(next, undefined, true);
   }, [appControlContextItems, askQuestionActive, attachments, builtInBrowserContextItems, chipIds, createAppControlContextChipNode, createBuiltInBrowserContextChipNode, createIosContextChipNode, draft, emitRichDraft, getRichCursorTextOffset, hydrateMentionChipsInEditor, imagePreviewUrls, insertAttachmentChipAt, insertNodeAtTextOffset, iosElementContextItems, mentionLabels, openCloudChipSegment, openModelChipSegment, pendingImageAttachments, reconcileAttachmentChipsInEditor, restoreRichCaretAtTextOffset, serializeRichEditor, syncAttachmentChipNodes, tokenizeSmartLinksInEditor, useRichComposer]);
 
   // Linked hover glow, composer side: the chip(s) of the hovered tray item
@@ -8481,6 +8489,7 @@ function AgentChatComposerImpl({
   const stableOnAddAttachment = useLatestCallback(onAddAttachment);
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
+  const questionSeenOpenRef = useRef(false);
   useLayoutEffect(() => {
     if (!questionOwnerId) return;
     // The first pass for a chat that just came into this composer: the pane
@@ -8489,7 +8498,9 @@ function AgentChatComposerImpl({
     // old behaviour for that one visit.
     const cameIntoView = questionOwnerSeenRef.current !== questionOwnerId;
     questionOwnerSeenRef.current = questionOwnerId;
+    if (cameIntoView) questionSeenOpenRef.current = false;
     if (askQuestionActive) {
+      questionSeenOpenRef.current = true;
       // Several questions in a row keep the first set-aside text.
       if (draftsSetAsideForQuestion.has(questionOwnerId)) return;
       if (cameIntoView) {
@@ -8503,11 +8514,16 @@ function AgentChatComposerImpl({
     }
     const saved = draftsSetAsideForQuestion.get(questionOwnerId);
     if (saved === undefined) return;
+    // Back in a chat whose question may still be open: the text in the editor is
+    // the answer left there. Letting go now would set that aside as a message.
+    // A card seen open on this visit and gone from a partial read did close.
+    if (pendingInputLoading === "unread") return;
+    if (pendingInputLoading === "partial" && !questionSeenOpenRef.current) return;
     draftsSetAsideForQuestion.delete(questionOwnerId);
     // Never over text that is there now (an answer whose delivery failed, or
     // something new). The space around a selected element's chip is not text.
     if (saved.length && !getComposerDraft().trim().length) writeAnswerDraft(saved);
-  }, [askQuestionActive, getComposerDraft, questionOwnerId, writeAnswerDraft]);
+  }, [askQuestionActive, getComposerDraft, pendingInputLoading, questionOwnerId, writeAnswerDraft]);
 
   /**
    * Keyboard for the editor in its question-card home.
@@ -9461,6 +9477,8 @@ function AgentChatComposerImpl({
    * editor moves into the card and stays fully live.
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
+  // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
+  const pendingCardKey = pendingInput ? `${sessionId ?? ""}:${pendingInput.itemId ?? pendingInput.requestId}` : undefined;
   const selectedIosContext = iosElementContextItems.find((item) => item.id === selectedIosContextId) ?? null;
   const selectedAppControlContext = appControlContextItems.find((item) => item.id === selectedAppControlContextId) ?? null;
   const selectedBuiltInBrowserContext = builtInBrowserContextItems.find((item) => item.id === selectedBuiltInBrowserContextId) ?? null;
@@ -10650,7 +10668,7 @@ function AgentChatComposerImpl({
         ) : null}
         {askQuestionRequest ? null : pendingInput.kind === "plan_approval" ? (
           <ChatProposedPlanCard
-            key={pendingInput.itemId ?? pendingInput.requestId}
+            key={pendingCardKey}
             source={pendingInput.source}
             chatProvider={sessionProvider}
             subagent={pendingInput.subagent ?? null}
@@ -10679,7 +10697,7 @@ function AgentChatComposerImpl({
           // one agent card frame. An old host's card gets the descriptor
           // derived here (`agentCardForRequest`).
           <AgentCardComposer
-            key={pendingInput.itemId ?? pendingInput.requestId}
+            key={pendingCardKey}
             request={pendingInput}
             card={pendingAgentCard}
             chatProvider={sessionProvider}
@@ -11610,7 +11628,7 @@ function AgentChatComposerImpl({
           // touched, so nothing typed here can ride a later message.
           return (
             <ProjectSecretRequestComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={secretRequestCard}
               responding={approvalResponding ?? false}
@@ -11631,7 +11649,7 @@ function AgentChatComposerImpl({
           // machine, and a refusal comes back as `pendingInputError`.
           return (
             <IntegrationConnectComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
@@ -11648,7 +11666,7 @@ function AgentChatComposerImpl({
           // `pendingInputError`.
           return (
             <PasswordLoginRequestComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11668,7 +11686,7 @@ function AgentChatComposerImpl({
           // `pendingInputError`.
           return (
             <McpServerRequestComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11686,7 +11704,7 @@ function AgentChatComposerImpl({
           // `pendingInputError` and keeps the card open.
           return (
             <MachineRemovalComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11702,7 +11720,7 @@ function AgentChatComposerImpl({
           // the scout's computer closes the card once the first text is in.
           return (
             <ScoutTextingComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11715,7 +11733,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "connection-approval") {
           return (
             <ConnectionApprovalComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11730,7 +11748,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "composio-connect") {
           return (
             <ComposioConnectComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11745,7 +11763,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "cloud-lane-approval") {
           return (
             <CloudLaneApprovalComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11760,7 +11778,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "apple-plan") {
           return (
             <ApplePlanComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11775,7 +11793,7 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "project-publish") {
           return (
             <PublishProjectCard
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
               request={askQuestionRequest}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
@@ -11791,7 +11809,8 @@ function AgentChatComposerImpl({
         if (askQuestionRequest) {
           return (
             <AskQuestionComposer
-              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              key={pendingCardKey}
+              chatId={sessionId ?? null}
               request={askQuestionRequest}
               chatProvider={sessionProvider}
               responding={approvalResponding ?? false}

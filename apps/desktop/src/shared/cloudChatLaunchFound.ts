@@ -1,8 +1,8 @@
-import type { AgentChatFileRef, ChatLaunchArgs } from "../../../shared/types";
-import type { CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
-import { createChatLaunchSnapshot } from "../../../shared/chatLaunch";
-import { newCloudLaunchState, type CloudChatLaunchSnapshot } from "../../../shared/cloudLaunchCard";
-import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import type { AgentChatFileRef, ChatLaunchArgs } from "./types";
+import type { CloudLaunchRecord } from "../../../account-directory/src/cloud/contract";
+import { createChatLaunchSnapshot } from "./chatLaunch";
+import { newCloudLaunchState, type CloudChatLaunchSnapshot } from "./cloudLaunchCard";
+import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 
 /** A found launch starts here, so it is never older than a copy a window kept. */
 const FOUND_SEQUENCE = 1_000;

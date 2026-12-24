@@ -31,6 +31,7 @@ import { readProjectStarterTemplate } from "../../../shared/projectStarterTempla
 import { scaffoldProjectTemplate } from "./templates/scaffoldProjectTemplate";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isFsAccessRefusal } from "../../../shared/fsAccessRefusal";
+import { startBranchAtFirstCommit } from "../git/firstCommit";
 import { GitTimeoutError, gitCommandError, isGitRemoteSignInFailure, runGit } from "../git/git";
 import { githubAuthHeaderGitEnv, githubHttpsRemoteOwner } from "../git/gitTransportAuth";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
@@ -47,12 +48,15 @@ import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { ADE_TRACKED_PLACEHOLDER_PATHS } from "../../../shared/adeLayout";
 import { BRAND } from "../../../shared/brand";
+import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
 import { GITHUB_NOT_CONNECTED_MESSAGE } from "../github/githubConnectMode";
 import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, snapshotNotUpdated, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
 
 const REPO_LIST_CACHE_TTL_MS = 60_000;
+/** The wait before a new project's first upload is tried a second time. */
+const FIRST_UPLOAD_RETRY_MS = 2_000;
 
 const CLONE_TIMEOUT_MESSAGE =
   "The clone took longer than 5 minutes and was stopped. Try again on a faster connection, or clone it in a terminal and open the folder.";
@@ -272,15 +276,18 @@ async function isCompleteCheckoutOf(rootPath: string, target: Pick<CloneTarget, 
   return hasCompleteCheckout(rootPath, logger);
 }
 
-export async function hasCompleteCheckout(rootPath: string, logger?: Pick<Logger, "warn">): Promise<boolean> {
+/** `orThrow`: no answer from Git is an error, not "incomplete". */
+export async function hasCompleteCheckout(rootPath: string, logger?: Pick<Logger, "warn">, orThrow = false): Promise<boolean> {
   // `git clone` writes HEAD before it checks files out; the index appears only
   // when the checkout finishes, and `index.lock` is there while it runs.
   const gitDir = resolveGitMetadataDirectory(rootPath);
   if (!gitDir || !fs.existsSync(path.join(gitDir, "index")) || fs.existsSync(path.join(gitDir, "index.lock"))) return false;
   try {
     const head = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 });
+    if (orThrow && head.timedOut) throw new Error("Git gave no answer.");
     return head.exitCode === 0;
   } catch (error) {
+    if (orThrow) throw error;
     // A real checkout then answers target_exists; say why.
     logger?.warn("project_scaffold.clone_reuse_check_failed", { failed: error instanceof Error });
     return false;
@@ -408,29 +415,33 @@ export function createProjectScaffoldService({
         await recordDaexCredentialHelper(rootPath, gitHost, launcher);
       }
 
-      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath, written)) {
+      if ((initialCommit || daexRemoteUrl) && !await createInitialCommitIfEmpty(rootPath, written, { sharedFirstCommit: Boolean(daexRemoteUrl) })) {
         throw codedError("Could not create the initial commit.", "initial_commit_failed");
       }
       if (daexRef) {
-        const answer = await daexDriver.getGitCredential(daexRef, "write");
-        const { credential } = answer;
-        const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
-        const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], opts);
+        const head = await runGit(["rev-parse", "--verify", "refs/heads/main"], { cwd: rootPath, timeoutMs: 10_000 });
         if (head.exitCode !== 0) throw codedError("The initial main branch is missing.", "initial_commit_failed");
         pushAttempted = true;
-        const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
-        const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
-        if (remote.exitCode !== 0 || remote.stdout.trim() !== head.stdout.trim() + "\trefs/heads/main") {
-          const reason = answer.credential ? null : answer.refusal ?? null;
+        for (let tries = 1; ; tries += 1) {
+          const answer = await daexDriver.getGitCredential(daexRef, "write");
+          const { credential } = answer;
+          const refusal = answer.credential ? undefined : answer.refusal;
+          const opts = { cwd: rootPath, timeoutMs: 60_000, env: credential ? codeHostCredentialGitEnv(credential) : undefined };
+          const push = await runGit(["push", "-u", "origin", "refs/heads/main"], opts);
+          const remote = await runGit(["ls-remote", "--refs", "origin", "refs/heads/main"], opts);
+          if (remote.exitCode === 0 && remote.stdout.trim() === head.stdout.trim() + "\trefs/heads/main") break;
           logger.warn("project_scaffold.initial_push_failed", {
+            tries,
             pushExitCode: push.exitCode,
             pushTimedOut: push.timedOut === true,
-            credential: credential ? "sent" : reason?.code ?? "none",
+            credential: credential ? "sent" : refusal?.code ?? "none",
             // Without the project's private address.
             error: redactGitOutput((push.exitCode === 0 ? remote : push).stderr.trim()).replace(/\/p\/[a-z0-9]{24}/g, "/p/…").slice(-240),
           });
-          throw codedError(push.exitCode === 0 ? "Checkout preserved. Open the folder and retry private sync to verify the initial push."
-            : `Checkout preserved. ${reason?.message ?? "Check your sign-in."} Then open the folder and retry private sync.`, "initial_push_failed");
+          // A lost connection or a sign-in that is a moment late: once more before anybody hears of it.
+          if (tries > 1 || refusal?.code === "signed_out") throw codedError(EMPTY_PROJECT_WORDS.firstUploadFailed, "initial_push_failed");
+          daexDriver.invalidateCredential?.(daexRef, "write");
+          await new Promise((resolve) => setTimeout(resolve, FIRST_UPLOAD_RETRY_MS));
         }
       }
 
@@ -581,10 +592,17 @@ export function createProjectScaffoldService({
    * repository has no commits yet. Uses the user's configured Git identity when
    * present, or a one-shot `-c` fallback (`DAEX <noreply@ade-app.dev>`) without
    * writing to the user's Git config.
+   *
+   * `sharedFirstCommit`: on top of the first commit that every computer makes
+   * (`firstCommit.ts`). A cloud computer can start on the project before this
+   * folder's first push, and both then share their history.
    */
-  const createInitialCommitIfEmpty = async (rootPath: string, written: readonly string[] = []): Promise<boolean> => {
+  const createInitialCommitIfEmpty = async (rootPath: string, written: readonly string[] = [], options: { sharedFirstCommit?: boolean } = {}): Promise<boolean> => {
     const headCheck = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 });
     if (headCheck.exitCode === 0) return false;
+    if (options.sharedFirstCommit && !await startBranchAtFirstCommit(rootPath, "main")) {
+      logger.warn("project_scaffold.shared_first_commit_failed", { rootPath });
+    }
 
     const dataDir = resolveProjectAdeDir(rootPath);
     const dataFiles = [".gitignore", ...ADE_TRACKED_PLACEHOLDER_PATHS].map((rel) =>

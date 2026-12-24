@@ -4,19 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkerSandboxConfig } from "../../../../shared/types";
 import { DEFAULT_WORKER_SANDBOX_CONFIG } from "./workerSandboxDefaults";
-import { PATH_ESCAPES_ROOT_MESSAGE, resolvePathWithinRoot } from "../../shared/utils";
-import {
-  checkWorkerSandbox,
-  createUniversalToolSet,
-  resolveWorkerShellInvocation,
-  tokenizePowerShellCommand,
-} from "./universalTools";
+import { createUniversalToolSet } from "./universalTools";
 // Windows needs Developer Mode or admin rights for a directory symlink, but
 // not for a junction. Node reads a junction as a symlink, as ADE sees one.
 const DIRECTORY_LINK_TYPE = process.platform === "win32" ? "junction" : "dir";
-
-
-const isWin = process.platform === "win32";
 
 const tmpDirs: string[] = [];
 function makeTmpDir(prefix: string): string {
@@ -104,384 +95,6 @@ function sandboxWith(overrides: Partial<WorkerSandboxConfig>): WorkerSandboxConf
 }
 
 // ============================================================================
-// tokenizePowerShellCommand
-// ============================================================================
-
-describe("tokenizePowerShellCommand", () => {
-  it("treats doubled single quotes as a literal ' inside a single-quoted string", () => {
-    expect(tokenizePowerShellCommand("Remove-Item 'C:\\a\\user''s file.txt' -Force")).toEqual([
-      "Remove-Item",
-      "C:\\a\\user's file.txt",
-      "-Force",
-    ]);
-  });
-});
-
-// ============================================================================
-// checkWorkerSandbox
-// ============================================================================
-
-describe("checkWorkerSandbox", () => {
-  it("blocks protected file writes even when command matches a safe allowlist pattern", () => {
-    const result = checkWorkerSandbox("echo hello > .env", DEFAULT_WORKER_SANDBOX_CONFIG, "/tmp/project");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("protected file pattern");
-  });
-
-  it("validates relative paths by resolving them against cwd", () => {
-    const cwd = path.join(os.tmpdir(), "ade-sandbox-cwd");
-    const result = checkWorkerSandbox("cat ../outside.txt", sandboxWith({ allowedPaths: ["./"] }), cwd);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("does not allow safe-listed commands to bypass path checks", () => {
-    const cwd = path.join(os.tmpdir(), "ade-sandbox-cwd-safe");
-    const result = checkWorkerSandbox("echo hello > ../outside.txt", sandboxWith({ allowedPaths: ["./"] }), cwd);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("blocks commands matching explicit blocked patterns", () => {
-    const config = sandboxWith({
-      blockedCommands: ["\\brm\\s+-rf\\b"],
-    });
-    const result = checkWorkerSandbox("rm -rf /", config, "/tmp/project");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Blocked command pattern");
-  });
-
-  it("allows safe-listed read-only commands inside the project root", () => {
-    const result = checkWorkerSandbox("ls -la ./src", DEFAULT_WORKER_SANDBOX_CONFIG, "/tmp/project");
-    expect(result.allowed).toBe(true);
-  });
-
-  it("allows paths within allowed extra directories", () => {
-    const cwd = "/tmp/project";
-    const config = sandboxWith({
-      allowedPaths: ["./", "/tmp/extra"],
-    });
-    const result = checkWorkerSandbox("cat /tmp/extra/data.json", config, cwd);
-    expect(result.allowed).toBe(true);
-  });
-
-  // POSIX paths: on Windows the bash tool runs cmd.exe, which has no /usr/bin.
-  it.skipIf(isWin)("allows read-only access to /usr/bin and /usr/local/bin paths", () => {
-    const result = checkWorkerSandbox("cat /usr/bin/env", DEFAULT_WORKER_SANDBOX_CONFIG, "/tmp/project");
-    expect(result.allowed).toBe(true);
-  });
-
-  // On Windows `//mnt/shared` is a UNC path; see the UNC test below.
-  it.skipIf(isWin)("treats POSIX double-slash paths as POSIX paths", () => {
-    const result = checkWorkerSandbox(
-      "//mnt/shared/tool --version",
-      sandboxWith({ allowedPaths: ["/"] }),
-      "/tmp/project",
-    );
-
-    expect(result.allowed).toBe(true);
-  });
-
-  it("rejects mutating writes into /usr/local/bin even under the default sandbox", () => {
-    const result = checkWorkerSandbox("cp ./payload /usr/local/bin/tool", DEFAULT_WORKER_SANDBOX_CONFIG, "/tmp/project");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("blocks Windows registry mutation commands", () => {
-    const result = checkWorkerSandbox(
-      "reg add HKCU\\Software\\Foo /v Bar /t REG_SZ /d 1",
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Blocked command pattern");
-  });
-
-  it("reads cmd switches as switches, but still checks a redirect target", () => {
-    const cwd = "C:\\projects\\repo";
-    expect(checkWorkerSandbox("dir /s /b src", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    expect(checkWorkerSandbox("findstr /i /c:needle notes.txt", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    expect(checkWorkerSandbox("exit /b 42", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    // `> /b` writes C:\b, outside the project.
-    for (const redirect of ["echo hi > /b", "echo hi >> /b", "dir 2> /b", "echo hi >/b"]) {
-      expect(checkWorkerSandbox(redirect, DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(false);
-    }
-    // More than one segment is a path, not a switch.
-    expect(checkWorkerSandbox("type /Users/other/secret.txt", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(false);
-    // A drive-root file that is not there yet is still a write, not a switch.
-    for (const command of ["mkdir /outside-dir", "copy payload /outside-file", "copy payload /b", "del /outside-file"]) {
-      const write = checkWorkerSandbox(command, DEFAULT_WORKER_SANDBOX_CONFIG, cwd);
-      expect(write.allowed, command).toBe(false);
-      expect(write.reason, command).toContain("Path outside sandbox");
-    }
-    expect(checkWorkerSandbox("mkdir sub\\ok", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    expect(checkWorkerSandbox("copy /y payload sub\\out.txt", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    expect(checkWorkerSandbox("copy /b payload sub\\out.txt", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    expect(checkWorkerSandbox("xcopy payload sub\\out /s", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-    expect(checkWorkerSandbox("del /q notes.txt", DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(true);
-  });
-
-  it.runIf(isWin)("refuses a UNC path without opening it", () => {
-    const realpath = vi.spyOn(fs, "realpathSync");
-    try {
-      const cwd = makeTmpDir("ade-sandbox-unc-");
-      for (const share of [
-        "\\\\unreachable-host\\share\\x.txt",
-        "\\\\?\\UNC\\unreachable-host\\share\\x.txt",
-        "\\\\.\\UNC\\unreachable-host\\share\\x.txt",
-        "//?/UNC/unreachable-host/share/x.txt",
-      ]) {
-        expect(checkWorkerSandbox(`type ${share}`, DEFAULT_WORKER_SANDBOX_CONFIG, cwd).allowed).toBe(false);
-        expect(() => resolvePathWithinRoot(cwd, share)).toThrow(PATH_ESCAPES_ROOT_MESSAGE);
-      }
-      const opened = realpath.mock.calls.map(([target]) => String(target)).filter((target) => target.toLowerCase().includes("unreachable-host"));
-      expect(opened).toEqual([]);
-    } finally {
-      realpath.mockRestore();
-    }
-  });
-
-  it("blocks reg.exe mutation commands", () => {
-    const result = checkWorkerSandbox(
-      "reg.exe add HKCU\\Software\\Foo /v Bar /t REG_SZ /d 1",
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Blocked command pattern");
-  });
-
-  it("blocks format.exe drive commands", () => {
-    const result = checkWorkerSandbox("format.exe c:", DEFAULT_WORKER_SANDBOX_CONFIG, "C:\\projects\\repo");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Blocked command pattern");
-  });
-
-  it("blocks Windows drive paths outside the sandbox", () => {
-    const result = checkWorkerSandbox(
-      "type C:\\Windows\\win.ini",
-      sandboxWith({ allowedPaths: ["./"] }),
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("blocks Windows copy commands that target protected files", () => {
-    const result = checkWorkerSandbox(
-      "copy foo .env",
-      sandboxWith({ protectedFiles: ["\\.env"] }),
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("protected file pattern");
-  });
-
-  it.each([
-    ["a protected file write", 'powershell.exe -Command "Set-Content -Path .env -Value secret"', { protectedFiles: ["\\.env"] }, "protected file pattern"],
-    ["a write outside the sandbox root", 'pwsh -Command "Add-Content ..\\outside.txt secret"', { allowedPaths: ["./"] }, "Path outside sandbox"],
-    ["a registry provider mutation", 'powershell.exe -Command "Set-ItemProperty -Path HKCU:\\Software\\Foo -Name Bar -Value 1"', {}, "non-filesystem provider path"],
-    ["a non-literal path argument", 'powershell.exe -Command "$path = \'.env\'; Set-Content -Path $path -Value secret"', {}, "non-literal path argument"],
-    ["a path hidden in a parenthesized expression", 'powershell.exe -Command "Set-Content -Path (Join-Path .. outside.txt) -Value hi"', {}, "uninspectable path argument"],
-    ["a path hidden in a subexpression", 'powershell.exe -Command "Set-Content -Path $(Join-Path .. outside.txt) -Value hi"', {}, "uninspectable path argument"],
-    ["a path hidden in an array expression", 'powershell.exe -Command "Set-Content -Path @(\'..\\outside.txt\') -Value hi"', {}, "uninspectable path argument"],
-    ["an empty path capture", 'powershell.exe -Command "Set-Content -Path -Value secret"', {}, "uninspectable path argument"],
-    ["an encoded protected file write", `powershell.exe -EncodedCommand ${Buffer.from("Set-Content -Path .env -Value secret", "utf16le").toString("base64")}`, { protectedFiles: ["\\.env"] }, "protected file pattern"],
-  ])("blocks PowerShell %s", (_label, command, sandbox, reason) => {
-    const config = Object.keys(sandbox).length ? sandboxWith(sandbox) : DEFAULT_WORKER_SANDBOX_CONFIG;
-    const result = checkWorkerSandbox(command, config, "C:\\projects\\repo");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain(reason);
-  });
-
-  it("blocks uninspected PowerShell -File script execution", () => {
-    const result = checkWorkerSandbox(
-      "powershell.exe -File .\\scripts\\setup.ps1",
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("PowerShell script file is not inspectable");
-  });
-
-  it("blocks uninspected bare PowerShell script execution", () => {
-    const result = checkWorkerSandbox(
-      ".\\scripts\\setup.ps1",
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("PowerShell script file is not inspectable");
-  });
-
-  it("detects PowerShell mutations through nested cmd.exe /c wrappers", () => {
-    const result = checkWorkerSandbox(
-      'cmd.exe /d /s /c cmd.exe /c powershell.exe -Command "Set-Content -Path ..\\outside.txt -Value hi"',
-      sandboxWith({ allowedPaths: ["./"] }),
-      "C:\\projects\\repo",
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("fails closed for generic mutating cmd.exe /c payloads", () => {
-    const result = checkWorkerSandbox(
-      'cmd.exe /c "copy foo ..\\outside.txt"',
-      sandboxWith({ allowedPaths: ["./"] }),
-      "C:\\projects\\repo",
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("cmd.exe /c mutating payload");
-  });
-
-  it("does not let PowerShell switch parameters consume positional mutation paths", () => {
-    const result = checkWorkerSandbox(
-      'powershell.exe -Command "Set-Content -NoNewline ..\\outside.txt -Value hi"',
-      sandboxWith({ allowedPaths: ["./"] }),
-      "C:\\projects\\repo",
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("keeps inspecting positional paths after PowerShell -Force and -Recurse switches", () => {
-    const result = checkWorkerSandbox(
-      'powershell.exe -Command "Remove-Item -Force -Recurse ..\\outside"',
-      sandboxWith({ allowedPaths: ["./"] }),
-      "C:\\projects\\repo",
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("blocks opaque PowerShell encoded commands", () => {
-    const result = checkWorkerSandbox(
-      "powershell.exe -EncodedCommand not-base64!!!",
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("EncodedCommand payload is not inspectable");
-  });
-
-  it("allows read-only PowerShell file reads inside the sandbox", () => {
-    const result = checkWorkerSandbox(
-      'powershell.exe -Command "Get-Content .\\README.md"',
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(true);
-  });
-
-  it("allows git.exe read-only subcommands like Unix git", () => {
-    const result = checkWorkerSandbox(
-      "git.exe status",
-      DEFAULT_WORKER_SANDBOX_CONFIG,
-      "C:\\projects\\repo",
-    );
-    expect(result.allowed).toBe(true);
-  });
-
-  it("blocks commands that are not in the safe list when blockByDefault is enabled", () => {
-    const config = sandboxWith({
-      blockByDefault: true,
-      safeCommands: ["^echo\\b"],
-    });
-    const result = checkWorkerSandbox("curl http://example.com", config, "/tmp/project");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("blockByDefault");
-  });
-
-  it("allows commands matching safeCommands when blockByDefault is enabled", () => {
-    const config = sandboxWith({
-      blockByDefault: true,
-      safeCommands: ["^echo\\b"],
-    });
-    const result = checkWorkerSandbox("echo hello", config, "/tmp/project");
-    expect(result.allowed).toBe(true);
-  });
-
-  it("detects home directory expansion in paths", () => {
-    const cwd = "/tmp/project";
-    const config = sandboxWith({
-      allowedPaths: ["./"],
-    });
-    const result = checkWorkerSandbox("cat ~/some-file.txt", config, cwd);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("rejects symlinked paths that resolve outside the sandbox root", () => {
-    const cwd = makeTmpDir("ade-sandbox-symlink-root-");
-    const outsideDir = makeTmpDir("ade-sandbox-symlink-outside-");
-    const linkedDir = path.join(cwd, "linked-outside");
-    const outsideFile = path.join(outsideDir, "secret.txt");
-    fs.writeFileSync(outsideFile, "secret\n", "utf-8");
-    fs.symlinkSync(outsideDir, linkedDir, DIRECTORY_LINK_TYPE);
-
-    const result = checkWorkerSandbox(
-      `cat ${path.join(linkedDir, "secret.txt")}`,
-      sandboxWith({ allowedPaths: ["./"] }),
-      cwd,
-    );
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-
-  it("detects redirect target paths for write-like commands", () => {
-    const cwd = "/tmp/project";
-    const config = sandboxWith({
-      protectedFiles: ["\\.env"],
-    });
-    const result = checkWorkerSandbox("echo secret >> .env", config, cwd);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("protected file pattern");
-  });
-
-  it("allows commands with no path references at all", () => {
-    const result = checkWorkerSandbox("echo hello world", DEFAULT_WORKER_SANDBOX_CONFIG, "/tmp/project");
-    expect(result.allowed).toBe(true);
-  });
-
-  it("handles URL-like tokens without treating them as paths", () => {
-    const result = checkWorkerSandbox("curl https://example.com/api", DEFAULT_WORKER_SANDBOX_CONFIG, "/tmp/project");
-    // Should not try to resolve URLs as filesystem paths
-    if (result.reason) {
-      expect(result.reason).not.toContain("Path outside sandbox");
-    }
-  });
-
-  it("blocks write to protected file via cp command", () => {
-    const config = sandboxWith({
-      protectedFiles: ["\\.env"],
-    });
-    const result = checkWorkerSandbox("cp my-secrets .env", config, "/tmp/project");
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("protected file pattern");
-  });
-
-  it("blocks symlinked paths that escape the sandbox root", () => {
-    const projectRoot = makeTmpDir("ade-sandbox-root-");
-    const outsideDir = makeTmpDir("ade-sandbox-outside-");
-    const linkPath = path.join(projectRoot, "linked-outside");
-    fs.symlinkSync(outsideDir, linkPath, DIRECTORY_LINK_TYPE);
-    fs.writeFileSync(path.join(outsideDir, "secret.txt"), "secret", "utf8");
-
-    const result = checkWorkerSandbox("cat linked-outside/secret.txt", DEFAULT_WORKER_SANDBOX_CONFIG, projectRoot);
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain("Path outside sandbox");
-  });
-});
-
-// ============================================================================
 // createUniversalToolSet
 // ============================================================================
 
@@ -510,7 +123,6 @@ describe("createUniversalToolSet", () => {
       "webSearch",
       "editFile",
       "writeFile",
-      "bash",
       "askUser",
     ]));
   });
@@ -677,15 +289,12 @@ describe("createUniversalToolSet", () => {
   it("applies DEFAULT_WORKER_SANDBOX_CONFIG when sandboxConfig is omitted", async () => {
     const cwd = makeTmpDir("ade-tools-default-sandbox-");
     const tools = createUniversalToolSet(cwd, { permissionMode: "full-auto" });
-    const bashTool = tools.bash as any;
 
-    const result = await bashTool.execute({
-      command: "chmod 777 ./missing-file",
-      timeout: 5_000
-    });
+    const result = await (tools.writeFile as any).execute({ file_path: ".env", content: "KEY=1\n" });
 
-    expect(result.exitCode).toBe(2);
-    expect(result.stderr).toContain("SANDBOX BLOCKED");
+    expect(result.success).toBe(false);
+    expect(result.message).toContain("protected file pattern");
+    expect(fs.existsSync(path.join(cwd, ".env"))).toBe(false);
   });
 
   // ── writeFile tool ──────────────────────────────────────────────
@@ -707,6 +316,27 @@ describe("createUniversalToolSet", () => {
     expect(result.success).toBe(false);
     expect(result.message).toContain("outside allowed roots");
     expect(fs.existsSync(outsidePath)).toBe(false);
+  });
+
+  // The Windows folder is a path string, so its rules are checked on every system.
+  it.each([
+    ["another folder of the drive", "C:\\Windows\\win.ini", "outside allowed roots"],
+    ["a folder that only starts the same", "C:\\projects\\repo-other\\x.txt", "outside allowed roots"],
+    ["a protected file, whatever the case", "c:\\PROJECTS\\repo\\.env", "protected file pattern"],
+    ["a network share", "\\\\unreachable-host\\share\\x.txt", "outside allowed roots"],
+    ["a network share by its device path", "\\\\?\\UNC\\unreachable-host\\share\\x.txt", "outside allowed roots"],
+  ])("refuses writeFile to %s from a Windows folder, and never opens a share", async (_label, target, reason) => {
+    const realpath = vi.spyOn(fs, "realpathSync");
+    try {
+      const tools = createUniversalToolSet("C:\\projects\\repo", { permissionMode: "full-auto" });
+      const result = await (tools.writeFile as any).execute({ file_path: target, content: "x" });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain(reason);
+      expect(realpath.mock.calls.filter(([opened]) => String(opened).toLowerCase().includes("unreachable-host"))).toEqual([]);
+    } finally {
+      realpath.mockRestore();
+    }
   });
 
   it("allows writeFile within project root", async () => {
@@ -934,27 +564,13 @@ describe("createUniversalToolSet", () => {
   });
   // ── Permission modes ────────────────────────────────────────────
 
-  it("does not expose write or bash tools in plan mode", async () => {
+  it("does not expose write tools in plan mode", async () => {
     const cwd = makeTmpDir("ade-tools-plan-deny-");
     const tools = createUniversalToolSet(cwd, { permissionMode: "plan" });
 
-    expect(tools.bash).toBeUndefined();
     expect(tools.writeFile).toBeUndefined();
     expect(tools.editFile).toBeUndefined();
     expect(tools.exitPlanMode).toBeDefined();
-  });
-
-  it("allows bash execution in edit mode when no approval handler is configured", async () => {
-    const cwd = makeTmpDir("ade-tools-edit-deny-bash-");
-    const tools = createUniversalToolSet(cwd, { permissionMode: "edit" });
-
-    const result = await (tools.bash as any).execute({
-      command: "echo hello",
-      timeout: 5_000,
-    });
-
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("hello");
   });
 
   it("allows writeFile in edit mode without approval handler", async () => {
@@ -1156,59 +772,5 @@ describe("createUniversalToolSet", () => {
 
     expect(result.approved).toBe(false);
     expect(result.message).toContain("bridge disconnected");
-  });
-
-  // ── bash tool ───────────────────────────────────────────────────
-
-  it("resolveWorkerShellInvocation uses cmd on Windows and bash elsewhere", () => {
-    const inv = resolveWorkerShellInvocation("echo test");
-    if (isWin) {
-      expect(inv.file.toLowerCase().endsWith("cmd.exe")).toBe(true);
-      expect(inv.args[0]).toBe("/d");
-      expect(inv.args[1]).toBe("/s");
-      expect(inv.args[2]).toBe("/c");
-      expect(inv.args[3]).toBe("echo test");
-    } else {
-      expect(inv.file).toBe("bash");
-      expect(inv.args).toEqual(["-c", "echo test"]);
-    }
-  });
-
-  it("executes a basic bash command and returns output", async () => {
-    const cwd = makeTmpDir("ade-tools-bash-basic-");
-    const tools = createUniversalToolSet(cwd, { permissionMode: "full-auto" });
-
-    const result = await (tools.bash as any).execute({
-      command: isWin ? "echo hello from worker-shell" : "echo hello from bash",
-      timeout: 5_000,
-    });
-
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain(isWin ? "hello from worker-shell" : "hello from bash");
-  });
-
-  it("returns nonzero exit code for failing commands", async () => {
-    const cwd = makeTmpDir("ade-tools-bash-fail-");
-    const tools = createUniversalToolSet(cwd, { permissionMode: "full-auto" });
-
-    const result = await (tools.bash as any).execute({
-      command: isWin ? "exit /b 42" : "exit 42",
-      timeout: 5_000,
-    });
-
-    expect(result.exitCode).toBe(42);
-  });
-
-  it("clamps timeout to max 600000ms", async () => {
-    const cwd = makeTmpDir("ade-tools-bash-timeout-clamp-");
-    const tools = createUniversalToolSet(cwd, { permissionMode: "full-auto" });
-
-    // Just verify it doesn't throw; internally the timeout is clamped
-    const result = await (tools.bash as any).execute({
-      command: "echo clamped",
-      timeout: 9_999_999,
-    });
-
-    expect(result.exitCode).toBe(0);
   });
 });

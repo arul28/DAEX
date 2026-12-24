@@ -27,7 +27,7 @@ import type { Logger } from "../logging/logger";
 import { getErrorMessage, resolvePathWithinRoot } from "../shared/utils";
 import { createLogIntegrityService, type LogIntegrityService } from "./logIntegrityService";
 import { BRAND } from "../../../shared/brand";
-import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, forgetResolvedAdeDirs, lstatOrNull } from "../../../shared/adeDirNames";
 import { ensureLegacyAdeDirLink } from "./adeDirMigration";
 import { gitWouldShow, gitWouldShowSecrets, hidesAllState, repositoryTracks } from "./trackedDataFiles";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
@@ -49,6 +49,7 @@ type AdeProjectServiceArgs = {
         sharedHash: string;
         localHash: string;
       };
+      paths: { localPath: string };
     };
   };
   ctoStateService?: { getSnapshot?: () => unknown } | null;
@@ -323,49 +324,26 @@ function ensureDir(dirPath: string, relativePath: string, actions: AdeSyncAction
   }
 }
 
+/** A file DAEX makes is a file of its own: a link that has its name makes way. */
+function removeLinkAt(filePath: string): void {
+  if (lstatOrNull(filePath)?.isSymbolicLink()) fs.unlinkSync(filePath);
+}
+
 function ensureFileIfMissing(filePath: string, body: string, relativePath: string, actions: AdeSyncAction[]): void {
   if (fs.existsSync(filePath)) return;
+  removeLinkAt(filePath);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, body, "utf8");
   actions.push({ kind: "create_file", relativePath });
 }
 
-/** Moves DAEX's data to its current folders. A path the repository tracks stays where it is. */
-function repairLegacyPaths(paths: AdeLayoutPaths, actions: AdeSyncAction[]): void {
-  const tracked = (target: string): boolean => repositoryTracks(paths.projectRoot, target);
-  const moveIfExists = (sourcePath: string, destinationPath: string, relativePath: string): void => {
-    if (sourcePath === destinationPath || !fs.existsSync(sourcePath) || tracked(sourcePath) || tracked(destinationPath)) return;
-    fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-    fs.rmSync(destinationPath, { recursive: true, force: true });
-    fs.renameSync(sourcePath, destinationPath);
-    actions.push({ kind: "move", relativePath, detail: `${path.basename(sourcePath)} -> ${path.relative(path.dirname(destinationPath), destinationPath)}` });
-  };
+/** Removes Finder's own files from DAEX's folders. A file the repository tracks stays where it is. */
+function removeStrayFiles(paths: AdeLayoutPaths, actions: AdeSyncAction[]): void {
   const deleteIfExists = (targetPath: string, relativePath: string): void => {
-    if (!fs.existsSync(targetPath) || tracked(targetPath)) return;
+    if (!fs.existsSync(targetPath) || repositoryTracks(paths.projectRoot, targetPath)) return;
     fs.rmSync(targetPath, { recursive: true, force: true });
     actions.push({ kind: "delete", relativePath });
   };
-  moveIfExists(path.join(paths.adeDir, "logs"), paths.logsDir, "transcripts/logs");
-  moveIfExists(path.join(paths.adeDir, "chat-transcripts"), paths.chatTranscriptsDir, "transcripts/chat");
-  moveIfExists(path.join(paths.adeDir, "chat-sessions"), paths.chatSessionsDir, "cache/chat-sessions");
-  moveIfExists(path.join(paths.adeDir, "orchestrator"), paths.orchestratorCacheDir, "cache/orchestrator");
-  moveIfExists(path.join(paths.adeDir, "packs"), paths.packsDir, "artifacts/packs");
-  moveIfExists(path.join(paths.adeDir, "log-bundles"), paths.logBundlesDir, "artifacts/log-bundles");
-  moveIfExists(path.join(paths.adeDir, "github"), paths.githubSecretsDir, "secrets/github");
-  moveIfExists(path.join(paths.adeDir, "api-keys.json"), path.join(paths.secretsDir, "api-keys.json"), "secrets/api-keys.json");
-
-  const legacyFiles = fs.existsSync(paths.adeDir) ? fs.readdirSync(paths.adeDir) : [];
-  for (const fileName of legacyFiles) {
-    if (fileName.startsWith("coordinator-checkpoint-") && fileName.endsWith(".json")) {
-      moveIfExists(
-        path.join(paths.adeDir, fileName),
-        path.join(paths.orchestratorCacheDir, fileName),
-        path.join("cache/orchestrator", fileName),
-      );
-    }
-  }
-
-  deleteIfExists(path.join(paths.adeDir, "README.txt"), "README.txt");
   deleteIfExists(path.join(paths.adeDir, ".DS_Store"), ".DS_Store");
   deleteIfExists(path.join(paths.historyDir, ".DS_Store"), "history/.DS_Store");
   deleteIfExists(path.join(paths.logsDir, ".DS_Store"), "transcripts/logs/.DS_Store");
@@ -458,10 +436,12 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
   const mode = options.mode ?? "auto";
   const shouldRepairSharedScaffold = mode === "shared" || (mode === "auto" && hasSharedAdeScaffold(paths));
   const gitignorePath = path.join(paths.adeDir, ".gitignore");
-  const ignoreFile = readTextOrNull(gitignorePath);
+  // Git follows no link here, so a link hides nothing, whatever it points at.
+  const ignoreFile = lstatOrNull(gitignorePath)?.isSymbolicLink() ? null : readTextOrNull(gitignorePath);
   const ignoreFileIsOwn = ignoreFile?.replace(/\r\n/g, "\n") === buildAdeGitignore();
   const writeOwnIgnoreFile = (): void => {
     if (ignoreFileIsOwn) return;
+    removeLinkAt(gitignorePath);
     fs.writeFileSync(gitignorePath, buildAdeGitignore(), "utf8");
     actions.push({ kind: ignoreFile === null ? "create_file" : "rewrite", relativePath: ".gitignore" });
   };
@@ -503,9 +483,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     if (!hidden) writeOwnIgnoreFile();
   }
   if (mode === "shared") {
-    // No `ade.yaml`. The committed shared config is retired: projectConfigService
-    // carries any legacy file over into local config once and never reads it
-    // again.
+    // No `ade.yaml`: nothing reads a committed config any more.
     const identityPath = path.join(paths.ctoDir, "identity.yaml");
     if (!gitWouldShow(projectRoot, identityPath)) {
       ensureFileIfMissing(identityPath, defaultCtoIdentityYaml(), "cto/identity.yaml", actions);
@@ -515,7 +493,7 @@ function repairAdeProject(projectRoot: string, options: RepairOptions): {
     }
   }
 
-  repairLegacyPaths(paths, actions);
+  removeStrayFiles(paths, actions);
 
   ensureDir(paths.logsDir, "transcripts/logs", actions);
   ensureDir(paths.testLogsDir, "transcripts/logs/tests", actions);
@@ -723,18 +701,15 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
         relativePath: issue.path,
       });
     }
-    if (!fs.existsSync(repair.paths.secretConfigPath)) {
-      const configBodies = [repair.paths.sharedConfigPath, repair.paths.localConfigPath]
-        .filter((candidate) => fs.existsSync(candidate))
-        .map((candidate) => fs.readFileSync(candidate, "utf8"));
-      if (configBodies.some((body) => body.includes("secretRef:"))) {
-        health.push({
-          code: "missing-secret-config",
-          severity: "warning",
-          message: `Config references secret values, but ${path.basename(repair.paths.adeDir)}/local.secret.yaml is missing.`,
-          relativePath: "local.secret.yaml",
-        });
-      }
+    const { localPath } = configSnapshot.paths;
+    const secretPath = path.join(path.dirname(localPath), "local.secret.yaml");
+    if (!fs.existsSync(secretPath) && fs.existsSync(localPath) && fs.readFileSync(localPath, "utf8").includes("secretRef:")) {
+      health.push({
+        code: "missing-secret-config",
+        severity: "warning",
+        message: `Config references secret values, but ${secretPath} is missing.`,
+        relativePath: "local.secret.yaml",
+      });
     }
     health.push(...scanSecrets());
     health.push(...validateIdentityFiles());
@@ -746,9 +721,8 @@ export function createAdeProjectService(args: AdeProjectServiceArgs) {
       health,
       cleanup: repair.cleanup,
       config: {
-        sharedPath: repair.paths.sharedConfigPath,
-        localPath: repair.paths.localConfigPath,
-        secretPath: repair.paths.secretConfigPath,
+        localPath,
+        secretPath,
         trust: {
           sharedHash: configSnapshot.trust?.sharedHash ?? "",
           localHash: configSnapshot.trust?.localHash ?? "",

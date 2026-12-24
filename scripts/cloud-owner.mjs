@@ -34,7 +34,8 @@ Accounts (an email, or a Clerk user id that starts with user_):
   mac <account> <on|off>                 on the DAEX Cloud Mac's testers list (switch mac_computers "testers");
                                          off stops their Macs and keeps the drives
   mac-testers                            the Mac's testers and the emails still waiting for an account
-  upstream                               DAEX Upstream: the switch, its testers, the emails still waiting, its projects
+  upstream                               DAEX Upstream: the switch, its testers, the emails still waiting, its projects,
+                                         and the projects that ask to join
   upstream-tester <account> <on|off>     on DAEX Upstream's testers list (switch upstream "testers")
   upstream-project <owner/name> <on|off> approves a public GitHub project for DAEX Upstream, or takes it out.
                                          Refused when it is private, archived, or closed to issues or pull requests
@@ -393,6 +394,7 @@ switch (command) {
     console.table(list.projects.map((row) => ({ project: row.repo, started: row.started, merged: row.merged, added: added(row.added_at) })));
     console.table(list.users.map((user) => ({ user: user.user_id, email: user.email ?? "-", added: added(user.added_at) })));
     if (list.pending.length) console.table(list.pending.map((entry) => ({ waiting: entry.email, added: added(entry.added_at) })));
+    if (list.asking?.length) console.table(list.asking.map((entry) => ({ "asks to join": entry.repo, asked: added(entry.asked_at) })));
     break;
   }
   case "upstream-tester": {

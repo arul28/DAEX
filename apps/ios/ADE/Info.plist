@@ -141,7 +141,12 @@
     <string>com.ade.ios.activity.refresh</string>
   </array>
   <key>UILaunchScreen</key>
-  <dict/>
+  <!-- LaunchBackground is `ADEColor.pageBackground`: with no colour iOS launches
+       on white or black, and the first screen came as a flash. -->
+  <dict>
+    <key>UIColorName</key>
+    <string>LaunchBackground</string>
+  </dict>
   <key>UIRequiredDeviceCapabilities</key>
   <array>
     <string>arm64</string>

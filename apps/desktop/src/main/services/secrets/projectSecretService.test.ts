@@ -321,7 +321,7 @@ describe("a project's secrets in Passwords & Secrets", () => {
     expect(() => secrets.get({ name: "TOKEN" })).toThrow(/No secret named TOKEN/);
   });
 
-  it("another process on this computer sees a this-computer-only save at once, and sign-in config with Passwords off", async () => {
+  it("another process on this computer sees a this-computer-only save at once", async () => {
     const brain = computer();
     const cli = computer({ adeDir: brain.adeDir, relay: brain.relay });
     expect((await cli.passwords.secretsForProject(SCOPE)).size).toBe(0);
@@ -329,12 +329,6 @@ describe("a project's secrets in Passwords & Secrets", () => {
     await brain.passwords.saveSecret({ name: "LOCAL", value: "one", projectScope: SCOPE, deviceOnly: true });
     expect((await cli.passwords.secretsForProject(SCOPE)).get("LOCAL")?.value).toBe("one");
     expect(cli.passwords.secretsSnapshot(SCOPE).get("LOCAL")?.value).toBe("one");
-
-    await brain.passwords.saveSecret({ name: "CLERK_ISSUER", value: "https://clerk.example", projectScope: SCOPE });
-    const off = computer({ adeDir: brain.adeDir, relay: brain.relay, enabled: false });
-    const offSecrets = createProjectSecretService(makeProjectRoot(), { getPasswordService: () => off.passwords });
-    expect(offSecrets.getSignInConfig({ name: "CLERK_ISSUER" }).value).toBe("https://clerk.example");
-    expect(offSecrets.valuesForProcess()).toEqual({});
   });
 });
 
@@ -728,6 +722,23 @@ describe("runWithSecrets", () => {
     expect(JSON.stringify(result)).not.toContain(Buffer.from(value).toString("base64"));
     expect(result.stderr.trim()).toBe(`len ${value.length}`);
     expect(result.injected).toEqual(["DEPLOY_TOKEN"]);
+  });
+
+  it.skipIf(process.platform === "win32")("masks the cut end of an output like the rest, and leaves a finished output alone", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-exec-"));
+    tempRoots.push(root);
+    const result = await runWithSecrets({
+      // What it leaves running holds only stderr open.
+      command: ["sh", "-c", 'sleep 30 >/dev/null & printf "%s %.12s" $! "$DEPLOY_TOKEN"; printf "token=%.12s" "$DEPLOY_TOKEN" >&2'],
+      cwd: root,
+      allowedRoots: [root],
+      secrets: { DEPLOY_TOKEN: "dtk_9f8e7d6c5b4a3210" }, // gitleaks:allow (a made-up test value)
+    });
+    const [pid, finished] = result.stdout.split(" ");
+    process.kill(Number(pid));
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("token=[secret]");
+    expect(finished).toBe("dtk_9f8e7d6c");
   });
 
   // Symlinks need elevation on Windows; the `..` case is the same check there.

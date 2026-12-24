@@ -96,18 +96,23 @@ describe("openSyncRuntimeTransport", () => {
     const correlationId = "123e4567-e89b-42d3-a456-426614174000";
     let openedEndpoint = "";
     const connection = await openSyncEnvelopeConnection({
-      endpoint: "wss://relay.example/connect/machine?ready=2",
+      endpoint: "wss://relay.example/connect/machine",
       correlationId,
       createWebSocket: (endpoint) => {
         openedEndpoint = endpoint;
-        return new FakeWebSocket(() => {}) as unknown as WebSocket;
+        const socket = new FakeWebSocket(() => {});
+        socket.once("open", () => {
+          socket.receive(JSON.stringify({ t: "accepted", v: 2 }));
+          socket.receive(JSON.stringify({ t: "ready", v: 2 }));
+        });
+        return socket as unknown as WebSocket;
       },
     });
 
     expect(openedEndpoint).toBe(
       "wss://relay.example/connect/machine?ready=2&cid=123e4567-e89b-42d3-a456-426614174000",
     );
-    expect(connection.endpoint).toBe("wss://relay.example/connect/machine?ready=2");
+    expect(connection.endpoint).toBe("wss://relay.example/connect/machine");
     connection.close();
     expect(() => withSyncRelayCorrelationId(
       "wss://relay.example/connect/machine",
@@ -145,38 +150,64 @@ describe("openSyncRuntimeTransport", () => {
     connection.close();
   });
 
-  it("captures accepted frames emitted on process.nextTick of open (HTTP 101 head coalescing)", async () => {
-    let socketRef: FakeWebSocket | null = null;
-    const opening = openSyncEnvelopeConnection({
-      endpoint: "wss://relay.example/connect/machine",
-      relayWaitForHostMs: 10_000,
-      createWebSocket: () => {
-        const ws = new FakeWebSocket(() => {}, false);
-        socketRef = ws;
-        queueMicrotask(() => {
-          ws.readyState = 1;
-          ws.emit("open");
-          // Mirrors ws/lib/websocket.js setSocket(): head bytes emit on nextTick
-          // before Promise microtasks resume after `await open`.
-          process.nextTick(() => {
-            ws.receive(JSON.stringify({ t: "accepted", v: 2 }));
+  it("keeps a ready=2 socket silent until ready, however late the relay answers, and says hello to an older relay on a fresh socket", async () => {
+    const dial = async (answerAfterMs: number | null) => {
+      const dialed: string[] = [];
+      const sockets: FakeWebSocket[] = [];
+      const opening = openSyncEnvelopeConnection({
+        endpoint: "wss://relay.example/connect/machine",
+        relayWaitForHostMs: 10_000,
+        createWebSocket: (endpoint) => {
+          dialed.push(endpoint);
+          // The relay's rule: a frame before "ready" on a ready=2 socket is refused.
+          const ws = new FakeWebSocket((_text, socket) => {
+            if (endpoint.includes("ready=2") && !ready) socket.peerClose(4510, "relay bridge not ready");
+          }, false);
+          let ready = false;
+          sockets.push(ws);
+          queueMicrotask(() => {
+            ws.readyState = 1;
+            ws.emit("open");
+            if (answerAfterMs == null) return;
+            const accept = () => ws.receive(JSON.stringify({ t: "accepted", v: 2 }));
+            // 0 mirrors `ws` setSocket(): bytes in the HTTP 101 head are emitted
+            // on nextTick, before the promise of `open` resumes.
+            if (answerAfterMs === 0) process.nextTick(accept);
+            else setTimeout(accept, answerAfterMs);
+            setTimeout(() => {
+              ready = true;
+              ws.receive(JSON.stringify({ t: "ready", v: 2 }));
+            }, answerAfterMs + 5_000);
           });
-        });
-        return ws as unknown as WebSocket;
-      },
-    });
-
-    let resolved = false;
-    void opening.then(() => { resolved = true; });
-    // Wait past RELAY_ACCEPTED_NEGOTIATION_MS (350ms): if `accepted` had been dropped,
-    // `opening` would have fallen back and resolved prematurely.
-    await new Promise((resolve) => setTimeout(resolve, 420));
-    expect(resolved).toBe(false);
-
-    socketRef!.receive(JSON.stringify({ t: "ready", v: 2 }));
-    const connection = await opening;
-    expect(resolved).toBe(true);
-    connection.close();
+          return ws as unknown as WebSocket;
+        },
+      });
+      let closed = false;
+      const saidHello = opening.then((connection) => {
+        connection.onClose(() => { closed = true; });
+        connection.send("hello", {});
+        return connection;
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const connection = await saidHello;
+      const result = { dialed, sent: sockets.map((ws) => ws.rawSent.length), closed };
+      connection.close();
+      return result;
+    };
+    vi.useFakeTimers();
+    try {
+      const ready = "wss://relay.example/connect/machine?ready=2&waitMs=10000";
+      expect(await dial(0)).toEqual({ dialed: [ready], sent: [1], closed: false });
+      // 150 ms each way and one lost packet.
+      expect(await dial(900)).toEqual({ dialed: [ready], sent: [1], closed: false });
+      expect(await dial(null)).toEqual({
+        dialed: [ready, "wss://relay.example/connect/machine"],
+        sent: [0, 1],
+        closed: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("adds an ephemeral account proof only to the relay hello", () => {

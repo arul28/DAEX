@@ -15,6 +15,8 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     let rowMinY: CGFloat
     /// Where the row's top sat relative to the viewport's top edge.
     let offsetFromViewportTop: CGFloat
+    /// `WorkChatTranscriptRow.time`.
+    var time: String? = nil
   }
 
   /// Rows the transcript keeps above the oldest message.
@@ -54,11 +56,30 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   func captureAnchor() -> Anchor? {
     guard let (indexPath, attributes) = readerAnchorIndexPath() else { return nil }
+    return anchor(at: indexPath, attributes)
+  }
+
+  private func anchor(at indexPath: IndexPath, _ attributes: UICollectionViewLayoutAttributes) -> Anchor {
+    let rowId = orderedRowIds[indexPath.item]
     return Anchor(
-      rowId: orderedRowIds[indexPath.item],
+      rowId: rowId,
       rowMinY: attributes.frame.minY,
-      offsetFromViewportTop: attributes.frame.minY - collectionView.contentOffset.y
+      offsetFromViewportTop: attributes.frame.minY - collectionView.contentOffset.y,
+      time: rowsById[rowId]?.time
     )
+  }
+
+  /// Every message row on screen, from the top.
+  func visibleAnchors() -> [Anchor] {
+    layoutWorkDepth += 1
+    defer { layoutWorkDepth -= 1 }
+    return collectionView.indexPathsForVisibleItems.sorted().compactMap { indexPath in
+      guard indexPath.item < orderedRowIds.count,
+            rowsById[orderedRowIds[indexPath.item]]?.time != nil,
+            let attributes = collectionView.layoutAttributesForItem(at: indexPath)
+      else { return nil }
+      return anchor(at: indexPath, attributes)
+    }
   }
 
   /// Put the reader's row back, if it moved and if the offset is ours to write.
@@ -104,14 +125,15 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     liveAnchor = Anchor(
       rowId: anchor.rowId,
       rowMinY: currentRowMinY,
-      offsetFromViewportTop: anchor.offsetFromViewportTop
+      offsetFromViewportTop: anchor.offsetFromViewportTop,
+      time: anchor.time
     )
     return true
   }
 
-  /// Rows went in or changed height above the reader in a snapshot apply
-  /// while a finger or a fling owns the offset (older history paged in as the
-  /// reader nears the top, a card above re-measuring). UIKit compensates its
+  /// Rows went in or changed height above the reader while a finger or a fling
+  /// owns the offset (older history paged in as the reader nears the top, a row
+  /// that scrolled in taller than its estimate). UIKit compensates its
   /// own self-sizing but not a snapshot's inserts, so without this the whole
   /// page under the reader jumped by the inserted height — the multi-thousand
   /// point jumps in the field data.
@@ -143,7 +165,8 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     liveAnchor = Anchor(
       rowId: anchor.rowId,
       rowMinY: rowMinY,
-      offsetFromViewportTop: anchor.offsetFromViewportTop
+      offsetFromViewportTop: anchor.offsetFromViewportTop,
+      time: anchor.time
     )
     return true
   }
@@ -153,7 +176,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
   enum ScrollWrite {
     case pinToBottom(animated: Bool)
     case setOffset(CGFloat)
-    case revealRow(String)
+    case revealRow(String, animated: Bool)
     case centerRow(String)
   }
 
@@ -183,7 +206,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       animated = isAnimated
     case .setOffset(let y):
       target = min(max(minOffset, y), maxOffset)
-    case .revealRow(let rowId):
+    case .revealRow(let rowId, let isAnimated):
       guard let index = orderedRowIds.firstIndex(of: rowId),
             let attributes = collectionView.layoutAttributesForItem(
               at: IndexPath(item: index, section: 0)
@@ -192,7 +215,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       let bottomAligned = attributes.frame.maxY - collectionView.bounds.height
         + collectionView.contentInset.bottom
       target = min(max(minOffset, bottomAligned), maxOffset)
-      animated = true
+      animated = isAnimated
     case .centerRow(let rowId):
       guard let index = orderedRowIds.firstIndex(of: rowId) else { return }
       let indexPath = IndexPath(item: index, section: 0)
@@ -248,6 +271,11 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   func jumpToLatest(animated: Bool, reason: String) {
     guard isViewLoaded else { return }
+    stopGoingToTop()
+    heldPlace = nil
+    liveAnchor = nil
+    lastSeen = nil
+    jumpsWithNextRows = false
     applyFollowEvent(animated ? .jumpToLatest : .sendMessage, reason: reason)
     followPinNeeded = true
     if animated {
@@ -261,16 +289,22 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       // Not gated on a non-negative offset: a transcript that fits rests at
       // `-contentInset.top`, and skipping the fallback there leaves
       // `animatingToLatest` set, which suppresses follow pinning indefinitely.
-      let work = DispatchWorkItem { [weak self] in self?.animatingToLatest = false }
+      let work = DispatchWorkItem { [weak self] in
+        self?.animatingToLatest = false
+        self?.schedulePremeasure()
+      }
       settleWorkItem?.cancel()
       settleWorkItem = work
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    } else {
+      schedulePremeasure()
     }
   }
 
-  func scrollRowIntoView(id: String, reason: String) {
+  func scrollRowIntoView(id: String, forKeyboard: Bool, reason: String) {
     guard isViewLoaded else { return }
-    performScrollWrite(.revealRow(id), reason: reason)
+    if forKeyboard { revealWithKeyboard = id }
+    performScrollWrite(.revealRow(id, animated: true), reason: reason)
   }
 
   func scrollToRow(id: String, reason: String) {
@@ -278,25 +312,19 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     applyFollowEvent(.jumpToRow, reason: reason)
     followPinNeeded = false
     animatingToLatest = false
+    stopGoingToTop()
+    heldPlace = nil
     liveAnchor = nil
     performScrollWrite(.centerRow(id), reason: reason)
+    // The rows around it are measured by this pass: centre it on what they
+    // are, and read the place from the rows that are on screen now.
+    collectionView.layoutIfNeeded()
+    performScrollWrite(.centerRow(id), reason: reason)
+    collectionView.layoutIfNeeded()
     liveAnchor = captureAnchor()
+    saveReaderPlace()
     publishGeometry()
-  }
-
-  func resetForNewSession() {
-    guard isViewLoaded else { return }
-    // The height cache survives: its keys are row ids + content revisions, so
-    // another session's rows can never hit, and a re-seed of this one (same
-    // rows, same revisions) should not pay to measure every row again.
-    hasAppliedFirstNonEmptySnapshot = false
-    animatingToLatest = false
-    settleWorkItem?.cancel()
-    settleWorkItem = nil
-    releasedTailOffsetY = nil
-    applyFollowEvent(.reset, reason: "session-reset")
-    liveAnchor = nil
-    followPinNeeded = true
+    schedulePremeasure()
   }
 
   func noteDisclosureSettled() {
@@ -347,6 +375,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     let followingChanged = next.following != follow.following
     follow = next
     guard followingChanged else { return }
+    thread?.readerFollows(next.following)
     WorkChatScrollTrace.follow(next.following, reason: reason)
     emit { [weak self] in
       guard let self else { return }
@@ -376,8 +405,19 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
   }
 
   func publishGeometry() {
-    let geometry = currentGeometry
-    emit { [weak self] in self?.onGeometryChange?(geometry) }
+    // Until a held place is on screen the offset is not the reader's: "at the
+    // top" here would page in older history for nobody. On the way to the top,
+    // older rows would move the top away.
+    guard heldPlace == nil, !isGoingToTop, !geometryIsOnItsWay else { return }
+    geometryIsOnItsWay = true
+    emit { [weak self] in
+      guard let self else { return }
+      self.geometryIsOnItsWay = false
+      guard self.heldPlace == nil, !self.isGoingToTop else { return }
+      // Read now: older rows can have gone in since, and "near the top" from
+      // before them would load the next ones too.
+      self.onGeometryChange?(self.currentGeometry)
+    }
   }
 
   // MARK: Layout
@@ -390,7 +430,9 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
   /// One place that reacts to "the transcript just laid out", whichever of the
   /// controller's view or the collection view's own cells caused it.
   func handleLayoutPass() {
-    guard isViewLoaded, !isHandlingLayoutPass else { return }
+    // While the new rows go in, the layout still has the old ones: a row's
+    // place read now would be another row's. The apply lays out right after.
+    guard isViewLoaded, !isHandlingLayoutPass, !isCommittingRows else { return }
     isHandlingLayoutPass = true
     defer { isHandlingLayoutPass = false }
     let bounds = collectionView.bounds.size
@@ -412,13 +454,14 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
         // stays glued to the tail; everyone else keeps their row.
         if follow.following {
           followPinNeeded = true
-        } else if let liveAnchor {
-          // Anchored on the row, which survives a re-measure the saved offset
-          // would not. A resize that did not move the row needs no write: the
-          // offset it already has is the reader's place.
-          restoreAnchorIfMoved(liveAnchor, reason: "viewport-resize")
-        } else {
-          performScrollWrite(.setOffset(stableOffsetY), reason: "viewport-resize")
+        } else if follow.inUserSession {
+          if let liveAnchor { restoreAnchorIfMoved(liveAnchor, reason: "viewport-resize") }
+        } else if !isGoingToTop {
+          // The row, which survives a re-wrap the saved offset would not.
+          holdReaderPlace()
+          if heldPlace == nil {
+            performScrollWrite(.setOffset(stableOffsetY), reason: "viewport-resize")
+          }
         }
       }
     }
@@ -434,15 +477,20 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
        followPinNeeded || contentChanged || boundsChanged {
       followPinNeeded = false
       performScrollWrite(.pinToBottom(animated: false), reason: "follow-pin")
+    } else if heldPlace != nil {
+      assertHeldPlace(reason: "place")
     } else if !follow.following || follow.inUserSession, let liveAnchor {
       // A cell measured itself away from its estimate after the update that
       // asked for it — sometimes without changing the total content height at
       // all, when rows above the reader redistribute. Gated on the anchored
       // row having actually moved, so a pass where UIKit already compensated
-      // correctly writes nothing at all.
-      restoreAnchorIfMoved(liveAnchor, reason: "anchor-relayout")
+      // correctly writes nothing at all. Under a finger or a fling too: rows
+      // scrolled in from above are taller than their estimate, and UIKit
+      // compensates only some of them (one per pass, wholly above the screen),
+      // so the text under the reader was pushed down by a whole message.
+      restoreAnchorIfMoved(liveAnchor, reason: "anchor-relayout", shiftDuringUserScroll: true)
     }
-    if !isApplyingSnapshot { checkJumpProbe() }
+    if !isApplyingSnapshot { scheduleJumpProbe() }
     traceViewportAnchor()
     publishGeometry()
   }
@@ -454,6 +502,18 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
   struct JumpProbe {
     let rowId: String
     let screenY: CGFloat
+  }
+
+  /// One screen frame can take several layout passes (rows scrolling in, each
+  /// measured in the pass after the last), and only the state the last one
+  /// leaves is ever seen.
+  func scheduleJumpProbe() {
+    guard ScrollDiagnostics.shared.isRunning, !jumpProbeScheduled else { return }
+    jumpProbeScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      self?.jumpProbeScheduled = false
+      self?.checkJumpProbe()
+    }
   }
 
   /// Between two composited states the reader's row may move on screen by
@@ -470,7 +530,6 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     guard ScrollDiagnostics.shared.isRunning else { return }
     defer {
       userScrollSinceProbe = 0
-      momentumEstimatedSinceProbe = false
       if let (indexPath, attributes) = readerAnchorIndexPath() {
         jumpProbe = JumpProbe(
           rowId: orderedRowIds[indexPath.item],
@@ -490,39 +549,21 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     let screenY = attributes.frame.minY - collectionView.contentOffset.y
     let delta = screenY - (probe.screenY - userScrollSinceProbe)
     let pixel = 1 / max(1, collectionView.traitCollection.displayScale)
-    // A momentum frame whose share was estimated (see `noteObservedOffset`)
-    // carries a few points of estimate error; anything a reader would call a
-    // jump is far larger.
-    let threshold = momentumEstimatedSinceProbe ? 3 : pixel + 0.01
-    if abs(delta) > threshold {
+    if abs(delta) > pixel + 0.01 {
       ScrollDiagnostics.shared.noteVisibleJump(points: delta)
       WorkChatScrollTrace.note("visible-jump row=\(probe.rowId) delta=\(delta)")
     }
   }
 
-  /// How far the reader moved the content since the last probe, from what the
-  /// reader actually did rather than from `contentOffset`: UIKit folds its
-  /// compensation for a self-sizing row into the same `didScroll` a pan or a
-  /// momentum frame raises, so an offset delta cannot tell the two apart.
-  ///
-  /// - Finger down: the content follows the finger, so the finger's window position
-  ///   is the reader's movement (except in the rubber band, where the offset
-  ///   is).
-  /// - Momentum: the whole delta is the reader's unless a cell re-sized since
-  ///   the last frame (the only thing UIKit compensates). Then the fling's
-  ///   running velocity times the frame time is, and a delta far off that is
-  ///   not the reader.
-  /// - Otherwise the reader is not moving anything.
+  /// How far the reader moved the content since the last probe. With a finger
+  /// down that is how far the finger went (except in the rubber band, where the
+  /// offset is it); in a fling, the offset. Otherwise the reader is not moving
+  /// anything.
   func noteObservedOffset(_ scrollView: UIScrollView) {
     let offsetY = scrollView.contentOffset.y
     defer { lastObservedOffsetY = offsetY }
     guard ScrollDiagnostics.shared.isRunning, !lastObservedOffsetY.isNaN, layoutWorkDepth == 0 else { return }
     let offsetDelta = offsetY - lastObservedOffsetY
-    let now = CACurrentMediaTime()
-    defer {
-      lastObservedAt = now
-      lastSeenResizeCount = WorkChatTranscriptCell.resizeCount
-    }
     let inRubberBand = offsetY < minContentOffsetY - 0.5 || offsetY > maxContentOffsetY + 0.5
     if scrollView.isTracking {
       let fingerY = scrollView.panGestureRecognizer.location(in: nil).y
@@ -531,18 +572,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       userScrollSinceProbe += inRubberBand ? offsetDelta : -fingerDelta
     } else if scrollView.isDecelerating {
       lastFingerY = nil
-      let elapsedMs = max(0.5, (now - lastObservedAt) * 1000)
-      let predicted = momentumVelocity * elapsedMs
-      let resized = WorkChatTranscriptCell.resizeCount != lastSeenResizeCount
-      let userDelta: CGFloat
-      momentumEstimatedSinceProbe = momentumEstimatedSinceProbe || resized
-      if !resized || inRubberBand || abs(offsetDelta - predicted) <= 2 + abs(predicted) * 0.35 {
-        userDelta = offsetDelta
-        momentumVelocity = offsetDelta / elapsedMs
-      } else {
-        userDelta = predicted
-      }
-      userScrollSinceProbe += userDelta
+      userScrollSinceProbe += offsetDelta
     } else {
       lastFingerY = nil
     }
@@ -555,10 +585,18 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     WorkChatScrollTrace.phase(userDriven: true, raw: "willBeginDragging")
     settleWorkItem?.cancel()
     settleWorkItem = nil
+    stopGoingToTop()
     animatingToLatest = false
+    // From here on the place is the reader's to make.
+    heldPlace = nil
+    lastSeen = nil
+    jumpsWithNextRows = false
+    revealWithKeyboard = nil
     lastFingerY = nil
     readerFingerIsDown = true
     releasedTailOffsetY = nil
+    // The last one may be from before a jump to the newest message.
+    liveAnchor = captureAnchor()
     applyFollowEvent(.userScrollBegin, reason: "drag-begin")
   }
 
@@ -581,6 +619,7 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
 
   func scrollViewDidScroll(_ scrollView: UIScrollView) {
     noteObservedOffset(scrollView)
+    if isGoingToTop { awaitTopArrival() }
     if !follow.inUserSession, !scrollView.isDragging, !scrollView.isDecelerating {
       stableOffsetY = scrollView.contentOffset.y
     }
@@ -599,8 +638,9 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     // Only the reader may move the anchor. A scroll frame produced by UIKit
     // compensating a cell that re-measured is the very thing the anchor exists
     // to undo, so re-sampling on it would adopt the displaced position as the
-    // new truth and the correction would never run.
-    if !follow.following, follow.inUserSession || scrollView.isDragging || scrollView.isDecelerating {
+    // new truth and the correction would never run. UIKit raises those from
+    // inside a layout pass; the reader's own frames never are.
+    if layoutWorkDepth == 0, follow.inUserSession || scrollView.isDragging || scrollView.isDecelerating {
       liveAnchor = captureAnchor()
     }
     // The viewport reading belongs to the layout pass, not to this callback:
@@ -608,15 +648,6 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     // compensating a cell that re-measured, which is a state no frame is ever
     // composited from.
     publishGeometry()
-  }
-
-  func scrollViewWillEndDragging(
-    _ scrollView: UIScrollView,
-    withVelocity velocity: CGPoint,
-    targetContentOffset: UnsafeMutablePointer<CGPoint>
-  ) {
-    // Points per millisecond, in offset direction.
-    momentumVelocity = velocity.y
   }
 
   func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -637,7 +668,55 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     if follow.following {
       followPinNeeded = true
       view.setNeedsLayout()
+    } else if !follow.inUserSession {
+      liveAnchor = captureAnchor()
+      saveReaderPlace()
     }
+    schedulePremeasure()
+  }
+
+  /// A tap on the status bar. The reader leaves the tail and the place they
+  /// had: neither may pull the scroll back while it runs.
+  func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+    // A chat that fits has no top to go to, and goes on following.
+    guard maxContentOffsetY - minContentOffsetY > workChatFollowEndTolerance else { return true }
+    settleWorkItem?.cancel()
+    settleWorkItem = nil
+    applyFollowEvent(.jumpToRow, reason: "status-bar")
+    followPinNeeded = false
+    animatingToLatest = false
+    heldPlace = nil
+    liveAnchor = nil
+    awaitTopArrival()
+    return true
+  }
+
+  func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+    arriveAtTop()
+  }
+
+  /// UIKit does not say when this scroll stops short, so it is also over when
+  /// nothing has moved for a moment.
+  private func awaitTopArrival() {
+    topArrivalWorkItem?.cancel()
+    let work = DispatchWorkItem { [weak self] in self?.arriveAtTop() }
+    topArrivalWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+  }
+
+  private func arriveAtTop() {
+    guard isGoingToTop else { return }
+    stopGoingToTop()
+    collectionView.layoutIfNeeded()
+    liveAnchor = captureAnchor()
+    saveReaderPlace()
+    publishGeometry()
+    schedulePremeasure()
+  }
+
+  func stopGoingToTop() {
+    topArrivalWorkItem?.cancel()
+    topArrivalWorkItem = nil
   }
 
   /// A drag that reported no momentum still has a moment of UIKit settling
@@ -663,8 +742,28 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
     if follow.following {
       followPinNeeded = true
       view.setNeedsLayout()
+    } else {
+      saveReaderPlace()
     }
     schedulePremeasure()
   }
 
+}
+
+extension WorkChatTranscriptController: ChatThreadTranscript {
+  func showSentMessage() {
+    sentBubbleShown = true
+    // A follower's bubble comes in at the tail they are on.
+    guard isViewLoaded, hasAppliedFirstNonEmptySnapshot, !follow.following else { return }
+    jumpsWithNextRows = true
+  }
+
+  func showNewest() {
+    heldPlace = nil
+    guard isViewLoaded, hasAppliedFirstNonEmptySnapshot else {
+      applyFollowEvent(.jumpToLatest, reason: "open-at-newest")
+      return
+    }
+    jumpToLatest(animated: false, reason: "open-at-newest")
+  }
 }

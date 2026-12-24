@@ -19,8 +19,8 @@ function cleanWatchError(error: unknown): string {
  * Captures frames from the active lane preview (Browser, App Control, iOS
  * Simulator, Android Emulator), deduplicates unchanged frames, pauses while
  * the document is hidden, caps at 5 minutes, and auto-stops after 3
- * consecutive capture failures or call teardown. The first frame picks the
- * surface and the watch stays on that one.
+ * consecutive capture failures or call teardown. The preview of the first
+ * frame is the one the person agreed to: a watch never goes on with another.
  */
 export function useLiveSurfaceWatch({
   connectionRef,

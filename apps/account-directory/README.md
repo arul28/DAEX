@@ -34,7 +34,10 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   (the app then offers the `/device` page).
 - `GET /device/callback` exchanges the Clerk code and holds the token pair
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
-  request declared a `machine_key`) or the code expires.
+  request declared a `machine_key`) or the code expires. The code of a DAEX
+  Cloud computer's join is only for the account that owns the computer
+  (`approvalOf`, asked again at `/device/token`); another account gets
+  a button that signs in with a different one (`prompt=login`), on the same code.
 
 ## Owner feedback sweeps
 
@@ -1104,9 +1107,9 @@ headers `authorization, content-type`.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `POST /cloud/launches` | web, phone, desktop | Starts a launch (`CloudLaunchStartRequest`). `project` may be `{ accountProjectId }`; `lane` and `sizeId` may be left out (a new lane named from the first message, Small). |
-| `GET /cloud/launches?active=1` | web, phone | The caller's launches still in progress, and the ones that failed in the last day, newest first, at most 50 (`CloudLaunchList`). |
-| `GET /cloud/launches/:id/messages` | web, phone, the computer | The launch's messages in order. Row 1 is the first message. |
-| `POST /cloud/launches/:id/messages` | web, phone | Queues a message while the chat doesn't exist yet (`{ messageId, text }`). The same id answers the same message. 409 `chat_ready` once it exists. |
+| `GET /cloud/launches?active=1` | web, phone, desktop | The caller's launches still in progress, and the ones that failed in the last day, newest first, at most 50 (`CloudLaunchList`). |
+| `GET /cloud/launches/:id/messages` | web, phone, desktop, the computer | The launch's messages in order. Row 1 is the first message. |
+| `POST /cloud/launches/:id/messages` | web, phone, desktop | Queues a message while the chat doesn't exist yet (`{ messageId, text }`). The same id answers the same message. 409 `chat_ready` once it exists. |
 | `POST /cloud/launches/:id/messages/:msg/claim` | the computer | Takes one queued message to send (`{ claimId }`). 409 `message_taken` otherwise. |
 | `PUT /cloud/launches/:id/messages/:msg` | the computer | Says the claimed message was sent, or not. |
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |
@@ -1622,6 +1625,8 @@ that can hibernate. A timer, a pending promise or `socket.accept()` in that
 class makes each wait billed again. The number to look at is the object
 duration (GB-seconds) of `ade-account-directory-production`. The Worker reads
 the cursor again after its socket opens, so a change in that gap is not lost.
+There is a limit on open waits for each account (`MAX_WAITS`). Past it, and
+when the object goes away, the answer is a 503 and the app asks again later.
 
 ## GitHub App sign-in
 
@@ -1732,6 +1737,23 @@ base64) turn the routes on. Without them every bearer route answers 503
 `github_app_not_configured` and nothing else changes. The vars
 `GITHUB_WEB_BASE_URL` and `GITHUB_API_BASE_URL` let a local run point at a
 fake GitHub.
+
+### The second sign-in: DAEX Upstream
+
+[DAEX Upstream](../../docs/features/ade-cloud/upstream.md) opens pull requests
+in projects that did not install the App, so it has an OAuth app of its own
+(`UPSTREAM_GITHUB_APP`, scope `public_repo`, tables in migration 0148). It uses
+the same code: the state, the confirm page, the sealed tokens, the one writer
+for a renewal and the cron. The differences:
+
+- Vars and secret: `UPSTREAM_GITHUB_CLIENT_ID`,
+  `UPSTREAM_GITHUB_CALLBACK_ORIGIN` and the secret
+  `UPSTREAM_GITHUB_CLIENT_SECRET`. Its only callback is
+  `GET|POST /github/upstream/callback`.
+- The routes for a client are under `/cloud/upstream/github`
+  (`src/cloud/upstreamGithubAccount.ts`).
+- `POST /cloud/upstream/github/token` needs a `repo`, answers only for a
+  project the account has a task in, and refuses a request from a browser.
 
 ## Sign-up analytics
 

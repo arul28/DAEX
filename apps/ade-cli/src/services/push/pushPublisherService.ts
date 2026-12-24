@@ -1043,7 +1043,19 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
         if (waitMs > 0) scheduleFlush(false, false, waitMs);
         else settleRun(run, "completed");
       }
-      if (agentAttentionPhase(run) === before) continue;
+      if (agentAttentionPhase(run) === before) {
+        // The chat says that the work goes on, and one long tool can be silent
+        // for hours. Its row must not run out meanwhile.
+        if (
+          before === "running"
+          && (work.turnActive || work.helpersWorking)
+          && nowMs - run.lastActiveAt > RUNNING_TTL_MS / 2
+        ) {
+          markRunUpdated(run);
+          changed = true;
+        }
+        continue;
+      }
       markRunUpdated(run);
       run.statusSinceAt = run.lastActiveAt;
       if (isTerminalPhase(run.phase)) recentRuns.set(run.sessionId, snapshotRun(run));

@@ -132,6 +132,15 @@ what the process did.
 **What is never sent** in the event itself: prompt and transcript text, model
 output, file contents and diffs, terminal output, clipboard, secrets.
 
+**Replay with an iOS error.** The iOS app attaches Sentry's masked on-error replay
+in 5% of launches (`LaunchRecorder.sentryOnErrorFraction`): to have the seconds
+before an error, the SDK must draw the screen on the main thread for the entire
+launch. In the other launches both replay rates are 0. Crashes, hangs and errors
+are reported in every launch, and the tag `launch_recorder` (`none`, `sentry`,
+`posthog`) says which recorder ran, so hang rates can be compared. A developer run
+picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
+`ADE_POSTHOG_REPLAY_DEV=1`.
+
 **What becomes an issue.**
 
 - Uncaught exceptions and unhandled rejections, error-boundary crashes, native
@@ -551,8 +560,10 @@ use and spots in use can be read), `offline`, `warned`, `off` (with a closed
 it because every spot was taken). Never a phone number, a name or a word of a text.
 
 **Upstream.** The account server sends `ade_upstream_task` with a closed `step`:
-`started`, `pull_open`, `merged` or `closed`. One event per task and step, so a
-task sends at most four. Never the project, the issue, the pull request or a
+`started`, `pull_open`, `merged` or `closed`, one event per task and step, so a
+task sends at most four. `github_connected` is one event per finished GitHub
+sign-in, before or in a task, and a sign-in starts at most 10 times in 10
+minutes for one account. Never the project, the issue, the pull request or a
 name. The chat and its computer are counted like any other.
 
 **App Store Connect.** The brain service that saves the account's App Store
@@ -840,6 +851,16 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
   only while the app is active: recording stops inside `willResignActive` and
   resumes on `didBecomeActive`, because SwiftUI traps when a late frame is drawn
   in the background. One `/flags` answer serves 30 minutes of activations.
+- iOS records only some launches. Both recorders draw the masked window on the
+  main thread while the person scrolls and types, so `LaunchRecorder`
+  (`SessionReplay.swift`) makes one draw per launch, before either SDK installs
+  its recorder: 10% may record with PostHog (`postHogReplayFraction`; the flags
+  above still decide who), 5% keep Sentry's on-error replay
+  (`sentryOnErrorFraction`), and the rest run neither. No launch runs both. In a
+  launch PostHog was not picked for, its SDK is never set up: no layout hook, no
+  `/flags` request, and snapshots an earlier launch left unsent wait for the next
+  picked one. Do not add a third recorder or raise a fraction without measuring
+  scroll hitches on a phone.
 - To stop replay on iOS only, create the flag `session-replay-ios-disabled` as
   true. An iPhone reads it at its next activation once its last answer is
   30 minutes old, or at the next launch. An absent or false flag changes nothing.

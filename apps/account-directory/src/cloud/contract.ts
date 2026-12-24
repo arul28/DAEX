@@ -269,6 +269,16 @@ export const CLOUD_PATHS = {
   upstream: "/cloud/upstream",
   upstreamIssue: "/cloud/upstream/issue",
   upstreamTasks: "/cloud/upstream/tasks",
+  /** A project asks to join, from the app: as `CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH`. */
+  upstreamProjects: "/cloud/upstream/projects",
+  /**
+   * The person's GitHub for Upstream's pull requests (`upstreamGithubAccount.ts`): `GET CloudUpstreamGithub`,
+   * `POST CloudUpstreamGithubStart` for a sign-in, `DELETE` to disconnect; `GET .../sign-in?id=` says how a sign-in ended.
+   */
+  upstreamGithub: "/cloud/upstream/github",
+  upstreamGithubSignIn: "/cloud/upstream/github/sign-in",
+  /** A computer's `POST` for the token (`GithubAppTokenRequest` and `repo`), for a project it works on. Never a browser. */
+  upstreamGithubToken: "/cloud/upstream/github/token",
   /** Hosted PR proof media fallback when only the GitHub App token is available (`prProof.ts`). */
   prProof: "/cloud/pr-proof",
   /** Public unguessable read prefix for hosted PR proof media (`GET/HEAD /pr-proof/<id>.<ext>`). */
@@ -462,6 +472,12 @@ export const CLOUD_LANE_METADATA = {
   /** The lane's branch, once the computer's ADE named it. */
   branch: "ade_lane_branch",
 } as const;
+
+/**
+ * The machine key a lane's work was saved under when it was kept without a computer: its next computer finds the saved
+ * branches and stashes with it. Not a former key: that machine may hold other lanes' chats, which a lane's delete must not take.
+ */
+export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
 
 /**
  * A lane whose computer is gone while the lane stays: freed by the person
@@ -2847,6 +2863,13 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   remoteWake?: CloudRemoteWakeEnvelope | null;
 };
 
+/**
+ * The `error` of a queued message whose chat the computer has the lane for but
+ * could not restore: the chat is not there, though its saved copy may have
+ * moved to that computer. The server reads it: the next message gets a new one.
+ */
+export const CLOUD_CHAT_NOT_RESTORED_ERROR = "DAEX couldn't bring this chat back on this computer. Send the message again to go on with it on a new computer.";
+
 /** `PUT /cloud/instances/:id/messages/:msg`, from the computer that claimed it. */
 export type CloudChatMessageReport = {
   claimId: string;
@@ -2891,11 +2914,13 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * the chat message queue. `chat_controls`: it applies a queued message's
  * `settings.controls` before sending it, and never sends one whose required
  * controls it could not apply. `session_edits`: it does what a client did to
- * its chats while it rested. A computer that reported no list is an older
+ * its chats while it rested. `chat_restore`: a queued message for a chat that
+ * is not on it restores the chat's saved copy into its lane there, then sends.
+ * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -2934,7 +2959,7 @@ export type CloudSaveForRestReport = {
  * the part). This is encryption at rest, not end-to-end: the server can open
  * it, so it can give it back to the account.
  *
- *   GET    /cloud/backups[?laneId=]                       { backups: CloudLaneBackup[] }
+ *   GET    /cloud/backups[?laneId=][&machineKey=][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest
  *   GET    /cloud/backups/:m/:lane                        CloudLaneBackup
  *   GET    /cloud/backups/:m/:lane/:kind/:part            the part's bytes (`bundle` only from a native caller)
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)
@@ -2954,6 +2979,8 @@ export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
+/** The `work-state` line of stashes that the computer's last push saved. Stashes made since have another id. */
+export const SAVED_STASHES_LINE_ID = "saved-stashes";
 /** Most lanes one backup report names; the server refuses a longer one. */
 export const CLOUD_BACKUP_MAX_REPORT_LANES = 200;
 /** Said when one lane's work is over `CLOUD_BACKUP_MAX_BYTES`. */
@@ -3276,11 +3303,16 @@ export type CloudUpstreamProject = {
   description: string | null;
 };
 
-/** Why an issue is not offered: a pull request is open for it, somebody has it, or another person works on it with Upstream. */
+/**
+ * Why an issue is not offered: a pull request is open for it, somebody has it,
+ * another person works on it with Upstream, or its project has as many people
+ * at work as its rules allow (`limit`).
+ */
 export type CloudUpstreamTaken =
   | { by: "pull"; number: number; url: string }
   | { by: "person"; login: string }
-  | { by: "upstream" };
+  | { by: "upstream" }
+  | { by: "limit" };
 
 export type CloudUpstreamIssue = {
   repo: string;
@@ -3352,6 +3384,51 @@ export type CloudUpstreamIssueDetail = {
 export type CloudUpstreamStart = { repo: string; number: number; launchId: string };
 /** How long an issue waits for the launch that took it. */
 export const CLOUD_UPSTREAM_CLAIM_MS = 30 * 60_000;
+
+/**
+ * `GET /cloud/upstream/github`: who opens the pull request.
+ * - `own`: the account already keeps a GitHub login or token, which the computer uses.
+ * - `connected`: the person connected `login` for Upstream. `ended`: GitHub ended that, so they connect again.
+ * - `none`: nothing, so the agent could not open one. `unknown`: DAEX could not find out.
+ */
+export type CloudUpstreamGithub = { state: "own" | "connected" | "ended" | "none" | "unknown"; login: string | null; githubId: number | null };
+
+/** `POST /cloud/upstream/github`. The web's `returnTo` is the page GitHub sends the person back to, with `githubSignIn` and `status`. */
+export type CloudUpstreamGithubStart = {
+  client: "desktop" | "web";
+  returnTo?: string;
+  /** GitHub asks which of the person's accounts to use. */
+  pickAccount?: boolean;
+};
+export type CloudUpstreamGithubStarted = { signInId: string; authorizeUrl: string };
+export type CloudUpstreamGithubSignIn = { status: "pending" | "done" | "failed" | "expired"; denied: boolean };
+/** `deletedAtGitHub` false: GitHub did not confirm it, and the person can take the access back on `revokeAtGitHubUrl`. */
+export type CloudUpstreamGithubDisconnected = { deletedAtGitHub: boolean; revokeAtGitHubUrl: string };
+
+/** `GET /public/upstream`: no auth, CORS `*`. For the website. */
+export const CLOUD_PUBLIC_UPSTREAM_PATH = "/public/upstream";
+/** `POST /public/upstream/projects`: no auth, CORS `*`. A project asks to join. */
+export const CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH = "/public/upstream/projects";
+
+/** What everyone may see: the projects that joined and their open issues, with no word about who works on one. */
+export type CloudUpstreamPublic = {
+  projects: CloudUpstreamProject[];
+  /** The free ones first, newest first. */
+  tasks: Array<Pick<CloudUpstreamIssue, "repo" | "number" | "title" | "excerpt" | "url" | "labels" | "comments" | "createdAt"> & { taken: boolean }>;
+  /** GitHub did not answer for every project yet: ask again. */
+  waiting: boolean;
+};
+
+/** The body of `POST /public/upstream/projects`. */
+export type CloudUpstreamJoin = { repo: string };
+/**
+ * `sent`: the owner of DAEX looks at it. `joined`: it is in already. `no_rules`:
+ * the default branch has no `.github/upstream.yml` yet, and nothing was sent.
+ * A project that can't take work from everyone is refused (409) with the reason.
+ */
+export type CloudUpstreamJoinAnswer =
+  | { state: "sent" | "joined"; repo: string }
+  | { state: "no_rules"; repo: string; branch: string };
 
 /* ---- The account lane index (every machine; used only where something mentions a lane) ---- */
 
@@ -4005,6 +4082,8 @@ export type CloudBotLaunchRequest = {
   channel?: CloudUpdateChannel;
   /** Who asked: the person (default), or a bot making a bot (`BOTS_MADE_BY_BOTS_PER_DAY`). */
   madeBy?: { kind: "person" } | { kind: "bot"; botId: string };
+  /** Pricing v3: the person's first message for this scout (`adProof.ts`). */
+  adProof?: { chatId: string; messageId: string };
 };
 
 /** What a `bot` launch made. */
@@ -4397,7 +4476,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;
@@ -4523,6 +4602,8 @@ export const CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT = `Cancelled. Someone used its
  * delete it: without it, such a computer is kept (`keptComputerId`).
  */
 export const CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER = "deleteComputer=1";
+/** Beside it, the computer the person said yes to: a Retry can have put another one in its place since. */
+export const CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY = "computer";
 /**
  * The query field a client sends on every `/cloud/launches` call when it
  * knows OpenCode Zen's free model at the sign-in step: `?zenFreeModel=1`.

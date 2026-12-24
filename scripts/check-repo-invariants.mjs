@@ -35,6 +35,9 @@
  *  11. Desktop code never reads a bare `app.getVersion()`: after a fast layer
  *      update it still answers the shell binary's version. Each read says which
  *      version it means with `effectiveAppVersion(...)` or `shellAppVersion(...)`.
+ *  12. The account server's address and the sign-in service come from this
+ *      computer's environment, else DAEX's own, in one place
+ *      (`sharedAccountAuthService.ts`); nothing about a project reaches it.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -709,6 +712,27 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const SETTINGS_FILES = String.raw`(?:local(?:\.secret)?\.yaml|ade\.yaml|new-lane-settings\.json|project-record\.json|automation-rules\.state\.json|(?:secrets(?:\/|"\s*,\s*"))?lane-template-secrets\.json)`;
+// `path.join(adeDir, "local.yaml")`, `".ade/local.yaml"` and `${root}/.daex/local.yaml`.
+const SETTINGS_IN_PROJECT_FOLDER = new RegExp(
+  String.raw`(?:adeDir|AdeDir\([^()]*\)|"\.(?:ade|daex)")\s*,\s*"${SETTINGS_FILES}"|(?:"[^"\n]*|\}\/)\.(?:ade|daex)\/${SETTINGS_FILES}["\x60]`, "g");
+
+/** A project's settings are in DAEX's home (`projectHome.ts`). A reader of the project folder would take them from a repository. */
+export function checkNoSettingsFromProjectFolder(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const rel of ["apps/desktop/src/main", "apps/ade-cli/src"]) {
+    const srcDir = path.join(root, rel);
+    if (!fs.existsSync(srcDir)) continue;
+    for (const { file, text } of readSources(srcDir)) {
+      for (const match of text.matchAll(SETTINGS_IN_PROJECT_FOLDER)) {
+        const line = text.slice(0, match.index).split("\n").length;
+        errors.push(`${path.relative(root, file).split(path.sep).join("/")}:${line}: read a project's settings from \`openLocalProjectHome\` or \`findProjectHome\` (projectHome.ts), never from the project folder.`);
+      }
+    }
+  }
+  return errors;
+}
+
 const RENDERER_SRC_REL = "apps/desktop/src/renderer";
 const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
 // The whole class token, variant prefixes included (`focus:placeholder:text-x`).
@@ -793,6 +817,35 @@ export function checkAppVersionReads(root = DEFAULT_ROOT) {
           `${rel}: \`${line}\` reads a bare app.getVersion(). Use effectiveAppVersion(app.getVersion()) for the version that runs, ` +
             "or shellAppVersion(app.getVersion()) for the installed shell binary.",
         );
+      }
+    }
+  }
+  return errors;
+}
+
+const ACCOUNT_ADDRESS_REL = "apps/ade-cli/src/services/account/sharedAccountAuthService.ts";
+/** Each of these reads the environment itself and checks the address the same way. */
+const ACCOUNT_ADDRESS_READERS = new Set([
+  ACCOUNT_ADDRESS_REL,
+  "apps/ade-cli/src/services/account/accountAuthService.ts",
+  "apps/ade-cli/src/services/account/accountMachineDirectoryService.ts",
+  "apps/desktop/src/main/services/diagnostics/autoDiagnosticsService.ts",
+  "apps/desktop/src/main/services/usage/usageResearchUploader.ts",
+]);
+
+/** A client asks `getSharedAccountDirectoryBaseUrl()` where to send the account token; it never works it out. */
+export function checkAccountAddressSource(root = DEFAULT_ROOT) {
+  const errors = [];
+  for (const top of ["apps/ade-cli/src", "apps/desktop/src/main"]) {
+    if (!fs.existsSync(path.join(root, top))) continue;
+    for (const { file, text } of readSources(path.join(root, top))) {
+      const rel = path.relative(root, file).replaceAll(path.sep, "/");
+      if (rel === ACCOUNT_ADDRESS_REL && /project(?:Root|Secret)/i.test(withoutComments(text))) {
+        errors.push(`${rel}: the account server's address must not depend on a project (found projectRoot or projectSecret).`);
+      }
+      if (ACCOUNT_ADDRESS_READERS.has(rel)) continue;
+      if (/\benv\??\.(?:ADE_ACCOUNT_DIRECTORY_URL|CLERK_(?:ISSUER|OAUTH_CLIENT_ID|JWKS_URL))\b/.test(withoutComments(text))) {
+        errors.push(`${rel}: reads the account server's address itself. Use getSharedAccountDirectoryBaseUrl().`);
       }
     }
   }
@@ -1162,15 +1215,29 @@ const IOS_APP_SOURCES_RELS = ["apps/ios/ADE", "apps/ios/ADEClip", "apps/ios/ADEW
  * pointing at nothing, with no Cancel, and long text in it is cut off.
  */
 export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
-  const errors = [];
+  return iosSourcesUsing(root, "confirmationDialog", /\bconfirmationDialog\s*\(/)
+    .map((file) => `${file}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+}
+
+/**
+ * SwiftUI can't watch one key with a dot in its name, and ours all have one:
+ * every `UserDefaults` write then redraws every view with an `@AppStorage`,
+ * hidden tabs too. `@SavedSetting` redraws a view for its own value only.
+ */
+export function checkIosNoAppStorage(root = DEFAULT_ROOT) {
+  return iosSourcesUsing(root, "AppStorage", /\bAppStorage\b/)
+    .map((file) => `${file}: use @SavedSetting instead of @AppStorage.`);
+}
+
+function iosSourcesUsing(root, word, pattern) {
+  const files = [];
   const walk = (folder) => {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
       const full = path.join(folder, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith(".swift")) {
         const text = fs.readFileSync(full, "utf8");
-        if (!text.includes("confirmationDialog") || !/\bconfirmationDialog\s*\(/.test(withoutComments(text))) continue;
-        errors.push(`${path.relative(root, full)}: use .alert (or a sheet for a list) instead of .confirmationDialog.`);
+        if (text.includes(word) && pattern.test(withoutComments(text))) files.push(path.relative(root, full));
       }
     }
   };
@@ -1178,7 +1245,7 @@ export function checkIosNoConfirmationDialogs(root = DEFAULT_ROOT) {
     const dir = path.join(root, rel);
     if (fs.existsSync(dir)) walk(dir);
   }
-  return errors;
+  return files;
 }
 
 /**
@@ -1320,8 +1387,10 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkKvDbSchemaFingerprintCoverage(root),
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
+    ...checkNoSettingsFromProjectFolder(root),
     ...checkLightPlaceholderList(root),
     ...checkAppVersionReads(root),
+    ...checkAccountAddressSource(root),
     ...checkProjectFlowNoRawHex(root),
     ...checkStrictWorkerBundles(root),
     ...checkRendererWorkerErrorHandlers(root),
@@ -1330,6 +1399,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkClaudeSdkVersionFallback(root),
     ...checkApplePlanWriterPublicKeys(root),
     ...checkIosNoConfirmationDialogs(root),
+    ...checkIosNoAppStorage(root),
     ...checkIosSvgArcFlags(root),
     ...checkMachineWipeListsMirror(root),
     ...checkDaexSecretTokenRedaction(root),

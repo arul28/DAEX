@@ -529,6 +529,8 @@
         // are set with `wrangler secret put … --env production`.
         "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
         "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
+        // The only address GitHub sends that app's sign-ins back to is on this host (UPSTREAM_GITHUB_CALLBACK_ORIGIN, src/cloud/upstreamGithubAccount.ts).
+        "UPSTREAM_GITHUB_CALLBACK_ORIGIN": "https://account.ade-app.dev",
         // The App's first callback URL's origin: GitHub's install page returns only there (GITHUB_APP_INSTALL_CALLBACK_ORIGIN,
         // src/githubApp/routes.ts). The workers.dev hostname every client calls, so the sign-in's own callback (already registered) is it.
         "GITHUB_APP_INSTALL_CALLBACK_ORIGIN": "https://ade-account-directory-production.arulsharma1028.workers.dev",

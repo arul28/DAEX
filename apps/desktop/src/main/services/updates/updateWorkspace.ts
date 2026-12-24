@@ -129,6 +129,19 @@ function buildRepositoryTabsFromWorkspaceTabs(
   return savedTabs.length > 0 ? { tabs: savedTabs, activeId } : null;
 }
 
+/** The saved tabs with one local folder in front, added at the end when it has no tab yet. */
+export function repositoryTabsWithFolderInFront(
+  saved: SavedWindowRepositoryTabs | null,
+  rootPath: string,
+): SavedWindowRepositoryTabs {
+  const tabs = saved?.tabs ?? [];
+  const open = tabs.find((tab) => tab.copy?.kind === "local" && pathsEqual(tab.copy.rootPath, rootPath));
+  if (open) return { tabs, activeId: open.id };
+  const id = `local:${rootPath}`;
+  const added: SavedRepositoryTab = { id, displayName: path.basename(rootPath) || rootPath, copy: { kind: "local", rootPath } };
+  return { tabs: [...tabs, added], activeId: id };
+}
+
 /**
  * Captures one live desktop window's bounds, ordered tabs (local + remote/SSH +
  * cloud), and active tab for restart continuity across updates.
@@ -308,7 +321,9 @@ export function selectUpdateWorkspaceRestore(args: {
         if (tab.kind === "local") {
           if (typeof tab.rootPath !== "string") continue;
           const rootPath = args.normalizeProjectPath(tab.rootPath);
-          if (!rootPath || !args.isLikelyRepoRoot(rootPath)) continue;
+          // The tab in front stays even when its folder is missing (an unplugged
+          // drive): its window says so. Another project never takes its place.
+          if (!rootPath || (rawActiveIdx !== i && !args.isLikelyRepoRoot(rootPath))) continue;
           const existingIdx = tabs.findIndex(
             (existing) => existing.kind === "local" && pathsEqual(existing.rootPath, rootPath),
           );
@@ -406,16 +421,17 @@ export function selectUpdateWorkspaceRestore(args: {
   }
 
   // Legacy `localRoots`-only snapshot fallback (older builds or empty `windows`).
+  const requestedActive = typeof args.saved?.activeLocalRoot === "string"
+    ? args.normalizeProjectPath(args.saved.activeLocalRoot)
+    : "";
   const localRoots: string[] = [];
   for (const entry of args.saved?.localRoots ?? []) {
     if (typeof entry !== "string") continue;
     const root = args.normalizeProjectPath(entry);
-    if (!root || !args.isLikelyRepoRoot(root) || localRoots.some((existing) => pathsEqual(existing, root))) continue;
+    if (!root || localRoots.some((existing) => pathsEqual(existing, root))) continue;
+    if (!pathsEqual(root, requestedActive) && !args.isLikelyRepoRoot(root)) continue;
     localRoots.push(root);
   }
-  const requestedActive = typeof args.saved?.activeLocalRoot === "string"
-    ? args.normalizeProjectPath(args.saved.activeLocalRoot)
-    : "";
   const activeLocalRoot = localRoots.find((root) => pathsEqual(root, requestedActive))
     ?? localRoots[0]
     ?? null;

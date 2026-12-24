@@ -1,6 +1,7 @@
 // MUST stay the first import: folds DAEX_* env vars into the ADE_* names the
 // code reads, before any module reads one at load time (shared/envAliases.ts).
 import "../shared/envAliasesInit";
+import "./services/git/inheritedGitEnvInit";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../shared/envAliases";
 import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneViewIpc";
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
@@ -266,6 +267,7 @@ import {
 } from "./services/git/git";
 import { ACTION_NOT_CALLABLE_CODE, codedError, GIT_UNTRUSTED_FOLDER_CODE, isCodedError, isUnsupportedAdeActionError, PROJECT_FOLDER_TOO_SLOW_CODE } from "../shared/codedError";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../shared/expectedError";
+import { isRuntimeUpdateInProgressError } from "../shared/runtimeErrors";
 import { createTranscriptionService } from "./services/transcription/transcriptionService";
 import { registerVoiceCaptureIpc } from "./services/transcription/voiceCaptureCoordinator";
 import { installEditableContextMenu } from "./editorContextMenu";
@@ -322,9 +324,11 @@ import {
   type SavedChatCopy,
 } from "../shared/savedChatRoute";
 import { pathKey, pathsEqual } from "./services/shared/pathCompare";
+import { sameFolder } from "./services/shared/sameFolder";
 import {
   assertLocalProjectDataAvailable,
   deriveProjectId,
+  openLocalProjectHome,
   ProjectRegistry,
   recordLocalProjectDatabaseIdentity,
 } from "../../../ade-cli/src/services/projects/projectRegistry";
@@ -339,6 +343,7 @@ import {
   upsertProjectRow,
 } from "./services/projects/projectService";
 import {
+  checkoutRepositoryIdentity,
   inspectRecentProject,
   readGitOriginUrlWithoutGit,
   readGitOriginUrl,
@@ -356,13 +361,13 @@ import { decodeProjectIconUpload, importProjectIconBytes } from "./services/proj
 import { normalizeStartupProjectState, resolveStartupProject } from "./services/projects/startupProjectResolver";
 import {
   buildUpdateWorkspaceWindowSnapshot,
+  repositoryTabsWithFolderInFront,
   selectUpdateWorkspaceRestore,
   type UpdateWorkspaceWindowState,
 } from "./services/updates/updateWorkspace";
 import { IPC, type DesktopStartupStep } from "../shared/ipc";
 import { readRuntimeActionRequest } from "./services/ipc/ipcTimeouts";
 import { resolveAdeLayout } from "../shared/adeLayout";
-import { mobileProjectRepositoryIdentityFromGitOrigin } from "../shared/syncMobileProjectIdentity";
 import type {
   OpenProjectBinding,
   RemoteOpenProjectBinding,
@@ -441,6 +446,7 @@ import { normalizeProjectRootPath } from "../../../ade-cli/src/services/projects
 import {
   ACCOUNT_SESSION_CREDENTIAL_KEY,
   getSignedInAccountAccessToken,
+  isTransientAccountTokenError,
   requireSignedInAccountAccessToken,
   type AccountAuthService,
 } from "../../../ade-cli/src/services/account/accountAuthService";
@@ -450,7 +456,6 @@ import { resolvePushRelayStateFile } from "../../../ade-cli/src/services/push/pu
 import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
-  registerAccountConfigProjectRoot,
   resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { isDaexHostedRemote } from "../shared/codeHost";
@@ -2087,13 +2092,10 @@ let dispatchAppNavigationForProjectRoot:
 const MAX_PENDING_APP_NAVIGATION_REQUESTS = 32;
 
 // How long a launch waits for the post-update transaction to release the pool
-// before going ahead without it. Every install recorded so far took two to four
-// seconds for the whole transaction, so this is the "this install is not going
-// the way it should" bound, not a budget the working case reaches — the pool
-// itself grants a service install 90s and its window 120s, but a launch has no
-// window on screen yet and holding one back that long reads as a hang. Past
-// this, a launch with something to open falls back to what it did before the
-// wait; the resume, which needs no window, does not (see below).
+// before its own project opens. Two to four seconds on a Mac, but a Windows PC
+// often needs 20 to 60 and has needed minutes. Past this the launch opens
+// nothing itself: its windows are on screen already and open their front tab
+// when the service answers. The resume waits as long as it takes (see below).
 const POST_UPDATE_TRANSACTION_WAIT_MS = 30_000;
 
 const dispatchOrQueueAppNavigationRequest = (request: AppNavigationRequest): void => {
@@ -2200,6 +2202,14 @@ const normalizeExistingAbsoluteOpenFileArg = (arg: unknown): string | null => {
     return stat.isFile() || stat.isDirectory() ? normalized : null;
   } catch {
     return null;
+  }
+};
+
+const isExistingFile = (filePath: string): boolean => {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
   }
 };
 
@@ -2663,6 +2673,9 @@ app.whenReady().then(async () => {
     }
     writeGlobalState(globalStatePath, { ...current, mainWindow });
   };
+  /** A folder with DAEX's database and no `.git` of its own was a project: a repository around it is another one. */
+  const projectLostItsOwnGit = (root: string): boolean =>
+    !fs.existsSync(path.join(root, ".git")) && fs.existsSync(path.join(currentProjectAdeDir(root), "ade.db"));
   const readLocalRecentProjects = (): RecentProject[] =>
     (readGlobalState(globalStatePath).recentProjects ?? [])
       .filter((entry) => !entry.remote);
@@ -2801,13 +2814,25 @@ app.whenReady().then(async () => {
   const packagedChannel = normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL);
 
   const envRoot = process.env.ADE_PROJECT_ROOT;
+  // The first window opens the project of what this launch was asked for. A
+  // folder is done with that; a file, or a folder inside a project, still has
+  // to show there, once that window is up.
+  // A lane's folder, and one inside it, read as their project's root here.
+  const isProjectFolderRequest = (filePath: string): boolean => {
+    const root = normalizeProjectPath(filePath);
+    return isLikelyRepoRoot(root) && sameFolder(filePath, root);
+  };
+  const projectRootAround = (filePath: string): string | null => {
+    for (let folder = normalizeProjectPath(filePath); ; folder = path.dirname(folder)) {
+      if (isLikelyRepoRoot(folder)) return normalizeProjectPath(folder);
+      if (path.dirname(folder) === folder) return null;
+    }
+  };
   const pendingStartupProjectRoot =
-    pendingProjectOpenFiles
-      .map((filePath) => normalizeProjectPath(filePath))
-      .find((filePath) => isLikelyRepoRoot(filePath)) ?? null;
+    pendingProjectOpenFiles.map(projectRootAround).find((root) => root != null) ?? null;
   if (pendingStartupProjectRoot) {
     pendingProjectOpenFiles = pendingProjectOpenFiles.filter(
-      (filePath) => normalizeProjectPath(filePath) !== pendingStartupProjectRoot,
+      (filePath) => !(isProjectFolderRequest(filePath) && normalizeProjectPath(filePath) === pendingStartupProjectRoot),
     );
   }
   const startupProject = resolveStartupProject({
@@ -3395,6 +3420,8 @@ app.whenReady().then(async () => {
     windowKnownLocalProjectRoots.set(windowId, roots);
   };
   const windowPendingProjectRoots = new Map<number, Map<string, number>>();
+  /** The folder a window was opened for, until it binds or can't open: asked for again, it belongs to that window. */
+  const windowAwaitedProjectRoot = new Map<number, string>();
   const windowProjectBindings = new Map<number, RemoteOpenProjectBinding>();
   /**
    * The window session of the quick prompt pop-up, and of each popped-out chat
@@ -3498,7 +3525,8 @@ app.whenReady().then(async () => {
     getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
     resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
     getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
-    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    isTemporaryAccountError: isTransientAccountTokenError,
+    getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger,
   });
 
@@ -3539,7 +3567,7 @@ app.whenReady().then(async () => {
   const mobileMetadata = createAccountProjectMetadata({
     adeDir: machineAdeLayout.adeDir,
     userId: readAccountOwnerId,
-    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
     token: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getAccessToken(),
     warn: (event) => localRuntimeLogger.warn(event),
   });
@@ -3600,7 +3628,7 @@ app.whenReady().then(async () => {
   const reportFirstAgentRun = createFirstAgentRunReporter({
     analyticsEnabled: () => productAnalyticsService.getStatus().enabled,
     account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
-    baseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    baseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger: getMachineMainLogger(),
   });
   if (bootHandle) {
@@ -3669,7 +3697,7 @@ app.whenReady().then(async () => {
   // records the day once (no I/O for any later focus that day).
   const surveyCloudCredentials = cloudAccessDepsFor({
     account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger: localRuntimeLogger,
     onDirectoryUnavailable: (error) => localRuntimeLogger.warn("product_surveys.reward_directory_unavailable", { error: error instanceof Error ? error.name : "unknown" }),
     tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
@@ -4308,6 +4336,7 @@ app.whenReady().then(async () => {
     const previousRemoteBinding =
       windowId != null ? (windowProjectBindings.get(windowId) ?? null) : null;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, normalizedRoot);
       windowProjectBindings.delete(windowId);
       if (normalizedRoot) {
@@ -4871,7 +4900,7 @@ app.whenReady().then(async () => {
   // The launch half of an install holds the pool in an update window until it
   // finishes, and nothing connects while that window is open. Launch work that
   // has to reach a runtime waits on this. Null on every launch that is not
-  // landing an install.
+  // landing an install, and again once the install finished or failed.
   let postUpdateTransactionDone: Promise<void> | null = null;
 
   // Startup work can begin before the first window exists. Remember the current
@@ -5144,7 +5173,7 @@ app.whenReady().then(async () => {
   const resolveTrafficCopDirectoryBaseUrl = (): string | null => {
     try {
       return normalizeTrafficCopBaseUrl(
-        getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+        getSharedAccountDirectoryBaseUrl(),
       );
     } catch {
       return null;
@@ -5614,7 +5643,7 @@ app.whenReady().then(async () => {
       ? getSignedInAccountAccessToken(accountAuthServiceForOwnerId)
       : Promise.resolve(null),
     getAccountOwnerId: () => readAccountOwnerId(),
-    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    resolveUploadBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
       const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
@@ -5700,7 +5729,7 @@ app.whenReady().then(async () => {
     logger: localRuntimeLogger,
     connectionPool: localRuntimePool,
     openProjectDataProblem: (projectRoot) => openProjectDataWatch.problem(normalizeProjectRoot(projectRoot)),
-    isGitRepository: hasGitEntryAbove,
+    isGitRepository: (root) => hasGitEntryAbove(root) && !projectLostItsOwnGit(root),
     closeProject: async (projectRoot) => {
       await closeProjectByPath(projectRoot);
       // After the close, so a tick that was already running cannot put the
@@ -5996,6 +6025,7 @@ app.whenReady().then(async () => {
       .finally(() => {
         showStartupStep(null);
         localRuntimePool.endUpdateWindow("post_update_transaction");
+        postUpdateTransactionDone = null;
       });
   }
 
@@ -6199,11 +6229,10 @@ app.whenReady().then(async () => {
     await primeTrackedDataFiles(projectRoot);
     const adePaths = ensureAdeDirs(projectRoot);
     const logger = createFileLogger(path.join(adePaths.logsDir, "main.jsonl"));
-    registerAccountConfigProjectRoot(projectRoot);
-    const accountAuthService = getSharedAccountAuthService({
-      projectRoots: () => [projectRoot],
-      logger,
-    });
+    // Before the database opens: an older DAEX's settings come over only when
+    // the database already names this folder.
+    const settingsDir = openLocalProjectHome(projectRoot, logger);
+    const accountAuthService = getSharedAccountAuthService({ logger });
     initApiKeyStore(projectRoot, {
       credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
       getAccountVault: () => accountVaultBridge,
@@ -6574,7 +6603,7 @@ app.whenReady().then(async () => {
     const diffService = createDiffService({ laneService });
     const projectConfigService = createProjectConfigService({
       projectRoot,
-      adeDir: adePaths.adeDir,
+      settingsDir,
       projectId,
       db,
       logger,
@@ -6598,18 +6627,16 @@ app.whenReady().then(async () => {
       // shared config, so the executor gets the same trust gate test suites use.
     });
 
-    // The in-process host has no account store: new-lane settings stay in a
-    // file in this project's `.ade` folder (the brain files them under the
-    // account).
+    // The in-process host has no account store: new-lane settings stay in this
+    // project's folder in DAEX's home (the brain files them under the account).
     const newLaneSettings = createProjectNewLaneSettings({
       projectRoot,
-      adeDir: adePaths.adeDir,
+      settingsDir,
       projectConfigService,
       logger,
       readOriginUrl: () => readGitOriginUrl(projectRoot),
     });
     const laneTemplateService = createLaneTemplateService({
-      projectConfigService,
       logger,
       newLaneSettings,
     });
@@ -6766,7 +6793,7 @@ app.whenReady().then(async () => {
       getAccountVault: () => accountVaultBridge,
       getAccountUserId: () => accountAuthService.getStatus().userId,
       // The account's GitHub App sign-in (`account_app`), served by the account directory.
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       resolveAccountProjectId: (daexSlug) => {
         const uid = accountAuthService.getStatus().userId;
         if (!uid) return null;
@@ -6837,7 +6864,7 @@ app.whenReady().then(async () => {
       },
       openExternal: openExternalUrl,
       uploadHostedProofFile: async (filePath, contentType) => {
-        const baseUrl = getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir })?.trim() || "";
+        const baseUrl = getSharedAccountDirectoryBaseUrl()?.trim() || "";
         if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
         const { uploadHostedPrProofFile } = await import("./services/prs/prBodyProofStaging");
         return await uploadHostedPrProofFile(filePath, contentType, {
@@ -7177,7 +7204,7 @@ app.whenReady().then(async () => {
     });
 
     const automationSecretService = createAutomationSecretService({
-      adeDir: adePaths.adeDir,
+      settingsDir,
       logger,
     });
     githubRelaySecretService = automationSecretService;
@@ -7281,23 +7308,22 @@ app.whenReady().then(async () => {
     // ADE Free Models: one relay for every in-process project runtime.
     const { freeModelsRelayDepsFor, processFreeModelsRelay } = await import("./services/freeModels/freeModelsRelay");
     const agentChatService = createAgentChatService({
+      projectHomeDir: settingsDir,
       listActivePrWatches: () => prService.chatWatchStore.activeBySession(),
       museQuota,
       freeModelsRelay: processFreeModelsRelay(() => freeModelsRelayDepsFor({
         account: () => accountAuthService,
-        baseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null,
+        baseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
         logger,
       })),
       // One value per machine (in-process runtimes in dev share this machine's).
       readContinueAfterRestart: () => resolveContinueAfterRestart(),
       // A lane a batch move imported here gets the same setup a new lane
       // does: the default lane template, else the project's lane env config.
-      runCrossMachineLaneSetup: async (laneId) => {
-        await runDefaultLaneEnvironmentSetup(
-          { laneService, projectConfigService, portAllocationService, laneEnvironmentService, laneTemplateService },
-          laneId,
-        );
-      },
+      runCrossMachineLaneSetup: (laneId) => runDefaultLaneEnvironmentSetup(
+        { laneService, projectConfigService, portAllocationService, laneEnvironmentService, laneTemplateService },
+        laneId,
+      ),
       // This host's account machine key, so a scheduled send that names a
       // machine can be matched to it. Resolved lazily and defensively: the
       // bridge may not exist yet at construction time, and a null simply means
@@ -8724,9 +8750,8 @@ app.whenReady().then(async () => {
 
     const configReloadService = createConfigReloadService({
       paths: {
-        sharedPath: adeProjectService.paths.sharedConfigPath,
-        localPath: adeProjectService.paths.localConfigPath,
-        secretPath: adeProjectService.paths.secretConfigPath,
+        localPath: path.join(settingsDir, "local.yaml"),
+        secretPath: path.join(settingsDir, "local.secret.yaml"),
       },
       projectConfigService,
       adeProjectService,
@@ -9427,7 +9452,7 @@ app.whenReady().then(async () => {
       getAccountAccessToken: (options?: Parameters<typeof getSignedInAccountAccessToken>[1]) =>
         getSignedInAccountAccessToken(dormantAccountAuthService, options),
       getAccountUserId: () => dormantAccountAuthService.getStatus().userId,
-      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+      getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       resolveAccountProjectId: (daexSlug) => {
         const uid = dormantAccountAuthService.getStatus().userId;
         return daexSlug && uid
@@ -10248,7 +10273,10 @@ app.whenReady().then(async () => {
         laneCount = 0;
       }
     }
-    let repositoryIdentity = mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl);
+    let repositoryIdentity = checkoutRepositoryIdentity(
+      ctx.project.rootPath,
+      gitOriginUrl ?? recent?.summary.gitOriginUrl ?? readGitOriginUrl(ctx.project.rootPath),
+    );
     if (!repositoryIdentity.repoOwner || !repositoryIdentity.repoName) {
       try {
         const remote = await ctx.githubService.getRemoteStatus();
@@ -10259,7 +10287,7 @@ app.whenReady().then(async () => {
           };
         }
       } catch {
-        // Repository identity is optional. Keep the paired null fallback so a
+        // Repository identity is optional. Keep what the config said, so a
         // client never guesses ownership from the project display name.
       }
     }
@@ -10287,7 +10315,7 @@ app.whenReady().then(async () => {
       id: recent.projectId ?? `root:${normalizedRoot}`,
       displayName: recent.summary.displayName,
       rootPath: recent.summary.rootPath,
-      ...mobileProjectRepositoryIdentityFromGitOrigin(gitOriginUrl),
+      ...checkoutRepositoryIdentity(recent.summary.rootPath, gitOriginUrl),
       defaultBaseRef: recent.defaultBaseRef,
       lastOpenedAt: recent.summary.lastOpenedAt,
       ...mobileProjectMetadata(recent.summary.rootPath),
@@ -10324,9 +10352,8 @@ app.whenReady().then(async () => {
     );
     // Do not start or repair the machine runtime just to decorate a desktop
     // fallback catalog. When it is already connected, its registry is the
-    // canonical and cheap source of git origins; otherwise current hosts send
-    // paired null coordinates and mobile treats repository-scoped links as
-    // unverified instead of guessing from a same-named folder.
+    // canonical and cheap source of git origins; otherwise each project's own
+    // Git config names it.
     const runtimeProjects = localRuntimePool.getStatus().connectionState === "connected"
       ? await localRuntimePool.projects().catch(() => [])
       : [];
@@ -10339,7 +10366,7 @@ app.whenReady().then(async () => {
       const root = normalizeProjectRoot(recent.summary.rootPath);
       byRoot.set(
         root,
-        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl),
+        mobileProjectSummaryForRecent(recent, runtimeProjectByRoot.get(root)?.gitOriginUrl ?? recent.summary.gitOriginUrl),
       );
     }
     const contextSummaries = await Promise.all(
@@ -10862,7 +10889,7 @@ app.whenReady().then(async () => {
   };
 
   /**
-   * A project folder that is gone, or that is no longer a Git repository, is
+   * A project folder that is gone, or that has no Git repository, is
    * a typed failure, so the window shows the recovery screen and not git's
    * own words ("not a git repository"). Asked before git reads the folder.
    * ADE never creates the folder again here.
@@ -10880,8 +10907,8 @@ app.whenReady().then(async () => {
 
   /**
    * git's "not a repository" for a folder that holds ADE's data: a project
-   * whose `.git` folder was moved or deleted, not a plain folder the person
-   * just picked.
+   * whose `.git` folder was moved or deleted, or a plain folder ADE once
+   * wrote its data into. Nothing tells the two apart, so the words fit both.
    */
   const projectNotGitRepositoryError = (root: string, error: unknown): unknown => {
     if (expectedErrorKind(error) !== "user") return error;
@@ -10890,15 +10917,16 @@ app.whenReady().then(async () => {
     const customAdeHome = process.env.ADE_HOME?.trim();
     if (pathsEqual(root, os.homedir()) || (customAdeHome && pathsEqual(adeData, customAdeHome))) return error;
     if (!fs.existsSync(adeData) || hasGitEntryAbove(root)) return error;
-    return markExpected(
-      codedError(`The project folder ${root} is no longer a Git repository. Its .git folder isn't there.`, "project_not_git_repository"),
-      "user",
-    );
+    return noGitInProjectError(root);
   };
+  const noGitInProjectError = (root: string): Error => markExpected(
+    codedError(`The project folder ${root} has no Git repository. There is no .git folder in it.`, "project_not_git_repository"),
+    "user",
+  );
 
   const switchProjectFromDialog = async (
     selectedPath: string,
-    options: { trustGitOwnership?: boolean; webContentsId?: number | null } = {},
+    options: { trustGitOwnership?: boolean; webContentsId?: number | null; savedProject?: boolean } = {},
   ): Promise<ProjectInfo> => {
     const startedAt = Date.now();
     const windowId = currentIpcWindowId();
@@ -10983,6 +11011,12 @@ app.whenReady().then(async () => {
       }
       const reusesOpenRoot = knownOpenRoot && isLikelyRepoRoot(openRoot);
       if (!reusesOpenRoot) assertProjectFolderOpenable(openRoot);
+      // A saved project: git would answer with the repository around it. A
+      // folder the person picks may be meant as a part of that repository.
+      if (options.savedProject && !reusesOpenRoot && projectLostItsOwnGit(openRoot)) {
+        attemptedProjectRoots.record(openRoot);
+        throw noGitInProjectError(openRoot);
+      }
       repoRoot = reusesOpenRoot ? openRoot : normalizeProjectRoot(
         await resolveRepoRootForUserOpen(
           selectedPath,
@@ -11147,6 +11181,13 @@ app.whenReady().then(async () => {
       startupRecovery?.noteProjectOpened();
       return ctx.project;
     } catch (error) {
+      if (isRuntimeUpdateInProgressError(error)) {
+        // Refused, not failed: the window's update notice opens it again when
+        // the service answers.
+        projectOpenLogger.info("project.open.refused_during_update", { selectedPath, repoRoot, durationMs: Date.now() - startedAt });
+        throw error;
+      }
+      if (windowId != null) windowAwaitedProjectRoot.delete(windowId);
       const failedRoot = repoRoot ?? normalizeProjectRoot(selectedPath);
       startupRecovery?.noteProjectOpenFailure({ projectRoot: failedRoot, label: path.basename(failedRoot), error });
       projectOpenLogger.error("project.open.failed", {
@@ -12369,7 +12410,7 @@ app.whenReady().then(async () => {
     platform: process.platform,
     arch: process.arch,
     autoUpdate: autoUpdateService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAuthContext: getTrafficCopAuthContext,
     logger: updateLogger,
   });
@@ -12526,6 +12567,7 @@ app.whenReady().then(async () => {
       windowProjectTabRoots.delete(win.id);
       windowKnownLocalProjectRoots.delete(win.id);
       windowPendingProjectRoots.delete(win.id);
+      windowAwaitedProjectRoot.delete(win.id);
       windowProjectBindings.delete(win.id);
       // The saved strip stays: closing the last window is how a person quits.
       windowRepositoryTabs.delete(win.id);
@@ -12648,6 +12690,7 @@ app.whenReady().then(async () => {
       onCreated: (createdWindow) => {
         attachWheelZoom(createdWindow);
         registerWindowSession(createdWindow, prewarmedLocalRoot, restoredRemoteBinding);
+        if (normalizedRequestedLocal && !prewarmedLocalRoot) windowAwaitedProjectRoot.set(createdWindow.id, normalizedRequestedLocal);
         if (args.localTabRoots && args.localTabRoots.length > 0) {
           const authorizedRoots = new Set<string>(prewarmedLocalRoot ? [prewarmedLocalRoot] : []);
           for (const root of args.localTabRoots) {
@@ -12699,11 +12742,31 @@ app.whenReady().then(async () => {
     return getWindowSession(win.id);
   };
 
+  // An update still replacing the background service refuses every open, and
+  // nothing asks again for a folder, file or link that arrived meanwhile. It
+  // waits until the update is done or the pool stops refusing; each restart
+  // attempt makes the pool refuse for longer. An update of the service alone
+  // (another computer pressed "Update & restart") has no promise to wait for:
+  // it ends when the service answers. False when DAEX quits first.
+  const untilUpdateLetsOpen = async (): Promise<boolean> => {
+    while (!shutdownRequested) {
+      const refusedForMs = localRuntimePool.updateWindowRemainingMs();
+      if (refusedForMs <= 0) break;
+      if (!postUpdateTransactionDone && !(await localRuntimePool.refusesForUpdate())) break;
+      // The refusal can end early (a brain update's status file): ask again.
+      await settledWithin(postUpdateTransactionDone ?? new Promise<void>(() => {}), Math.min(refusedForMs, 2_000), undefined);
+    }
+    return !shutdownRequested;
+  };
+
   const deliverAppNavigationToProject = async (
     targetProjectRoot: string,
     request: AppNavigationRequest,
   ): Promise<{ ok: true; windowId: number } | { ok: false; message: string }> => {
     const normalizedRoot = normalizeProjectRoot(targetProjectRoot);
+    if (!projectContexts.has(normalizedRoot) && !(await untilUpdateLetsOpen())) {
+      return { ok: false, message: `${BRAND.NAME} is quitting.` };
+    }
     const candidateWindows = adeWindows().filter(
       (win) => !win.isDestroyed(),
     );
@@ -12712,7 +12775,9 @@ app.whenReady().then(async () => {
       candidateWindows.map((win) => ({
         id: win.id,
         activeProjectRoot: windowProjectRoots.get(win.id) ?? null,
-        openProjectRoots: windowProjectTabRoots.get(win.id) ?? new Set<string>(),
+        openProjectRoots: windowAwaitedProjectRoot.get(win.id) === normalizedRoot
+          ? new Set([normalizedRoot])
+          : windowProjectTabRoots.get(win.id) ?? new Set<string>(),
       })),
     );
 
@@ -12720,10 +12785,15 @@ app.whenReady().then(async () => {
       ? candidateWindows.find((win) => win.id === selection.windowId) ?? null
       : null;
     if (targetWindow && selection?.activateProjectRoot) {
-      bindWindowToProject(targetWindow.id, normalizedRoot, {
-        emit: true,
-        foreground: true,
-      });
+      if (projectContexts.has(normalizedRoot)) {
+        bindWindowToProject(targetWindow.id, normalizedRoot, {
+          emit: true,
+          foreground: true,
+        });
+      } else {
+        // A saved tab nothing opened yet: binding alone would show no project.
+        await ipcWindowScope.run(targetWindow.id, () => switchProjectFromDialog(normalizedRoot));
+      }
     }
     if (!targetWindow) {
       const opened = await openAdeWindow({ projectRoot: normalizedRoot });
@@ -12981,8 +13051,9 @@ app.whenReady().then(async () => {
         error: error instanceof Error ? error.message : String(error),
       });
       // Why it didn't open, as a notice in a window: never a dialog that
-      // holds the whole app until it is closed. With no window, one opens.
-      if (ownership) {
+      // holds the whole app until it is closed. With no window, one opens,
+      // but never while DAEX quits.
+      if (ownership && !shutdownRequested) {
         const copy = ownerNavigationFailureCopy(error);
         // A cause the person settles (a computer they deleted) is not DAEX's to hear about.
         void sendLinkNotice(linkNoticeWindow(), { ...copy, expected: expectedErrorKind(error) === "user" }).catch(() => {});
@@ -12992,37 +13063,31 @@ app.whenReady().then(async () => {
 
   const openProjectRootFromFileRequest = async (projectRoot: string): Promise<void> => {
     const normalizedRoot = normalizeProjectRoot(projectRoot);
-    const existing = BrowserWindow.getAllWindows()
-      .find((win) => !win.isDestroyed() && windowProjectRoots.get(win.id) === normalizedRoot) ?? null;
-    if (existing) {
+    const showExisting = (): boolean => {
+      const existing = BrowserWindow.getAllWindows().find((win) => !win.isDestroyed()
+        && (windowProjectRoots.get(win.id) === normalizedRoot || windowAwaitedProjectRoot.get(win.id) === normalizedRoot));
+      if (!existing) return false;
       if (existing.isMinimized()) existing.restore();
       existing.show();
       existing.focus();
-      return;
-    }
+      return true;
+    };
+    if (showExisting() || !(await untilUpdateLetsOpen()) || showExisting()) return;
     await openAdeWindow({ projectRoot: normalizedRoot });
   };
 
-  const repoRootSearchPathForOpenFileRequest = (filePath: string): string => {
-    try {
-      return fs.statSync(filePath).isFile() ? path.dirname(filePath) : filePath;
-    } catch {
-      return filePath;
-    }
-  };
-
   const openProjectFileRequest = async (filePath: string): Promise<void> => {
-    const projectRoot = normalizeProjectPath(filePath);
-    if (isLikelyRepoRoot(projectRoot)) {
-      await openProjectRootFromFileRequest(projectRoot);
+    if (isProjectFolderRequest(filePath)) {
+      await openProjectRootFromFileRequest(normalizeProjectPath(filePath));
       return;
     }
 
     try {
-      const repoRoot = normalizeProjectRoot(await resolveRepoRoot(repoRootSearchPathForOpenFileRequest(filePath)));
+      // A lane's folder counts as its project's.
+      const repoRoot = normalizeProjectPath(await resolveRepoRoot(isExistingFile(filePath) ? path.dirname(filePath) : filePath));
       if (isLikelyRepoRoot(repoRoot)) {
         await deliverAppNavigationToProject(repoRoot, {
-          target: { kind: "files-external", path: filePath },
+          target: { kind: "files-external", path: filePath, inProject: true },
           source: "desktop",
         });
         return;
@@ -13041,21 +13106,8 @@ app.whenReady().then(async () => {
   // Windows: wait for the DPAPI decrypt started at the top of `whenReady()`
   // (already overlapped with service setup) so the account read below finds the
   // key cached instead of falling back to a blocking synchronous PowerShell
-  // child. Open-file requests that arrive while this waits queue in
-  // `pendingProjectOpenFiles`, because `handleProjectOpenFile` is set after it.
+  // child.
   if (accountKeyPrewarm) await accountKeyPrewarm;
-  handleProjectOpenFile = (filePath) => {
-    void openProjectFileRequest(filePath).catch((error) => {
-      getActiveContext().logger.warn("project.open_file_request_failed", {
-        filePath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  };
-
-  for (const filePath of pendingProjectOpenFiles.splice(0)) {
-    handleProjectOpenFile(filePath);
-  }
 
   const projectTabDrag = createProjectTabDragService({
     sanitizeBinding: sanitizeRendererProjectBinding,
@@ -13970,7 +14022,7 @@ app.whenReady().then(async () => {
   // no machine pin (see registerGithubAccountAppIpc).
   const accountGithubAppClient = registerGithubAccountAppIpc({
     credentialStore: createDesktopCredentialStore(machineAdeLayout.secretsDir),
-    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }) || null,
+    getDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
     getAccountAccessToken: (options) => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     }), options),
@@ -13996,7 +14048,7 @@ app.whenReady().then(async () => {
       serviceName: "Spotify",
       logger: getMachineMainLogger(),
     }),
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     getAccountToken: () => getSignedInAccountAccessToken(getSharedAccountAuthService({
       secretsDir: machineAdeLayout.secretsDir,
     })),
@@ -14283,6 +14335,8 @@ app.whenReady().then(async () => {
   // session waits on `startupProjectOpen`), so there is no welcome-screen
   // flash, and no launch without a window while a project opens.
   const opensProjectsAtLaunch = shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume;
+  // The project this launch was asked for, once it is open.
+  let startupProjectOpenedRoot: string | null = null;
   const openLaunchProjects = async (): Promise<void> => {
     // The post-update transaction refuses every project while its update window is
     // open: opened during it, a project comes back as "ADE is applying an update"
@@ -14290,30 +14344,29 @@ app.whenReady().then(async () => {
     // resume with no project to ask — which is how a checked "resume chats" box
     // disappears without a trace. Only a launch that reaches a project waits; the
     // machine the transaction owns past the wait is one this launch cannot fix.
+    let transactionFinished = true;
     if (postUpdateTransactionDone && (shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume)) {
-      const transactionFinished = await settledWithin(
+      transactionFinished = await settledWithin(
         postUpdateTransactionDone.then(() => true),
         POST_UPDATE_TRANSACTION_WAIT_MS,
         false,
       );
       if (!transactionFinished) {
-        // An install slower than the wait. Everything below opens a project and
-        // will be refused by the pool's still-open window, so this launch falls
-        // back to what it did before the wait — the tabs the renderer restores
-        // itself, and a project to open by hand — rather than holding the
-        // window on its splash for as long as that install takes. The resume is
-        // not part of that fallback: it opens no project, so it is still armed
-        // below, the moment the transaction lets the pool go.
+        // An install slower than the wait. The pool would refuse every open
+        // below, so this launch opens nothing: its window was released with its
+        // tabs (`bindLaunchWindow`), says "Finishing the update" and opens the
+        // one in front when the service answers. The resume opens no project, so
+        // it is still armed below, the moment the transaction lets the pool go.
         updateLogger.warn("autoUpdate.post_update_transaction_wait_timeout", {
           waitMs: POST_UPDATE_TRANSACTION_WAIT_MS,
         });
       }
     }
 
-    if (shouldOpenStartupProject && startupProject.rootPath) {
+    if (transactionFinished && shouldOpenStartupProject && startupProject.rootPath) {
       try {
         showStartupStep({ kind: "project" });
-        await switchProjectFromDialog(startupProject.rootPath);
+        startupProjectOpenedRoot = normalizeProjectRoot((await switchProjectFromDialog(startupProject.rootPath)).rootPath);
       } catch (error) {
         // The window asks for this once it loads and shows the recovery
         // screen, instead of a bare welcome screen with no word of why.
@@ -14325,7 +14378,7 @@ app.whenReady().then(async () => {
       }
     }
 
-    if (warmsUpdateWorkspaceLocalRoots) {
+    if (transactionFinished && warmsUpdateWorkspaceLocalRoots) {
       const warmOrder = [
         ...updateWorkspaceRestore.localRoots.filter((root) => !pathsEqual(root, updateWorkspaceRestore.activeLocalRoot)),
         ...(updateWorkspaceRestore.activeLocalRoot ? [updateWorkspaceRestore.activeLocalRoot] : []),
@@ -14333,9 +14386,9 @@ app.whenReady().then(async () => {
       for (const [index, root] of warmOrder.entries()) {
         showStartupStep({ kind: "restore", current: index + 1, total: warmOrder.length });
         try {
-          await switchProjectFromDialog(root);
+          await switchProjectFromDialog(root, { savedProject: true });
         } catch {
-          // A checkout that is gone stays off the restored tab strip.
+          // Its window opens the one in front itself, and says why it can't.
         }
       }
     }
@@ -14441,7 +14494,11 @@ app.whenReady().then(async () => {
     });
   }
   // Binds the first window to what the launch opened, as it was bound when it
-  // was created after the opens.
+  // was created after the opens. No other project stands in for the one in
+  // front: when that one is not open (the splash ended first, an update kept it
+  // waiting, its drive is gone), each window opens its own front tab. It joins an
+  // open already on its way, waits out an update with a notice, and says why a
+  // project can't open.
   const bindLaunchWindow = (): void => {
     const primaryLocalCandidates = primaryRestoredWindow?.localRoots ?? [];
     const restoredLocalRoots = primaryLocalCandidates.filter((root) => projectForRoot(root) != null);
@@ -14450,13 +14507,9 @@ app.whenReady().then(async () => {
     // Leaving `restoredActiveRoot` null for an active cloud tab or Home lets
     // TopBar activate the cloud tab (or stay on Home) from `repositoryTabs`.
     const primaryActiveLocal = primaryRestoredWindow?.activeLocalRoot ?? null;
-    const restoredActiveRoot = primaryActiveRemote
+    const restoredActiveRoot = primaryActiveRemote || !primaryActiveLocal
       ? null
-      : (
-          primaryActiveLocal
-            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? restoredLocalRoots[0] ?? null)
-            : null
-        );
+      : restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? null;
     const remoteBinding = shouldOpenStartupProject
       ? null
       : restoresUpdateWorkspace
@@ -14464,7 +14517,7 @@ app.whenReady().then(async () => {
         : (restoredLocalRoots.length > 0 ? null : savedRemoteProjectBinding);
     const windowProjectRoot = remoteBinding
       ? null
-      : shouldOpenStartupProject ? activeProjectRoot : restoredActiveRoot;
+      : shouldOpenStartupProject ? startupProjectOpenedRoot : restoredActiveRoot;
     if (initialWindow.isDestroyed()) return;
     assignWindowSession(initialWindow.id, windowProjectRoot, remoteBinding);
     if (restoredLocalRoots.length > 0) {
@@ -14472,6 +14525,18 @@ app.whenReady().then(async () => {
     }
     if (primaryRestoredWindow?.repositoryTabs && primaryRestoredWindow.repositoryTabs.tabs.length > 0) {
       windowRestoreRepositoryTabs.set(initialWindow.id, primaryRestoredWindow.repositoryTabs);
+    }
+    // The folder this launch was asked for, else the one that was in front last
+    // time. An older build's saved state has only folders and no strip, so its
+    // other folders get their tabs here too.
+    const frontRoot = shouldOpenStartupProject ? startupProject.rootPath : primaryActiveLocal;
+    if (!windowProjectRoot && frontRoot) {
+      let strip = windowRestoreRepositoryTabs.get(initialWindow.id) ?? null;
+      for (const root of [...primaryLocalCandidates, frontRoot]) {
+        strip = repositoryTabsWithFolderInFront(strip, normalizeProjectRoot(root));
+      }
+      if (strip) windowRestoreRepositoryTabs.set(initialWindow.id, strip);
+      windowAwaitedProjectRoot.set(initialWindow.id, normalizeProjectRoot(frontRoot));
     }
     // The opens made their project the foreground one already; this only
     // matters when another window's focus moved it meanwhile.
@@ -14483,24 +14548,10 @@ app.whenReady().then(async () => {
     try {
       // Bounded: a project open that hangs (an unreachable mount, a brain that
       // stopped answering) must not hold the window on its splash. Past the
-      // wait the window binds what has opened and the open finishes on its own.
-      const opened = await settledWithin(
-        startupProjectOpenTask.then(() => true),
-        STARTUP_PROJECT_WINDOW_WAIT_MS,
-        false,
-      );
-      if (!opened) {
+      // wait the window binds what has opened and opens its front tab itself.
+      const settled = await settledWithin(startupProjectOpenTask.then(() => true), STARTUP_PROJECT_WINDOW_WAIT_MS, false);
+      if (!settled) {
         getActiveContext().logger.warn("startup.project_open_wait_exceeded", { waitMs: STARTUP_PROJECT_WINDOW_WAIT_MS });
-        // The window answered without the project; give it the project once
-        // the open lands, unless the user picked something meanwhile.
-        void startupProjectOpenTask?.then(() => {
-          if (initialWindow.isDestroyed() || windowProjectRoots.get(initialWindow.id) || !activeProjectRoot) return;
-          bindWindowToProject(initialWindow.id, activeProjectRoot, { emit: true, foreground: false });
-        }).catch((error: unknown) => {
-          getActiveContext().logger.warn("startup.project_open_late_bind_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
       }
       bindLaunchWindow();
     } finally {
@@ -14519,13 +14570,9 @@ app.whenReady().then(async () => {
         const secondaryLocalRoots = secondary.localRoots.filter((root) => projectForRoot(root) != null);
         // Only bind a local project when the saved active tab was itself local,
         // leaving active cloud tabs or Home to `repositoryTabs`.
-        const secondaryActiveLocal = secondary.activeRemoteBinding
+        const secondaryActiveLocal = secondary.activeRemoteBinding || !secondary.activeLocalRoot
           ? null
-          : (
-              secondary.activeLocalRoot
-                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? secondaryLocalRoots[0] ?? null)
-                : null
-            );
+          : secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? null;
         await openAdeWindow({
           projectRoot: secondaryActiveLocal,
           remoteBinding: secondary.activeRemoteBinding,
@@ -14571,6 +14618,19 @@ app.whenReady().then(async () => {
   };
   if (pendingLinkNotice) showLinkNotice(pendingLinkNotice);
   pendingLinkNotice = null;
+  // Folders and files opened until now waited in `pendingProjectOpenFiles`: with
+  // no window up yet, each would have opened one beside the launch's own.
+  handleProjectOpenFile = (filePath) => {
+    void openProjectFileRequest(filePath).catch((error) => {
+      getActiveContext().logger.warn("project.open_file_request_failed", {
+        filePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  for (const filePath of pendingProjectOpenFiles.splice(0)) {
+    handleProjectOpenFile(filePath);
+  }
   // Compile caches of earlier builds go once the first window is up. An explicit
   // ADE_COMPILE_CACHE_DIR or NODE_COMPILE_CACHE is the caller's directory, so it is left alone.
   if (!process.env.ADE_COMPILE_CACHE_DIR?.trim() && !process.env.NODE_COMPILE_CACHE?.trim()) {

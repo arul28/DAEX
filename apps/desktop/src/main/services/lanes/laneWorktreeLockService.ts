@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { markExpected } from "../../../shared/expectedError";
+import { ownProcessStartId, writerProcessIsGone } from "../shared/lockFile";
 import { pathKey } from "../shared/pathCompare";
+import { processWide } from "../shared/processWide";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import type {
@@ -27,6 +29,8 @@ type LaneWorktreeLockRow = {
   heartbeat_at: string;
   expires_at: string;
 };
+
+type ExpiringLockRow = Pick<LaneWorktreeLockRow, "owner_kind" | "token" | "created_at" | "heartbeat_at" | "expires_at">;
 
 type AcquireLaneWorktreeLockArgs = {
   laneId: string;
@@ -134,9 +138,41 @@ export function formatLaneWorktreeLockBlocker(lock: LaneWorktreeLockInfo): LaneW
   };
 }
 
-function isExpired(row: LaneWorktreeLockRow, atMs: number): boolean {
+/** The storage locks this process holds now, by token. */
+const heldStorageTokens = processWide("laneWorktreeLock.held", () => new Set<string>());
+
+/** A storage lock's token also names the run of the process that holds it: `<token>|<pid>|<start id>`. */
+function markedStorageToken(token: string): string {
+  return `${token}|${process.pid}|${ownProcessStartId() ?? ""}`;
+}
+
+/** A holder writes its heartbeat every minute, so a gone one's lock ends one to two minutes after it stopped. */
+const GONE_HOLDER_WAIT_MS = 2 * 60_000;
+
+/**
+ * A storage lock whose process is gone (a brain killed in the middle of a
+ * delete) holds its lane only until its last heartbeat is two minutes old: a
+ * `git worktree remove` that process started runs on without it, and must end
+ * before the lane's folder is used again. A cloud computer gives the next brain
+ * the same process id, so under its own id this process goes by the locks it
+ * knows; that is a new start of the computer, which left no such child. A lock
+ * without the mark (an older build's) goes by its lease. The other kinds can
+ * outlive a restart, so they always do.
+ */
+function storageHolderIsGone(row: ExpiringLockRow, atMs: number): boolean {
+  if (row.owner_kind !== "storage_lifecycle") return false;
+  const [, pidText, startId] = row.token.split("|");
+  const pid = Number(pidText);
+  if (startId === undefined || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return !heldStorageTokens.has(row.token);
+  return atMs - Date.parse(row.heartbeat_at) >= GONE_HOLDER_WAIT_MS
+    && writerProcessIsGone({ pid, startId: startId || null, createdAtMs: Date.parse(row.created_at) });
+}
+
+/** Whether a lock no longer holds its lane: its lease ran out, or its holder is gone. */
+export function isExpiredLaneWorktreeLock(row: ExpiringLockRow, atMs: number): boolean {
   const expiresAt = Date.parse(row.expires_at);
-  return !Number.isFinite(expiresAt) || expiresAt <= atMs;
+  return !Number.isFinite(expiresAt) || expiresAt <= atMs || storageHolderIsGone(row, atMs);
 }
 
 function ownerMatches(row: LaneWorktreeLockRow, args: AcquireLaneWorktreeLockArgs): boolean {
@@ -222,13 +258,17 @@ export function createLaneWorktreeLockService({
   }
 
   function sweepExpired(): number {
-    const at = nowIso();
-    const rows = db.all<LaneWorktreeLockRow>(
-      "select * from lane_worktree_locks where expires_at <= ?",
-      [at],
-    );
+    const atMs = Date.now();
+    const rows = db.all<LaneWorktreeLockRow>("select * from lane_worktree_locks")
+      .filter((row) => isExpiredLaneWorktreeLock(row, atMs));
     if (rows.length === 0) return 0;
-    db.run("delete from lane_worktree_locks where expires_at <= ?", [at]);
+    // Only as it was read: another process may have taken the lane, or its holder renewed the lock, since.
+    for (const row of rows) {
+      db.run(
+        "delete from lane_worktree_locks where worktree_key = ? and token = ? and heartbeat_at = ?",
+        [row.worktree_key, row.token, row.heartbeat_at],
+      );
+    }
     logger?.debug?.("lane_worktree_lock.swept_expired", { count: rows.length });
     return rows.length;
   }
@@ -249,7 +289,7 @@ export function createLaneWorktreeLockService({
     db.run("begin immediate");
     try {
       const existing = getByKey(key);
-      if (existing && isExpired(existing, atMs)) {
+      if (existing && isExpiredLaneWorktreeLock(existing, atMs)) {
         db.run("delete from lane_worktree_locks where worktree_key = ?", [existing.worktree_key]);
       } else if (existing && !ownerMatches(existing, args)) {
         const blocker = formatLaneWorktreeLockBlocker(rowToLock(existing));
@@ -261,9 +301,11 @@ export function createLaneWorktreeLockService({
         db.run("delete from lane_worktree_locks where worktree_key = ?", [existing.worktree_key]);
       }
 
-      const token = existing && !isExpired(existing, atMs) && ownerMatches(existing, args)
+      const token = existing && !isExpiredLaneWorktreeLock(existing, atMs) && ownerMatches(existing, args)
         ? existing.token
-        : (args.token?.trim() || randomUUID());
+        : args.ownerKind === "storage_lifecycle"
+          ? markedStorageToken(args.token?.trim() || randomUUID())
+          : (args.token?.trim() || randomUUID());
       const lock = upsert(
         { ...args, laneId, ownerLabel },
         key,
@@ -273,6 +315,7 @@ export function createLaneWorktreeLockService({
         expiresAt,
       );
       db.run("commit");
+      if (args.ownerKind === "storage_lifecycle") heldStorageTokens.add(token);
       return { token, lock };
     } catch (error) {
       if (!(error instanceof LaneWorktreeLockedError)) {
@@ -288,7 +331,7 @@ export function createLaneWorktreeLockService({
     const row = getByToken(normalizedToken);
     if (!row) return null;
     const atMs = Date.now();
-    if (isExpired(row, atMs)) {
+    if (isExpiredLaneWorktreeLock(row, atMs)) {
       db.run("delete from lane_worktree_locks where token = ?", [normalizedToken]);
       return null;
     }
@@ -317,6 +360,7 @@ export function createLaneWorktreeLockService({
   function release(args: ReleaseLaneWorktreeLockArgs): number {
     const token = args.token?.trim();
     if (token) {
+      heldStorageTokens.delete(token);
       const count = db.get<{ count: number }>(
         "select count(1) as count from lane_worktree_locks where token = ?",
         [token],

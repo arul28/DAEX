@@ -19,7 +19,7 @@ import { createFileVersionTracker, writeFileAtomic } from "../state/durableFile"
 type SecretsByTemplate = Record<string, Record<string, string>>;
 
 export type LaneTemplateSecrets = {
-  /** The templates as the account may hold them; `account` is what it holds now. Call `keepSecrets` once the account took them. */
+  /** The templates as the store may hold them; `account` is what it holds now. Call `keepSecrets` once the account took them. */
   split(templates: LaneTemplate[], account: LaneTemplate[]): { clean: LaneTemplate[]; keepSecrets: () => void };
   /** The account's templates with this computer's secrets put back. */
   join(templates: LaneTemplate[]): LaneTemplate[];
@@ -115,10 +115,13 @@ export function createLaneTemplateSecrets(filePath: string): LaneTemplateSecrets
       });
       // Read first: a damaged file stops the save before the account changes.
       const before = readAll();
+      // The secrets of a template in neither list stay: it waits for another account.
+      const listed = new Set([...templates, ...account].map((template) => template.id));
+      const next = { ...Object.fromEntries(Object.entries(before).filter(([id]) => !listed.has(id))), ...found };
       return {
         clean,
         keepSecrets: () => {
-          if (JSON.stringify(before) !== JSON.stringify(found)) writeAll(found);
+          if (JSON.stringify(before) !== JSON.stringify(next)) writeAll(next);
         },
       };
     },

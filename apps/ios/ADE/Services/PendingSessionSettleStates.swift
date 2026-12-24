@@ -218,6 +218,11 @@ struct PendingSessionSettleStates: Equatable {
     intents.removeValue(forKey: sessionId)
   }
 
+  /// Drop whatever is in flight for a session: a newer choice went elsewhere.
+  mutating func forget(_ sessionId: String) {
+    intents.removeValue(forKey: sessionId)
+  }
+
   /// Restart one intent's window because its command has just been answered.
   ///
   /// `staleAfter` bounds the wait for the CHANGESET, not the round trip: the
@@ -327,4 +332,246 @@ struct PendingSessionSettleStates: Equatable {
     guard !intents.isEmpty else { return sessions }
     return sessions.map { apply(to: $0) }
   }
+}
+
+/// Changes the account took for a session while its own computer slept, from
+/// this phone or another device: a name, a pin, a snooze or a settle. Shown
+/// over the focused computer's rows, which are this phone's own copy, until
+/// that computer makes the change.
+///
+/// Never written to that copy: it replicates, so an old tap here would undo a
+/// newer one made on another device. An edit ends when a newer one replaces it,
+/// when the computer is back and its row says the same, or a short while after
+/// that. A row that merely moved ends nothing: a change from before the sleep
+/// can still arrive before the computer makes this one.
+struct AccountSessionEdits: Codable, Equatable {
+  enum Field: String, Codable, CaseIterable { case title, pinned, snoozedUntil, settledAt }
+
+  private struct Edit: Codable, Equatable {
+    let value: String?
+    let madeAt: Date
+    /// The account's key of the computer that has the session.
+    var machineKey: String
+    /// When that computer was back, on the monotonic clock of this launch.
+    var backAtUptime: TimeInterval?
+
+    enum CodingKeys: String, CodingKey { case value, madeAt, machineKey }
+  }
+
+  private var edits: [String: [Field: Edit]] = [:]
+  /// What the account's list said of each chat when this phone last had a live
+  /// link to its computer, so when the phone's own copy was up to date.
+  private var heard: [String: [Field: String]] = [:]
+
+  var isEmpty: Bool { edits.isEmpty }
+
+  /// Some edit's computer is back and has not answered yet.
+  var isWaitingForComputer: Bool {
+    edits.values.contains { $0.values.contains { $0.backAtUptime != nil } }
+  }
+
+  /// A tap on this phone the account took for a session of `machineKey`. The newest one wins.
+  mutating func note(_ change: CloudSessionEdit, for sessionId: String, on machineKey: String, now: Date = Date()) {
+    guard let (field, value) = Self.fieldAndValue(change, now: now) else { return }
+    edits[sessionId, default: [:]][field] = Edit(value: value, madeAt: now, machineKey: machineKey.lowercased())
+  }
+
+  /// The account's list was read again. Its rows carry the newest change of
+  /// any device, so an edit follows its row. It dates no change, but a
+  /// computer at rest makes none: what a row of the open computer
+  /// (`machineKey`) says differently since the last live link is newer than
+  /// this phone's copy (`copy`). A chat never heard over a live link has only
+  /// that copy to differ from: there a pin, snooze or settle the account has
+  /// counts. A missing one doesn't (an older DAEX saved rows without it), nor
+  /// does a name, which the two can word differently. Returns whether what
+  /// shows here changed.
+  mutating func hear(
+    _ rows: [CloudSavedChatRow],
+    openMachineKey machineKey: String,
+    live: Bool,
+    resting: Bool,
+    now: Date = Date(),
+    copy: (String) -> TerminalSessionSummary?
+  ) -> Bool {
+    let editsBefore = edits
+    let listed = Set(rows.map(\.chatId))
+    heard = heard.filter { listed.contains($0.key) }
+    for row in rows {
+      let rowMachineKey = row.machineKey.lowercased()
+      let ofOpenComputer = rowMachineKey == machineKey.lowercased()
+      guard ofOpenComputer || edits[row.chatId] != nil else { continue }
+      // A chat that moved is answered by the computer that has it now.
+      for field in Field.allCases { edits[row.chatId]?[field]?.machineKey = rowMachineKey }
+      let says = Self.values(title: row.title, pinned: row.pinned, snoozedUntil: row.snoozedUntil, settledAt: row.settledAt)
+      let before = heard[row.chatId]
+      if ofOpenComputer, live || (before == nil && resting) { heard[row.chatId] = says }
+      // The computer itself is the newest word now; the edits run out.
+      if ofOpenComputer, live { continue }
+      let changed = Field.allCases.filter { field in
+        if let edit = edits[row.chatId]?[field] { return edit.value != says[field] }
+        guard ofOpenComputer, resting else { return false }
+        guard let before else { return field != .title && says[field] != nil }
+        return before[field] != says[field]
+      }
+      guard !changed.isEmpty else { continue }
+      let copied = copy(row.chatId).map {
+        Self.values(title: $0.title, pinned: $0.pinned, snoozedUntil: $0.snoozedUntil, settledAt: $0.settledAt)
+      }
+      for field in changed where edits[row.chatId]?[field] != nil || copied == nil || copied?[field] != says[field] {
+        edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
+      }
+    }
+    return edits != editsBefore
+  }
+
+  mutating func drop(_ field: Field, for sessionId: String) {
+    guard edits[sessionId]?[field] != nil else { return }
+    edits[sessionId]?[field] = nil
+    if edits[sessionId]?.isEmpty == true { edits[sessionId] = nil }
+  }
+
+  /// `drop` taken back: the change `before` had shows again, unless another one does by now.
+  mutating func restore(_ field: Field, for sessionId: String, from before: AccountSessionEdits) {
+    guard edits[sessionId]?[field] == nil, let edit = before.edits[sessionId]?[field] else { return }
+    edits[sessionId, default: [:]][field] = edit
+  }
+
+  /// `liveMachineKey`: the open computer, whose rows these are, while it is
+  /// connected. An edit waits for its own computer only. Its time runs out for
+  /// an edit of a project that is no longer open too, or the sweep that waits
+  /// for it would never end. Returns whether an edit ended, so the caller can repaint.
+  mutating func prune(against rows: [TerminalSessionSummary], liveMachineKey: String?, uptime: TimeInterval) -> Bool {
+    var ended = false
+    for (sessionId, fields) in edits {
+      let row = rows.first { $0.id == sessionId }
+      for (field, edit) in fields {
+        let live = edit.machineKey == liveMachineKey?.lowercased()
+        let backAt = live ? edit.backAtUptime ?? (row == nil ? nil : uptime) : nil
+        let answered = row.map { Self.says(edit.value, field, $0) } ?? false
+        if let backAt, answered || uptime - backAt >= PendingSessionSettleStates.staleAfter {
+          drop(field, for: sessionId)
+          ended = true
+        } else {
+          edits[sessionId]?[field]?.backAtUptime = backAt
+        }
+      }
+    }
+    return ended
+  }
+
+  func apply(to row: TerminalSessionSummary) -> TerminalSessionSummary {
+    (edits[row.id] ?? [:]).reduce(row) { Self.applied($1.key, $1.value.value, to: $0) }
+  }
+
+  func apply(to rows: [TerminalSessionSummary]) -> [TerminalSessionSummary] {
+    guard !edits.isEmpty else { return rows }
+    return rows.map { apply(to: $0) }
+  }
+
+  static func field(of change: CloudSessionEdit) -> Field? { fieldAndValue(change, now: Date())?.0 }
+
+  private static func fieldAndValue(_ change: CloudSessionEdit, now: Date) -> (Field, String?)? {
+    switch change {
+    case .title(let title): return (.title, title)
+    case .pinned(let pinned): return (.pinned, pinned ? "1" : nil)
+    case .snoozedUntil(let until): return (.snoozedUntil, until)
+    case .settled(let settled):
+      return (.settledAt, settled ? now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)) : nil)
+    case .deleted: return nil
+    }
+  }
+
+  private static func values(title: String?, pinned: Bool, snoozedUntil: String?, settledAt: String?) -> [Field: String] {
+    var values: [Field: String] = [:]
+    values[.title] = title
+    values[.pinned] = pinned ? "1" : nil
+    values[.snoozedUntil] = snoozedUntil
+    values[.settledAt] = settledAt
+    return values
+  }
+
+  /// Whether a row already shows an edit. A settle counts by itself: the
+  /// computer stamps its own time.
+  private static func says(_ value: String?, _ field: Field, _ row: TerminalSessionSummary) -> Bool {
+    switch field {
+    case .title: return value == nil || row.title == value
+    case .pinned: return row.pinned == (value != nil)
+    case .snoozedUntil: return row.snoozedUntil == value
+    case .settledAt:
+      return (row.settledAt != nil) == (value != nil) && row.settleOverride != (value == nil ? "settled" : "active")
+    }
+  }
+
+  private static func applied(_ field: Field, _ value: String?, to row: TerminalSessionSummary) -> TerminalSessionSummary {
+    var next = row
+    switch field {
+    case .title: next.title = value ?? row.title
+    case .pinned: next.pinned = value != nil
+    case .snoozedUntil:
+      next.snoozedUntil = value
+      next.wokeAt = nil
+      next.wokeReason = nil
+    case .settledAt:
+      // As the host does it: a settle clears any pin of the state, an
+      // unsettle clears only a "settled" one.
+      next.settledAt = value
+      if value != nil || row.settleOverride == "settled" { next.settleOverride = nil }
+    }
+    return next
+  }
+
+  // MARK: Saved on this phone
+
+  private static let defaultsKey = "ade.sync.accountSessionEdits.v1"
+
+  /// The last launch's edits. One whose computer never came back goes after a month.
+  static func saved(now: Date = Date()) -> AccountSessionEdits {
+    guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+          var saved = try? JSONDecoder().decode(AccountSessionEdits.self, from: data) else { return AccountSessionEdits() }
+    saved.edits = saved.edits
+      .mapValues { $0.filter { now.timeIntervalSince($0.value.madeAt) < 30 * 24 * 3_600 } }
+      .filter { !$0.value.isEmpty }
+    return saved
+  }
+
+  func save() {
+    guard self != AccountSessionEdits(), let data = try? JSONEncoder().encode(self) else {
+      UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+      return
+    }
+    UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+  }
+}
+
+/// The order of a person's changes to one field of one session on this phone.
+/// A change takes its number at the tap. Answers can overlap: one that comes
+/// after a newer change's shows nothing.
+struct SessionEditOrder {
+  private var taken: UInt64 = 0
+  private var newest: [String: [AccountSessionEdits.Field: UInt64]] = [:]
+
+  mutating func take() -> UInt64 {
+    taken &+= 1
+    return taken
+  }
+
+  /// Whether change `number` may show now: nothing newer does. It is the newest one then.
+  mutating func shows(_ number: UInt64, _ field: AccountSessionEdits.Field, for sessionId: String) -> Bool {
+    guard number >= newest[sessionId]?[field] ?? 0 else { return false }
+    newest[sessionId, default: [:]][field] = number
+    return true
+  }
+
+  mutating func shows(_ number: UInt64, _ edit: CloudSessionEdit, for sessionId: String) -> Bool {
+    // A delete ends every other change.
+    guard let field = AccountSessionEdits.field(of: edit) else { return true }
+    return shows(number, field, for: sessionId)
+  }
+
+  func isNewest(_ number: UInt64, _ field: AccountSessionEdits.Field, for sessionId: String) -> Bool {
+    newest[sessionId]?[field] == number
+  }
+
+  /// The account changed: no change of the last one may come back.
+  mutating func forget() { newest = [:] }
 }

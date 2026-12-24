@@ -8,6 +8,10 @@ enum ScoutsSelection: Hashable {
 
 /// The Scouts page: every scout, then the chats that belong to no project
 /// (desktop's Scouts rail).
+///
+/// This part reads the app's stores, which publish many times a second, and
+/// hands the list only what it draws (`PersonalChatsInputs`): the list renders
+/// again only when one of those values changed.
 struct PersonalChatsScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -17,9 +21,9 @@ struct PersonalChatsScreen: View {
   /// The left column of a wide display's Scouts window (`ScoutsRoot`): a row
   /// shows its scout or chat in the detail column instead of pushing it.
   var isColumn = false
-  /// What is open, when a wide display's window keeps it (so it survives a
-  /// fold); nil keeps it here.
-  var shown: Binding<ScoutsSelection?>? = nil
+  /// What is open, and the list's search. The page around the list shows it:
+  /// pushed over the list, or beside it.
+  @ObservedObject var place: ScoutsPlace
   /// Back to the Hub from the Duo's Chats window; nil when the list is
   /// pushed (the ‹ then pops it).
   var onClose: (() -> Void)? = nil
@@ -27,76 +31,230 @@ struct PersonalChatsScreen: View {
   /// writes, when the app comes to the front and when a connected machine
   /// says they changed (`bots_event`); never on a timer.
   @ObservedObject private var bots = BotsStore.shared
+  @ObservedObject private var chats = PersonalChatsModel.shared
   @Environment(\.scenePhase) private var scenePhase
-  @State private var newScoutPresented = false
-  @State private var displayHasEdgeRail = false
-  /// The Scouts header's search, opened from its icon when the row is too
-  /// narrow to hold the field (a small phone, a large text size).
-  @State private var scoutSearchOpen = false
-  @FocusState private var scoutSearchFocused: Bool
-  @State private var ownSelection: ScoutsSelection?
-  /// The plain chat "Make this a scout" is open for.
-  @State private var adoptChat: PersonalChatRowEntry?
-  /// Chats made scouts: gone from the list at once, before the machine's list says so.
-  @State private var adoptedSessionIds: Set<String> = []
+  /// What the list drew last: a hidden page keeps it and reads nothing.
+  @State private var drawn = DrawnInputs()
+  @State private var steady = SteadyViewHolder<PersonalChatsList>()
   #if DEBUG
   /// The preview screens' plain chats; nil reads the machines.
   var fixtureChats: [AgentChatSessionSummary]? = nil
   /// The preview screens' machines: one computer of the person's own,
   /// focused, that can't be reached; false reads the real machines.
   var fixtureOwnComputerOff = false
-  /// The preview screens: the machine's answer to "Make this a scout"; nil makes it.
-  var fixtureAdoptRefusal: String? = nil
   #endif
-  @Environment(\.dismiss) private var dismiss
-  @State private var searchText = ""
-  @State private var loading = false
-  @State private var errorMessage: String?
-  @State private var newChatPresented = false
-  @State private var showsArchived = false
-  @State private var sessionsByMachine: [String: [AgentChatSessionSummary]] = [:]
-  /// Fleet machines whose last list read failed, by machine key, with their names.
-  @State private var failedMachineNames: [String: String] = [:]
 
-  private var primaryMachineKey: String { syncService.focusedMachineKey ?? "primary" }
-  /// Chats of the machines whose work lists (`fleetMachineListsWork`): an
-  /// offline, parked or disconnected computer's chats are not listed.
-  private var rows: [PersonalChatRowEntry] {
+  private final class DrawnInputs {
+    var value: PersonalChatsInputs?
+  }
+
+  var body: some View {
+    steady(list(currentInputs))
+      .activeTabTask(id: true) { _ in await bots.reload() }
+      .onChange(of: scenePhase) { _, phase in
+        guard phase == .active else { return }
+        Task { await bots.reload() }
+      }
+      .task(id: pollKey) {
+        guard isActive, scenePhase == .active else { return }
+        await chats.refresh(sync: syncService, fleet: machineFleet)
+        while !Task.isCancelled, !syncService.connectionState.isHostUnreachable || !machineFleet.liveMachineKeys.isEmpty {
+          try? await Task.sleep(nanoseconds: 5_000_000_000)
+          guard !Task.isCancelled else { return }
+          await chats.refresh(sync: syncService, fleet: machineFleet)
+        }
+      }
+  }
+
+  /// The reads start again when any computer comes up or goes: with none up
+  /// there is nothing to read, and they end.
+  private var pollKey: String {
+    let live = machineFleet.liveMachineKeys.joined(separator: ",")
+    return "\(isActive)|\(scenePhase == .active)|\(syncService.connectionState)|\(live)"
+  }
+
+  private func list(_ inputs: PersonalChatsInputs) -> PersonalChatsList {
+    PersonalChatsList(
+      inputs: inputs,
+      sync: syncService,
+      fleet: machineFleet,
+      place: place,
+      listState: place.list,
+      onClose: onClose
+    )
+  }
+
+  // MARK: What the list draws
+
+  private var currentInputs: PersonalChatsInputs {
+    // Hidden (another tab, the Hub over it): the page stays as it was left.
+    if !isActive, var last = drawn.value {
+      last.isColumn = isColumn
+      return last
+    }
+    let next = inputs()
+    drawn.value = next
+    return next
+  }
+
+  private func inputs() -> PersonalChatsInputs {
+    let rows = chatRows
+    let sync = syncService
+    var actions: [String: Set<PersonalChatLifecycleAction>] = [:]
+    for row in rows where actions[row.entry.machineKey ?? ""] == nil {
+      let key = row.entry.machineKey
+      actions[key ?? ""] = Set([.archive, .unarchive, .delete].filter { canPerform($0, on: key) })
+    }
+    let unreachable = focusedHostUnreachable
+    let homes = Dictionary(bots.bots.map { ($0.id, homeView($0)) }, uniquingKeysWith: { first, _ in first })
+    return PersonalChatsInputs(
+      isColumn: isColumn,
+      rows: rows,
+      // Only a column shows which row is open; a phone's list is under it.
+      selected: isColumn ? place.selection : nil,
+      homes: homes,
+      lines: Dictionary(
+        bots.bots.map { ($0.id, botRowLine($0, home: homes[$0.id] ?? BotHomeView.none)) },
+        uniquingKeysWith: { first, _ in first }
+      ),
+      legacyCtoName: legacyCtoProjectName.map { "\($0) CTO" },
+      legacyCtoAwaiting: sync.ctoAttention.isAwaitingInput,
+      canCreateChat: sync.presentsRemoteAction("personalChats.create")
+        || machineFleet.liveMachineKeys.contains { machineFleet.connection(for: $0)?.supportsAction("personalChats.create") == true },
+      actions: actions,
+      // Never for DAEX Cloud alone: only one of the person's own computers
+      // can be offline.
+      showsSavedChats: hasOwnComputer && ownComputerFocused && unreachable,
+      failedMachines: hasOwnComputer || rows.isEmpty ? chats.failedNames.values.sorted() : [],
+      // Nothing to read from is an answer too; a link that is dialing is not.
+      isReading: !chats.hasAnswered && !sync.personalChatsWereRead && (sync.presentedLink.showsLive || !unreachable || !machineFleet.liveMachineKeys.isEmpty),
+      readError: chats.readError
+    )
+  }
+
+  private var chatRows: [PersonalChatsModel.Row] {
     #if DEBUG
-    if let fixtureChats { return fixtureChats.map { PersonalChatRowEntry(summary: $0, machineKey: nil) } }
+    if let fixtureChats { return PersonalChatsModel.fixtureRows(fixtureChats, pins: bots.pins) }
     #endif
-    var result = !syncService.focusedMachineListsWork ? [] : (sessionsByMachine[primaryMachineKey] ?? syncService.personalChatSessions).map {
-      PersonalChatRowEntry(summary: $0, machineKey: syncService.focusedMachineKey)
-    }
-    for machine in machineFleet.listedMachines {
-      result += (sessionsByMachine[machine.machineKey] ?? []).map {
-        PersonalChatRowEntry(summary: $0, machineKey: machine.machineKey)
-      }
-    }
-    return result.sorted { lhs, rhs in
-      let lhsArchived = lhs.summary.archivedAt != nil
-      let rhsArchived = rhs.summary.archivedAt != nil
-      if lhsArchived != rhsArchived { return !lhsArchived }
-      let lhsAttention = lhs.summary.awaitingInput == true || lhs.summary.status == "awaiting-input"
-      let rhsAttention = rhs.summary.awaitingInput == true || rhs.summary.status == "awaiting-input"
-      if lhsAttention != rhsAttention { return lhsAttention }
-      if lhs.summary.lastActivityAt != rhs.summary.lastActivityAt {
-        return lhs.summary.lastActivityAt > rhs.summary.lastActivityAt
-      }
-      return lhs.id < rhs.id
-    }
+    let focusedKey = syncService.focusedMachineKey
+    let listedKeys = machineFleet.listedMachines.map(\.machineKey)
+    let source = PersonalChatsModel.Source(
+      accountGeneration: syncService.accountDataGeneration,
+      focusedKey: focusedKey,
+      focusedListsWork: syncService.focusedMachineListsWork,
+      focusedChats: syncService.personalChatSessions,
+      listedKeys: listedKeys,
+      accountKeys: ([focusedKey] + listedKeys).map { AccountService.shared.accountMachineKey(forFleetKey: $0) },
+      pins: bots.pins
+    )
+    return chats.rows(for: source, sync: syncService)
   }
 
-  private var canCreateChat: Bool {
-    syncService.canInvokeRemoteAction("personalChats.create")
-      || machineFleet.liveMachineKeys.contains { machineFleet.connection(for: $0)?.supportsAction("personalChats.create") == true }
+  private func homeView(_ bot: BotSummary) -> BotHomeView {
+    #if DEBUG
+    if let fixture = bots.fixtureHomeViews[bot.id] { return fixture }
+    #endif
+    return syncService.presentedBotHomeView(bot)
   }
 
-  private var visibleSessions: [PersonalChatRowEntry] {
-    let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return rows.filter { entry in
-      let session = entry.summary
-      guard !adoptedSessionIds.contains(session.sessionId) else { return false }
+  /// The open project's name when its machine is from before scouts: its CTO
+  /// has no scout page there. A newer machine makes the record itself.
+  private var legacyCtoProjectName: String? {
+    let sync = syncService
+    guard !sync.supportsRemoteAction("bots.call"), sync.supportsRemoteAction("cto.getState"),
+          bots.loaded, let project = sync.activeProject else { return nil }
+    if let id = sync.activeProjectCtoBotId, bots.bot(id) != nil { return nil }
+    if bots.registry.isDeleted(sync.activeProjectCtoBotId ?? "") { return nil }
+    return project.displayName
+  }
+
+  private func canPerform(_ action: PersonalChatLifecycleAction, on machineKey: String?) -> Bool {
+    if let machineKey, machineKey != syncService.focusedMachineKey {
+      guard let connection = machineFleet.connection(for: machineKey) else { return false }
+      return connection.presentedLink.showsLive && connection.supportsAction("personalChats.\(action.rawValue)")
+    }
+    return syncService.presentsRemoteAction("personalChats.\(action.rawValue)")
+  }
+
+  private var focusedHostUnreachable: Bool {
+    #if DEBUG
+    if fixtureOwnComputerOff { return true }
+    #endif
+    return syncService.presentedConnectionState.isHostUnreachable
+  }
+
+  private var ownComputerFocused: Bool {
+    #if DEBUG
+    if fixtureOwnComputerOff { return true }
+    #endif
+    guard let key = syncService.focusedMachineKey else { return false }
+    return !syncService.cloudMachineFleetKeys.contains(key)
+  }
+
+  private var hasOwnComputer: Bool {
+    ownComputerFocused || machineFleet.machines.contains { !$0.isCloud }
+  }
+}
+
+/// Everything the Scouts list draws from outside itself (the scouts are the
+/// `BotsStore`'s, which it observes).
+struct PersonalChatsInputs: Equatable {
+  var isColumn: Bool
+  var rows: [PersonalChatsModel.Row]
+  var selected: ScoutsSelection?
+  /// Where each scout lives and whether it can be reached, by scout id.
+  var homes: [String: BotHomeView]
+  /// What each scout's row says under its name, by scout id.
+  var lines: [String: String]
+  /// The CTO of an open project whose machine is from before scouts.
+  var legacyCtoName: String?
+  var legacyCtoAwaiting: Bool
+  var canCreateChat: Bool
+  /// What each computer's app can do to a chat, by machine key ("" the focused one).
+  var actions: [String: Set<PersonalChatLifecycleAction>]
+  /// The focused computer is the person's own and can't be reached.
+  var showsSavedChats: Bool
+  var failedMachines: [String]
+  /// No read or saved copy has said yet what chats there are.
+  var isReading: Bool
+  var readError: String?
+
+  var failedMachinesMessage: String? {
+    failedMachines.isEmpty ? nil : "Couldn’t load chats from \(failedMachines.joined(separator: ", "))."
+  }
+}
+
+struct PersonalChatsList: View, Equatable {
+  let inputs: PersonalChatsInputs
+  /// Not observed, as `place`: read in actions.
+  let sync: SyncService
+  let fleet: MachineFleet
+  let place: ScoutsPlace
+  @ObservedObject var listState: ScoutsListState
+  let onClose: (() -> Void)?
+
+  @ObservedObject private var bots = BotsStore.shared
+  @StateObject private var scoutRows = ScoutsRestingRows<BotsListSection.ListEntry>()
+  @StateObject private var chatRows = ScoutsRestingRows<PersonalChatsModel.Row>()
+  @Environment(\.duoLayout) private var duo
+  @State private var dismiss = SteadyDismiss()
+  @FocusState private var scoutSearchFocused: Bool
+  @State private var actionError: String?
+
+  static func == (lhs: PersonalChatsList, rhs: PersonalChatsList) -> Bool {
+    lhs.inputs == rhs.inputs && lhs.sync === rhs.sync && lhs.fleet === rhs.fleet
+      && lhs.place === rhs.place && lhs.listState === rhs.listState
+  }
+
+  private var needle: String {
+    listState.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  }
+
+  private var visibleChats: [PersonalChatsModel.Row] {
+    let needle = self.needle
+    let showsArchived = listState.showsArchived
+    let matches = inputs.rows.filter { row in
+      let session = row.entry.summary
       guard showsArchived || session.archivedAt == nil else { return false }
       guard !needle.isEmpty else { return true }
       return (session.title ?? "").lowercased().contains(needle)
@@ -104,17 +262,16 @@ struct PersonalChatsScreen: View {
         || session.provider.lowercased().contains(needle)
         || session.model.lowercased().contains(needle)
     }
+    // A chat deleted here, or made a scout, leaves at once.
+    let gone = String(PersonalChatsModel.shared.goneSessionIds.count)
+    return chatRows.rows(matches, for: [needle, showsArchived ? "archived" : "", gone] + bots.pins)
   }
 
   var body: some View {
     sections
+    .fills(dismiss)
     .adeAtmosphericBackground(.subtle)
-    .onGeometryChange(for: Bool.self) { proxy in
-      workDisplayHasEdgeRail(proxy)
-    } action: { hasRail in
-      if displayHasEdgeRail != hasRail { displayHasEdgeRail = hasRail }
-    }
-    // The 5 s refresh must not drop a row (or swap in the empty state) while
+    // A refresh must not drop a row (or swap in the empty state) while
     // that row's menu is open; the list catches up when the menu closes.
     .adeMenuHold()
     // Every list column's header (Work, Lanes): ‹ ADE and the title, then
@@ -123,11 +280,12 @@ struct PersonalChatsScreen: View {
     .adeAnalyticsScreen(.personalChats)
     .navigationBarTitleDisplayMode(.inline)
     .navigationBarBackButtonHidden(true)
+    .adeInteractiveSwipeBack(isEnabled: !inputs.isColumn)
     // A phone draws its own one-row header (title, search, filter, new), so
     // the bar's own row is hidden there.
-    .toolbar(isColumn ? .automatic : .hidden, for: .navigationBar)
+    .toolbar(inputs.isColumn ? .automatic : .hidden, for: .navigationBar)
     .toolbar {
-      if isColumn {
+      if inputs.isColumn {
         ToolbarItem(placement: .topBarLeading) {
           HStack(spacing: 6) {
             WorkHeaderProjectButton(iconDataUrl: nil) {
@@ -147,12 +305,12 @@ struct PersonalChatsScreen: View {
       }
     }
     .safeAreaInset(edge: .top, spacing: 0) {
-      if isColumn {
+      if inputs.isColumn {
         HStack(spacing: 8) {
-          LaneHeaderSearchField(searchText: $searchText, prompt: "Search", filterLabel: "Chat filters") {
-            Toggle("Show archived", isOn: $showsArchived)
+          LaneHeaderSearchField(searchText: $listState.searchText, prompt: "Search", filterLabel: "Chat filters") {
+            Toggle("Show archived", isOn: $listState.showsArchived)
           } filterActive: {
-            showsArchived
+            listState.showsArchived
           }
           newMenu
         }
@@ -163,127 +321,36 @@ struct PersonalChatsScreen: View {
         scoutsHeader
       }
     }
-    .navigationDestination(isPresented: $newChatPresented) {
-      PersonalChatNewScreen()
-    }
-    .navigationDestination(item: isColumn ? .constant(nil) : selection) { item in
-      switch item {
-      case .scout(let id):
-        BotScreen(botId: id)
-      case .chat(let entry):
-        PersonalChatDestination(summary: entry.summary, machineKey: entry.machineKey)
-      }
-    }
-    .sheet(item: $adoptChat) { entry in
-      adoptSheet(entry)
-    }
-    // A chat made a scout (from its row here or its own ⋯): it leaves the
-    // list at once, and the scout's page opens once the sheet or the chat
-    // has gone.
-    .onReceive(NotificationCenter.default.publisher(for: .daexChatMadeScout)) { note in
-      guard let sessionId = note.userInfo?["sessionId"] as? String,
-            let botId = note.userInfo?["botId"] as? String else { return }
-      adoptedSessionIds.insert(sessionId)
-      Task { @MainActor in
-        try? await Task.sleep(nanoseconds: 450_000_000)
-        openScout(botId)
-        await refresh(quietly: true)
-      }
-    }
-    .sheet(isPresented: $newScoutPresented) {
-      NewBotSheet(store: bots) { id in
-        openScout(id)
-      }
-      .environmentObject(machineFleet)
-    }
-    // A link named a scout (`daex://bot/<id>`): open it once the list shows.
-    .task(id: bots.pendingScoutId) {
-      guard let id = await bots.takePendingScout() else { return }
-      openScout(id)
-    }
-    .task {
-      await bots.reload()
-    }
-    .onChange(of: scenePhase) { _, phase in
-      guard phase == .active else { return }
-      Task { await bots.reload() }
-    }
     .overlay(alignment: .bottom) {
-      if let errorMessage {
+      if let message = actionError ?? inputs.readError {
         ADENoticeCard(
           title: "Chats unavailable",
-          message: errorMessage,
+          message: message,
           icon: "exclamationmark.triangle.fill",
           tint: ADEColor.warning,
           actionTitle: "Retry",
-          action: { Task { await refresh() } }
+          action: {
+            actionError = nil
+            Task { await PersonalChatsModel.shared.refresh(sync: sync, fleet: fleet) }
+          }
         )
           .padding(16)
           .transition(.move(edge: .bottom).combined(with: .opacity))
       }
     }
-    .task(id: "\(isActive)|\(scenePhase == .active)|\(syncService.connectionState)") {
-      guard isActive, scenePhase == .active else { return }
-      await refresh(quietly: !rows.isEmpty)
-      while !Task.isCancelled && !syncService.connectionState.isHostUnreachable {
-        try? await Task.sleep(nanoseconds: 5_000_000_000)
-        guard !Task.isCancelled else { return }
-        await refresh(quietly: true)
-      }
-    }
   }
 
-  private var selection: Binding<ScoutsSelection?> { shown ?? $ownSelection }
 
-  private func openScout(_ id: String) {
-    // Its own computer starts dialing on the tap, while the page opens.
-    if let bot = bots.bot(id) {
-      let home = syncService.botHomeView(bot)
-      if home.kind == .machine, !home.live, let key = home.fleetKey {
-        machineFleet.ensureLive(machineKey: key)
-      }
+  /// The plain chats' connection line, in their section's header (a row of its
+  /// own pushed every chat down when it came and up when it went).
+  private var chatsNote: ScoutsHeaderNote? {
+    if inputs.showsSavedChats {
+      return ScoutsHeaderNote(text: "Offline · showing saved chats", symbol: "wifi.slash")
     }
-    selection.wrappedValue = .scout(id)
-  }
-
-  /// The row the detail column shows (a phone's list is under its detail).
-  private func isSelected(_ matches: (ScoutsSelection) -> Bool) -> Bool {
-    isColumn && selection.wrappedValue.map(matches) == true
-  }
-
-  /// The plain chats' connection line: only when one of the
-  /// person's own computers can't be reached (never for DAEX Cloud alone).
-  private var scoutsChatsNotice: Label<Text, Image>? {
-    guard hasOwnComputer else { return nil }
-    if focusedHostUnreachable, ownComputerFocused {
-      return Label("Offline · showing saved chats", systemImage: "wifi.slash")
-    }
-    if !failedMachineNames.isEmpty && !visibleSessions.isEmpty {
-      return Label(failedMachinesMessage, systemImage: "exclamationmark.triangle")
+    if let message = inputs.failedMachinesMessage, !inputs.rows.isEmpty {
+      return ScoutsHeaderNote(text: message, symbol: "exclamationmark.triangle")
     }
     return nil
-  }
-
-  private var focusedHostUnreachable: Bool {
-    #if DEBUG
-    if fixtureOwnComputerOff { return true }
-    #endif
-    return syncService.connectionState.isHostUnreachable
-  }
-
-  private var ownComputerFocused: Bool {
-    #if DEBUG
-    if fixtureOwnComputerOff { return true }
-    #endif
-    guard let key = syncService.focusedMachineKey else { return false }
-    return !syncService.cloudMachineFleetKeys.contains(key)
-  }
-
-  private var hasOwnComputer: Bool {
-    #if DEBUG
-    if fixtureOwnComputerOff { return true }
-    #endif
-    return ownComputerFocused || machineFleet.machines.contains { !$0.isCloud }
   }
 
   // MARK: Scouts header
@@ -293,13 +360,13 @@ struct PersonalChatsScreen: View {
   /// the field over the title.
   private var scoutsHeader: some View {
     HStack(spacing: 8) {
-      if scoutSearchOpen {
+      if listState.searchOpen {
         HStack(spacing: 6) {
           Image(systemName: "magnifyingglass")
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(ADEColor.textMuted)
             .accessibilityHidden(true)
-          TextField("Search \(Brand.botsNoun) and chats", text: $searchText)
+          TextField("Search \(Brand.botsNoun) and chats", text: $listState.searchText)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .font(.subheadline)
@@ -312,9 +379,9 @@ struct PersonalChatsScreen: View {
         .background(ADEColor.composerBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(ADEColor.glassBorder, lineWidth: 0.5))
         Button("Cancel") {
-          searchText = ""
+          listState.searchText = ""
           scoutSearchFocused = false
-          withAnimation(.snappy(duration: 0.2)) { scoutSearchOpen = false }
+          withAnimation(.snappy(duration: 0.2)) { listState.searchOpen = false }
         }
         .font(.subheadline.weight(.medium))
         .fixedSize()
@@ -333,10 +400,10 @@ struct PersonalChatsScreen: View {
         }
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 4) {
-            LaneHeaderSearchField(searchText: $searchText, prompt: "Search", filterLabel: "Chat filters") {
-              Toggle("Show archived", isOn: $showsArchived)
+            LaneHeaderSearchField(searchText: $listState.searchText, prompt: "Search", filterLabel: "Chat filters") {
+              Toggle("Show archived", isOn: $listState.showsArchived)
             } filterActive: {
-              showsArchived
+              listState.showsArchived
             }
             .frame(minWidth: 140)
             newMenu
@@ -344,28 +411,28 @@ struct PersonalChatsScreen: View {
           HStack(spacing: 0) {
             Spacer(minLength: 0)
             Button {
-              withAnimation(.snappy(duration: 0.2)) { scoutSearchOpen = true }
+              withAnimation(.snappy(duration: 0.2)) { listState.searchOpen = true }
               scoutSearchFocused = true
             } label: {
               Image(systemName: "magnifyingglass")
                 .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(searchText.isEmpty ? ADEColor.textPrimary : ADEColor.accent)
+                .foregroundStyle(listState.searchText.isEmpty ? ADEColor.textPrimary : ADEColor.accent)
                 .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Search \(Brand.botsNoun) and chats")
             ADEMenu {
-              Toggle("Show archived", isOn: $showsArchived)
+              Toggle("Show archived", isOn: $listState.showsArchived)
             } label: {
               Image(systemName: "line.3.horizontal.decrease")
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(showsArchived ? ADEColor.accent : ADEColor.textPrimary)
+                .foregroundStyle(listState.showsArchived ? ADEColor.accent : ADEColor.textPrimary)
                 .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel("Chat filters")
-            .accessibilityValue(showsArchived ? "On" : "None")
+            .accessibilityValue(listState.showsArchived ? "On" : "None")
             newMenu
           }
         }
@@ -374,7 +441,7 @@ struct PersonalChatsScreen: View {
     .padding(.leading, 16)
     .padding(.trailing, 12)
     // The Duo's outer display has no status bar above the row.
-    .padding(.top, displayHasEdgeRail ? 10 : 0)
+    .padding(.top, duo.hasEdgeRail ? 10 : 0)
     .padding(.bottom, 6)
     .background(ADEColor.pageBackground.opacity(0.94))
   }
@@ -383,16 +450,16 @@ struct PersonalChatsScreen: View {
   private var newMenu: some View {
     ADEMenu {
       Button {
-        newScoutPresented = true
+        place.newScoutPresented = true
       } label: {
         Label { Text("New \(Brand.botNoun)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
       }
       Button {
-        newChatPresented = true
+        place.openNewChat()
       } label: {
         Label("New chat", systemImage: "square.and.pencil")
       }
-      .disabled(!canCreateChat)
+      .disabled(!inputs.canCreateChat)
     } label: {
       Image(systemName: "plus")
         .font(.system(size: 18, weight: .medium))
@@ -403,70 +470,49 @@ struct PersonalChatsScreen: View {
     .accessibilityLabel("New \(Brand.botNoun) or chat")
   }
 
-  private func offlineNotice(_ label: some View) -> some View {
-    label
-      .font(.caption.weight(.semibold))
-      .foregroundStyle(ADEColor.warning)
-      .lineLimit(2)
-      .padding(.horizontal, 12)
-      .padding(.vertical, 6)
-      .background(ADEColor.warning.opacity(0.1), in: Capsule())
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 6)
-  }
-
-  /// The pin id of each listed chat, by row id (computed once per draw).
-  private var chatPinIds: [String: String] {
-    var out: [String: String] = [:]
-    for entry in rows {
-      #if DEBUG
-      if fixtureChats != nil {
-        out[entry.id] = BotRegistry.chatPinId(machineKey: "fixture-studio", sessionId: entry.summary.sessionId)
-        continue
-      }
-      #endif
-      out[entry.id] = syncService.chatPinId(fleetKey: entry.machineKey, sessionId: entry.summary.sessionId)
-    }
-    return out
-  }
+  // MARK: The two lists
 
   private var sections: some View {
-    let pinIds = chatPinIds
-    // The pinned chats first, in pin order (desktop's rail).
-    let pinOrder = Dictionary(bots.pins.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-    func pin(_ entry: PersonalChatRowEntry) -> Int { pinIds[entry.id].flatMap { pinOrder[$0] } ?? .max }
-    let chats = visibleSessions.enumerated().sorted { a, b in
-      let (left, right) = (pin(a.element), pin(b.element))
-      return left == right ? a.offset < b.offset : left < right
-    }.map(\.element)
+    let chats = visibleChats
     return ScoutsSections(
-      showsAll: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      showsAll: !needle.isEmpty,
       scoutCount: bots.bots.count,
       needsYou: bots.needsYouCount,
       chatCount: chats.count,
+      chatsNote: chatsNote,
       onRefresh: {
-        await bots.reload()
-        await refresh()
-      }
-    ) {
+        async let scouts: Void = bots.reload()
+        async let plain: Void = PersonalChatsModel.shared.refresh(sync: sync, fleet: fleet)
+        _ = await (scouts, plain)
+      },
+      onMoving: { part, moving in
+        if part == .scouts { scoutRows.setMoving(moving) } else { chatRows.setMoving(moving) }
+      },
+      place: { listState.place(of: $0) },
+      rowIds: { $0 == .scouts ? scoutRows.shown.map(\.id) : chatRows.shown.map(\.id) }
+    ) { onScreen in
       BotsListSection(
         store: bots,
-        searchText: $searchText,
-        isSelected: { id in isSelected { $0 == .scout(id) } },
-        onNewScout: { newScoutPresented = true },
-        onOpenScout: { openScout($0) }
+        resting: scoutRows,
+        onScreen: onScreen,
+        homes: inputs.homes,
+        lines: inputs.lines,
+        legacyCtoName: inputs.legacyCtoName,
+        legacyCtoAwaiting: inputs.legacyCtoAwaiting,
+        searchText: $listState.searchText,
+        isSelected: { inputs.selected == .scout($0) },
+        onNewScout: { place.newScoutPresented = true },
+        onOpenScout: { place.openScout($0, sync: sync, fleet: fleet, isWide: inputs.isColumn) },
+        onOpenLegacyCto: { place.openLegacyCto() }
       )
-    } chats: {
-      if let notice = scoutsChatsNotice {
-        offlineNotice(notice)
-          .botsListRow()
-      }
+    } chats: { onScreen in
       if chats.isEmpty {
         scoutsChatsEmptyLine
           .botsListRow()
       }
-      ForEach(Array(chats.enumerated()), id: \.element.id) { index, entry in
-        chatRow(entry, pinId: pinIds[entry.id], ruleAbove: index > 0)
+      ForEach(Array(chats.enumerated()), id: \.element.id) { index, row in
+        chatRow(row, ruleAbove: index > 0)
+          .listPlaceRow(row.id, in: onScreen)
       }
     }
     .frame(maxWidth: 680)
@@ -476,52 +522,51 @@ struct PersonalChatsScreen: View {
   /// One plain chat: opens it (beside the list on a wide display), with
   /// Pin, Archive and Delete in its menu and Pin on its leading swipe.
   @ViewBuilder
-  private func chatRow(_ entry: PersonalChatRowEntry, pinId: String?, ruleAbove: Bool) -> some View {
-    let summary = entry.summary
-    let pinned = pinId.map { bots.isPinned($0) } ?? false
+  private func chatRow(_ row: PersonalChatsModel.Row, ruleAbove: Bool) -> some View {
+    let entry = row.entry
+    let pinned = row.pinned
+    let actions = inputs.actions[entry.machineKey ?? ""] ?? []
     Button {
-      selection.wrappedValue = .chat(entry)
+      place.selection = .chat(entry)
     } label: {
-      PersonalChatRow(summary: summary, pinned: pinned)
+      PersonalChatRow(summary: entry.summary, pinned: pinned)
+        .equatable()
     }
-    .scoutsRowSelected(isSelected { item in
-      if case .chat(let open) = item { return open.id == entry.id }
-      return false
-    })
+    .scoutsRowSelected(inputs.selected == .chat(entry))
     .buttonStyle(ADEKitRowButtonStyle())
     .adeContextMenu {
-      if let pinId {
+      if let pinId = row.pinId {
         BotsPinButton(pinned: pinned) { Task { await bots.setPinned(pinId, !pinned) } }
       }
       Button {
-        adoptChat = entry
+        place.adoptChat = entry
       } label: {
         Label { Text("Make this a \(Brand.botNoun)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
       }
-      if summary.archivedAt == nil {
+      if entry.summary.archivedAt == nil {
         Button {
-          Task { await perform(.archive, on: entry) }
+          Task { await perform(.archive, on: row) }
         } label: {
           Label("Archive", systemImage: "archivebox")
         }
-        .disabled(!canPerform(.archive, on: entry.machineKey))
+        .disabled(!actions.contains(.archive))
       } else {
         Button {
-          Task { await perform(.unarchive, on: entry) }
+          Task { await perform(.unarchive, on: row) }
         } label: {
           Label("Unarchive", systemImage: "arrow.up.bin")
         }
-        .disabled(!canPerform(.unarchive, on: entry.machineKey))
+        .disabled(!actions.contains(.unarchive))
       }
       Button(role: .destructive) {
-        Task { await perform(.delete, on: entry, pinId: pinId) }
+        Task { await perform(.delete, on: row) }
       } label: {
         Label("Delete", systemImage: "trash")
       }
-      .disabled(!canPerform(.delete, on: entry.machineKey))
+      .disabled(!actions.contains(.delete))
     }
     .swipeActions(edge: .leading, allowsFullSwipe: true) {
-      if let pinId {
+      if let pinId = row.pinId {
         BotsPinButton(pinned: pinned) { Task { await bots.setPinned(pinId, !pinned) } }
           .tint(ADEColor.accent)
       }
@@ -531,15 +576,15 @@ struct PersonalChatsScreen: View {
 
   /// No plain chats: one quiet line under the header.
   private var scoutsChatsEmptyLine: some View {
-    let searching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    let isLoading = loading && rows.isEmpty
+    let searching = !needle.isEmpty
+    let isLoading = !searching && inputs.isReading && inputs.rows.isEmpty
     let message: String
-    if isLoading {
-      message = "Loading chats…"
-    } else if searching {
+    if searching {
       message = "No matching chats"
+    } else if isLoading {
+      message = "Loading chats…"
     } else {
-      message = failedMachineNames.isEmpty ? "No chats yet. Chats here aren't tied to a project." : failedMachinesMessage
+      message = inputs.failedMachinesMessage ?? "No chats yet. Chats here aren't tied to a project."
     }
     return HStack(spacing: 10) {
       if isLoading {
@@ -551,11 +596,11 @@ struct PersonalChatsScreen: View {
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 8)
       if searching {
-        Button("Clear search") { searchText = "" }
+        Button("Clear search") { listState.searchText = "" }
           .buttonStyle(ADEKitButtonStyle(tone: .accent))
           .fixedSize()
-      } else if canCreateChat {
-        Button("New chat") { newChatPresented = true }
+      } else if !isLoading, inputs.canCreateChat {
+        Button("New chat") { place.openNewChat() }
           .buttonStyle(ADEKitButtonStyle(tone: .accent))
       }
     }
@@ -564,145 +609,30 @@ struct PersonalChatsScreen: View {
   }
 
   @MainActor
-  private func refresh(quietly: Bool = false) async {
-    guard syncService.supportsPersonalChats || !machineFleet.liveMachineKeys.isEmpty else { return }
-    for machine in machineFleet.machines where sessionsByMachine[machine.machineKey] == nil {
-      if let data = ADESharedContainer.defaults.data(forKey: Self.cacheKey(machine.machineKey)),
-         let cached = try? JSONDecoder().decode([AgentChatSessionSummary].self, from: data) {
-        sessionsByMachine[machine.machineKey] = cached
-      }
-    }
-    if !quietly { loading = true }
-    defer { loading = false }
-    let accountGeneration = syncService.accountDataGeneration
-    let timeout: UInt64 = 5_000_000_000
-    async let focusedRefresh: Void = refreshFocused(timeoutNanoseconds: timeout)
-    // A machine whose ADE has no personal chats has nothing to list; it is not a failure.
-    let liveMachines = machineFleet.machines.filter {
-      machineFleet.isLive($0.machineKey)
-        && machineFleet.connection(for: $0.machineKey)?.supportsAction("personalChats.list") == true
-    }
-    await withTaskGroup(of: (String, String, [AgentChatSessionSummary]?).self) { group in
-      for machine in liveMachines {
-        group.addTask { @MainActor in
-          // A failed read keeps the machine's cached rows; the failure is shown below.
-          let summaries = try? await syncService.refreshPersonalChats(
-            includeArchived: true,
-            timeoutNanoseconds: timeout,
-            machineKey: machine.machineKey
-          )
-          return (machine.machineKey, machine.name, summaries)
-        }
-      }
-      for await (machineKey, name, summaries) in group {
-        // An account that left during the reads took these chats with it.
-        guard syncService.accountDataGeneration == accountGeneration else { continue }
-        guard let summaries else {
-          failedMachineNames[machineKey] = name
-          continue
-        }
-        failedMachineNames.removeValue(forKey: machineKey)
-        sessionsByMachine[machineKey] = summaries
-        if let data = try? JSONEncoder().encode(summaries) {
-          ADESharedContainer.defaults.set(data, forKey: Self.cacheKey(machineKey))
-        }
-      }
-    }
-    // A machine that went offline or left the fleet is no longer a failure.
-    let liveKeys = Set(liveMachines.map(\.machineKey))
-    failedMachineNames = failedMachineNames.filter { liveKeys.contains($0.key) }
-    await focusedRefresh
-  }
-
-  @MainActor
-  private func refreshFocused(timeoutNanoseconds: UInt64) async {
-    guard syncService.supportsPersonalChats,
-          syncService.canInvokeRemoteAction("personalChats.list") else { return }
-    if sessionsByMachine[primaryMachineKey] == nil {
-      sessionsByMachine[primaryMachineKey] = syncService.personalChatSessions
-    }
-    do {
-      sessionsByMachine[primaryMachineKey] = try await syncService.refreshPersonalChats(
-        includeArchived: true,
-        timeoutNanoseconds: timeoutNanoseconds
-      )
-    } catch {
-      if rows.isEmpty && !syncService.connectionState.isHostUnreachable {
-        errorMessage = error.localizedDescription
-      }
-    }
-  }
-
-  @MainActor
-  private func perform(
-    _ action: PersonalChatLifecycleAction,
-    on entry: PersonalChatRowEntry,
-    pinId: String? = nil
-  ) async {
-    guard canPerform(action, on: entry.machineKey) else {
-      errorMessage = "This chat action requires a live connection to a compatible \(Brand.name) machine."
+  private func perform(_ action: PersonalChatLifecycleAction, on row: PersonalChatsModel.Row) async {
+    let entry = row.entry
+    guard inputs.actions[entry.machineKey ?? ""]?.contains(action) == true else {
+      actionError = "This chat action requires a live connection to a compatible \(Brand.name) machine."
       return
     }
     do {
-      try await syncService.performPersonalChatAction(
+      try await sync.performPersonalChatAction(
         action,
         sessionId: entry.summary.sessionId,
         machineKey: entry.machineKey
       )
+      PersonalChatsModel.shared.noteWrite(action, on: entry)
+      // Beside the list, a deleted chat must not stay open.
+      if action == .delete, place.selection == .chat(entry) { place.selection = nil }
       // A deleted chat takes its pin with it (an archived one keeps it for when it comes back).
-      if action == .delete, let pinId, bots.isPinned(pinId) {
+      if action == .delete, let pinId = row.pinId, bots.isPinned(pinId) {
         await bots.setPinned(pinId, false)
       }
-      await refresh(quietly: true)
-      errorMessage = nil
+      await PersonalChatsModel.shared.refreshAfterWrite(sync: sync, fleet: fleet)
+      actionError = nil
     } catch {
-      errorMessage = error.localizedDescription
+      actionError = error.localizedDescription
     }
-  }
-
-  private func canPerform(_ action: PersonalChatLifecycleAction, on machineKey: String? = nil) -> Bool {
-    if let machineKey, machineKey != syncService.focusedMachineKey {
-      guard let connection = machineFleet.connection(for: machineKey) else { return false }
-      return connection.isLive && connection.supportsAction("personalChats.\(action.rawValue)")
-    }
-    return syncService.canInvokeRemoteAction("personalChats.\(action.rawValue)")
-  }
-
-  private func adoptSheet(_ entry: PersonalChatRowEntry) -> some View {
-    var sheet = MakeScoutFromChatSheet(
-      store: bots,
-      sessionId: entry.summary.sessionId,
-      chatTitle: entry.summary.title,
-      machineKey: entry.machineKey,
-      machineName: machineName(entry.machineKey),
-      onMade: { _ in }
-    )
-    #if DEBUG
-    if fixtureChats != nil {
-      sheet.isFixture = true
-      sheet.fixtureRefusal = fixtureAdoptRefusal
-    }
-    #endif
-    return sheet
-  }
-
-  /// The name of a chat's machine (`machineKey` nil for the focused one).
-  private func machineName(_ machineKey: String?) -> String {
-    if let machineKey, machineKey != syncService.focusedMachineKey, let name = machineFleet.machine(for: machineKey)?.name {
-      return name
-    }
-    #if DEBUG
-    if fixtureChats != nil { return "Studio Mac" }
-    #endif
-    return syncService.focusedMachineAccountName ?? syncService.hostName ?? syncService.activeHostProfile?.hostName ?? "this computer"
-  }
-
-  private var failedMachinesMessage: String {
-    "Couldn’t load chats from \(failedMachineNames.values.sorted().joined(separator: ", "))."
-  }
-
-  private static func cacheKey(_ machineKey: String) -> String {
-    syncFleetPersonalChatsCacheKeyPrefix + Data(machineKey.utf8).base64EncodedString()
   }
 }
 
@@ -715,9 +645,14 @@ struct PersonalChatRowEntry: Identifiable, Hashable {
   func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-private struct PersonalChatRow: View {
+/// Equatable, so a read that changed one chat draws one row again.
+private struct PersonalChatRow: View, Equatable {
   let summary: AgentChatSessionSummary
   var pinned = false
+
+  static func == (lhs: PersonalChatRow, rhs: PersonalChatRow) -> Bool {
+    lhs.pinned == rhs.pinned && lhs.summary == rhs.summary
+  }
 
   private var status: String {
     normalizedWorkChatSessionStatus(session: nil, summary: summary)
@@ -836,11 +771,14 @@ private struct PersonalChatRow: View {
               .accessibilityLabel("Archived")
           }
           Spacer(minLength: 4)
-          Text(prCompactRelativeTime(summary.lastActivityAt))
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-            .fixedSize()
+          // Its own clock: nothing else draws a quiet chat again.
+          TimelineView(.everyMinute) { _ in
+            Text(prCompactRelativeTime(summary.lastActivityAt))
+              .font(.caption2.monospacedDigit())
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+              .fixedSize()
+          }
         }
         HStack(spacing: 4) {
           if let statusWord {
@@ -865,7 +803,7 @@ private struct PersonalChatRow: View {
   }
 }
 
-private struct PersonalChatDestination: View {
+struct PersonalChatDestination: View {
   let summary: AgentChatSessionSummary
   /// The machine that owns the chat; nil for the focused machine.
   var machineKey: String? = nil
@@ -876,7 +814,6 @@ private struct PersonalChatDestination: View {
       initialOpeningPrompt: nil,
       initialSession: makePersonalChatSessionStub(summary),
       initialChatSummary: summary,
-      transitionNamespace: nil,
       isLive: summary.archivedAt == nil,
       navigationChrome: .pushedDetail,
       showsLaneActions: false,
@@ -929,27 +866,88 @@ func makePersonalChatSessionStub(_ summary: AgentChatSessionSummary) -> Terminal
   )
 }
 
+/// A new plain chat before it starts. Apart from its page: a fold can build
+/// the page again, and the words and the picks have to come along.
+@MainActor
+final class PersonalChatDraft: ObservableObject {
+  @Published var text = ""
+  @Published var provider = "claude"
+  /// Empty until a saved pick, the machine's defaults or a free default fills it:
+  /// a new person with no provider never sees Claude picked while catalogs load.
+  @Published var modelId = ""
+  @Published var runtimeMode = workDefaultRuntimeMode(provider: "claude")
+  @Published var reasoningEffort = ""
+  @Published var codexFastMode = false
+  @Published var modelOption: WorkModelOption?
+  /// The computer picked for it.
+  @Published var machineKey: String?
+  @Published var modelPickerPresented = false
+  /// The computer whose models the picker lists.
+  @Published var pickerMachineKey: String?
+  @Published var busy = false
+  @Published var errorMessage: String?
+  /// Its chat started, or the person left its page: New chat starts another.
+  var isOver = false
+
+  init() {
+    guard let saved = WorkComposerPreferences.load() else { return }
+    provider = saved.provider
+    modelId = saved.modelId
+    runtimeMode = saved.runtimeMode
+    reasoningEffort = saved.reasoningEffort
+    codexFastMode = saved.codexFastMode
+  }
+}
+
+/// The New chat page's model picker. On a Scouts page it sits outside the page
+/// (`ScoutsPageHost`), where a fold leaves an open one alone.
+struct PersonalChatModelPicker: View {
+  @ObservedObject var draft: PersonalChatDraft
+
+  var body: some View {
+    Color.clear
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+      .sheet(isPresented: $draft.modelPickerPresented) {
+        WorkModelPickerSheet(
+          currentModelId: draft.modelId,
+          currentProvider: draft.provider,
+          currentReasoningEffort: draft.reasoningEffort,
+          currentCodexFastMode: draft.codexFastMode,
+          cursorAvailabilityMode: .chat,
+          lanes: [],
+          commandScope: .personal,
+          personalMachineKey: draft.pickerMachineKey,
+          isBusy: draft.busy,
+          onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
+            draft.modelOption = option
+            draft.modelId = option.id
+            draft.provider = workNormalizedChatProvider(runtimeProvider)
+            let nextReasoning = pickedReasoning ?? ""
+            if nextReasoning != draft.reasoningEffort { draft.reasoningEffort = nextReasoning }
+            if pickedFastMode != draft.codexFastMode { draft.codexFastMode = pickedFastMode }
+            WorkComposerPreferences.save(
+              provider: draft.provider,
+              modelId: draft.modelId,
+              runtimeMode: draft.runtimeMode,
+              reasoningEffort: draft.reasoningEffort,
+              codexFastMode: draft.codexFastMode
+            )
+          }
+        )
+      }
+  }
+}
+
 struct PersonalChatNewScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
-  @State private var provider = "claude"
-  /// Empty until a saved pick, the machine's defaults or a free default fills it:
-  /// a new person with no provider never sees Claude picked while catalogs load.
-  @State private var modelId = ""
-  @State private var runtimeMode = workDefaultRuntimeMode(provider: "claude")
-  @State private var reasoningEffort = ""
-  @State private var codexFastMode = false
-  @State private var draft = ""
+  @StateObject private var draft: PersonalChatDraft
+  /// Its chat started: the page around this one shows it in this one's place.
+  private let onCreated: (PersonalChatRowEntry, PersonalChatDraft) -> Void
   @State private var attachments: [WorkChatInputAttachment] = []
   @State private var composerFocused = true
-  @State private var modelPickerPresented = false
-  @State private var selectedModelOption: WorkModelOption?
-  @State private var busy = false
-  @State private var errorMessage: String?
-  @State private var createdSummary: AgentChatSessionSummary?
-  @State private var createdMachineKey: String?
-  @State private var selectedMachineKey: String?
 
   private var machineOptions: [WorkNewChatMachineOption] {
     var options: [WorkNewChatMachineOption] = []
@@ -958,7 +956,7 @@ struct PersonalChatNewScreen: View {
     // here, as on desktop and the web. Chats already on one still list.
     // No computer known or connected: no phantom "This machine" to pick.
     if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
-       syncService.focusedMachineKey != nil || syncService.connectionState == .connected {
+       syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
       options.append(WorkNewChatMachineOption(
         machineKey: nil,
         name: syncService.focusedMachineDisplayName,
@@ -980,7 +978,7 @@ struct PersonalChatNewScreen: View {
   }
 
   private var selectedMachine: WorkNewChatMachineOption? {
-    machineOptions.first { $0.machineKey == selectedMachineKey } ?? machineOptions.first
+    machineOptions.first { $0.machineKey == draft.machineKey } ?? machineOptions.first
   }
 
   private var canCreateChat: Bool {
@@ -988,7 +986,7 @@ struct PersonalChatNewScreen: View {
     if let machineKey = target.machineKey {
       guard !syncService.isCloudFleetKey(machineKey),
             let connection = machineFleet.connection(for: machineKey) else { return false }
-      return connection.isLive && connection.supportsAction("personalChats.create")
+      return connection.presentedLink.showsLive && connection.supportsAction("personalChats.create")
     }
     guard !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) else { return false }
     return syncService.canInvokeRemoteAction("personalChats.create")
@@ -999,30 +997,23 @@ struct PersonalChatNewScreen: View {
     if let machineKey = target.machineKey {
       guard !syncService.isCloudFleetKey(machineKey),
             let connection = machineFleet.connection(for: machineKey) else { return false }
-      return connection.isLive && connection.supportsAction("personalChats.modelCatalog")
+      return connection.presentedLink.showsLive && connection.supportsAction("personalChats.modelCatalog")
     }
     guard !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) else { return false }
     return syncService.canInvokeRemoteAction("personalChats.modelCatalog")
   }
 
-  init() {
-    if let saved = WorkComposerPreferences.load() {
-      _provider = State(initialValue: saved.provider)
-      _modelId = State(initialValue: saved.modelId)
-      _runtimeMode = State(initialValue: saved.runtimeMode)
-      _reasoningEffort = State(initialValue: saved.reasoningEffort)
-      _codexFastMode = State(initialValue: saved.codexFastMode)
-    }
+  init(
+    draft: PersonalChatDraft,
+    onCreated: @escaping (PersonalChatRowEntry, PersonalChatDraft) -> Void = { _, _ in }
+  ) {
+    self.onCreated = onCreated
+    _draft = StateObject(wrappedValue: draft)
   }
 
-  var body: some View {
-    Group {
-      if let createdSummary {
-        PersonalChatDestination(summary: createdSummary, machineKey: createdMachineKey ?? syncService.focusedMachineKey)
-      } else {
-        composerScreen
-      }
-    }
+  private func pickModel() {
+    draft.pickerMachineKey = selectedMachine?.machineKey
+    draft.modelPickerPresented = true
   }
 
   private var hero: some View {
@@ -1045,7 +1036,7 @@ struct PersonalChatNewScreen: View {
     .padding(.horizontal, 24)
   }
 
-  private var composerScreen: some View {
+  var body: some View {
     VStack(spacing: 0) {
       // Centered while it fits; at the largest text sizes it scrolls, so the
       // words above the prompt box are never cut.
@@ -1057,7 +1048,7 @@ struct PersonalChatNewScreen: View {
         }
         .scrollBounceBehavior(.basedOnSize)
       }
-      if let errorMessage {
+      if let errorMessage = draft.errorMessage {
         Text(errorMessage)
           .font(.caption)
           .foregroundStyle(ADEColor.danger)
@@ -1078,37 +1069,9 @@ struct PersonalChatNewScreen: View {
     .navigationBarTitleDisplayMode(.inline)
     .task(id: "\(selectedMachine?.id ?? "")|\(canCreateChat)") { await fillModelFromComputerIfNeeded() }
     .onChange(of: machineOptions.map(\.id)) { _, _ in
-      if !machineOptions.contains(where: { $0.machineKey == selectedMachineKey }) {
-        selectedMachineKey = machineOptions.first?.machineKey
+      if !machineOptions.contains(where: { $0.machineKey == draft.machineKey }) {
+        draft.machineKey = machineOptions.first?.machineKey
       }
-    }
-    .sheet(isPresented: $modelPickerPresented) {
-      WorkModelPickerSheet(
-        currentModelId: modelId,
-        currentProvider: provider,
-        currentReasoningEffort: reasoningEffort,
-        currentCodexFastMode: codexFastMode,
-        cursorAvailabilityMode: .chat,
-        lanes: [],
-        commandScope: .personal,
-        personalMachineKey: selectedMachine?.machineKey,
-        isBusy: busy,
-        onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
-          selectedModelOption = option
-          modelId = option.id
-          provider = workNormalizedChatProvider(runtimeProvider)
-          let nextReasoning = pickedReasoning ?? ""
-          if nextReasoning != reasoningEffort { reasoningEffort = nextReasoning }
-          if pickedFastMode != codexFastMode { codexFastMode = pickedFastMode }
-          WorkComposerPreferences.save(
-            provider: provider,
-            modelId: modelId,
-            runtimeMode: runtimeMode,
-            reasoningEffort: reasoningEffort,
-            codexFastMode: codexFastMode
-          )
-        }
-      )
     }
   }
 
@@ -1116,25 +1079,25 @@ struct PersonalChatNewScreen: View {
   /// there is nothing to attach or stash; the ⋯ menu carries the model.
   private var composer: some View {
     ADEPlainGlassComposer(
-      text: $draft,
+      text: $draft.text,
       isFocused: $composerFocused,
       attachments: $attachments,
       placeholder: "Message \(Brand.name)…",
       acceptsPastedImages: false,
-      sendEnabled: canCreateChat && !busy && !modelId.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-      sending: busy,
+      sendEnabled: canCreateChat && !draft.busy && !draft.modelId.isEmpty && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      sending: draft.busy,
       sendAccessibilityLabel: "Start chat",
       disabledSendAccessibilityLabel: !canCreateChat
         ? "Connect a computer to start a projectless chat"
-        : modelId.isEmpty ? "Choose a model to start" : "Enter a message to start",
+        : draft.modelId.isEmpty ? "Choose a model to start" : "Enter a message to start",
       dictationTargetId: "personal-new-chat",
       onSend: { Task { await create() } },
       menu: { startDictation in
         ADEMenu {
-          Button { modelPickerPresented = true } label: {
+          Button { pickModel() } label: {
             Label("Model · \(modelLabel)", systemImage: "cpu")
           }
-          .disabled(!canChooseModel || busy)
+          .disabled(!canChooseModel || draft.busy)
           if SpeechDictationService.isAvailable {
             Button(action: startDictation) {
               Label("Dictate", systemImage: "mic")
@@ -1155,16 +1118,16 @@ struct PersonalChatNewScreen: View {
           WorkNewChatMachineDropdown(
             options: machineOptions,
             selected: selectedMachine,
-            onSelect: { selectedMachineKey = $0.machineKey }
+            onSelect: { draft.machineKey = $0.machineKey }
           )
-          .disabled(busy)
+          .disabled(draft.busy)
         }
-        Button { modelPickerPresented = true } label: {
+        Button { pickModel() } label: {
           HStack(spacing: 7) {
             WorkProviderBareLogo(
-              provider: provider,
-              fallbackSymbol: providerIcon(provider),
-              tint: providerTint(provider),
+              provider: draft.provider,
+              fallbackSymbol: providerIcon(draft.provider),
+              tint: providerTint(draft.provider),
               size: 15
             )
             Text(modelLabel)
@@ -1178,7 +1141,7 @@ struct PersonalChatNewScreen: View {
           .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(!canChooseModel || busy)
+        .disabled(!canChooseModel || draft.busy)
         .accessibilityLabel("Model, \(modelLabel)")
         .accessibilityHint(canChooseModel
           ? "Opens the model picker."
@@ -1191,46 +1154,47 @@ struct PersonalChatNewScreen: View {
 
   /// The model chip's words: "Choose a model" until one is set.
   private var modelLabel: String {
-    modelId.isEmpty ? "Choose a model" : workKnownModelDisplayName(modelId) ?? modelId
+    draft.modelId.isEmpty ? "Choose a model" : workKnownModelDisplayName(draft.modelId) ?? draft.modelId
   }
 
   /// No saved pick: the connected computer's own launch defaults, so the chip
   /// never shows a provider the person hasn't signed in to.
   @MainActor
   private func fillModelFromComputerIfNeeded() async {
-    guard modelId.isEmpty, selectedMachine?.machineKey == nil, canCreateChat else { return }
-    guard let defaults = await syncService.fetchChatLaunchDefaults(), modelId.isEmpty else { return }
+    guard draft.modelId.isEmpty, selectedMachine?.machineKey == nil, canCreateChat else { return }
+    guard let defaults = await syncService.fetchChatLaunchDefaults(), draft.modelId.isEmpty else { return }
     let nextProvider = workNormalizedChatProvider(defaults.provider)
     guard !defaults.modelId.isEmpty else { return }
-    provider = nextProvider
-    modelId = defaults.modelId
-    runtimeMode = workDefaultRuntimeMode(provider: nextProvider)
-    reasoningEffort = defaults.reasoningEffort ?? ""
+    draft.provider = nextProvider
+    draft.modelId = defaults.modelId
+    draft.runtimeMode = workDefaultRuntimeMode(provider: nextProvider)
+    draft.reasoningEffort = defaults.reasoningEffort ?? ""
   }
 
   @MainActor
   private func create() async {
-    let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let target = selectedMachine, canCreateChat, !prompt.isEmpty, !busy else { return }
+    let draft = draft
+    let prompt = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let target = selectedMachine, canCreateChat, !prompt.isEmpty, !draft.busy else { return }
     let targetMachineKey = target.machineKey
     composerFocused = false
-    busy = true
-    errorMessage = nil
-    defer { busy = false }
-    let wire = workRuntimeWireFields(provider: provider, mode: runtimeMode)
+    draft.busy = true
+    draft.errorMessage = nil
+    defer { draft.busy = false }
+    let wire = workRuntimeWireFields(provider: draft.provider, mode: draft.runtimeMode)
     let piMetadata = workResolvedPiModelMetadata(
-      modelId: modelId,
-      profileId: selectedModelOption?.piProfileId,
-      providerId: selectedModelOption?.piProviderId,
-      piModelId: selectedModelOption?.piModelId
+      modelId: draft.modelId,
+      profileId: draft.modelOption?.piProfileId,
+      providerId: draft.modelOption?.piProviderId,
+      piModelId: draft.modelOption?.piModelId
     )
     do {
       let summary = try await syncService.createPersonalChat(
-        provider: provider,
-        model: modelId,
+        provider: draft.provider,
+        model: draft.modelId,
         kickoffText: prompt,
-        reasoningEffort: reasoningEffort.isEmpty ? nil : reasoningEffort,
-        codexFastMode: codexFastMode,
+        reasoningEffort: draft.reasoningEffort.isEmpty ? nil : draft.reasoningEffort,
+        codexFastMode: draft.codexFastMode,
         piProfileId: piMetadata?.profileId,
         piProviderId: piMetadata?.providerId,
         piModelId: piMetadata?.modelId,
@@ -1252,11 +1216,11 @@ struct PersonalChatNewScreen: View {
       )
       ADEHaptics.success()
       syncService.setPersonalChatScope(sessionId: summary.sessionId, machineKey: targetMachineKey)
-      createdMachineKey = targetMachineKey ?? syncService.focusedMachineKey
-      createdSummary = summary
+      let machineKey = targetMachineKey ?? syncService.focusedMachineKey
+      onCreated(PersonalChatRowEntry(summary: summary, machineKey: machineKey), draft)
     } catch {
       ADEHaptics.error()
-      errorMessage = error.localizedDescription
+      draft.errorMessage = error.localizedDescription
     }
   }
 }

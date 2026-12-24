@@ -119,7 +119,6 @@ struct SettingsMachine: Identifiable, Equatable {
         if isAsleep { return "Asleep" }
         return gaveUp ? "Offline" : "Can’t reach it · retrying"
       case .paused: return "Over the \(MachineFleet.liveMachineLimit)-machine limit"
-      case .inactive: return "Paused in the background"
       case .needsUpdate: return "Update \(Brand.name) on this computer"
       case .needsAttention(let message): return message
       }
@@ -163,8 +162,10 @@ func settingsMachines(
   hidden: HiddenMachineStore
 ) -> [SettingsMachine] {
   let focusedKey = syncService.focusedMachineKey
-  let primaryLive = syncService.connectionState == .connected
-  let primaryConnecting = syncService.connectionState == .connecting
+  // As the screens show the link: dialing again on a return to the app is not
+  // "Connecting…".
+  let primaryLive = syncService.presentedConnectionState == .connected
+  let primaryConnecting = syncService.presentedConnectionState == .connecting
   let primaryDisconnectedByUser = syncService.primaryDisconnectedByUser
   var seen = Set<String>()
   var result: [SettingsMachine] = []

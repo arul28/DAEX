@@ -486,9 +486,10 @@ export function logGithubApp(args: {
     const oauthError = typeof fields.oauthError === "string" ? fields.oauthError.slice(0, 64) : null;
     Sentry.captureMessage(`${event}: ${kind}`, {
       level: "warning",
-      fingerprint: [event, kind, oauthError ?? "none"],
+      fingerprint: [event, kind, oauthError ?? "none", ...(fields.app === "upstream" ? ["upstream"] : [])],
       tags: {
         area: "github_app",
+        "github_app.app": fields.app === "upstream" ? "upstream" : "app",
         "github_app.kind": kind,
         ...(oauthError ? { "github_app.oauth_error": oauthError } : {}),
         ...(typeof fields.client === "string" ? { "github_app.client": fields.client.slice(0, 16) } : {}),

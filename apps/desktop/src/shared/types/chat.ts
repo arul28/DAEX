@@ -3187,6 +3187,11 @@ export type AgentChatEvent =
       /** Signals that persisted envelope history changed and open views must refetch. */
       historyInvalidated?: boolean;
       /**
+       * Kept first messages of a scout that the person took back (`clientSendId`s).
+       * Only inside one window: a history read never takes a shown row away.
+       */
+      takenBackMessageIds?: string[];
+      /**
        * The chat's new `historyGeneration`, sent alongside `historyInvalidated`
        * when an in-place rewrite bumped it. A client holding a cache for an
        * older generation must drop it.

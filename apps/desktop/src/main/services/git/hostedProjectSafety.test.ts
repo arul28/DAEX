@@ -12,8 +12,11 @@ import { runGit } from "./git";
 import * as credentialHelper from "../../../../../ade-cli/src/services/github/gitCredentialHelper";
 import { createProjectScaffoldService } from "../projects/projectScaffoldService";
 import { createDaexGitTokenClient } from "../codeHosts/daexGitTokenClient";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { DAEX_COMPUTER_NOT_REGISTERED_CODE } from "../../../shared/codedError";
+import { EMPTY_PROJECT_WORDS } from "../../../shared/emptyProjectWords";
 import { checkPublishHistory, publishProjectRefs } from "../github/publishProjectRefs";
+import { switchHostedOrigin } from "../projects/publishedOrigin";
 import { createLaneFinishService } from "../lanes/laneFinishService";
 
 let root: string;
@@ -87,7 +90,7 @@ it("keeps the checkout and isolated helper when initial push verification goes o
   const service = createProjectScaffoldService({
     logger: { warn() {}, info() {}, debug() {}, error() {} } as never, githubService: {} as never,
   });
-  await expect(service.createLocalProject({ name: "new", parentDir: root, daexRemoteUrl: hosted })).rejects.toThrow(/preserved/);
+  await expect(service.createLocalProject({ name: "new", parentDir: root, daexRemoteUrl: hosted })).rejects.toThrow(EMPTY_PROJECT_WORDS.firstUploadFailed);
   const project = path.join(root, "new");
   expect(git("-C", project, "show", "HEAD:README.md")).toContain("new");
   const helpers = git("-C", project, "config", "--local", "--null", "--get-all", "credential.https://git.ade-app.dev.helper");
@@ -110,7 +113,35 @@ it("keeps a new project with only the credential reset when this computer has no
   });
   const { rootPath } = await service.createLocalProject({ name: "bare", parentDir: root, daexRemoteUrl: hosted });
   expect(git("-C", rootPath, "config", "--local", "--null", "--get-all", "credential.https://git.ade-app.dev.helper")).toBe("\0");
+  // On the commit a cloud computer makes for an empty project, so both share their history.
+  expect(git("-C", rootPath, "rev-list", "--max-parents=0", "HEAD")).toBe(FIRST_COMMIT.oid);
   expect(warnings).toContain("project_scaffold.daex_credential_helper_skipped");
+});
+
+it("switches the origin to GitHub whole or not at all", async () => {
+  const addresses = () => [git("config", "--get-all", "remote.origin.url"), git("remote", "get-url", "--push", "--all", "origin")];
+  git("remote", "add", "origin", hosted);
+  git("remote", "set-url", "--push", "origin", hosted);
+  // Git would still answer with the DAEX address after the switch.
+  git("config", `url.${hosted}.insteadOf`, github);
+  await expect(switchHostedOrigin(cwd, hosted, github)).rejects.toThrow(/another address/);
+  expect(addresses()).toEqual([hosted, hosted]);
+  git("config", "--unset", `url.${hosted}.insteadOf`);
+
+  // An address that another file names can't be switched here.
+  git("remote", "remove", "origin");
+  const shared = path.join(root, "shared.config");
+  fs.writeFileSync(shared, `[remote "origin"]\n\turl = ${hosted}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`);
+  git("config", "include.path", shared);
+  await expect(switchHostedOrigin(cwd, hosted, github)).rejects.toMatchObject({ code: "origin_set_elsewhere" });
+  expect(addresses()).toEqual([hosted, hosted]);
+  git("config", "--unset", "include.path");
+
+  // A person's own rule for GitHub is no other address.
+  git("remote", "add", "origin", hosted);
+  git("config", "url.git@github.com:.insteadOf", "https://github.com/");
+  await switchHostedOrigin(cwd, hosted, github);
+  expect(git("config", "--get-all", "remote.origin.url")).toBe(github);
 });
 
 it("refuses a distinct push URL and a pushInsteadOf rewrite masked by an explicit push URL", async () => {

@@ -105,7 +105,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `sync/connection.ts`: WebSocket lifecycle, staggered Happy Eyeballs dialing
   (300 ms stagger across direct and Relay candidates), DPoP, heartbeat, backoff. Transport
   open 8 s (3 s for a speculative direct route), authenticated hello 12 s, a
-  75 s inbound watchdog. Relay negotiates ready-v2 (`sync/relayReady.ts`).
+  75 s inbound watchdog. When the page comes back in front after 10 s or more,
+  or the browser is online again, it dials at once and pings a quiet link
+  (10 s to answer).
+  Relay negotiates ready-v2 (`sync/relayReady.ts`).
   `hello_error.code` decides auth failures
   ([code table](../sync-and-multi-device/README.md#hello_error-codes-are-the-contract-the-message-is-not)).
 - `sync/relayPolicy.ts`, `endpoints.ts`, `envStore.ts` (IndexedDB: pairings,
@@ -227,6 +230,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `ws://127.0.0.1` is local development only.
 - **Connection liveness is what the app sees.** Keep the 75 s inbound watchdog,
   and keep transport-open and hello deadlines apart.
+- **A cloud computer that announces `cloud_rest` is not redialed.**
+  `WebMachineSessionManager` frees its slot, shows it asleep and looks again
+  after 2 s, 15 s and 90 s (the server can refuse the sleep). Every other
+  `goingAway` reason redials by itself.
 - **Signed-out boot loads no workspace code**: only `window.ade.account` and
   the lazy `WebSignInScreen`. So `adapter/account.ts` stays small, and the
   account settings store is in `adapter/accountSettings.ts`. A shared module the
@@ -316,6 +323,11 @@ Project reads are live round-trips to the binding's machine.
 - **Chats**: a chat opens on a 128 KiB tail; older pages load on demand. At most
   eight chat streams. The host holds live events while it captures a
   `chat_subscribe` snapshot, so none arrive early or get lost.
+- **Opening a chat** follows it first and reads its history second. The
+  snapshot of that first follow is 16 KiB, because the read brings the same
+  rows. The computer answers both at the same time, so the page compares them:
+  a snapshot that starts after the read's last row gets the full 128 KiB one.
+  So does a read that fails, and a reconnect that cannot resume.
 - **Terminals**: recovery by byte offset; a full snapshot replaces the buffer.
 - **Activity** reads the push relay directly (`adapter/attention.ts`), fenced to
   the snapshot owner.

@@ -196,7 +196,7 @@ export function createChatLaunchRecordStore(args: { launchesDir: string; logger:
     }
   };
 
-  /** Every record worth keeping, revived (and re-persisted); the rest are deleted. */
+  /** Every record worth keeping, revived (and re-persisted); the other records are deleted. */
   const loadAll = (nowIso: string): ChatLaunchRecord[] => {
     let entries: string[] = [];
     try {
@@ -210,6 +210,8 @@ export function createChatLaunchRecordStore(args: { launchesDir: string; logger:
       const file = path.join(launchesDir, entry);
       try {
         const raw = JSON.parse(fs.readFileSync(file, "utf8")) as ChatLaunchRecord;
+        // A record is named after its launch; any other file is not this store's to delete.
+        if (typeof raw?.snapshot?.launchId !== "string" || file !== recordPath(raw.snapshot.launchId)) continue;
         const room = chatLaunchRoomVerdict(raw, Date.parse(nowIso));
         if (room && room.kind !== "resume") {
           logger.warn("chat_launch.environment_resume_refused", {

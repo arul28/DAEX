@@ -76,6 +76,7 @@ export function DxFooter() {
             <Link className={linkClass} to="/scouts">Scouts</Link>
             <Link className={linkClass} to="/testing">Agent testing</Link>
             <Link className={linkClass} to="/prs">PRs &amp; automations</Link>
+            <Link className={linkClass} to="/upstream">Upstream</Link>
           </div>
           <div className="flex flex-col gap-3 max-sm:col-start-2 max-sm:row-start-1">
             <span className="text-[13.5px] font-semibold text-white">Resources</span>

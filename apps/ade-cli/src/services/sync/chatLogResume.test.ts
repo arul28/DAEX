@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentChatEventEnvelope } from "../../../../desktop/src/shared/types";
 import { readChatTranscriptEventsSince, readFileBackedChatSnapshot, readSubscribedTranscriptHistoryPage } from "./syncChatTranscriptReads";
@@ -98,6 +99,14 @@ describe("readChatEventsAfterSequence", () => {
     expect(fresh.status === "ok" && fresh.events.map((event) => event.sequence)).toEqual([1, 2]);
     const current = await readChatEventsAfterSequence({ transcriptPath: file, sessionId: SESSION, sinceSequence: 2 });
     expect(current).toEqual({ status: "ok", events: [], maxSequence: 2 });
+  });
+
+  it("reads an old chat that is stored compressed", async () => {
+    fs.writeFileSync(`${file}.gz`, gzipSync([text(1), text(2)].join("")));
+    const args = { transcriptPath: file, sessionId: SESSION };
+    expect(await readChatEventsAfterSequence({ ...args, sinceSequence: 1 }))
+      .toMatchObject({ status: "ok", events: [{ sequence: 2 }], maxSequence: 2 });
+    expect((await readTurnAlignedTranscriptTail({ ...args, maxBytes: 4096 })).events.map((event) => event.sequence)).toEqual([1, 2]);
   });
 
   it("reports a gap when the missed span exceeds the cap", async () => {

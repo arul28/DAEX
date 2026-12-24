@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { ArrowRight, ArrowUpRight, Bot, CreditCard, Download, ChevronDown, Cloud, FlaskConical, Globe, GitPullRequest, Layers, Menu, Monitor, Smartphone, Sparkles, X, type LucideIcon } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Bot, CreditCard, Download, ChevronDown, Cloud, FlaskConical, Globe, GitPullRequest, Layers, Menu, Monitor, Smartphone, Sparkles, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { GithubStars, ProductHuntBadge, useGithubStars } from "./Community";
+import { UpstreamMark } from "./UpstreamMark";
 import { LINKS } from "../../lib/links";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES, type MarketingFeature } from "../../lib/marketingAnalytics";
 import { usePhone, usePlatform } from "../../lib/usePlatform";
@@ -21,7 +22,8 @@ export function DxLogo({ className }: { className?: string }) {
   );
 }
 
-type Item = { label: string; note: string; to: string; icon: LucideIcon; feature?: MarketingFeature };
+/** `mark`: the icon is a picture of its own and fills the tile. */
+type Item = { label: string; note: string; to: string; icon: ComponentType<{ className?: string; strokeWidth?: string | number }>; mark?: boolean; feature?: MarketingFeature };
 
 /** Three balanced groups (Surfaces, Cloud & iOS, Agents & tools) + featured spotlight card. */
 const PRODUCT: Array<{ title: string; items: Item[] }> = [
@@ -49,6 +51,7 @@ const PRODUCT: Array<{ title: string; items: Item[] }> = [
       { label: "Scouts", note: "Always-on helpers on a clock", to: "/scouts", icon: Bot },
       { label: "Agent testing", note: "Browsers, simulators & proof", to: "/testing", icon: FlaskConical },
       { label: "PRs and automations", note: "Lanes, checks & merges", to: "/prs", icon: GitPullRequest },
+      { label: "Upstream", note: "Fix open source issues", to: "/upstream", icon: UpstreamMark, mark: true },
     ],
   },
 ];
@@ -58,7 +61,7 @@ function NavItem({ item, onPick, className }: { item: Item; onPick: () => void; 
   return (
     <Link to={item.to} data-ade-analytics-feature={item.feature} onClick={onPick} className={cn("group flex items-start gap-3", className)}>
       <span className="mt-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-[10px] bg-white/[0.06] text-[color:var(--dx-lilac)] transition-colors group-hover:bg-[color:var(--dx-violet)] group-hover:text-white">
-        <Icon className="h-[18px] w-[18px]" strokeWidth={1.8} />
+        {item.mark ? <Icon className="h-full w-full" /> : <Icon className="h-[18px] w-[18px]" strokeWidth={1.8} />}
       </span>
       <span className="min-w-0">
         <span className="block text-[15px] font-medium leading-tight text-white">{item.label}</span>

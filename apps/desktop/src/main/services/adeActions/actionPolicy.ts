@@ -788,16 +788,14 @@ export const BOTS_CALL_READ_METHODS = [
 /**
  * Canonical `bots.call` methods that must never wake a resting DAEX Cloud scout
  * or reset an awake scout's idle sleep timer: every read method plus non-waking
- * lifecycle/cleanup/warmup hooks.
+ * lifecycle/cleanup/warmup hooks. What the person does themselves (Stop, closing
+ * a card, a file on a message) wakes it, as in any cloud chat.
  */
 export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>([
   ...BOTS_CALL_READ_METHODS,
   "ensureSession",
-  "chat.interrupt",
-  "chat.dismissPendingInput",
   "chat.cancelStart",
   "chat.heldStart",
-  "chat.saveTempAttachment",
   "chat.terminalResize",
   "chat.terminalDispose",
   "chat.warmupModel",
@@ -829,6 +827,8 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   // Which accounts and models a scout may fall back to, and spending another
   // account's limit now, are the person's choices. So is a reaction: it is shown as theirs.
   "chat.setFallbackChain", "chat.continueUsageLimitOnAlternate", "chat.resumeUsageLimitNow", "chat.reactToMessage",
+  // The card that says the scout couldn't reconnect: Try again or Start fresh thread is the person's pick.
+  "chat.recoverContinuity",
 ] as const;
 
 export type BotsCallCaller = {

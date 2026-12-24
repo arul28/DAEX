@@ -834,6 +834,56 @@ describe("createAdeWebAdapter", () => {
     adapter.dispose();
   });
 
+  it("follows an opened chat before its history read, and asks for the full snapshot only when that read fails or leaves a gap", async () => {
+    fake.descriptors = descriptors(["chat.getSummary", "chat.openBundle", "chat.getChatEventHistory"]);
+    fake.commandResults.set("chat.getSummary", { sessionId: "chat-1" });
+    let release!: (value: unknown) => void;
+    fake.commandResults.set("chat.openBundle", new Promise((resolve) => { release = resolve; }));
+    const adapter = createAdeWebAdapter(fake.asClient());
+    adapter.bindProject(project, "project-1");
+    const small = { maxBytes: 128 * 1024, firstMaxBytes: 16 * 1024 };
+
+    const opened = adapter.ade.agentChat.openBundle!({ sessionId: "chat-1" } as never, TEST_PIN);
+    expect(fake.chatSubscribeCalls).toEqual([{ sessionId: "chat-1", opts: small }]);
+    const row = (sessionId: string, sequence: number) => ({
+      sessionId, sequence, timestamp: "2026-01-01T00:00:00.000Z", event: { type: "text" as const, text: `row ${sequence}` },
+    });
+    const snapshot = (sessionId: string, first: number) => fake.emitChatSnapshot(sessionId, {
+      sessionId, capturedAt: "2026-01-01T00:00:01.000Z", truncated: true, events: [row(sessionId, first)],
+    });
+    release({ history: { sessionId: "chat-1", events: [row("chat-1", 10)], truncated: false } });
+    await opened;
+    snapshot("chat-1", 11);
+    await adapter.ade.agentChat.getSummary({ sessionId: "chat-1" }, TEST_PIN);
+    expect(fake.chatSubscribeCalls).toHaveLength(1);
+
+    fake.commandErrors.set("chat.getChatEventHistory", new Error("read failed"));
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-2" }, TEST_PIN).catch(() => {});
+    // The first read of chat-1 can have filled only a cache, so a later read that fails asks too.
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-1" }, TEST_PIN).catch(() => {});
+    await adapter.ade.agentChat.getEventHistory({ sessionId: "chat-1" }, TEST_PIN).catch(() => {});
+    const full = { maxBytes: 128 * 1024, fromStart: true };
+    expect(fake.chatSubscribeCalls.slice(1)).toEqual([
+      { sessionId: "chat-2", opts: small },
+      { sessionId: "chat-2", opts: full },
+      { sessionId: "chat-1", opts: full },
+    ]);
+
+    // Rows 11 to 13 came after the read ended and before the follow started. Either answer can be the last one.
+    fake.commandErrors.clear();
+    for (const [sessionId, snapshotFirst] of [["chat-3", true], ["chat-4", false]] as const) {
+      fake.chatSubscribeCalls.length = 0;
+      fake.commandResults.set("chat.openBundle", new Promise((resolve) => { release = resolve; }));
+      const opening = adapter.ade.agentChat.openBundle!({ sessionId } as never, TEST_PIN);
+      if (snapshotFirst) snapshot(sessionId, 14);
+      release({ history: { sessionId, events: [row(sessionId, 10)], truncated: false } });
+      await opening;
+      if (!snapshotFirst) snapshot(sessionId, 14);
+      expect(fake.chatSubscribeCalls).toEqual([{ sessionId, opts: small }, { sessionId, opts: full }]);
+    }
+    adapter.dispose();
+  });
+
   it("rejects disconnected chat mutations instead of fabricating success", async () => {
     fake.descriptors = descriptors(["chat.send"]);
     fake.commandErrors.set(

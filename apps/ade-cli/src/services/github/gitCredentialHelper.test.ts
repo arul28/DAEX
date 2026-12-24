@@ -146,6 +146,7 @@ describe("runGitCredentialHelper", () => {
       getAccountDirectoryBaseUrl: () => DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
       getMachineKey: () => "machine-fixture",
       resolveProjectIdBySlug: () => "ap_" + "a".repeat(32),
+      isTemporaryAccountError: () => true,
       fetchImpl,
     };
     try {

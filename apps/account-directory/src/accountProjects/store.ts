@@ -885,16 +885,16 @@ export async function readAccountProjectsCursor(db: D1Database, userId: string):
  * A machine left the account (removed, or its key was replaced): its copies
  * go, and the projects they belonged to count as changed so every client
  * reads them again. One batch; nothing happens when the machines had none.
+ * Answers the committed cursor, or null when nothing changed.
  */
-export async function deleteMachineCopies(db: D1Database, userId: string, machineKeys: readonly string[], now: number): Promise<number> {
+export async function deleteMachineCopies(db: D1Database, userId: string, machineKeys: readonly string[], now: number): Promise<number | null> {
   const keys = [...new Set(machineKeys)].filter(Boolean);
-  if (keys.length === 0) return 0;
+  if (keys.length === 0) return null;
   const marks = keys.map(() => "?").join(", ");
   const held = await db.prepare(`select count(*) as count from account_project_copies where user_id = ? and machine_key in (${marks})`)
     .bind(userId, ...keys).first<{ count: number }>();
-  const count = Number(held?.count ?? 0);
-  if (count === 0) return 0;
-  await db.batch([
+  if (!held?.count) return null;
+  const batch = await db.batch([
     bumpAccountSeq(db, userId, now),
     db.prepare(`
       update account_projects set change_seq = ${ACCOUNT_SEQ}
@@ -902,8 +902,9 @@ export async function deleteMachineCopies(db: D1Database, userId: string, machin
          select project_id from account_project_copies where user_id = ? and machine_key in (${marks}))
     `).bind(userId, userId, userId, ...keys),
     db.prepare(`delete from account_project_copies where user_id = ? and machine_key in (${marks})`).bind(userId, ...keys),
+    db.prepare(`select ${ACCOUNT_SEQ} as cursor`).bind(userId),
   ]);
-  return count;
+  return (batch.at(-1)!.results[0] as { cursor: number }).cursor;
 }
 
 /**

@@ -41,7 +41,7 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/account-directory/src/cloud/scoutTexts.ts`, `photon.ts` | Texting a scout: the number, the setup code, Photon's signed events, the daily limits, quiet numbers. |
 | `apps/ade-cli/src/services/bots/botTexting.ts`, `botTextFormat.ts` | The texted scout's home: texts in, answers and questions out ([Texting a scout](#texting-a-scout)). |
 | `apps/desktop/src/shared/ctoTailParser.ts` | Shared `User:` / `Assistant:` parser for `CtoAccountCopy.tail` (used for resting cloud previews and offline-home fallback). |
-| `apps/desktop/src/renderer/components/bots/` | The Scouts tab, the scout page, `ProjectScoutSetup.tsx` (lazy per-project scout setup on `/cto`), `scoutSetupFields.tsx` (shared look/home/brain setup controls), `BotCloudLaunchStrip.tsx` (cloud startup progress strip), `BotLookPicker.tsx` / `botTheme.ts` (inline animal & colour pickers and per-animal tinting), side panel and settings, the new-scout sheet, the avatar (`avatar/`). |
+| `apps/desktop/src/renderer/components/bots/` | The Scouts tab, the scout page, `ProjectScoutSetup.tsx` (lazy per-project scout setup on `/cto`), `scoutSetupFields.tsx` (shared look/home/brain setup controls), `useBotCloudLaunch.ts` (follows a cloud start for the chat's wait line and the header's pill), `BotLookPicker.tsx` / `botTheme.ts` (inline animal & colour pickers and per-animal tinting), side panel and settings, the new-scout sheet, the avatar (`avatar/`). |
 | `apps/desktop/src/renderer/components/bots/BotChildChatPage.tsx`, `botChildChats.ts`, `botsTabMemory.ts` | A chat a CTO scout started, read in the Scouts tab through the CTO's project copy, with its header; the Activity list's summaries it draws from; where the tab was, for a return. |
 | `apps/desktop/src/renderer/components/chat/chatPrProjectOpen.ts` | Links in a scout's transcript: a PR opens its project's PRs tab (else GitHub); on the Scouts tab other pages open in the system browser. |
 | `apps/desktop/src/renderer/webclient/adapter/bots.ts` | `window.ade.bots` on the hosted web client. |
@@ -129,11 +129,13 @@ for that scout (`cloud_bot_computers.launched`; never a CTO home computer made
 before scouts, which is a person's general computer); the push relay holds
 the scout's `bots.deleted.<id>` tombstone and no live scout's `bots.home.<id>`
 names that computer (`POST /directory/scouts/release-facts`, read-only,
-directory secret); and it rests with every lane's work saved, not in a move,
-an update or a server job. The delete is the person's own
-(`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`) with
-`onlyIfRestedAt` from that rest, reason `bot_deleted`, so billing, backups and
-the lists close as for a person's delete, and a wake since refuses it with
+directory secret); and it rests with every lane's work saved, or it never
+joined the account, and it is not in a move, an update or a server job. One that
+joined and has no current save is kept. The delete is the person's own
+(`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`), reason
+`bot_deleted`, with `onlyIfRestedAt` from that rest, or under a claim
+(`idle_deleting_at`) for one that never joined. So billing, backups and the
+lists close as for a person's delete, and a wake or a join since refuses it with
 nothing deleted. An awake computer is checked again once it rests; each
 resting scout computer is asked about at most every 5 minutes. A scout that
 moved off DAEX Cloud frees its old computer through its new home instead
@@ -156,8 +158,32 @@ computer boots (`cloudBootBot.ts`, using fast initial sync and never overwriting
 a home if the person moved the scout away while it booted). First messages sent
 to an unmade cloud scout sync fast (`botHostRouter.ts` bounded fast-sync + live
 `callOnMachine` delivery before falling back to the resting queue) while showing
-live startup stages (`BotCloudLaunchStrip.tsx`) and keeping the composer open
-for follow-up messages. Work already running on the old computer stays there.
+what any cloud chat shows, with the same words and no card or status of its own:
+the wait line under the chat ("Starting a new computer…", then "Computer is
+awake · connecting…", then "Starting Claude…"; `useBotCloudLaunch.ts`,
+`chat/cto/scoutStart.ts`), the queued bubble with **Cancel** under it, and, when
+the start failed, the failed-turn line with **Retry** and **Details**. The
+composer stays open for follow-up messages. Only the person's own Cancel, Put
+back or Dismiss takes a waiting message back; one whose start failed goes again
+in its place with the next start, and on the iPhone, words that never went move
+to the chat's composer when it opens. While one message is kept, a newer one
+waits behind it on that computer or in that browser tab (the iPhone does not
+look at what a computer keeps). One that the account refuses for good (no credits, a
+plan limit), or that waited a day, holds up no other: it shows with its reason
+until the person puts it back, sends it again or dismisses it (`refused` in the
+answer of `chat.heldStart`). A page opened again finds the start by
+`GET /cloud/launches?active=1&botId=`. The scout's header has the same cloud
+pill and card as a cloud lane's chat (`ScoutCloudHeaderButton`). When its
+computer was deleted, a send answers `409 bot_computer_gone`: the home loses that
+computer, a new one starts and the message goes once. A new computer makes a new
+chat: until `bots.status` names it (`homeDeviceId`), a kept message waits, and a
+message that names the old chat goes to the scout's chat there (`locateChat` in
+`cli.ts`). A Standard computer of a
+scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
+resize within its kind works. A turn that fails on its sign-in names the scout's own
+computer, and the strip above the composer opens the settings page that signs in
+there (`ChatPaneScope.openProviderSignIn`). Work already running on the old
+computer stays there.
 Activity lists the open PRs and the proof of the scout's chat and the chats it
 started (`chat.listOutputs` on its home); on the iPhone a screenshot opens
 through `chat.getImageDataUrl`.
@@ -435,7 +461,8 @@ are the same `macDesktop.streamRecord` / `streamEnded` pushes), and
 `bots.screenUnsubscribe { subscriptionId }` and `bots.screenStop { botId }`
 end it. A screen nobody opened answers a sentence; watching never starts one.
 Everything else a lane's tools take over sync (start, take over, input, browser
-tabs with their live video and control grants) is `bots.toolCall { botId, action, args }` with an action of
+tabs with their live video and control grants), and the answer to the scout's own
+size request card (`cloud.answerTierRequest`), is `bots.toolCall { botId, action, args }` with an action of
 `BOT_TOOL_ACTIONS` (`shared/botScreen.ts`): the person's own devices only, the
 same handlers, and the screen and chat always come from `botId`, the device from
 the socket's pairing. The web client

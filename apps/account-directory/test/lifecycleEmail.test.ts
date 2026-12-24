@@ -11,6 +11,19 @@ import { sqliteD1 } from "./sqliteD1";
  */
 
 const NOW = Date.UTC(2026, 11, 2, 15, 0, 0);
+/** The real clock's, from before the fake one: WebCrypto answers on real threads. */
+const realSetTimeout = globalThis.setTimeout;
+
+/** Moves the fake clock until `work` ends. Real time goes by between two steps, so a slow machine doesn't turn a wait for WebCrypto into hours. */
+async function untilDone<T>(work: Promise<T>, stepMs = 600): Promise<T> {
+  let done = false;
+  const pending = work.finally(() => { done = true; });
+  while (!done) {
+    await vi.advanceTimersByTimeAsync(stepMs);
+    if (!done) await new Promise((resolve) => realSetTimeout(resolve, 1));
+  }
+  return await pending;
+}
 const DAY = 24 * 60 * 60_000;
 const OWNER_TOKEN = "owner-token-for-test";
 
@@ -237,10 +250,7 @@ describe("lifecycle email guards", () => {
       const pages: Page[] = [];
       for (let offset: number | null = 0; offset !== null; offset = pages.at(-1)!.nextOffset) {
         // A real send spaces its emails (Resend's rate limit): move the fake clock until the page answers.
-        let done = false;
-        const pending = ownerCall(env, { action: "send", campaign: "launch_live", offset, ...extra }).finally(() => { done = true; });
-        while (!done) await vi.advanceTimersByTimeAsync(600);
-        const response = await pending;
+        const response = await untilDone(ownerCall(env, { action: "send", campaign: "launch_live", offset, ...extra }));
         expect(response.status).toBe(200);
         pages.push(await response.json() as Page);
       }
@@ -342,12 +352,7 @@ describe("lifecycle email guards", () => {
     data.exec("insert into cloud_sponsored_days (day, user_id, kind, count) values ('2026-12-02', ?, 'fm_refused:free_models_consent:gate', 1)", refusedOnly);
     data.exec("insert into cloud_launches (launch_id, user_id, state, kind, created_at, updated_at, expires_at) values (?, ?, 'running', 'chat', ?, ?, ?)", `l-${launched}`, launched, tick - HOUR, tick - HOUR, tick + DAY);
 
-    const runTick = async (at: number) => {
-      let done = false;
-      const pending = runLifecycleEmails(env, at).finally(() => { done = true; });
-      while (!done) await vi.advanceTimersByTimeAsync(600);
-      await pending;
-    };
+    const runTick = (at: number) => untilDone(runLifecycleEmails(env, at));
     const log = () => Object.fromEntries(data.rows("select user_id, campaign_id, outcome from lifecycle_email_log order by user_id")
       .map((row) => [row.user_id as string, `${row.campaign_id as string}:${row.outcome as string}`]));
 
@@ -434,10 +439,7 @@ describe("lifecycle email guards", () => {
     data.exec("insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at) values (?, 'chat-1', ?, ?)", worked, tick - HOUR, tick - HOUR);
     const runTick = async (at: number) => {
       vi.setSystemTime(at);
-      let done = false;
-      const pending = runLifecycleEmails(env, at).finally(() => { done = true; });
-      while (!done) await vi.advanceTimersByTimeAsync(600);
-      await pending;
+      await untilDone(runLifecycleEmails(env, at));
     };
 
     await ownerCall(env, { action: "set", campaign: "no_github_day1", enabled: true });
@@ -509,10 +511,7 @@ describe("lifecycle email guards", () => {
       return baseFetch(url, init);
     }));
 
-    let done = false;
-    const pending = runLifecycleEmails(env, mondayCronMs).finally(() => { done = true; });
-    while (!done) await vi.advanceTimersByTimeAsync(500);
-    await pending;
+    await untilDone(runLifecycleEmails(env, mondayCronMs), 500);
 
     expect(resendCalls.map((call) => call.to).sort()).toEqual([first, second].sort());
     expect(resendCalls.every((call) => call.subject === "Your week on DAEX Cloud")).toBe(true);

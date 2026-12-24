@@ -226,7 +226,7 @@ struct MobileAccessGateView: View {
         .fixedSize(horizontal: false, vertical: true)
       }
 
-      if syncService.connectionState == .connecting,
+      if syncService.presentedConnectionState == .connecting,
          let stage = syncService.accountConnectStageLabel {
         Text(stage)
           .font(.footnote.weight(.medium))

@@ -247,7 +247,7 @@ struct LinearConnectionScreen: View {
     case let .connected(status):
       ADEHaptics.success()
       withAnimation { confirmation = "Connected to \(status.organizationName ?? orgName)" }
-      await store.start()
+      await store.restartAfterConnectionChange()
     case .canceled:
       break
     case let .failed(message):
@@ -263,7 +263,7 @@ struct LinearConnectionScreen: View {
     do {
       _ = try await syncService.clearLinearToken()
       ADEHaptics.success()
-      await store.start()
+      await store.restartAfterConnectionChange()
       dismiss()
     } catch {
       ADEHaptics.warning()
@@ -412,7 +412,7 @@ struct LinearConnectActions: View {
     let outcome = await runner.connect(using: syncService)
     switch outcome {
     case let .connected(status):
-      await store.start()
+      await store.restartAfterConnectionChange()
       onConnected(status)
     case .canceled:
       break
@@ -437,7 +437,7 @@ struct LinearConnectActions: View {
       let status = try await syncService.setLinearToken(trimmed)
       if status.connected {
         apiKey = ""
-        await store.start()
+        await store.restartAfterConnectionChange()
         onConnected(status)
       } else {
         ADEHaptics.warning()
@@ -453,8 +453,9 @@ struct LinearConnectActions: View {
 // MARK: - Org avatar
 
 /// Workspace logo as a small rounded avatar, with a letter-monogram fallback
-/// (first letter of the org name) when no logo URL is present or it fails to
-/// load. Used everywhere connection status is shown.
+/// (first letter of the org name) when no logo URL is present, it fails to
+/// load, or it loads for the first time. Used everywhere connection status is
+/// shown.
 struct LinearOrgAvatar: View {
   let logoUrl: String?
   let name: String
@@ -463,24 +464,7 @@ struct LinearOrgAvatar: View {
   private var cornerRadius: CGFloat { size * 0.28 }
 
   var body: some View {
-    Group {
-      if let logoUrl, let url = URL(string: logoUrl) {
-        AsyncImage(url: url) { phase in
-          switch phase {
-          case let .success(image):
-            image.resizable().scaledToFill()
-          case .failure:
-            monogram
-          case .empty:
-            ZStack { LinearBrand.surface; ProgressView().controlSize(.small) }
-          @unknown default:
-            monogram
-          }
-        }
-      } else {
-        monogram
-      }
-    }
+    ADEAvatarImage(url: logoUrl.flatMap(URL.init(string:))) { monogram }
     .frame(width: size, height: size)
     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     .overlay(

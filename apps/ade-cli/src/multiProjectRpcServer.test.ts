@@ -785,8 +785,8 @@ describe("multi-project RPC server", () => {
     botsRuntime.sessionService.get.mockImplementation(((id: string) => (id === "scout-chat" ? { id, laneId: "bots-lane" } : null)) as never);
     const getStatus = vi.fn(async () => ({ supported: true }));
     const startStream = vi.fn(async (args: { laneId: string }) => ({ laneId: args.laneId, running: true }));
-    const start = vi.fn(async () => ({ supported: true }));
-    (botsRuntime as Record<string, unknown>).macDesktopService = { getStatus, startStream, start };
+    const [start, startSession] = [vi.fn(async () => ({ supported: true })), vi.fn(async () => ({ sessionId: "oauth-1" }))];
+    Object.assign(botsRuntime, { macDesktopService: { getStatus, startStream, start }, linearOAuthService: { startSession, getSession: vi.fn() } });
     let booted: unknown = botsRuntime;
     const hostedScout = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
     const botsScopeRuntime = {
@@ -845,17 +845,17 @@ describe("multi-project RPC server", () => {
     await denied(person, action("chat", "listSessions"));
     await expect(person(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
     await expect(person(action("mac_desktop", "start", { laneId: hostedScout }))).resolves.toBeTruthy();
-    // Not a screen of a scout living elsewhere, nor a take-over of a chat that is not a scout's here.
-    await denied(person, action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" }));
-    await denied(person, action("mac_desktop", "start"));
-    await denied(person, action("work_tools", "takeOver", { chatSessionId: "project-chat", kind: "screen" }));
+    // A connect card in a scout's chat signs in there, as in a project chat.
+    await expect(person(action("linear_oauth", "startSession"))).resolves.toMatchObject({ result: { sessionId: "oauth-1" } });
+    // Not a screen of a scout living elsewhere, nor a take-over or a card of a chat that is not a scout's here.
+    for (const call of [action("mac_desktop", "startStream", { laneId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb" }), action("mac_desktop", "start"), action("work_tools", "takeOver", { chatSessionId: "project-chat", kind: "screen" }), action("passwords", "answerLoginWithSaved", { sessionId: "project-chat" })]) await denied(person, call);
     // The person's DAEX on another of their computers, over its paired link, does the same.
     const laptop = await connect({ callerId: "desktop", role: "cto" }, DESKTOP_CLIENT_NAMES.remote, "laptop-device");
     await expect(laptop(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
     // A shell with no chat may be an agent's: the trusted role alone does not make it the person. Never a remote brain.
     const chatless = await connect({ callerId: "ade-cli:2", role: "cto" });
-    await denied(chatless, action("mac_desktop", "start", { laneId: hostedScout }));
-    expect([startStream.mock.calls.length, start.mock.calls.length]).toEqual([2, 1]);
+    for (const call of [action("mac_desktop", "start", { laneId: hostedScout }), action("linear_oauth", "startSession")]) await denied(chatless, call);
+    expect([startStream, start, startSession].map((call) => call.mock.calls.length)).toEqual([2, 1, 1]);
     const brain = await connect({ callerId: "desktop", role: "cto" }, CTO_REMOTE_CLIENT_NAME);
     await expect(brain(action("mac_desktop", "startStream", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
 

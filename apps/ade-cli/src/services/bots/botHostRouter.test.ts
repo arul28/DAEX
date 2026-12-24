@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
+import { createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
 import { projectCtoBotId } from "./botMigration";
 import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
@@ -20,13 +20,14 @@ const cloudHome = (ids: { instanceId: string | null; deviceId: string | null; ma
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 type ChatFake = Record<string, (...args: never[]) => unknown>;
 
 function setup(
-  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; texts?: true } }[],
+  rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; homeDeviceId?: string; texts?: true } }[],
   chat: ChatFake | null = null,
   options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"] } = {},
 ) {
@@ -130,7 +131,7 @@ describe("where a scout's calls go", () => {
     const { createMachineConnectionPool } = await import("../account/machineBridge");
     const pool = createMachineConnectionPool({
       poolId: "scout-test", pairedStoreFile: "unused", deviceName: () => "Studio",
-      initializeParams: () => ({}), appVersion: "test", projectRoots: () => [],
+      initializeParams: () => ({}), appVersion: "test",
       who: "agent", requestNoun: "call", logPrefix: "test",
     });
     // Exercise the real bridge wrapper, which carries the wire refusal as cause.
@@ -349,7 +350,7 @@ describe("asks kept for a resting cloud home", () => {
       if (!queueUp) throw refusedWith ?? new Error("queue unavailable");
       sent.push(message.messageId);
     });
-    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat" } }];
+    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
     const { router, stateDir } = setup(rows, null, { cloudApi: { sendChatMessage } });
     const kept = (): string[] => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8"))
       .map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
@@ -486,13 +487,325 @@ describe("asks kept for a resting cloud home", () => {
     ]);
   });
 
-  it("marks bots.call no_session refusals as expected", async () => {
-    const { expectedErrorKind } = await import("../../../../desktop/src/shared/expectedError");
-    const { isExpectedOutcome } = await import("../../../../desktop/src/shared/sentry/expectedFailure");
-    const err = new BotCallError("This scout has no chat yet. Open it once to start one.", "no_session");
-    expect(expectedErrorKind(err)).toBe("user");
-    expect(isExpectedOutcome(new Error(`Remote DAEX service method bots.call failed (code -32000): ${err.message} Details: {"code":"no_session"}`))).toBe(true);
-    expect(isExpectedOutcome(new Error("This scout has no chat yet. Open it once to start one."))).toBe(true);
-    expect(isExpectedOutcome(new Error("Refusing to access DAEX runtime paths"))).toBe(true);
+  it("handles gone cloud computer relaunch, adProof, per-message cancel, and retry preservation", async () => {
+    const { CLOUD_BOT_COMPUTER_GONE_CODE } = await import("../../../../account-directory/src/cloud/contract");
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const deadHome = cloudHome({ instanceId: "i-dead", deviceId: "device-dead", machineKey: "machine-dead" });
+    const startLaunchCalls: Array<Record<string, unknown>> = [];
+    let failLaunch: Error | null = null;
+    let launchState: string = "starting";
+    const sendChatMessage = vi.fn(async () => {
+      throw Object.assign(new Error("gone"), { code: CLOUD_BOT_COMPUTER_GONE_CODE });
+    });
+    const startLaunch = vi.fn(async (args: Record<string, unknown>) => {
+      startLaunchCalls.push(args);
+      if (failLaunch) throw failLaunch;
+      return { launchId: args.launchId, state: "starting" };
+    });
+    const launchStatus = vi.fn(async (id: string) => ({ launchId: id, state: launchState }));
+    const { router, registry, bots } = setup(
+      [{ id: SCOUT, home: deadHome, status: { sessionId: "old-chat", homeDeviceId: "device-dead" } }],
+      null,
+      { cloudApi: { sendChatMessage, startLaunch, launchStatus } },
+    );
+    registry.write.mockImplementation(async (writes: unknown[]) => {
+      for (const w of writes as Array<{ part: string; botId: BotId; value: BotHome }>) {
+        if (w.part === "home") bots.get(w.botId)!.home = w.value;
+      }
+    });
+
+    // 409 cloud_bot_computer_gone resets home to pending cloud and launches with adProof for person's start.
+    const first = await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-a" } },
+      person,
+    );
+    expect(first).toMatchObject({ started: true, launchId: "launch-a" });
+    expect(bots.get(SCOUT)!.home).toMatchObject({ kind: "cloud", instanceId: null, deviceId: null, machineKey: null });
+    expect(startLaunchCalls[0]).toMatchObject({ launchId: "launch-a", kind: "bot", adProof: { chatId: "launch-a", messageId: "send-1" } });
+
+    // Second held message while booting shares the live launch and is listed with clientSendId.
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "Second msg", clientSendId: "send-2", launchId: "launch-a" } },
+      person,
+    );
+    expect(startLaunchCalls).toHaveLength(1);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [
+        { text: "First msg", clientSendId: "send-1" },
+        { text: "Second msg", clientSendId: "send-2" },
+      ],
+    });
+
+    // Retrying an already-held start with a new launchId keeps it held (and its order) if the new launch fails immediately.
+    launchState = "failed";
+    failLaunch = new Error("quota");
+    await expect(router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-b" } },
+      person,
+    )).rejects.toThrow("quota");
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [
+        { text: "First msg", clientSendId: "send-1" },
+        { text: "Second msg", clientSendId: "send-2" },
+      ],
+    });
+
+    // Cancelling one clientSendId removes only that entry and reports left: 1; cancelling all clears the rest.
+    failLaunch = null;
+    launchState = "starting";
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1", launchId: "launch-c" } },
+      person,
+    );
+    expect(await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "send-2" } }, person))
+      .toEqual({ cancelled: true, removed: 1, left: 1 });
+    expect(await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person))
+      .toEqual({ cancelled: true, removed: 1, left: 0 });
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+
+    // Agent ask never carries adProof on its relaunch.
+    bots.get(SCOUT)!.home = deadHome;
+    await router.port.ask(cloudAsk("ask-no-proof"));
+    expect(startLaunchCalls.at(-1)?.adProof).toBeUndefined();
+  });
+
+  it("keeps lastReplySeq monotonic across moves and delivers held asks when moved to an online machine", async () => {
+    const pendingHome = cloudHome({ instanceId: null, deviceId: null, machineKey: null });
+    const { router, bridgeCall, registry, bots } = setup(
+      [{ id: SCOUT, home: pendingHome }],
+      null,
+      { cloudApi: { startLaunch: vi.fn(async () => ({ launchId: "l-move" })) } },
+    );
+
+    // Queue an ask and a personStart while pending cloud, then move the scout to an online machine.
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    await router.port.ask(cloudAsk("ask-move"));
+    await router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Wait for me", clientSendId: "p-move" } }, person);
+    bots.get(SCOUT)!.home = machineHome(THERE);
+    await router.flushDeferred();
+    expect(bridgeCall).toHaveBeenCalledWith(expect.objectContaining({ machine: "machine-there", params: expect.objectContaining({ method: "ask" }) }));
+    // Person's held start stays kept rather than dropped when moved to a remote machine.
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [{ text: "Wait for me", clientSendId: "p-move" }],
+    });
+
+    // Status seq never goes backwards across moves when the new home writes a lower local count.
+    bots.get(SCOUT)!.home = machineHome(HERE);
+    (bots.get(SCOUT) as { readSeq?: number }).readSeq = 5;
+    (bots.get(SCOUT) as { status?: Record<string, unknown> }).status = { sessionId: "old-s", lastReplySeq: 5, lastReplyAt: "2026-12-03T00:00:00.000Z" };
+    let emitStatus!: (botId: BotId, status: { sessionId: string; lastReplySeq?: number; lastReplyAt?: string; state?: "idle" | "working" }) => void;
+    router.attachChatService({ onBotStatusChange: (cb) => { emitStatus = cb as never; return () => {}; } });
+    emitStatus(SCOUT, { sessionId: "new-s", lastReplySeq: 1, lastReplyAt: "2026-12-03T01:00:00.000Z", state: "idle" });
+    await vi.waitFor(() => expect(registry.write).toHaveBeenCalled());
+    const written = (registry.write.mock.calls.at(-1)?.[0] as Array<{ part: string; value: { lastReplySeq?: number } }>)
+      .find((w) => w.part === "status");
+    expect(written?.value.lastReplySeq).toBeGreaterThan(5);
+  });
+
+  it("holds a first message while bots.status still names the old computer, then sends it to the new chat", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const sent: Array<{ machineKey: string; sessionId: string; text: string }> = [];
+    const sendChatMessage = vi.fn(async (machineKey: string, sessionId: string, body: { text: string }) => {
+      sent.push({ machineKey, sessionId, text: body.text });
+    });
+    const startLaunch = vi.fn(async (args: { launchId: string }) => ({ launchId: args.launchId, state: "starting" }));
+    const { router, bots } = setup(
+      [{
+        id: SCOUT,
+        home: cloudHome({ instanceId: null, deviceId: null, machineKey: null }),
+        status: { sessionId: "old-chat", homeDeviceId: "device-old" },
+      }],
+      null,
+      { cloudApi: { sendChatMessage, startLaunch } },
+    );
+
+    await router.call(
+      { botId: SCOUT, method: "chat.startScout", args: { text: "Hello new home", clientSendId: "send-1", launchId: "launch-new" } },
+      person,
+    );
+
+    // New cloud home writes `bots.home` before its own `bots.status` lands: must NOT send to the stale chat id.
+    bots.get(SCOUT)!.home = cloudHome({ instanceId: "i-new", deviceId: "device-new", machineKey: "machine-new" });
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toMatchObject({
+      held: [{ text: "Hello new home", clientSendId: "send-1" }],
+    });
+
+    // Once the new computer publishes its status row, the held message goes to the new chat.
+    // One that fails for a moment keeps its place: the message typed after it never goes first.
+    const start = async (text: string, clientSendId: string) =>
+      await router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId } }, person);
+    await start("Not this", "send-back");
+    bots.get(SCOUT)!.status = { sessionId: "new-chat", homeDeviceId: "device-new" };
+    sendChatMessage.mockRejectedValueOnce(new Error("network"));
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    // One the person takes back while an earlier one is out never goes.
+    sendChatMessage.mockImplementationOnce(async (machineKey, sessionId, body) => {
+      await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "send-back" } }, person);
+      sent.push({ machineKey, sessionId, text: body.text });
+    });
+    await start("And then this", "send-2");
+    await router.flushDeferred();
+    expect(sent).toEqual([
+      { machineKey: "machine-new", sessionId: "new-chat", text: "Hello new home" },
+      { machineKey: "machine-new", sessionId: "new-chat", text: "And then this" },
+    ]);
+    expect(await router.call({ botId: SCOUT, method: "chat.heldStart" }, person)).toEqual({ held: [] });
+  });
+
+  // Data-loss path: the order the person typed in, and no message that ends without a word.
+  it("a new message waits behind a kept one, and one the account refuses for good stays with its reason until it is dropped", async () => {
+    vi.useFakeTimers();
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const sent: string[] = [];
+    let answer: ((text: string) => Error | null) = () => new Error("network");
+    const sendChatMessage = vi.fn(async (_machineKey: string, _sessionId: string, body: { text: string }) => {
+      const error = answer(body.text);
+      if (error) throw error;
+      sent.push(body.text);
+    });
+    const rows = [{ id: SCOUT, home, status: { sessionId: "cloud-chat", homeDeviceId: "device-cloud" } }];
+    const cloud: { cloudApi: unknown } = { cloudApi: { sendChatMessage } };
+    const { router, stateDir, bots } = setup(rows, null, cloud);
+    const start = (text: string) => router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId: `id-${text}` } }, person);
+    const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string; sentAs: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
+
+    await start("one");
+    // "one" fails again just before, and the account would take "two" now.
+    answer = (text) => (text === "one" ? new Error("network") : null);
+    await start("two");
+    expect(sent).toEqual([]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["one", "two"]);
+
+    // "Try again" (the computer moves) keeps it first; a refusal for good lets the next one go.
+    answer = (text) => (text === "one" ? Object.assign(new Error("It moves."), { code: "computer_busy", status: 409 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("Too many are awake."), { code: "too_many_awake", status: 429 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual([]);
+    answer = (text) => (text === "one" ? Object.assign(new Error("No credits left."), { code: "out_of_hours", status: 402 }) : null);
+    await router.flushDeferred();
+    expect(sent).toEqual(["two"]);
+    expect(await read()).toMatchObject({ held: [], refused: [{ id: "id-one", text: "one", reason: "No credits left." }] });
+
+    // One that waited a day is not dropped in silence either, and it holds up nobody.
+    answer = () => new Error("network");
+    await start("three");
+    const file = path.join(stateDir, "deferred-asks.json");
+    const entries = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ at: number; ask: { text: string } }>;
+    fs.writeFileSync(file, JSON.stringify(entries.map((entry) => (entry.ask.text === "three" ? { ...entry, at: entry.at - 25 * 60 * 60_000 } : entry))));
+    answer = () => null;
+    await start("four");
+    expect(sent).toEqual(["two", "four"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+
+    // Its day can also end while the scout can take nothing and nothing else happens: windows hear of it.
+    answer = () => new Error("network");
+    await start("later");
+    const status = bots.get(SCOUT)!.status;
+    bots.get(SCOUT)!.status = null;
+    await vi.advanceTimersByTimeAsync(23 * 60 * 60_000);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["later"]);
+    const heard: string[] = [];
+    const stop = router.subscribe((event) => heard.push(event.kind));
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    stop();
+    expect(heard).toEqual(["registry"]);
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three", "later"]);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId: "id-later" } }, person);
+    bots.get(SCOUT)!.status = status;
+
+    // One that keeps failing for a moment is still tried when nothing else happens: once a minute, after the fast tries.
+    answer = () => new Error("network");
+    await start("five");
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(sent).not.toContain("five");
+    const tries = sendChatMessage.mock.calls.length;
+    answer = () => null;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sendChatMessage.mock.calls.length).toBe(tries + 1);
+    expect(sent.at(-1)).toBe("five");
+
+    // Two that overlap: the first one fails for a moment after the second was typed.
+    answer = (text) => (text === "six" ? new Error("network") : null);
+    const triesBefore = sendChatMessage.mock.calls.length;
+    await Promise.all([start("six"), start("seven")]);
+    expect(sent.at(-1)).toBe("five");
+    // The second is kept at once, not after one more try of the first: a server that doesn't answer takes minutes each.
+    expect(sendChatMessage.mock.calls.length).toBe(triesBefore + 1);
+    answer = () => null;
+    const ids = (await read()).held.map((entry) => entry.sentAs);
+    await router.flushDeferred();
+    expect(sent.slice(-2)).toEqual(["six", "seven"]);
+    // A window finds a kept message in the chat by the id it is sent with, not by its words.
+    expect(sendChatMessage.mock.calls.slice(-2).map(([, , body]) => (body as unknown as { messageId: string }).messageId)).toEqual(ids);
+
+    // The place counts from the moment a message comes in, also when the account's sign-in is slow for it.
+    answer = () => new Error("network");
+    const api = cloud.cloudApi;
+    let signedIn = (_api: unknown): void => {};
+    cloud.cloudApi = new Promise((resolve) => { signedIn = resolve; });
+    const eighth = start("eight");
+    await vi.advanceTimersByTimeAsync(0);
+    cloud.cloudApi = api;
+    const ninth = start("nine");
+    await vi.advanceTimersByTimeAsync(0);
+    signedIn(api);
+    await Promise.all([eighth, ninth]);
+    expect((await read()).held.map((entry) => entry.text)).toEqual(["eight", "nine"]);
+
+    // A full list takes no more and says so. No kept or refused message is dropped for another.
+    const full = JSON.parse(fs.readFileSync(file, "utf8")) as Array<{ refused?: string; ask: { requestId: string } }>;
+    const waiting = full.find((entry) => !entry.refused)!;
+    fs.writeFileSync(file, JSON.stringify([...full, ...Array.from({ length: 198 }, (_, index) => ({ ...waiting, ask: { ...waiting.ask, requestId: `more-${index}` } }))]));
+    await expect(start("ten")).rejects.toThrow("nothing was sent");
+    expect((await read()).refused?.map((entry) => entry.text)).toEqual(["one", "three"]);
+    expect((await read()).held).toHaveLength(200);
+    await router.call({ botId: SCOUT, method: "chat.cancelStart" }, person);
+
+    for (const clientSendId of ["id-one", "id-three"]) await router.call({ botId: SCOUT, method: "chat.cancelStart", args: { clientSendId } }, person);
+    expect(await read()).toEqual({ held: [] });
+  });
+
+  it("dedupes startScout by stored clientSendId after a restart while still steering a second message", async () => {
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const storedEvents: Array<{ event: { type: string; clientSendId?: string } }> = [
+      { event: { type: "user_message", clientSendId: "send-1" } },
+    ];
+    const sendMessage = vi.fn(async (args: { clientSendId?: string }) => {
+      storedEvents.push({ event: { type: "user_message", clientSendId: args.clientSendId } });
+    });
+    const chat: ChatFake = {
+      listBotSessions: vi.fn(async () => [{ sessionId: "chat-1" }]),
+      ensureIdentitySession: vi.fn(async () => ({ id: "chat-1" })),
+      getChatEventHistory: vi.fn(async () => ({ events: storedEvents })),
+      sendMessage,
+    };
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+
+    // Retry of the already-persisted clientSendId returns started without re-sending.
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "First msg", clientSendId: "send-1" } }, person),
+    ).resolves.toEqual({ started: true, sessionId: "chat-1" });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    // A different clientSendId typed while starting still goes through as a steer.
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Second msg", clientSendId: "send-2" } }, person),
+    ).resolves.toEqual({ started: true, sessionId: "chat-1" });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "chat-1", text: "Second msg", clientSendId: "send-2" }),
+      expect.objectContaining({ routeActiveToSteer: true }),
+    );
+
+    // A full queue drops the message: the caller must not read it as sent, or it deletes its copy.
+    sendMessage.mockResolvedValueOnce({ queued: false, reason: "queue_full" } as never);
+    await expect(
+      router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Third msg", clientSendId: "send-3" } }, person),
+    ).rejects.toThrow("queue is full");
   });
 });

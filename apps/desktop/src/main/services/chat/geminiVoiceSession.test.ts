@@ -449,6 +449,19 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     expect(explicitLook.ok).toBe(false);
     expect(androidScreenshot).toHaveBeenCalledTimes(1);
 
+    // A live watch whose device closed takes no picture of it, and none of another preview.
+    const browserLooks = browserObserve.mock.calls.length;
+    const closedWatch = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "look-3",
+      name: "look_at_surface",
+      arguments: { surface: "android", liveWatchTick: true },
+    });
+    expect(closedWatch).toMatchObject({ ok: false, lookup: { detail: "not open" } });
+    expect(androidScreenshot).toHaveBeenCalledTimes(1);
+    expect(browserObserve).toHaveBeenCalledTimes(browserLooks);
+
     // Mid-call steer -> delivered transition dedupes across steerId + messageId,
     // edits with the same steerId relay updates, failed/unprocessed are skipped,
     // guest messages are labeled untrusted, and voice-originated handoffs are not echoed.

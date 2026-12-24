@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { Transform, Writable, type Readable, type TransformCallback } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createGunzip, createGzip, gunzipSync, type ZlibOptions } from "node:zlib";
+import { promisify } from "node:util";
+import { createGunzip, createGzip, gunzip, gunzipSync, type InputType, type ZlibOptions } from "node:zlib";
 import type { Logger } from "../logging/logger";
 import { isEnoentError } from "../shared/utils";
 import type { DiskPressureMonitor } from "./diskPressure";
@@ -119,6 +120,16 @@ export function readHistoryFileSync(filePath: string): Buffer {
   return filePath.endsWith(".gz")
     ? readCompressedHistoryFileSync(filePath)
     : fs.readFileSync(filePath);
+}
+
+const gunzipAsync = promisify<InputType, ZlibOptions, Buffer>(gunzip);
+
+/** `readHistoryFileSync` for a caller that can wait: the disk and the unpacking hold nothing else up. */
+export async function readHistoryFile(filePath: string): Promise<Buffer> {
+  const stored = await fs.promises.readFile(filePath);
+  if (!filePath.endsWith(".gz")) return stored;
+  if (stored.length > MAX_TRANSPARENT_HISTORY_COMPRESSED_BYTES) throw new Error("compressed_history_too_large");
+  return await gunzipAsync(stored, { maxOutputLength: MAX_TRANSPARENT_HISTORY_BYTES });
 }
 
 /**

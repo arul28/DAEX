@@ -131,7 +131,7 @@ type ChatWatcher = {
   follow: () => void;
   pushed: (feed: LiveFeed, cursor: number, payload: Record<string, unknown>) => void;
   /** The home can't serve the feed: the page reads its buffer instead. */
-  refused: () => void;
+  refused: (reason: "older_home" | "failed") => void;
 };
 
 /** The chat event envelope a buffered payload carries (the shapes the pane's drain reads). */
@@ -331,10 +331,11 @@ export function createWebBots(
     const onPayload = (payload: unknown) => {
       if (isRecordObject(payload)) pushEvent(feed, payload);
     };
-    const refuse = () => {
+    const end = (reason: "older_home" | "failed") => {
       stopLive(feed);
-      feed.refused = client;
-      for (const watcher of watchersOf(feed.botId)) watcher.refused();
+      // Only a home that can't serve the stream is not asked again on this connection.
+      if (reason === "older_home") feed.refused = client;
+      for (const watcher of watchersOf(feed.botId)) watcher.refused(reason);
     };
     feed.client = client;
     feed.stop = client.subscribeChat(
@@ -345,13 +346,14 @@ export function createWebBots(
           // A home whose DAEX can't serve this scope answers "unavailable":
           // its buffer is read through `bots.call` instead.
           if (snapshot.unavailable) {
-            refuse();
+            end("older_home");
             return;
           }
           for (const event of snapshot.events) onPayload(event);
         },
         event: onPayload,
-        error: refuse,
+        // A stream that failed now is asked for again (`createBotChatPush`).
+        error: () => end("failed"),
       },
     );
   };
@@ -416,7 +418,7 @@ export function createWebBots(
         if (stopped || !sessionId || !client) return;
         const feed = feedFor(botId, sessionId);
         ensureLive(feed, client);
-        if (!feed.stop) watcher.refused();
+        if (!feed.stop) watcher.refused("older_home");
         else if (feed !== followed) {
           followed = feed;
           onState?.("live");
@@ -426,10 +428,10 @@ export function createWebBots(
       pushed: (feed, cursor, payload) => {
         if (feed === followed) cb({ cursor, epoch: feed.epoch, envelope: payload });
       },
-      refused: () => {
+      refused: (reason) => {
         if (stopped) return;
         stop();
-        onState?.("unsupported", "older_home");
+        onState?.("unsupported", reason);
       },
     };
     const stop = () => {
@@ -444,7 +446,7 @@ export function createWebBots(
     queueMicrotask(() => {
       if (stopped) return;
       if (!live) {
-        watcher.refused();
+        watcher.refused("older_home");
         return;
       }
       offClientsHere = live.onClientsChanged(() => watcher.follow());

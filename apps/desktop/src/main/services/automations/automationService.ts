@@ -111,6 +111,7 @@ import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandbox
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
 import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
+import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -773,6 +774,9 @@ function safeJsonParseArray<T>(raw: string | null): T[] {
   const parsed = safeJsonParse(raw, []);
   return Array.isArray(parsed) ? (parsed as T[]) : [];
 }
+
+/** A process the command left running (`npm run dev &`) holds its output open: this long without a new line ends the step. */
+const LEFT_OUTPUT_QUIET_MS = 60_000;
 
 function clampText(raw: string, max: number): string {
   if (raw.length <= max) return raw;
@@ -3476,33 +3480,34 @@ export function createAutomationService({
       if (target === "stdout") stdout = clampText(stdout + text, MAX);
       else stderr = clampText(stderr + text, MAX);
     };
-    child.stdout?.on("data", (chunk) => onChunk(chunk, "stdout"));
-    child.stderr?.on("data", (chunk) => onChunk(chunk, "stderr"));
+    const outputSoFar = () => `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trim();
     const timeoutMs = Math.max(1000, args.timeoutMs);
     const exitCode = await new Promise<number | null>((resolve, reject) => {
-      let settled = false;
+      const watch = watchCommandEnd(child, {
+        quietMs: LEFT_OUTPUT_QUIET_MS,
+        onStdout: (chunk) => onChunk(chunk, "stdout"),
+        onStderr: (chunk) => onChunk(chunk, "stderr"),
+        onError: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+        onEnd: ({ code }) => {
+          clearTimeout(timer);
+          resolve(code);
+        },
+      });
       const timer = setTimeout(() => {
+        // The command itself is done, only something it left still prints: its own result counts.
+        if (watch.stopWaiting()) return;
         terminateProcessTree(child, "SIGKILL");
-        settled = true;
-        reject(new Error(`Command timed out after ${timeoutMs}ms`));
+        const output = outputSoFar();
+        reject(new Error(`Command timed out after ${timeoutMs}ms${output ? `\n\n${clampText(output, MAX)}` : ""}`));
+        watch.endNow();
       }, timeoutMs);
-      child.on("error", (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.on("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(code);
-      });
     });
     const durationMs = Date.now() - startedAt;
-    const output = `${stdout}${stderr ? `\n[stderr]\n${stderr}` : ""}`.trim();
     return {
-      output: clampText(`${output}\n\n(duration ${durationMs}ms)`, MAX),
+      output: clampText(`${outputSoFar()}\n\n(duration ${durationMs}ms)`, MAX),
       exitCode
     };
   };
@@ -3891,7 +3896,7 @@ export function createAutomationService({
    * do) or is preserved by re-reading the latest snapshot.
    *
    * A shared rule is never deleted — that boundary is `deleteRule`'s and it is
-   * deliberate: `.ade/ade.yaml` belongs to the repo, not to this process. It
+   * deliberate: this process never rewrites the shared layer (`ade.yaml`). It
    * still has to STOP. Its counter is pinned at the ceiling instead, and
    * `reserveRunBudget` refuses every later trigger against it, so the rule goes
    * quiet at exactly the bound the user configured without this process

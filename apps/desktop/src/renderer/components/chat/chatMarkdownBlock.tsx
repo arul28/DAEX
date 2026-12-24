@@ -562,7 +562,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     onOpenWorkspacePathRef.current?.(path);
   }, []);
   // A `localhost` link in this reply means the chat's machine.
-  const runtimePin = useChatRuntimeScope().pin;
+  const runtimePin = useChatRuntimeScope().homePin;
   // The map below must not depend on the chat's scope. Its entries are
   // component types, so a new map remounts every element of the body; a chat
   // switch settles the lane one render after the rows mount, and that remounted

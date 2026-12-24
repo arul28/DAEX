@@ -28,8 +28,8 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
     respondToDaexCard: vi.fn(async (_args: Record<string, unknown>) => {}),
   };
   const account: { texts: CloudScoutTexts } = { texts: { state: "off" } };
-  /** Questions with choices that never get an answer from the server, while `hangs`. */
-  const line = { hangs: false, hung: 0 };
+  /** Questions with choices that never get an answer from the server, while `hangs`, or failing sends while `failSend`. */
+  const line = { hangs: false, hung: 0, failSend: false };
   const fetchImpl = (async (input: URL | string, init?: RequestInit) => {
     if (String(input).includes("/hooks/ack")) {
       for (const id of (JSON.parse(String(init!.body)) as { eventIds: string[] }).eventIds) held.delete(id);
@@ -59,6 +59,7 @@ function setup(stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-texting-")
             line.hung += 1;
             return await new Promise(() => {});
           }
+          if (line.failSend && body.kind !== "typing") throw new Error("temporary network failure");
           if (body.kind !== "typing") sent.push(body);
           return { ok: true, messageId: body.kind === "choices" ? `poll-${sent.length}` : null };
         },
@@ -224,5 +225,15 @@ describe("texting a scout from its home computer", () => {
     await vi.advanceTimersByTimeAsync(3_000);
     await expect(setUp).resolves.toMatchObject({ status: "on" });
     expect(scout.chat.respondToDaexCard.mock.calls[0]![0]).toMatchObject({ itemId: "card-1", decision: "accept" });
+  });
+
+  it("sets a wake time while a text reply waits to be sent, so a resting computer wakes for it", async () => {
+    const scout = setup();
+    await scout.arrive({ id: "t1", text: "ping" });
+    expect(scout.texting().nextWakeAt()).toBeNull();
+    scout.line.failSend = true;
+    scout.emit(read("t1"), text("Retry me.", "m1"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.texting().nextWakeAt()).toBeGreaterThan(Date.now()));
+    expect(scout.words()).toEqual([]);
   });
 });

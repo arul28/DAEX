@@ -437,8 +437,9 @@ const LazyFallback = RouteLoadingFallback;
 /** How long a window that just opened for a link waits for its project. */
 const LINK_WINDOW_BINDING_WAIT_MS = 8_000;
 
-/** A request that names its computer (and project): main sent it to a window for that project. */
+/** A request that names its computer (and project), or a file in a project: main sent it to a window for that project. */
 function namesOwner(target: AppNavigationTarget): boolean {
+  if (target.kind === "files-external") return target.inProject === true;
   return "ownership" in target && Boolean(target.ownership?.accountMachineKey);
 }
 

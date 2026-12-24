@@ -9,7 +9,11 @@ import type {
 import { gitStdoutOrThrow, runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
+import { hasLocalBranch } from "../git/branchSafety";
+import { writeFirstCommit } from "../git/firstCommit";
+import { copyGitIndex } from "../git/privateIndex";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { foldsCase } from "../../../shared/pathCase";
 import { isVolatileAdeRuntimePath, volatileAdeRuntimePaths } from "../../../shared/adeLayout";
@@ -260,7 +264,12 @@ const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(FOLDS
 async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv): Promise<void> {
   // A personal `core.safecrlf` must not refuse a file DAEX only snapshots.
   const add = ["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "add"];
-  await gitOut(topLevel, [...add, "--update", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  try {
+    await gitOut(topLevel, [...add, "--update", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  } catch (error) {
+    // Git refuses when it tracks no file there, as in a project with no file committed yet.
+    if ((await gitFiles(topLevel, ["ls-files", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env)).length) throw error;
+  }
   const listed = await gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
   const names = [...new Set(listed.map((file) => file.split("/", 1)[0]!))];
   if (names.length) await gitOut(topLevel, ["--literal-pathspecs", ...add, "--pathspec-from-file=-", "--pathspec-file-nul"], env, `${names.join("\0")}\0`);
@@ -318,8 +327,10 @@ async function refuseChangedSecrets(topLevel: string, between: string[], env?: N
  * ignored files excluded. Built in a private copy of the index so the user's
  * staging is untouched; copying (rather than `read-tree HEAD`) keeps the stat
  * cache and sparse-checkout bits. `including`: files read even when ignored.
+ * `head`: the commit to read against in a folder whose HEAD has none yet.
  */
-export async function readHandoffWorkingTreeSha(args: { worktreePath: string; including?: string[] }): Promise<string> {
+export async function readHandoffWorkingTreeSha(args: { worktreePath: string; including?: string[]; head?: string }): Promise<string> {
+  const head = args.head ?? "HEAD";
   const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
   // A lean main folder hides most files from git; work put there would read as unchanged.
   await revealLeanPrimaryWork(topLevel);
@@ -328,12 +339,12 @@ export async function readHandoffWorkingTreeSha(args: { worktreePath: string; in
   try {
     const indexPath = path.join(tempDir, "index");
     const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, indexPath);
-    else await gitOut(topLevel, ["read-tree", "HEAD"], env);
-    await refuseChangedSecrets(topLevel, ["HEAD"], env);
+    if (fs.existsSync(realIndex)) copyGitIndex(realIndex, indexPath);
+    else await gitOut(topLevel, ["read-tree", head], env);
+    await refuseChangedSecrets(topLevel, [head], env);
     await stageOutsideDataFolders(topLevel, env);
     await recordInIndex(topLevel, env, await unstagedDataFolderChanges(topLevel, env));
-    await gitOut(topLevel, ["reset", "-q", "HEAD", "--", ...LIVE_DATA_PATHSPECS], env);
+    await gitOut(topLevel, ["reset", "-q", head, "--", ...LIVE_DATA_PATHSPECS], env);
     // The index has HEAD's live folders now, so what differs is the person's edit to a file the repository keeps there.
     await recordInIndex(topLevel, env, await changedSinceIndex(topLevel, env, SHARED_LIVE_DIR_PATHSPECS));
     await recordInIndex(topLevel, env, { gone: [], there: args.including ?? [] });
@@ -364,6 +375,60 @@ export async function readSavedTreeSha(args: { repoPath: string; commit: string;
     await gitOut(topLevel, ["read-tree", commit], env);
     await gitOut(topLevel, ["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", base], env, `${live.join("\0")}\0`);
     return await gitOut(topLevel, ["write-tree"], env);
+  } finally {
+    removeTempDir(tempDir);
+  }
+}
+
+const STAGED_COMMIT_ENV: NodeJS.ProcessEnv = {
+  GIT_AUTHOR_NAME: BRAND.NAME,
+  GIT_AUTHOR_EMAIL: "staged@ade.invalid",
+  GIT_AUTHOR_DATE: "946684800 +0000",
+  GIT_COMMITTER_NAME: BRAND.NAME,
+  GIT_COMMITTER_EMAIL: "staged@ade.invalid",
+  GIT_COMMITTER_DATE: "946684800 +0000",
+};
+
+/** The branch a lane's staged version comes back on. No branch of that name is ever moved. */
+export const stagedBranchName = (branch: string | null): string => `${branch || "lane"}-staged`;
+
+/**
+ * The staged version of a folder as one commit on its last commit, when it
+ * holds a file's content that neither that commit nor the files on disk hold
+ * (`git add`, then a further edit). Null when nothing would be lost without
+ * it. A file with a merge conflict has no staged version of its own and is
+ * read as `head` has it; the other files count as always.
+ * Read through a private copy of the index, with what
+ * `readHandoffWorkingTreeSha` leaves out left out too. The same version gives
+ * the same commit each time. No ref names it. Throws when git can't say.
+ */
+export async function readStagedVersionCommit(args: { worktreePath: string; head?: string }): Promise<string | null> {
+  const topLevel = await gitOut(args.worktreePath, ["rev-parse", "--show-toplevel"]);
+  const realIndex = path.resolve(topLevel, await gitOut(topLevel, ["rev-parse", "--git-path", "index"]));
+  if (!fs.existsSync(realIndex)) return null;
+  let head = await resolveCommit(topLevel, args.head ?? "HEAD");
+  if (!head) {
+    const branch = args.head ? "" : (await gitOut(topLevel, ["symbolic-ref", "HEAD"])).replace(/^refs\/heads\//, "");
+    // A branch with nothing committed yet: on the first commit that every computer can make.
+    if (!branch || await hasLocalBranch(topLevel, branch) || !await writeFirstCommit(topLevel)) throw new Error(`${BRAND.NAME} couldn't read the last commit.`);
+    head = FIRST_COMMIT.oid;
+  }
+  const tempDir = makeTempDir();
+  try {
+    const indexPath = path.join(tempDir, "index");
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: indexPath };
+    copyGitIndex(realIndex, indexPath);
+    const unmerged = new Set((await gitFiles(topLevel, ["ls-files", "--unmerged", "-z"], env)).map((line) => line.slice(line.indexOf("\t") + 1)));
+    if (unmerged.size) await gitOut(topLevel, ["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", head], env, `${[...unmerged].join("\0")}\0`);
+    const notOnDisk = new Set(await gitFiles(topLevel, ["diff", "--name-only", "--no-renames", "--ignore-submodules=dirty", "-z"], env));
+    if (notOnDisk.size === 0) return null;
+    const holdsMore = async (tree: string): Promise<boolean> =>
+      (await gitFiles(topLevel, ["diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", head, tree])).some((file) => notOnDisk.has(file));
+    const staged = await gitOut(topLevel, ["write-tree"], env);
+    if (!(await holdsMore(staged))) return null;
+    const tree = await readSavedTreeSha({ repoPath: topLevel, commit: staged, base: head });
+    if (tree !== staged && !(await holdsMore(tree))) return null;
+    return await gitOut(topLevel, ["commit-tree", tree, "-p", head, "-m", `Staged version, kept by ${BRAND.NAME}`], STAGED_COMMIT_ENV);
   } finally {
     removeTempDir(tempDir);
   }
@@ -408,6 +473,9 @@ export async function precheckUntrackedSize(cwd: string): Promise<void> {
   }
 }
 
+/** Work that a bundle can never carry. Any other error of the check is git's own, and may pass. */
+export class UnportableWorkError extends Error {}
+
 /**
  * Paths in `git --raw -z` output (":<old mode> <new mode> <old sha> <new sha>
  * <status>\0<path>\0", possibly with empty separators between commits),
@@ -424,11 +492,30 @@ function rawChangedPaths(raw: string): string[] {
     if (!relative) continue;
     const [oldMode, newMode] = meta.slice(1).split(" ");
     if (oldMode === GITLINK_MODE || newMode === GITLINK_MODE) {
-      throw new Error("Submodule changes can't travel; commit and push them first.");
+      throw new UnportableWorkError("Submodule changes can't travel; commit and push them first.");
     }
     changed.push(relative);
   }
   return changed;
+}
+
+/** The rules `commit` has for these paths of its repository, not those of the folder: a branch no folder is on brings its own `.gitattributes`. */
+async function refuseLfsPaths(cwd: string, commit: string, paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const topLevel = await gitOut(cwd, ["rev-parse", "--show-toplevel"]);
+  const tempDir = makeTempDir();
+  try {
+    // Through an index of its own: `check-attr --source` is not in every Git.
+    const env: NodeJS.ProcessEnv = { GIT_INDEX_FILE: path.join(tempDir, "index") };
+    await gitOut(topLevel, ["read-tree", commit], env);
+    // -z: "<path>\0filter\0<value>\0" per path.
+    const parts = (await gitRaw(topLevel, ["check-attr", "--cached", "-z", "--stdin", "filter"], env, `${[...new Set(paths)].join("\0")}\0`)).split("\0");
+    for (let index = 0; index + 2 < parts.length; index += 3) {
+      if (parts[index + 2] === "lfs") throw new UnportableWorkError("Git LFS files can't travel; push them first.");
+    }
+  } finally {
+    removeTempDir(tempDir);
+  }
 }
 
 /**
@@ -448,21 +535,8 @@ export async function refuseUnportablePaths(cwd: string, tip: string, snapshot: 
     ? await gitOut(cwd, ["log", "--raw", "-z", "--no-renames", "--format=", "--stdin"], undefined, `${[tip, ...githubShas.map((sha) => `^${sha}`)].join("\n")}\n`)
     : await gitOut(cwd, ["log", "--raw", "-z", "--no-renames", "--format=", tip, "--not", "--remotes=origin"]);
   const commitPaths = rawChangedPaths(carried);
-  const checked = [...new Set([...snapshotPaths, ...commitPaths])];
-  if (checked.length) {
-    const attrs = await runGit(["check-attr", "-z", "--stdin", "filter"], {
-      cwd,
-      timeoutMs: 30_000,
-      stdin: `${checked.join("\0")}\0`,
-    });
-    if (attrs.exitCode === 0) {
-      // -z: "<path>\0filter\0<value>\0" per path.
-      const parts = attrs.stdout.split("\0");
-      for (let index = 0; index + 2 < parts.length; index += 3) {
-        if (parts[index + 2] === "lfs") throw new Error("Git LFS files can't travel; push them first.");
-      }
-    }
-  }
+  await refuseLfsPaths(cwd, tip, commitPaths);
+  if (snapshot) await refuseLfsPaths(cwd, snapshot, snapshotPaths);
   return snapshotPaths;
 }
 

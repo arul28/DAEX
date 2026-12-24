@@ -367,7 +367,7 @@ struct MachineCanaryLiveState {
     }
     guard let machine = fleet?.machine(for: key) else { return nil }
     return MachineCanaryView(
-      live: machine.state == .live,
+      live: machine.hasLink,
       version: machine.appVersion ?? syncService.hostAppVersionByMachineKey[key],
       facts: machine.updateFacts ?? syncService.hostUpdateFactsByMachineKey[key]
     )

@@ -19,7 +19,6 @@ import {
   Folder,
   FolderOpen,
   GearSix,
-  GitFork,
   Plus,
   Plugs,
   TextT,
@@ -201,9 +200,11 @@ import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingSt
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
+import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
+import { UpstreamMark } from "../upstream/UpstreamMark";
 
 /** What the window shows in front: the binding, and whether Home covers it. */
 /** Main refused the open because the ADE Cloud computer is asleep (`CloudComputerAsleepError`; Electron keeps the name in the text). */
@@ -1249,6 +1250,15 @@ export function TopBar({
   }, [openRemoteProjectTabs, remoteSnapshot]);
 
   const activeTabBindingKey = remoteBinding?.key ?? project?.rootPath ?? null;
+  // A tab an update still holds back (`BrainDownNotice` opens it when the
+  // service answers) stays the saved front tab: Home only shows meanwhile. So
+  // does one whose open runs now, such as that retry. A New Tab the person
+  // opened during the wait is their own choice.
+  const waitingFrontRoot = useAppStore((s) => {
+    if (activeTabBindingKey != null || s.isNewTabOpen) return null;
+    if (s.projectTransition?.kind === "switching" && !s.projectTransition.remoteOpen) return s.projectTransition.rootPath;
+    return isRuntimeUpdateInProgressError(s.projectTransitionError?.message) ? s.projectTransitionError?.retryRootPath ?? null : null;
+  });
   const activeTabBindingKeyRef = useRef(activeTabBindingKey);
   activeTabBindingKeyRef.current = activeTabBindingKey;
   const knownRemoteProjectTabs = useMemo<RemoteOpenProjectBinding[]>(() => {
@@ -1512,7 +1522,7 @@ export function TopBar({
     projectBusy: isProjectBusy,
     webMode,
     tabGroups,
-    activeBindingKey: activeTabBindingKey,
+    activeBindingKey: waitingFrontRoot ?? activeTabBindingKey,
     openProjectTabRoots,
     openRemoteProjectTabs,
     setOpenProjectTabRoots,
@@ -1520,9 +1530,10 @@ export function TopBar({
     setTabOrder,
     preferredBindingKeyByGroup,
     tabOrder,
-    noTabInFront: showWelcome === true || isNewTabOpen === true,
+    noTabInFront: !waitingFrontRoot && (showWelcome === true || isNewTabOpen === true),
     recordNameFor,
     ownTabKeys: ownTabKeysNow,
+    waitingFrontRoot,
   });
 
   /**
@@ -1652,7 +1663,11 @@ export function TopBar({
         // The tab that was in front comes back in front, unless the launch
         // already opened a project (a startup project, an update restore).
         const active = launchStrip?.active ?? null;
-        if (active && !session.binding && !session.project) {
+        if (strip?.waitingFrontRoot && !session.binding && !session.project) {
+          // Reloaded while an update kept it waiting: ask again, or Home would stay.
+          void useAppStore.getState().switchProjectToPath(strip.waitingFrontRoot, { skipWorktreeGate: true, showCachedView: true })
+            .catch(reportStripRestoreFailure);
+        } else if (active && !session.binding && !session.project) {
           const store = useAppStore.getState();
           if (!active.copy) {
             void store.openAdeCloudProject(adeCloudProjectForTabId(active.id, active.displayName)).catch(reportStripRestoreFailure);
@@ -3230,7 +3245,8 @@ export function TopBar({
                 else if (isMissing) projectTabState = "missing";
                 // While the Chats machine tab or a New Tab is in front, the
                 // bound project tab stays rendered but must not also read active.
-                else if (isCurrent && !machineRouteActive && !hubRouteActive && !isNewTabOpen) projectTabState = "active";
+                // A tab an update keeps waiting is the one in front too.
+                else if ((isCurrent || waitingFrontRoot === rp.rootPath) && !machineRouteActive && !hubRouteActive && !isNewTabOpen) projectTabState = "active";
                 const indicator = terminalAttention?.indicator;
                 const localTabPress = pressActivation(() => {
                   if (projectTabDrag.isDragClick()) return;
@@ -3453,7 +3469,7 @@ export function TopBar({
                   }}
                   closeTitle={`Close ${BRAND.UPSTREAM_TAB_LABEL}`}
                 >
-                  <GitFork size={15} weight="duotone" className="shrink-0 text-accent" />
+                  <UpstreamMark size={16} />
                   <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.UPSTREAM_TAB_LABEL}</span>
                 </ShellNavTab>
               ) : null}
