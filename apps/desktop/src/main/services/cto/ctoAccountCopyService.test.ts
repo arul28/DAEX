@@ -37,18 +37,30 @@ function createAccount() {
     rows.set(key, { value, revision: `r${seq}` });
     return "queued";
   };
-  const vaultFor = (reach: { synced: "ready" | "unavailable" }): CtoAccountCopyVault => ({
-    get: (_scope, _kind, key) => rows.get(key)?.value ?? null,
-    list: () => Array.from(rows.entries()).map(([key, row]) => ({
-      kind: CTO_ACCOUNT_COPY_VAULT_KIND,
-      key,
-      revision: row.revision,
-      ...(row.value == null ? { deleted: true } : {}),
-    })),
-    trySet: (_scope, _kind, key, value, options) => write(key, value, options?.expectedRevision),
-    tryRemove: (_scope, _kind, key, options) => write(key, null, options?.expectedRevision),
-    sync: async () => reach.synced,
-  });
+  const vaultFor = (reach: { synced: "ready" | "unavailable"; notPulled?: boolean }): CtoAccountCopyVault => {
+    // Before its first pull a computer sees only the writes it queued itself.
+    const queued: typeof rows = new Map();
+    const seen = () => (reach.notPulled ? queued : rows);
+    return {
+      get: (_scope, _kind, key) => seen().get(key)?.value ?? null,
+      list: () => Array.from(seen().entries()).map(([key, row]) => ({
+        kind: CTO_ACCOUNT_COPY_VAULT_KIND,
+        key,
+        revision: row.revision,
+        ...(row.value == null ? { deleted: true } : {}),
+      })),
+      trySet: (_scope, _kind, key, value, options) => {
+        if (!reach.notPulled) return write(key, value, options?.expectedRevision);
+        queued.set(key, { value, revision: "queued" });
+        return "queued";
+      },
+      tryRemove: (_scope, _kind, key, options) => write(key, null, options?.expectedRevision),
+      sync: async () => {
+        if (reach.synced === "ready") reach.notPulled = false;
+        return reach.synced;
+      },
+    };
+  };
   const settingsView = (): CtoAccountCopySettings => ({
     get: (_scope, key) => settings.get(key) ?? null,
     set: (_scope, key, value) => settings.set(key, value),
@@ -76,7 +88,7 @@ function createMachine(
   fs.mkdirSync(adeDir, { recursive: true });
   const memory = createCtoMemoryService({ adeDir, userNotesDir: path.join(root, "home-cto") });
   let identity = { version: 1, updatedAt: new Date(clock).toISOString(), name: "Atlas" } as unknown as CtoIdentity;
-  const reach = { synced: "ready" as "ready" | "unavailable" };
+  const reach: { synced: "ready" | "unavailable"; notPulled?: boolean } = { synced: "ready" };
   // The CTO chat's fallback chain here, and the one a move brought.
   const chain: { here: AgentChatFallbackChainInput | null; brought: AgentChatFallbackChainInput | null } = { here: null, brought: null };
   const sources: CtoAccountCopySources = { tail: "", routines: [], fallbackChain: null };
@@ -142,6 +154,53 @@ describe("ctoAccountCopyService across machines", () => {
     await rebuilt.service.save("turn_ended");
     expect(account.copy()?.projectNotes.trim()).toBe("");
     expect(decodeCtoArchiveCopyIndex(account.value("archive"))?.rows).toBeGreaterThan(0);
+  });
+
+  it("routines that wait for the new home's CTO thread come from the account's copy, whatever the folder's file lists", async () => {
+    const account = createAccount();
+    const routines = [{ title: "Check", prompt: "Check builds", cron: "0 9 * * *" }];
+    const old = createMachine("device-a", account);
+    old.sources.routines = routines;
+    await old.service.save("turn_ended");
+
+    let thread = false;
+    const landed: unknown[] = [];
+    const next = createMachine("device-b", account, undefined, {
+      replaceRoutines: async (list) => { if (thread) landed.push(list); return thread; },
+    });
+    await next.service.adopt({ home: homeOn(next.deviceId) });
+    const waiting = path.join(next.adeDir, "cto", "carried-routines.json");
+    fs.writeFileSync(waiting, JSON.stringify({ routines: [{ prompt: "Other", cron: "* * * * *", check: "true" }] }), "utf8");
+
+    // A save while they wait keeps them in the account.
+    await next.service.save("turn_ended");
+    expect(account.copy()).toMatchObject({ ownerDeviceId: "device-b", routines });
+    thread = true;
+    // Offline with nothing pulled, as when the page opens twice after a restart: they go on waiting.
+    Object.assign(next.reach, { synced: "unavailable", notPulled: true });
+    for (let open = 0; open < 2; open += 1) {
+      await next.service.applyCarriedRoutines();
+      await next.service.save("session_ready");
+    }
+    expect(landed).toEqual([]);
+    expect(fs.existsSync(waiting)).toBe(true);
+    next.reach.synced = "ready";
+    await next.service.save("session_ready");
+    expect(account.copy()).toMatchObject({ routines });
+    await next.service.applyCarriedRoutines();
+    expect(landed).toEqual([routines]);
+    expect(fs.existsSync(waiting)).toBe(false);
+
+    // A project whose CTO has no copy in the account has nothing waiting.
+    const fresh = createMachine("device-c", createAccount(), undefined, {
+      replaceRoutines: async (list) => { landed.push(list); return true; },
+    });
+    fs.mkdirSync(path.join(fresh.adeDir, "cto"), { recursive: true });
+    fs.writeFileSync(path.join(fresh.adeDir, "cto", "carried-routines.json"), JSON.stringify({ routines }), "utf8");
+    await fresh.service.applyCarriedRoutines();
+    expect(landed).toHaveLength(1);
+    await fresh.service.save("turn_ended");
+    expect(fs.existsSync(path.join(fresh.adeDir, "cto", "carried-routines.json"))).toBe(false);
   });
 
   it("protects partial memory and retries an interrupted conversation without replaying edits", async () => {

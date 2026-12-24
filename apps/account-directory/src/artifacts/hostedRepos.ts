@@ -23,9 +23,7 @@ const notFound = () => fail("not_found", "Project not found.", 404);
 
 async function changeCursor(env: CloudEnv & { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, ctx?: ExecutionContext) {
   const cursor = await readAccountProjectsCursor(env.DB, userId);
-  const notify = notifyProjectChanges(env, userId, cursor);
-  if (ctx) ctx.waitUntil(notify);
-  else await notify;
+  await notifyProjectChanges(env, userId, cursor, ctx && ((promise) => ctx.waitUntil(promise)));
   return cursor;
 }
 

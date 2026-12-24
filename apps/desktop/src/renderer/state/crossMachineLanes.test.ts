@@ -777,6 +777,16 @@ describe("a change of another machine's sessions that names none (ADE Web's sync
     expect(listReads.length).toBe(beforeLast + 4);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(listReads.length).toBe(beforeLast + 5);
+    // The same when the change comes only after the wait, with that list still out.
+    readOut = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    change();
+    await vi.advanceTimersByTimeAsync(1_000);
+    readOut = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 5);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(listReads.length).toBe(beforeLast + 6);
     expect(getSession).not.toHaveBeenCalled();
     feeds.disposeSessionFeeds();
   });

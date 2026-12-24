@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
@@ -547,7 +548,9 @@ export function createStorageInsightsService(options: StorageInsightsServiceOpti
 
   const runCompressionSweep = (opts?: { maxFiles?: number }): Promise<CompressionSweepSummary> => {
     if (sweepFlight) return sweepFlight;
-    sweepFlight = compressor.runIdleSweep(compressionRoots, opts).finally(() => {
+    // Only the project's own folders: one that is a link holds another place's files.
+    const ownRoots = compressionRoots.filter((root) => isAtOwnPlace(projectRoot, root.path));
+    sweepFlight = compressor.runIdleSweep(ownRoots, opts).finally(() => {
       sweepFlight = null;
       cachedSnapshot = null;
     });

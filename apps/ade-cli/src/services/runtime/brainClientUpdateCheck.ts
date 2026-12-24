@@ -48,7 +48,7 @@ export function startBrainClientUpdateCheck(args: {
         env,
         readMachineKey: (dir) => readLocalAccountMachineKey(dir),
       });
-      return await fetchClientMinimumBody(tc.baseUrl ?? getSharedAccountDirectoryBaseUrl({ env, secretsDir }), {
+      return await fetchClientMinimumBody(tc.baseUrl ?? getSharedAccountDirectoryBaseUrl(env) ?? "", {
         platform: trafficCopPlatformSlug(),
         accessToken: tc.auth?.accessToken ?? null,
         machineKey: tc.auth?.machineKey ?? null,

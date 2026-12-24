@@ -585,13 +585,11 @@ export function createProjectSecretService(projectRoot: string, options: Project
   /**
    * What the old store still holds that this computer may use now: an entry
    * pulled from an account is that account's, and only while it is signed in.
-   * `accountFree` leaves those out without asking who is signed in (sign-in's
-   * own config, which that question would read again).
    */
-  const usableLegacy = (accountFree = false): LegacyFileEntry[] | null => {
+  const usableLegacy = (): LegacyFileEntry[] | null => {
     const entries = readLegacyFile();
     if (!entries?.some((entry) => entry.source === "account")) return entries;
-    const accountId = accountFree ? null : passwords().accountUserId();
+    const accountId = passwords().accountUserId();
     return entries.filter((entry) => entry.source !== "account" || entry.accountUserId === accountId);
   };
 
@@ -629,12 +627,12 @@ export function createProjectSecretService(projectRoot: string, options: Project
   };
 
   /** A name from what this computer holds, else from the old store while it still exists. */
-  const valueOrLegacy = (current: Map<string, ProjectSecretEntry>, name: string, accountFree = false): ProjectSecretValueResult => {
+  const valueOrLegacy = (current: Map<string, ProjectSecretEntry>, name: string): ProjectSecretValueResult => {
     // A read that fails is thrown as itself, never as "not found": a caller
     // that remembers answers must not remember "none" for a disk hiccup.
     const known = current.get(name);
     if (known && known.projectScope !== null) return valueResult(current, name);
-    const legacy = usableLegacy(accountFree)?.find((entry) => entry.name === name);
+    const legacy = usableLegacy()?.find((entry) => entry.name === name);
     if (!legacy) {
       if (known) return valueResult(current, name);
       throw notFoundHere(current, name);
@@ -686,18 +684,6 @@ export function createProjectSecretService(projectRoot: string, options: Project
      */
     get(args: ProjectSecretGetArgs): ProjectSecretValueResult {
       return valueOrLegacy(snapshot(), normalizeSecretName(args?.name));
-    },
-
-    /**
-     * Sign-in's account server (`SIGN_IN_CONFIG_SECRET_NAMES`): this
-     * computer's own secrets, then the old store, never the account's vault.
-     * It is read before anyone is signed in, and asking the account who is
-     * signed in would read it again.
-     */
-    getSignInConfig(args: ProjectSecretGetArgs): ProjectSecretValueResult {
-      // This folder's own key only: joining its repository's other addresses
-      // needs the signed-in account, the question this read must not ask.
-      return valueOrLegacy(passwords().deviceSecretsSnapshot(projectSecretScopeForRoot(projectRoot)), normalizeSecretName(args?.name), true);
     },
 
     /** The same after asking the account what changed. */

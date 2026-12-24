@@ -1,6 +1,11 @@
+import type { CloudWaitUntil } from "../cloud/analytics";
 import { reportCloudFailure } from "../cloud/store";
+import { fetchDurableObject } from "../cloudflareTransient";
+import { readAccountProjectsCursor } from "./store";
 
 const WAIT_MS = 45_000;
+// An account has 500 computers at most: two waits for each (old and new ones overlap after a deploy), and as many again for phones and browser tabs.
+const MAX_WAITS = 2_000;
 
 /**
  * One notification channel per account. A waiting request is one hibernating
@@ -23,9 +28,12 @@ export class ProjectChanges {
       }
       return new Response(null, { status: 204 });
     }
-    // The Worker code from before the sockets, for some minutes around a deploy
-    // or a rollback. A 503, because the iPhone app stops asking after a 4xx.
-    if (request.headers.get("upgrade") !== "websocket") return new Response(null, { status: 503 });
+    // A limit on open waits, and the Worker code from before the sockets (a
+    // rollback). A 503: the iPhone app stops asking after a 4xx, and after a 200
+    // every app asks again at once.
+    if (request.headers.get("upgrade") !== "websocket" || this.state.getWebSockets().length >= MAX_WAITS) {
+      return new Response(null, { status: 503 });
+    }
     const pair = new WebSocketPair();
     this.state.acceptWebSocket(pair[1]);
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -39,18 +47,22 @@ export class ProjectChanges {
 /**
  * Waits until the account's cursor moves past `cursor`, for 45 s at most, and
  * answers the cursor then. The Worker holds the request and the timer: waiting
- * is free there. Throws when the object goes away, so the app gets a 503 and
- * asks again after its usual pause.
+ * is free there. When the object refuses or goes away it throws words that
+ * `cloudflareTransient.ts` knows, so the app gets a 503 and asks again after
+ * its usual pause.
  */
 export async function waitForProjectChange(
-  channel: DurableObjectNamespace, userId: string, cursor: number, readCursor: () => Promise<number>, signal: AbortSignal,
+  channel: DurableObjectNamespace, db: D1Database, userId: string, cursor: number, signal: AbortSignal,
 ): Promise<number> {
   const response = await channel.get(channel.idFromName(userId))
     .fetch("https://projects/changes?cursor=" + cursor, { headers: { upgrade: "websocket" } });
   const socket = response.webSocket;
-  // For some minutes after a deploy, a busy object still runs the code that
-  // held the request itself and answered the cursor.
-  if (!socket) return (await response.json<{ cursor: number }>()).cursor;
+  if (!socket) {
+    if (!response.ok) throw new Error("Network connection lost: the project change channel refused the wait.");
+    // For some minutes after a deploy, a busy object still runs the code that
+    // held the request itself and answered the cursor.
+    return (await response.json<{ cursor: number }>()).cursor;
+  }
 
   let settle!: (next: number | null) => void;
   const settled = new Promise<number | null>((resolve) => { settle = resolve; });
@@ -68,26 +80,33 @@ export async function waitForProjectChange(
   socket.accept();
   try {
     // A change from before the socket opened sent nothing to it.
-    const now = await readCursor();
+    const now = await readAccountProjectsCursor(db, userId);
     if (now !== cursor) return now;
     const next = await settled;
     if (next === null) throw new Error("Network connection lost: the project change channel closed.");
     return next;
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener("abort", unchanged);
     socket.close();
   }
 }
 
-export async function notifyProjectChanges(env: { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, cursor: number) {
+/** Wakes the account's open waits, with one more try. With `waitUntil`, the caller's answer does not wait for it. */
+export async function notifyProjectChanges(
+  env: { PROJECT_CHANGES?: DurableObjectNamespace }, userId: string, cursor: number, waitUntil?: CloudWaitUntil,
+): Promise<void> {
   const channel = env.PROJECT_CHANGES;
   if (!channel) return;
-  try {
-    const response = await channel.get(channel.idFromName(userId)).fetch("https://projects/changes?cursor=" + cursor, { method: "POST" });
-    if (response.ok) return;
-  } catch {
-    // The committed cursor remains authoritative if the wake-up fails.
-  }
-  reportCloudFailure("account_project.notify_failed", { surface: "worker", component: "project-changes" }, "account_projects");
+  const wake = async () => {
+    try {
+      const request = new Request("https://projects/changes?cursor=" + cursor, { method: "POST" });
+      const response = await fetchDurableObject(() => channel.get(channel.idFromName(userId)), request, { retry: "replayable" });
+      if (response.ok) return;
+    } catch {
+      // The committed cursor remains authoritative if the wake-up fails.
+    }
+    reportCloudFailure("account_project.notify_failed", { surface: "worker", component: "project-changes" }, "account_projects");
+  };
+  if (waitUntil) waitUntil(wake());
+  else await wake();
 }

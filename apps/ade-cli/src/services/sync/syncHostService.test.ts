@@ -9880,6 +9880,13 @@ describe("chat_subscribe snapshots", () => {
             sessionFound: true,
           };
         }),
+        getChatEventHistoryPage: vi.fn(async () => ({
+          sessionId: session.id,
+          events: [],
+          startOffset: 0,
+          hasMore: false,
+          sessionFound: true,
+        })),
         getSessionSummary: vi.fn().mockResolvedValue({ status: "active" }),
       },
     } as unknown as Parameters<typeof createSyncHostService>[0]);
@@ -9897,11 +9904,26 @@ describe("chat_subscribe snapshots", () => {
       fs.appendFileSync(transcriptPath, `${JSON.stringify(concurrentEvent)}\n`, "utf8");
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(peer.envelopes.some((entry) => entry.type === "chat_event")).toBe(false);
+      // An older page of the chat needs the open before it, so it waits. A read of something else does not.
+      peer.ws.send(encodeSyncEnvelope({
+        type: "chat_history",
+        requestId: "page-behind-open",
+        payload: { sessionId: session.id, beforeOffset: 1 },
+      }));
+      peer.ws.send(encodeSyncEnvelope({
+        type: "terminal_history",
+        requestId: "other-read",
+        payload: { sessionId: "another-terminal", beforeOffset: 0 },
+      }));
+      await waitForEnvelope(peer.envelopes, "terminal_history", "other-read");
+      expect(peer.envelopes.some((entry) => entry.requestId === "page-behind-open")).toBe(false);
       expect(peer.envelopes.some((entry) =>
         entry.type === "chat_subscribe" && entry.requestId === "slow-snapshot-subscribe"
       )).toBe(false);
 
       releaseSnapshot();
+      await expect(waitForEnvelope(peer.envelopes, "chat_history", "page-behind-open"))
+        .resolves.toMatchObject({ payload: { sessionFound: true } });
       await waitForEnvelope(peer.envelopes, "chat_subscribe", "slow-snapshot-subscribe");
       const delivered = await waitForValue(
         () => peer?.envelopes.find((entry) => entry.type === "chat_event"),

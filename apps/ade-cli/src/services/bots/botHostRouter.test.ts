@@ -130,7 +130,7 @@ describe("where a scout's calls go", () => {
     const { createMachineConnectionPool } = await import("../account/machineBridge");
     const pool = createMachineConnectionPool({
       poolId: "scout-test", pairedStoreFile: "unused", deviceName: () => "Studio",
-      initializeParams: () => ({}), appVersion: "test", projectRoots: () => [],
+      initializeParams: () => ({}), appVersion: "test",
       who: "agent", requestNoun: "call", logPrefix: "test",
     });
     // Exercise the real bridge wrapper, which carries the wire refusal as cause.
