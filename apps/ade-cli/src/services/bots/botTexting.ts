@@ -761,9 +761,10 @@ export function createBotTexting(deps: BotTextingDeps) {
           if (state.owed || state.unread.length) reply(botId, event.text, `now:${id}`);
           return;
         }
-        // Two Codex messages in a row can share an id; their items still differ.
+        // Two Codex messages in a row can share an id; their items still differ. The label of either says it is
+        // Codex: a message can start with none of its own yet.
         const nextItem = Boolean(event.itemId && message.itemId && event.itemId !== message.itemId);
-        if (message.worked || (event.phase && nextItem) || (id && message.key && id !== message.key)) {
+        if (message.worked || (nextItem && (event.phase || message.phase)) || (id && message.key && id !== message.key)) {
           answerEarly(botId);
           message = { key: id, itemId: event.itemId ?? "", text: "", worked: false, owed: state.owed };
         }
@@ -895,6 +896,13 @@ export function createBotTexting(deps: BotTextingDeps) {
     if (state.botId !== here.botId) {
       state = freshState(here.botId);
       save();
+      // What the scout before it was writing is not this one's answer.
+      message = NOTHING_WRITTEN;
+      reaction = null;
+      turnReports = false;
+      startedWork.clear();
+      if (snagTimer) clearTimeout(snagTimer);
+      snagTimer = null;
     }
     void connect(key, here.botId);
   }

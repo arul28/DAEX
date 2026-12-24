@@ -44183,7 +44183,7 @@ export function createAgentChatService(args: {
               type: "tool_call",
               tool: toolName,
               args: block.input ?? {},
-              ...(assistantMessageId ? { messageId: assistantMessageId } : {}),
+              ...(providerMessageId ? { messageId: providerMessageId } : {}),
               itemId,
               turnId,
             });
@@ -46799,7 +46799,7 @@ export function createAgentChatService(args: {
                       type: "tool_call",
                       tool: toolName,
                       args: block.input ?? {},
-                      ...(assistantMessageId ? { messageId: assistantMessageId } : {}),
+                      ...(assistantProviderMessageId ? { messageId: assistantProviderMessageId } : {}),
                       itemId,
                       turnId,
                     });

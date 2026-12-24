@@ -72,6 +72,8 @@ export type CtoQuietTurnState = {
    * already making can't be its answer to that message (`reactToCtoMessage`).
    */
   personWroteSinceStep: boolean;
+  /** The running turn already read a message: the person's, or the report or wake that started it. */
+  readInTurn: boolean;
   /** Mid-task person messages received during the running turn (used by `replyNow` to auto-link). */
   midTaskTargets: AgentChatReplyTo[];
   /** Mid-task target keys already answered via `replyNow` in this turn. */
@@ -99,6 +101,7 @@ export function newCtoQuietTurnState(): CtoQuietTurnState {
     replyTarget: null,
     explicitReplyTo: null,
     personWroteSinceStep: false,
+    readInTurn: false,
     midTaskTargets: [],
     answeredMidTaskKeys: new Set(),
     personWroteInTurn: false,
@@ -413,6 +416,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     state.replyTarget = null;
     state.explicitReplyTo = null;
     state.personWroteSinceStep = false;
+    state.readInTurn = false;
     state.midTaskTargets = [];
     state.answeredMidTaskKeys.clear();
     state.personWroteInTurn = false;
@@ -429,8 +433,8 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
   if (event.type === "user_message") {
     const key = userMessageReactionKey(event);
     if (ctoTurnReadsPersonMessage(event, provider)) {
-      // The turn's first message is what the model reads first.
-      state.personWroteSinceStep = state.personWroteInTurn && key !== state.reactTarget;
+      // What starts a turn is what the model reads first. A message can also be reported twice.
+      if (key !== state.reactTarget) state.personWroteSinceStep = state.readInTurn;
       state.reactTarget = key;
       state.reviewPending = false;
       state.silentWake = false;
@@ -464,6 +468,7 @@ export function stepCtoQuietTurn(state: CtoQuietTurnState, event: AgentChatEvent
     // The turn read something new (the person, or a child reporting with its
     // proof mid-turn): what comes next may answer it.
     if (ctoTurnReadsNewMessage(event, provider)) {
+      state.readInTurn = true;
       // A non-person wake (child report, schedule, follow, stall nudge) arriving
       // after the previous person message was already answered — or on a fresh
       // wake turn after a turn that ended without `done` — must not inherit an

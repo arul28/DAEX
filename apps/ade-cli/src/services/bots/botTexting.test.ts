@@ -155,8 +155,9 @@ describe("texting a scout from its home computer", () => {
     await vi.waitFor(() => expect(scout.words()).toEqual(["Three open."]));
     scout.restart();
     await new Promise((resolve) => setImmediate(resolve));
-    scout.emit({ type: "command", itemId: "c2" }, codex("Nine closed.", "i4", "final_answer"), done("turn-1"));
-    await vi.waitFor(() => expect(scout.words()).toEqual(["Three open.", "Nine closed."]));
+    // The note after the answer has no label yet when its command starts.
+    scout.emit({ type: "command", itemId: "c2" }, codex("Nine closed.", "i4", "final_answer"), codex("Also checking", "i5"), { type: "command", itemId: "c3" }, codex("All done.", "i6", "final_answer"), done("turn-1"));
+    await vi.waitFor(() => expect(scout.words()).toEqual(["Three open.", "Nine closed.", "All done."]));
   });
 
   it("still answers after a restart in the middle of the turn", async () => {
