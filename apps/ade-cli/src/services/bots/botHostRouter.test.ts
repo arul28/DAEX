@@ -670,7 +670,7 @@ describe("asks kept for a resting cloud home", () => {
     const cloud: { cloudApi: unknown } = { cloudApi: { sendChatMessage } };
     const { router, stateDir, bots } = setup(rows, null, cloud);
     const start = (text: string) => router.call({ botId: SCOUT, method: "chat.startScout", args: { text, clientSendId: `id-${text}` } }, person);
-    const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
+    const read = async () => await router.call({ botId: SCOUT, method: "chat.heldStart" }, person) as { held: Array<{ text: string; sentAs: string }>; refused?: Array<{ id: string; text: string; reason: string }> };
 
     await start("one");
     // "one" fails again just before, and the account would take "two" now.
@@ -737,8 +737,11 @@ describe("asks kept for a resting cloud home", () => {
     // The second is kept at once, not after one more try of the first: a server that doesn't answer takes minutes each.
     expect(sendChatMessage.mock.calls.length).toBe(triesBefore + 1);
     answer = () => null;
+    const ids = (await read()).held.map((entry) => entry.sentAs);
     await router.flushDeferred();
     expect(sent.slice(-2)).toEqual(["six", "seven"]);
+    // A window finds a kept message in the chat by the id it is sent with, not by its words.
+    expect(sendChatMessage.mock.calls.slice(-2).map(([, , body]) => (body as unknown as { messageId: string }).messageId)).toEqual(ids);
 
     // The place counts from the moment a message comes in, also when the account's sign-in is slow for it.
     answer = () => new Error("network");

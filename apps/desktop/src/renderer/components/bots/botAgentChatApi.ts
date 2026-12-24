@@ -391,7 +391,8 @@ function setRefusedSends(botId: BotId, next: RefusedSend[]): void {
   for (const listener of [...refusedListeners]) listener(botId, fresh);
 }
 
-type BrainHeld = { text: string; at: string; clientSendId?: unknown };
+/** `sentAs`: the id its chat shows it with once it is sent. */
+type BrainHeld = { text: string; at: string; clientSendId?: unknown; sentAs?: unknown };
 
 /** What this computer's brain keeps for a scout (`chat.heldStart`); an older one names no refusals. */
 async function readBrainHeld(botId: BotId): Promise<BrainHeld[]> {
@@ -994,17 +995,20 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
    * The messages this computer's brain (`chat.heldStart`, from its kept asks
    * on disk) or this tab still keeps for the scout, as queued bubbles. Read
    * with the history, so each bubble is there again after the page reopens,
-   * also in a live chat: that one does not have them yet.
+   * also in a live chat: that one does not have them yet. `events`: the live
+   * chat's. One it has already (the answer to its send was lost) is left out,
+   * by the id it was sent with: the same words can be sent twice.
    */
-  const readKeptHere = async (sessionId: string): Promise<AgentChatEventEnvelope[]> => {
+  const readKeptHere = async (sessionId: string, events: readonly AgentChatEventEnvelope[] = []): Promise<AgentChatEventEnvelope[]> => {
+    const inChat = new Set<unknown>(events.flatMap(({ event }) => (event.type === "user_message" && event.clientSendId) || []));
     let held: AgentChatEventEnvelope[] = [];
     if (isWebClientMode()) {
       ensureWebPendingHydrated();
-      held = (webPendingStarts.get(botId) ?? []).map((entry) => ({ ...entry.envelope, sessionId }));
+      held = (webPendingStarts.get(botId) ?? []).filter((entry) => !inChat.has(entry.clientSendId)).map((entry) => ({ ...entry.envelope, sessionId }));
     } else {
       let kept: BrainHeld[];
       try {
-        kept = await readBrainHeld(botId);
+        kept = (await readBrainHeld(botId)).filter((entry) => !inChat.has(entry.sentAs));
       } catch {
         // An older brain, or none: nothing is known to wait here.
         return [];
@@ -1483,11 +1487,10 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       const history = await call<AgentChatEventHistorySnapshot>("getEventHistory", args);
       // Only a cloud scout's messages are kept here; they are not in its chat yet.
       // Read last: one sent on during the history read must not show as waiting.
-      const kept = botsSnapshot().byId.get(botId)?.home?.kind === "cloud" ? await readKeptHere(args.sessionId) : [];
-      const fresh = kept.filter((envelope) => !savedChatHas(history?.events ?? [], envelope));
-      if (fresh.length) noteBotSendQueued(botId);
+      const kept = botsSnapshot().byId.get(botId)?.home?.kind === "cloud" ? await readKeptHere(args.sessionId, history?.events) : [];
+      if (kept.length) noteBotSendQueued(botId);
       void settleQueuedOnLive(args.sessionId);
-      return history && fresh.length ? { ...history, events: [...history.events, ...fresh] } : history;
+      return history && kept.length ? { ...history, events: [...history.events, ...kept] } : history;
     },
     getEventHistoryPage: async (args: { sessionId: string; beforeOffset: number }): Promise<AgentChatEventHistoryPage> => {
       if (home.resting) {

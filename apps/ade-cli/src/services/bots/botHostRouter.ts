@@ -1995,10 +1995,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     onRefused: () => emit({ kind: "registry" }),
   });
 
-  const heldStart = (entry: DeferredAsk): { text: string; at: string; clientSendId: string | null } => ({
+  const heldStart = (entry: DeferredAsk): { text: string; at: string; clientSendId: string | null; sentAs: string } => ({
     text: entry.ask.text,
     at: new Date(entry.at).toISOString(),
     clientSendId: typeof entry.clientSendId === "string" && entry.clientSendId.trim() ? entry.clientSendId.trim() : null,
+    sentAs: personStartMessageId(entry.ask.botId, entry.ask.requestId),
   });
   /** The person's first messages this brain still keeps for one scout (`personStart`), oldest first. */
   const heldStarts = (botId: BotId): Array<ReturnType<typeof heldStart>> =>
