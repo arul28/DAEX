@@ -75,7 +75,7 @@ const WALL_CLOCK_SLEEP_AT_RE =
 // A wait that also names `reject`. One that only rejects is a time limit, not a sleep.
 const TWO_PARAMETER_SLEEP_AT_RE =
   /^new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*\(\s*(\w+)\s*,[^)\n]*\)\s*=>\s*\{?\s*(?:return\s+)?(?:(?:globalThis|window)\.)?setTimeout\s*\(\s*\1\b/;
-const SLEEP_IMPORT_RE = /\bimport\s*\{[^}]*\bsetTimeout\b[^}]*\}\s*from\s*["'](?:node:)?timers\/promises["']/;
+const SLEEP_IMPORT_RE = /\bimport\s*\{[^}]*\bsetTimeout\b(?:\s+as\s+(\w+))?[^}]*\}\s*from\s*["'](?:node:)?timers\/promises["']/;
 
 const BEFORE_HOOK_BRACE_RE = /\b(?:beforeEach|beforeAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
 const AFTER_HOOK_BRACE_RE = /\b(?:afterEach|afterAll)\s*\(\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b[^{]*)\s*$/;
@@ -141,7 +141,8 @@ function skipLiteral(source, i) {
 
 /**
  * Reads the bracket group that opens at `open`. Returns the index just past its
- * closing bracket and how many comma-separated items it holds at the top level.
+ * closing bracket and how many comma-separated items it holds at the top level:
+ * Infinity with a `...spread`, whose length is not in the text.
  */
 function readGroup(source, open) {
   let depth = 0;
@@ -166,6 +167,7 @@ function readGroup(source, open) {
       if (inItem) items += 1;
       inItem = false;
     } else if (!/\s/.test(ch)) {
+      if (depth === 1 && !inItem && source.startsWith("...", i)) items = Infinity;
       inItem = true;
     }
     i += 1;
@@ -174,9 +176,10 @@ function readGroup(source, open) {
 }
 
 /**
- * Counts wall-clock `new Promise((r) => setTimeout(r, ...))` waits while
- * honoring suite-scoped `beforeEach`/`beforeAll` `vi.useFakeTimers()` hooks
- * and per-test `vi.useFakeTimers()` / `vi.useRealTimers()` transitions.
+ * Counts wall-clock `new Promise((r) => setTimeout(r, ...))` waits and calls of
+ * a `setTimeout` imported from `timers/promises`, while honoring suite-scoped
+ * `beforeEach`/`beforeAll` `vi.useFakeTimers()` hooks and per-test
+ * `vi.useFakeTimers()` / `vi.useRealTimers()` transitions.
  */
 function countWallClockSleeps(source) {
   // Every counted wait contains this literal, so the scan would return 0 anyway.
@@ -186,6 +189,9 @@ function countWallClockSleeps(source) {
   const suiteFakeTimerDepths = new Set();
   let testTimerOverride = null;
   let count = 0;
+
+  const sleepImport = SLEEP_IMPORT_RE.exec(source);
+  const sleepCallRe = sleepImport && new RegExp(`(?<![\\w$.])${sleepImport[1] ?? "setTimeout"}\\s*\\(`, "y");
 
   const isInHook = (kind) => blockStack.some((b) => b.kind === kind);
 
@@ -254,19 +260,17 @@ function countWallClockSleeps(source) {
       }
     }
 
+    let isWait = sleepCallRe && matchAt(sleepCallRe, source, i);
     if (ch === "n" && source.startsWith("new", i)) {
       const wait = source.slice(i, i + 200);
-      if (WALL_CLOCK_SLEEP_AT_RE.test(wait) || TWO_PARAMETER_SLEEP_AT_RE.test(wait)) {
-        const fakeActive = testTimerOverride !== null ? testTimerOverride === "fake" : suiteFakeTimerDepths.size > 0;
-        if (!fakeActive) {
-          count += 1;
-        }
-        // Advance only past `new` so any `{` inside a braced callback is still tracked.
-        i += 3;
-        continue;
-      }
+      isWait = WALL_CLOCK_SLEEP_AT_RE.test(wait) || TWO_PARAMETER_SLEEP_AT_RE.test(wait);
+    }
+    if (isWait) {
+      const fakeActive = testTimerOverride !== null ? testTimerOverride === "fake" : suiteFakeTimerDepths.size > 0;
+      if (!fakeActive) count += 1;
     }
 
+    // One step only, so any `{` inside a braced callback is still tracked.
     i += 1;
   }
 
@@ -408,7 +412,7 @@ export function analyzeTestSource(source, filePath = "") {
     counts["no-dom-render-test"] = 1;
   }
 
-  const sleeps = countWallClockSleeps(source) + (SLEEP_IMPORT_RE.test(source) ? 1 : 0);
+  const sleeps = countWallClockSleeps(source);
   if (sleeps > 0) {
     counts["no-wall-clock-sleep"] = sleeps;
   }

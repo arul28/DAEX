@@ -102,6 +102,16 @@ describe("check-test-hygiene", () => {
     `;
     assert.deepEqual(analyzeTestSource(mixed), { "no-wall-clock-sleep": 1 });
 
+    const imported = `
+      import { setTimeout as delay } from "node:timers/promises";
+      it("sleeps twice", async () => {
+        await delay(20);
+        await delay(20); // not delay(20) again
+        expect(clock.delay(20)).toBe(1);
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(imported), { "no-wall-clock-sleep": 2 });
+
     const siblingSuites = `
       describe("real-timer suite", () => {
         it("sleeps on real clock", async () => {
@@ -192,6 +202,7 @@ describe("check-test-hygiene", () => {
       ["a tagged table", "it.each`\n a | b\n ${1} | ${2}\n ${3} | ${4}\n ${5} | ${6}\n`('case $a', () => {});", false],
       ["one test in a three-row suite table", `describe.each([\n${rows(3)}\n])("suite %s", () => { it("one", () => {}); });`, false],
       ["a table after a comment", `it.each(// both\n[\n${rows(2)}\n])("case %s", () => {});`, true],
+      ["a table that spreads another", `it.each([...importedCases])("case %s", () => {});`, false],
       ["a table built elsewhere", `it.each(importedCases)("case %s", () => {});`, false],
       ["one call beside text that looks like tests", `it("one", () => { /a/.test(b); }); // it(1) it(2)\nconst s = "it(3)";`, true],
       ["three modified calls", `it.concurrent("a", f); it.skipIf(win)("b", f); test("c", (t) => t.test("d", f));`, false],
