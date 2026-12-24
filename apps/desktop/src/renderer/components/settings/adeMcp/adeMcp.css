@@ -138,8 +138,6 @@
 
 /* Disconnect and Revoke take the same width, so the access switches line up. */
 .ade-amcp-remove { min-width: 88px; justify-content: center; }
-
-.ade-amcp-empty { padding: 14px 18px; font-size: 12px; color: var(--kit-text-3, var(--color-muted-fg)); }
 .ade-amcp-empty-state {
   display: flex;
   flex-direction: column;

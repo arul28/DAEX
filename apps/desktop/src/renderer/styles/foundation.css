@@ -788,13 +788,10 @@
 /* ═══════════════════════════════════════════════════════════
    Per-Tab Tint System
    ═══════════════════════════════════════════════════════════ */
-
-.tab-tint-project { --tab-tint-rgb: 167, 139, 250; }
 .tab-tint-lanes { --tab-tint-rgb: 245, 158, 11; }
 .tab-tint-files { --tab-tint-rgb: 113, 113, 122; }
 /* Neutral zinc — work surface matches rest of UI, not a second brand tint. */
 .tab-tint-work { --tab-tint-rgb: 113, 113, 122; }
-.tab-tint-conflicts { --tab-tint-rgb: 239, 68, 68; }
 .tab-tint-prs { --tab-tint-rgb: 167, 139, 250; }
 .tab-tint-history { --tab-tint-rgb: 217, 119, 6; }
 .tab-tint-automations { --tab-tint-rgb: 249, 115, 22; }
