@@ -1,5 +1,5 @@
-/* Settings → General. One calm column: the attention row, two identity
-   cards, then ADE as a branded card with every machine's update. */
+/* The top page of Settings: the attention row, the five cards, and one
+   computer's update row (also on that computer's page). */
 .ade-gen {
   display: flex;
   flex-direction: column;
@@ -93,337 +93,182 @@
   margin-top: 10px;
 }
 
-/* ── You and This machine ─────────────────────────────────────────────── */
-.ade-gen-pair {
+/* ── At a glance: five doors, the first two large. Each opens with a window,
+   and the five windows show one sky: the wide ones its upper half, the small
+   ones its lower half, each its own part of the width. ─────────────────── */
+.ade-glance {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
 }
-@container modernpage (max-width: 620px) {
-  .ade-gen-pair { grid-template-columns: 1fr; }
-}
-.ade-gen-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 14px 16px 16px;
-}
-.ade-gen-ident {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-.ade-gen-ident-text {
-  min-width: 0;
-  display: grid;
-  gap: 2px;
-}
-.ade-gen-ident-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--color-fg);
-}
-.ade-gen-ident-sub {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--kit-text-3);
-}
-.ade-gen-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--kit-text-2);
-}
-.ade-gen-meter {
-  display: grid;
-  gap: 6px;
-}
-.ade-gen-meter-label {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11.5px;
-  color: var(--kit-text-3);
-}
-/* A line's read still out: a small spinner where its dot or number goes. */
-.ade-gen-pending {
-  flex-shrink: 0;
-  color: var(--kit-text-3);
-}
-
-/* ── ADE: a branded head, then how updates arrive, then every machine ─── */
-.ade-gen-ade {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--kit-panel-edge);
-  border-radius: var(--radius-lg, 14px);
-  background: var(--kit-panel-bg);
-  overflow: hidden;
-}
-.ade-gen-hero {
+.ade-glance-card {
+  --sky-height: 86px;
   position: relative;
-  overflow: hidden;
   isolation: isolate;
-  color: #fff;
-}
-/* ADE's own colours, painted in CSS: no canvas, nothing animating. */
-.ade-gen-hero-wash {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  background:
-    radial-gradient(60% 120% at 8% 10%, rgba(168, 85, 247, 0.85), transparent 70%),
-    radial-gradient(50% 110% at 92% 0%, rgba(56, 189, 248, 0.55), transparent 72%),
-    radial-gradient(70% 100% at 70% 110%, rgba(236, 72, 153, 0.45), transparent 70%),
-    linear-gradient(120deg, #1c1033, #120c24 60%, #0d1326);
-}
-.ade-gen-hero-wash::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background:
-    linear-gradient(90deg, rgba(0, 0, 0, 0.30), rgba(0, 0, 0, 0.05) 55%, rgba(0, 0, 0, 0.25)),
-    linear-gradient(0deg, rgba(0, 0, 0, 0.22), transparent 60%);
-}
-.ade-gen-hero-row {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  padding: 20px 20px 20px 24px;
-}
-.ade-gen-hero-mark {
-  flex: none;
-  width: 104px;
-  filter: drop-shadow(0 10px 14px rgba(10, 4, 30, 0.55));
-}
-.ade-gen-hero-mark img {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-.ade-gen-hero-id {
-  min-width: 0;
-  flex: 1;
-  display: grid;
-  gap: 6px;
-}
-.ade-gen-hero-version {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: -0.03em;
-}
-.ade-gen-hero-state {
-  font-size: 12.5px;
-  color: rgba(255, 255, 255, 0.78);
-}
-.ade-gen-hero[data-state="ready"] .ade-gen-hero-state {
-  color: #fff;
-}
-.ade-gen-hero-action {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-}
-.ade-gen-hero-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 32px;
-  padding: 0 14px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.10);
-  color: #fff;
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  transition: background 120ms ease;
-}
-.ade-gen-hero-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.18);
-}
-.ade-gen-hero-btn[data-tone="primary"] {
-  border-color: transparent;
-  background: #fff;
-  color: #1b1030;
-}
-.ade-gen-hero-btn[data-tone="primary"]:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.88);
-}
-.ade-gen-hero-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-.ade-gen-hero .ade-shell-channel-badge[data-track="stable"] {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.28);
-  color: rgba(255, 255, 255, 0.85);
-}
-
-/* Under the hero, one body: the track, automatic install, every machine and
-   the way to Advanced, divided by hairlines rather than boxed one by one. */
-.ade-gen-ade-body {
   display: flex;
   flex-direction: column;
-}
-.ade-gen-ade-body > .ade-modern-rows {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.ade-gen-ade-body > .ade-modern-rows + *,
-.ade-gen-ade-body > .ade-gen-mup + * {
-  border-top: 1px solid var(--kit-rule);
-}
-
-/* Every machine's update, one row each. */
-.ade-gen-mup {
-  padding-bottom: 4px;
-}
-.ade-gen-mup-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 36px;
-  padding: 6px 14px 0;
-}
-.ade-gen-mup-list {
-  display: grid;
-}
-.ade-gen-mup-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  column-gap: 14px;
-  padding: 8px 14px;
-}
-.ade-gen-mup-row + .ade-gen-mup-row {
-  border-top: 1px solid var(--kit-rule);
-}
-.ade-gen-mup-who {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: flex-start;
+  grid-column: span 2;
   min-width: 0;
-  padding: 2px;
-  margin: -2px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: inherit;
+  padding: 0 13px 13px;
+  border: 1px solid var(--kit-panel-edge);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--kit-panel-bg);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%);
+  color: var(--color-fg);
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
-.ade-gen-mup-who:hover .ade-gen-mup-name {
-  text-decoration: underline;
-  text-underline-offset: 2px;
+[data-theme="light"] .ade-glance-card {
+  box-shadow: 0 1px 2px rgb(15 23 42 / 4%);
 }
-.ade-gen-mup-name {
-  min-width: 0;
+.ade-glance-card[data-size="large"] { --sky-height: 112px; grid-column: span 3; padding: 0 16px 15px; }
+.ade-glance-card:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-accent) 48%, var(--kit-panel-edge));
+  background: color-mix(in srgb, var(--color-fg) 4%, var(--kit-panel-bg));
+}
+.ade-glance-card:disabled { cursor: default; opacity: 0.78; }
+.ade-glance-card:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.ade-glance-sky {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: calc(var(--sky-height) + 4px);
+  background-image: var(--glance-sky);
+  background-size: 300% auto;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 54%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 54%, transparent 100%);
+}
+.ade-glance-sky::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgb(10 8 30 / 16%) 0%, rgb(10 8 30 / 28%) 100%);
+}
+.ade-glance-card[data-size="large"] .ade-glance-sky { background-size: 200% auto; }
+.ade-glance-card:nth-child(1) .ade-glance-sky { background-position: 0 44%; }
+.ade-glance-card:nth-child(2) .ade-glance-sky { background-position: 100% 44%; }
+.ade-glance-card:nth-child(3) .ade-glance-sky { background-position: 0 78%; }
+.ade-glance-card:nth-child(4) .ade-glance-sky { background-position: 50% 84%; }
+.ade-glance-card:nth-child(5) .ade-glance-sky { background-position: 100% 78%; }
+.ade-glance-badge {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 1;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 90%);
+  background: rgb(11 10 28 / 58%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 16%);
+  backdrop-filter: blur(8px);
+}
+.ade-glance-badge[data-tone="warn"] {
+  color: #ffd58a;
+  background: rgb(58 34 8 / 68%);
+  box-shadow: inset 0 0 0 1px rgb(255 181 71 / 36%);
+}
+.ade-glance-badge[data-tone="live"] {
+  color: #a7f3d0;
+  background: rgb(8 42 28 / 62%);
+  box-shadow: inset 0 0 0 1px rgb(52 211 153 / 34%);
+}
+.ade-glance-things { display: flex; align-items: center; gap: 7px; width: 100%; height: var(--sky-height); padding-bottom: 6px; }
+.ade-glance-card[data-size="large"] .ade-glance-things { gap: 10px; padding-top: 16px; padding-bottom: 4px; }
+.ade-glance-body { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; min-width: 0; padding-right: 18px; }
+.ade-glance-title { margin-top: 2px; font-size: 12.5px; line-height: 18px; color: var(--kit-text-3); }
+.ade-glance-value {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: 16px;
+  line-height: 1.3;
   font-weight: 600;
-  color: var(--color-fg);
+  letter-spacing: -0.015em;
 }
-.ade-gen-mup-manual {
-  flex: none;
-  white-space: nowrap;
-}
-.ade-gen-mup-row[data-offline="true"] .ade-gen-mup-name {
+.ade-glance-card[data-size="large"] .ade-glance-value { font-size: 20px; letter-spacing: -0.022em; }
+.ade-glance-sub { font-size: 12.5px; line-height: 1.4; color: var(--kit-text-3); }
+.ade-glance-sub[data-tone="warn"] { color: color-mix(in oklab, var(--kit-warn) 78%, var(--color-fg)); }
+.ade-glance-go {
+  position: absolute;
+  right: 12px;
+  bottom: 13px;
   color: var(--kit-text-3);
+  opacity: 0.45;
+  transition: opacity 140ms ease, transform 140ms ease, color 140ms ease;
 }
-.ade-gen-mup-version {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--kit-text-3);
-}
-.ade-gen-mup-target {
-  color: var(--color-fg);
-}
-.ade-gen-mup-action {
-  display: inline-flex;
-  justify-content: flex-end;
-  min-width: 96px;
-}
-.ade-gen-mup-status {
-  grid-column: 1 / -1;
-  padding: 6px 0 2px 38px;
-  font-size: 12px;
-  color: var(--kit-text-2);
-}
+.ade-glance-card:hover .ade-glance-go { opacity: 1; color: var(--color-fg); transform: translate(1px, -1px); }
 
-.ade-gen-advanced {
+/* 7-day smooth luminous usage curve over the sky + sleek provider split below. */
+.ade-glance-spark { position: relative; display: block; width: 100%; height: 56px; margin-top: 4px; }
+.ade-glance-spark > svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.ade-glance-spark-guide { stroke: rgb(255 255 255 / 12%); stroke-width: 1; stroke-dasharray: 2 4; }
+.ade-glance-spark-base { stroke: rgb(255 255 255 / 18%); stroke-width: 1; }
+.ade-glance-spark-line {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 6px rgb(196 181 253 / 65%));
+}
+.ade-glance-spark-now {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  margin: -3.5px 0 0 -3.5px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 0 0 3px rgb(255 255 255 / 26%), 0 0 10px rgb(196 181 253 / 90%);
+  pointer-events: none;
+}
+.ade-glance-spark-hits { position: absolute; inset: 0; display: flex; }
+.ade-glance-spark-day { position: relative; flex: 1; height: 100%; }
+.ade-glance-spark-day::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 3px;
+  width: 3px;
+  height: 3px;
+  margin-left: -1.5px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 28%);
+}
+.ade-glance-spark-day[data-today="true"]::after { background: rgb(255 255 255 / 72%); }
+.ade-glance-mix {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 16px;
-  border: 0;
-  background: transparent;
-  color: var(--kit-text-2);
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
+  gap: 2px;
+  width: 100%;
+  height: 4px;
+  margin: 4px 0 2px;
+  border-radius: 999px;
+  overflow: hidden;
 }
-.ade-gen-advanced:hover {
-  background: var(--kit-hover);
-  color: var(--color-fg);
-}
-.ade-gen-advanced-hint {
-  color: var(--kit-text-3);
-}
-.ade-gen-advanced > svg:last-child {
-  margin-left: auto;
-  color: var(--kit-text-3);
-}
-.ade-gen-advanced-hint::before {
-  content: "— ";
+.ade-glance-mix > i { flex: 0 0 0; min-width: 3px; border-radius: 999px; }
+@container (max-width: 660px) {
+  .ade-glance-card, .ade-glance-card[data-size="large"] { grid-column: 1 / -1; }
 }
 
-.ade-gen-mup-who:disabled {
-  cursor: default;
-}
-.ade-gen-mup-who:disabled:hover .ade-gen-mup-name {
-  text-decoration: none;
-}
-/* On a machine's own page, in its hero: the version and its one action. */
-.ade-gen-mup-bare {
-  display: grid;
-  gap: 6px;
-  justify-items: end;
-}
-.ade-gen-mup-bare-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-}
-.ade-gen-mup-bare .ade-gen-mup-version {
-  font-size: 12.5px;
-}
-.ade-gen-mup-bare-status {
-  max-width: 280px;
-  font-size: 11.5px;
-  color: var(--kit-text-2);
-  text-align: right;
-}
+/* ── Updates: one row per computer, every button in one column ────────── */
+.ade-uprow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(112px, auto); align-items: center; gap: 12px; padding-right: 14px; scroll-margin-top: 16px; }
+.ade-modern-rows > * + .ade-uprow, .ade-modern-rows > .ade-uprow + * { border-top: 1px solid var(--kit-rule); }
+.ade-uprow-id { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 58px; padding: 9px 0 9px 14px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
+button.ade-uprow-id { cursor: pointer; }
+.ade-uprow:has(> button.ade-uprow-id:hover) { background: var(--kit-hover); }
+button.ade-uprow-id:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; border-radius: var(--radius-md); }
+.ade-uprow-text { display: grid; gap: 1px; min-width: 0; }
+.ade-uprow-name { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--color-fg); }
+.ade-uprow[data-off="true"] .ade-uprow-name { color: var(--kit-text-3); }
+.ade-uprow-words { font-size: 12.5px; line-height: 1.45; color: var(--kit-text-3); overflow-wrap: anywhere; }
+.ade-uprow-words[data-tone="warn"] { color: color-mix(in oklab, var(--kit-warn) 78%, var(--color-fg)); }
+.ade-uprow-words[data-tone="crit"] { color: var(--kit-crit); }
+.ade-uprow-action { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.ade-uprow-action > .ade-modern-btn { min-width: 112px; }

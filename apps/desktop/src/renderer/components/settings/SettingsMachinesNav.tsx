@@ -28,8 +28,6 @@ import { BRAND } from "../../../shared/brand";
  *  - `local`: plain IPC to the main process ADE runs in (Electron power
  *    blocker, the desktop updater, the `ade` shell installer, the ADE browser),
  *    so it is only ever about This computer.
- *  - `bound`: unpinned calls that follow the tab's binding, so it is shown for
- *    the machine the project tab is bound to and nowhere else.
  *  - `machine`: the computer's own settings (Providers, Terminal shell,
  *    Android devices, the Machines page's Restarts, Update track, Shell and
  *    Keep awake rows). Reaches the machine through its machine route
@@ -39,7 +37,7 @@ import { BRAND } from "../../../shared/brand";
  *    computer show up whichever project window is open. A section of this
  *    kind renders under `routedPageFor`.
  */
-export type MachineSectionKind = "routed" | "local" | "bound" | "machine";
+export type MachineSectionKind = "routed" | "local" | "machine";
 
 /** The kinds a page can pick its machine for: each reaches a machine through a pin. */
 export type PickableSectionKind = Extract<MachineSectionKind, "routed" | "machine">;
@@ -180,7 +178,6 @@ export function useSettingsMachinePage(machine: ProjectMachine | null): Settings
 export function machineSectionAvailable(kind: MachineSectionKind, page: SettingsMachinePage): boolean {
   if (!page.online) return false;
   if (kind === "local") return page.isThisMachine;
-  if (kind === "bound") return page.isActiveBinding;
   if (kind === "machine") return page.target != null || page.machineRoute != null;
   return page.target != null;
 }

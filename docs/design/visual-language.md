@@ -331,7 +331,7 @@ another surface.
 
 ## Appearance page
 
-Settings → This computer → Appearance is the model for a modern settings page:
+Settings → Appearance is the model for a modern settings page:
 mode cards (Light, Dark, Auto) with a live preview, a compact gallery of
 theme circles (`<ThemeGallery compact />`), the backdrop picker with
 shuffle options (when it changes, which pictures are in), and App colours

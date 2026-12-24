@@ -41,7 +41,7 @@ All paths under `apps/desktop/src/main/services/android/` unless noted.
 | `apps/ade-cli/src/services/runtime/unmanagedBrainIdleExit.ts` | Idle exit of a marked dev/test brain. |
 | `apps/desktop/src/renderer/components/android/` | Pane (`AndroidDevicePane.tsx`), stage, rail, status, picker, setup card, licence dialog, system images, catalog grid, 3D body, fold dock, render sheet, inspect, recording, drawer (`drawer/`), mini player, chips, crash pin, tool card. |
 | `apps/desktop/src/renderer/components/device/` | Pieces shared with Apple (flat view, rail, status strip, render, inspect overlay, stream recovery and lease, fold body, hinge slider, drawer shell). |
-| `apps/desktop/src/renderer/components/settings/AndroidDevicesSection.tsx` | Settings › Android devices. |
+| `apps/desktop/src/renderer/components/settings/AndroidDevicesSection.tsx` | Settings › Simulators › Android emulators. |
 | `apps/desktop/src/renderer/components/terminals/workToolPanels.tsx`, `useRemoteDeviceTabs.ts` | Tool targets (This lane, Android · `<machine>`); auto-added remote device tabs. |
 | `apps/desktop/src/renderer/webclient/adapter/androidDevice.ts` | The hosted web client's `androidEmulator` namespace. |
 | `apps/ade-cli/src/cliAndroid.ts`, `cliAndroidSuite.ts`, `cliAndroidDevice.ts`, `cliAndroidFormat.ts` | `daex android` plans, hints and text output. Help is in `cli.ts`. |
@@ -106,7 +106,7 @@ Arm and Linux arm64 have no Google emulator.
 
 ### The setup card
 
-When a needed part is missing, the pane (and Settings › Android devices, for the
+When a needed part is missing, the pane (and Settings › Simulators › Android emulators, for the
 machine picked there) shows **Set up Android on this machine**: a checklist of
 acceleration, SDK, platform tools, command-line tools, emulator, a phone image,
 and the optional Android CLI, with sizes, install folder and free space. Every

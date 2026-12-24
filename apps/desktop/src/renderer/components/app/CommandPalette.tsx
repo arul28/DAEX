@@ -162,6 +162,7 @@ import {
   availableSettingsEntries,
   availableSettingsTabs,
   clearWebMachineBindingResolver,
+  searchSettingsEntries,
   setWebMachineBindingResolver,
   settingsEntryPath,
   settingsTabLabel,
@@ -227,6 +228,8 @@ function lanePrCommand(
     run: () => navigate(`/prs?${new URLSearchParams({ create: "1", sourceLaneId: lane.id }).toString()}`),
   };
 }
+
+const SETTING_COMMAND_PREFIX = "setting-";
 
 /** Hand-written hints for settings whose "tab · group" caption says too little. */
 const SETTING_ENTRY_HINTS: Record<string, string> = {
@@ -960,15 +963,12 @@ function CommandPaletteBody({
       // auto-rebase toggle rather than only commits that mention rebasing.
       // Each lands on its own card via the manifest's anchor.
       ...availableSettingsEntries().map((entry) => ({
-        id: `setting-${entry.id}`,
+        id: `${SETTING_COMMAND_PREFIX}${entry.id}`,
         title: entry.label,
         hint:
           SETTING_ENTRY_HINTS[entry.id] ??
           `${settingsTabLabel(entry.tab)} · ${entry.group}`,
         group: "Settings",
-        // Keywords never render; they widen what the palette's own filter
-        // matches on, so "crash" reaches "Send a report to ADE".
-        keywords: entry.keywords,
         run: () => navigate(settingsEntryPath(entry)),
       })),
       // One entry per Work tool, plus the picker. Generated from the tools
@@ -1242,7 +1242,14 @@ function CommandPaletteBody({
   const filtered = useMemo(() => {
     if (scope.tabsOnly || (filteredSearch && !scope.commandsOnly)) return NO_COMMANDS;
     if (parsedWorkQuery.terms.length === 0) return commands;
-    return commands.filter((command) => {
+    // Settings use the Settings search, so both find the same card, best first.
+    const settingRank = new Map(searchSettingsEntries(parsedWorkQuery.terms.join(" "), { everyWord: true })
+      .map((entry, rank) => [`${SETTING_COMMAND_PREFIX}${entry.id}`, rank]));
+    const settings = commands
+      .filter((command) => settingRank.has(command.id))
+      .sort((left, right) => settingRank.get(left.id)! - settingRank.get(right.id)!);
+    const others = commands.filter((command) => {
+      if (command.id.startsWith(SETTING_COMMAND_PREFIX)) return false;
       const searchable = [
         command.title,
         command.group,
@@ -1254,6 +1261,7 @@ function CommandPaletteBody({
       // The word "ade" also matches as "daex": people still type the old name.
       return parsedWorkQuery.terms.every((term) => brandSearchQueries(term).some((variant) => searchable.includes(variant)));
     });
+    return [...others, ...settings];
   }, [commands, filteredSearch, parsedWorkQuery.terms, scope.commandsOnly, scope.tabsOnly]);
 
   const isFocusedChat = Boolean(
@@ -3142,6 +3150,7 @@ function CommandPaletteBody({
                               paletteSections,
                               (section, startIndex) => {
                                 if (section.key === "tabs") {
+                                  if (visibleTabs.length === 0) return [];
                                   return [(
                                     <li key="tabs">
                                       <div className="flex items-center justify-between px-4 py-1.5 text-xs font-medium text-muted-fg">

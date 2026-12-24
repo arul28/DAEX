@@ -41,11 +41,11 @@ import { BRAND } from "../../../shared/brand";
  * deleted, from every computer with a copy of the project, in one list,
  * newest first. A lane carries the chats that went with it, and Restore
  * brings both back. A chat deleted on its own opens in a dialog to read, and
- * Reopen brings it back.
+ * Restore brings it back.
  *
  * ADE keeps only a note of each deleted chat. The conversation itself is the
  * agent's own copy, which ADE never deletes, so a chat leaves this list when
- * the agent clears that copy, or when you reopen it or remove it here. A
+ * the agent clears that copy, or when you restore it or remove it here. A
  * deleted lane's unsaved work is kept as a git ref for a while.
  */
 
@@ -126,7 +126,7 @@ function chatTitle(chat: DeletedChat): string {
   return chat.title?.trim() || (isCli(chat) ? "Untitled CLI session" : "Untitled chat");
 }
 
-/** A deleted agent CLI terminal (Claude Code, Codex, …): Reopen relaunches it in its lane. */
+/** A deleted agent CLI terminal (Claude Code, Codex, …): Restore relaunches it in its lane. */
 function isCli(chat: DeletedChat): boolean {
   return chat.kind === "cli";
 }
@@ -295,7 +295,7 @@ const DeletedChatRow = React.memo(function DeletedChatRow({
           onClick={() => (chat.laneExists ? onReopen(entry) : onOpen(entry))}
         >
           {reopening ? <CircleNotch size={12} className="animate-spin" /> : <ArrowCounterClockwise size={12} />}
-          {reopening ? "Reopening…" : chat.laneExists ? "Reopen" : "Reopen…"}
+          {reopening ? "Restoring…" : chat.laneExists ? "Restore" : "Restore…"}
         </button>
       </div>
     </div>
@@ -359,7 +359,7 @@ const DeletedLaneRow = React.memo(function DeletedLaneRow({
             onClick={() => onRestore(entry)}
           >
             {restoring ? <CircleNotch size={12} className="animate-spin" /> : <ArrowCounterClockwise size={12} />}
-            {freed ? (restoring ? "Putting back…" : "Put back") : restoring ? "Restoring…" : "Restore"}
+            {freed ? (restoring ? "Restoring…" : "Restore files") : restoring ? "Restoring…" : "Restore"}
           </button>
         </div>
       </div>
@@ -389,7 +389,7 @@ const DeletedLaneRow = React.memo(function DeletedLaneRow({
   );
 });
 
-/** The conversation, read-only, with Reopen under it. */
+/** The conversation, read-only, with Restore under it. */
 function DeletedChatDialog({
   chat,
   pin,
@@ -442,13 +442,13 @@ function DeletedChatDialog({
         <div className="ade-rd-footer-start">
           {needsLane ? (
             <>
-              <span>Reopen in</span>
+              <span>Restore in</span>
               <LaneCombobox
                 lanes={lanes ?? []}
                 value={targetLaneId}
                 onChange={onTargetLaneChange}
                 placeholder={lanes ? "Pick a lane" : "Loading lanes…"}
-                aria-label="Reopen in lane"
+                aria-label="Restore in lane"
               />
               {lanesError ? <span className="ade-rd-error">{lanesError}</span> : null}
             </>
@@ -471,7 +471,7 @@ function DeletedChatDialog({
           </button>
           <button type="button" className="kit-btn kit-btn-primary" disabled={!canReopen} onClick={onReopen}>
             {reopening ? <CircleNotch size={13} className="animate-spin" /> : <ArrowCounterClockwise size={13} />}
-            {reopening ? "Reopening…" : needsLane ? (isCli(chat) ? "Reopen in this lane" : "Reopen as a copy") : "Reopen"}
+            {reopening ? "Restoring…" : needsLane ? (isCli(chat) ? "Restore in this lane" : "Restore as a copy") : "Restore"}
           </button>
         </>
       )}
@@ -481,7 +481,7 @@ function DeletedChatDialog({
           <Banner
             layout="inline"
             style={{ margin: "12px 20px 0", flexShrink: 0 }}
-            model={{ id: "recently-deleted-reopen-error", tone: "error", title: "Couldn't reopen this chat", detail: error }}
+            model={{ id: "recently-deleted-reopen-error", tone: "error", title: "Couldn't restore this chat", detail: error }}
           />
         ) : null}
         <SessionTranscriptPane transcript={transcript} />
@@ -589,7 +589,7 @@ export function RecentlyDeletedSection() {
       showToast({
         id: TOAST_ID,
         tone: "success",
-        title: cli ? "CLI session reopened" : "Chat reopened",
+        title: cli ? "CLI session restored" : "Chat restored",
         message: result.mode === "copy"
           ? `${chatTitle(chat)}, as a copy in the lane you picked.`
           : result.notice
@@ -613,7 +613,7 @@ export function RecentlyDeletedSection() {
     const { chat, source } = entry;
     const ok = await confirmDialog({
       title: "Remove from Recently deleted?",
-      message: `You won't be able to reopen “${chatTitle(chat)}” in ${BRAND.NAME} anymore. ${importProviderLabel(chat.sourceProvider)} keeps its own copy${isCli(chat) && !chat.resumable ? ", if it made one" : ""}.`,
+      message: `You won't be able to restore “${chatTitle(chat)}” in ${BRAND.NAME} anymore. ${importProviderLabel(chat.sourceProvider)} keeps its own copy${isCli(chat) && !chat.resumable ? ", if it made one" : ""}.`,
       confirmLabel: "Remove",
       destructive: true,
     });

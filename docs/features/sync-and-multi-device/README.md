@@ -665,7 +665,7 @@ the file makes a second row.
 
 ### Remove from account and Forget
 
-Every machine list (desktop Settings › Account and Machines, the hosted web
+Every machine list (desktop Settings › Your computers, the hosted web
 client, iOS Settings › Machines) offers two actions on an account machine.
 Copy lives in `shared/accountDirectory.ts` (`ACCOUNT_MACHINE_MENU_LABELS` and
 the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
@@ -683,7 +683,7 @@ the confirm and toast helpers); iOS mirrors it in `AccountMachineActionCopy`
   `MACHINE_GRANT_SEAL_KEY`, `src/machineGrants.ts`), and a Clerk call that fails
   is retried by the minute cron. It answers
   `{ ok, machineKey, grantsRevoked, grantsUnknown }`. Every client (desktop
-  Settings › Account, Settings › Machines, Connections › Machines, hosted web,
+  Settings › Your computers, Connections › Machines, hosted web,
   iOS, and `daex machines remove`) can remove any own computer or hand-added
   server, including offline or gone ones, with a one-line confirmation.
   On the desktop, **Sign out and remove…** on this computer removes its own
@@ -1160,8 +1160,8 @@ host on the shared port, so mobile testing needs the feature on that host. See
 
 ## Per-computer relay switch
 
-The owner can turn DAEX Relay off per computer (Settings › Account, the row's
-details). The setting is `sync-relay-preference.json` beside the relay identity;
+The owner can turn DAEX Relay off per computer (Settings › Your computers › the
+computer › More › Connection). The setting is `sync-relay-preference.json` beside the relay identity;
 absent or unreadable means on. Off closes the control within a second, stops
 advertising the relay URL, and reports `relay.enabled: false, turnedOff: true` so
 no banner fires. DAEX MCP rides the same control, so it is off too. The switch

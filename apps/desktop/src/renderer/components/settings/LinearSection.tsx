@@ -538,7 +538,7 @@ export function LinearSection() {
       anchor={isConnected ? undefined : "linear-connection"}
       icon={<LinearMark size={15} />}
       title="Connect Linear"
-      hint="Sign in once on this machine. Lanes, chats and PRs can then use your Linear issues."
+      hint="Sign in once on this computer. Lanes, chats and PRs can then use your Linear issues."
     >
       <div className="ade-ig-choice" data-primary="true">
         <div className="ade-ig-choice-head">
@@ -696,7 +696,7 @@ export function LinearSection() {
           : isConnected
             ? { tone: "ok", label: "Connected" }
             : { tone: "neutral", label: "Not connected" }}
-        accountNote={statusReadFailed && !connection ? `${BRAND.NAME} couldn't read this machine's Linear connection.` : undefined}
+        accountNote={statusReadFailed && !connection ? `${BRAND.NAME} couldn't read this computer's Linear connection.` : undefined}
         account={isConnected ? {
           avatar: <LinearWorkspaceAvatar organizationName={connection?.organizationName} logoUrl={connection?.organizationLogoUrl} />,
           title: workspaceLabel ?? "Linear",

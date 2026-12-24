@@ -316,6 +316,7 @@ import type {
   AppMenuCommand,
   AppZoomCommand,
   AutoUpdatePreferences,
+  AutoUpdatePreferencesPatch,
   KeepAwakeFixResult,
   KeepAwakeLevel,
   KeepAwakeSnapshot,
@@ -6718,7 +6719,7 @@ declare global {
       updateSwitchTrack: (target: UpdateTrack) => Promise<UpdateTrackSwitchResult>;
       updateGetState: () => Promise<AutoUpdateSnapshot>;
       updateGetPreferences: () => Promise<AutoUpdatePreferences>;
-      updateSetPreferences: (preferences: AutoUpdatePreferences) => Promise<AutoUpdatePreferences>;
+      updateSetPreferences: (patch: AutoUpdatePreferencesPatch) => Promise<AutoUpdatePreferences>;
       updateGetInstallImpact: () => Promise<UpdateInstallImpact>;
       /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog, update-required screen). */
       updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => Promise<boolean>;

@@ -18,7 +18,7 @@ project import, agent detection and the tour.
 
 ## Import from T3 Code
 
-On the desktop, open **Settings → Advanced → Import from another app** and
+On the desktop, open **Settings → Your projects → More → Import from another app** and
 choose **Review import** beside T3 Code. When DAEX detects local T3 Code
 data, **Import from T3 Code** also appears in **Choose your projects** during
 setup, at the end of the row with **Add a folder** and **Open from GitHub**.

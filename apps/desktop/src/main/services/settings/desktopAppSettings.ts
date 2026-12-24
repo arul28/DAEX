@@ -1,7 +1,8 @@
 import type { DesktopAppSettingsPort } from "../../../shared/desktopAppSettings";
 import { defaultNotchSettings, type NotchEventKind, type NotchSettings, type NotchSettingsPatch, type NotchStatus } from "../../../shared/notch";
 import type { QuickPromptSettings, QuickPromptSettingsPatch, QuickPromptStatus } from "../../../shared/quickPrompt";
-import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdatePreferences } from "../../../shared/types";
+import { DEFAULT_AUTO_UPDATE_PREFERENCES, type AutoUpdatePreferences, type AutoUpdatePreferencesPatch } from "../../../shared/types";
+import { normalizeUpdateInstallTiming } from "../../../shared/updateInstallTiming";
 import {
   BUILT_IN_BROWSER_SETTINGS_DEFAULTS,
   type BuiltInBrowserSettings,
@@ -22,7 +23,7 @@ export function createDesktopAppSettings(deps: {
     updateBrowserSettings(patch: BuiltInBrowserSettingsPatch): Promise<BuiltInBrowserSettings>;
   };
   /** Built after the bridge starts, so each is read per call. */
-  updates(): { getPreferences(): AutoUpdatePreferences; setPreferences(next: unknown): AutoUpdatePreferences } | null;
+  updates(): { getPreferences(): AutoUpdatePreferences; setPreferences(patch: AutoUpdatePreferencesPatch): Promise<unknown> } | null;
   quit(): { asksBeforeQuit(): boolean; setAskBeforeQuit(ask: boolean): boolean } | null;
   notch(): { settings(): NotchSettings; setSettings(patch: NotchSettingsPatch): NotchStatus } | null;
   quickPrompt(): { settings(): QuickPromptSettings; setSettings(patch: QuickPromptSettingsPatch): QuickPromptStatus } | null;
@@ -42,6 +43,7 @@ export function createDesktopAppSettings(deps: {
         case "browser.searchEngine": return deps.browser.getBrowserSettings().searchEngine;
         case "updates.automatic": return ready(deps.updates()).getPreferences().automaticInstall;
         case "updates.onlyWhenIdle": return ready(deps.updates()).getPreferences().onlyWhenIdle;
+        case "updates.install": return ready(deps.updates()).getPreferences().installTiming;
         case "quit.ask": return ready(deps.quit()).asksBeforeQuit();
         case "quickPrompt.enabled": return ready(deps.quickPrompt()).settings().enabled;
         case "quickPrompt.key": return ready(deps.quickPrompt()).settings().accelerator;
@@ -74,11 +76,13 @@ export function createDesktopAppSettings(deps: {
           return;
         case "updates.automatic":
         case "updates.onlyWhenIdle": {
-          const service = ready(deps.updates());
           const field = setting === "updates.automatic" ? "automaticInstall" : "onlyWhenIdle";
-          service.setPreferences({ ...service.getPreferences(), [field]: on(updates[field]) });
+          await ready(deps.updates()).setPreferences({ [field]: on(updates[field]) });
           return;
         }
+        case "updates.install":
+          await ready(deps.updates()).setPreferences({ installTiming: normalizeUpdateInstallTiming(value) ?? updates.installTiming });
+          return;
         case "quit.ask":
           ready(deps.quit()).setAskBeforeQuit(on(true));
           return;

@@ -71,7 +71,7 @@ export function credentialSourceDetail(
     case "gh":
       return "Your gh auth login";
     case "pat":
-      return account?.patFromAccount ? `From your ${BRAND.NAME} account` : `Saved in ${BRAND.NAME} on this machine`;
+      return account?.patFromAccount ? `From your ${BRAND.NAME} account` : `Saved in ${BRAND.NAME} on this computer`;
     case "account_gh":
       return "Signed in with gh on another computer";
     case "account_app": {

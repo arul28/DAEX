@@ -117,7 +117,7 @@ Renderer components are under `renderer/components/`.
   last one opened on any computer, then by name. A row's second line is what
   the project is: `owner/name`, "Synced privately", "Only on X" for a folder
   on another computer, else its path. No row counts computers; the row menu's
-  "Computers with a copy..." and Settings > Location show them. The project
+  "Computers with a copy..." and Settings > This project show them. The project
   picker of the prompt box and Quick Prompt use the same order, with no
   computer headings: **Run on** picks the computer. With no projects, Home
   starts on "New project" (on this computer in the desktop app, on DAEX Cloud
@@ -232,15 +232,23 @@ Renderer components are under `renderer/components/`.
 
 **Settings shell**
 
+- [settings-map.md](./settings-map.md): where each setting goes and how a page
+  is built. Read it before you add, move or rename a setting.
 - `app/SettingsPage.tsx`: the page container. It renders only.
 - `shared/settingsManifest.ts`: tabs, groups, every `SettingEntry` (`id`,
   `label`, `keywords`, `tab`, `anchor`, `scope`, `web`), legacy tab and hash
-  aliases, search. Shared with `daex settings find` and chat chips.
+  aliases. Shared with `daex settings find` and chat chips.
   `settings/settingsManifest.ts` adds platform, web and standalone rules.
-- `settings/settingsTabContent.tsx`: sections per tab and named blocks;
-  `primitives/SettingsSectionRail.tsx`: the block rail.
-- `settings/primitives/`, `SettingsRows.tsx`, `SettingsModern.tsx`: the control
-  and page vocabulary.
+- `shared/settingsSearch.ts`: the one search that Cmd-K, the sidebar and
+  `daex settings find` use.
+- `settings/settingsTabContent.tsx`: the sections of each page.
+- `settings/primitives/`: the control and page vocabulary. `SettingsLead.tsx`
+  has the shape of a page (`SettingsLead`, `SettingsMore`, `SettingsMoreRow`),
+  and `SettingsModern.tsx` has the rows.
+- `settings/art/`: the sky behind each page (`SettingsSky`), the small window
+  onto it (`SkyWindow`), and what is drawn in it (`ComputerArt.tsx`,
+  `BrowserArt.tsx`; the safe and the cloud come from `chat/promptCardArt.tsx`).
+- `settings/SettingsSidebar.tsx`: the page list and its search.
 - `settings/SettingsMachinesNav.tsx`, `SettingsMachineScope.tsx`: machine pages
   and the page's pin (`useSettingsMachineScope`, `useSettingsMachinePage`).
 - `shared/settingsAgentAccess.ts`: which settings an agent may change (see
@@ -250,23 +258,33 @@ Renderer components are under `renderer/components/`.
 
 **Settings pages** (one line per area; files under `settings/`)
 
-- General: `general/GeneralPage.tsx`, `NeedsAttentionStrip.tsx`,
-  `MachineUpdateRows.tsx`, `overview/useNeedsAttention.ts`,
-  `AutoUpdatesSection.tsx`, `UpdateTrackControls.tsx`.
-- Your computers: `machines/MachinesPage.tsx`, `MachineSettings.tsx`,
-  `MachineWorkCopies.tsx` ("Work from other machines").
-- Advanced: `BackgroundServiceSection.tsx` (with
+- Account & updates (the first page): `general/GeneralPage.tsx`,
+  `YouSky.tsx`, `NeedsAttentionStrip.tsx`, `GlanceCards.tsx`,
+  `UpdatesRows.tsx` (both choices, then one row for each computer) with
+  `UpdateTrackControls.tsx`,
+  `overview/useNeedsAttention.ts`, `account/AccountDetailsRows.tsx`.
+- Your computers: `machines/MachinesPage.tsx`, `ComputerRows.tsx`,
+  `computerUpdate.tsx` (one computer's update and why it waits),
+  `MachineSettings.tsx`, `MachineOnThisComputer.tsx`, `KeepAwakeSection.tsx`,
+  `machines/TerminalShellRow.tsx`, `MachineWorkCopies.tsx`.
+- Repair & reset: `repair/RepairPage.tsx`, `useServiceResponse.ts`,
+  `BackgroundServiceSection.tsx` (with
   `services/runtime/backgroundServiceControls.ts`), `AdeCliSection.tsx`,
   `DiagnosticsSharingSection.tsx`, `DatabaseCopiesSection.tsx`,
   `ResetAdeSection.tsx`.
-- Browser: `BrowserLinksSection.tsx`. Keyboard also has
-  `CaptureGestureSection.tsx`, and Advanced has `KeepAwakeSection.tsx`.
+- Browser: `browser/BrowserPage.tsx`, `BrowserLinksSection.tsx`,
+  `BrowserAgentAccessSection.tsx`, `BrowserSettingsSection.tsx`.
+- Keyboard: `keyboard/`, `CaptureGestureSection.tsx`.
+- Simulators: `simulators/SimulatorsPage.tsx`; its two setup pages are
+  `AppleDevicesSection.tsx` and `AndroidDevicesSection.tsx`.
 - Appearance: `AppearanceSection.tsx`, `ThemeGallery.tsx`,
   `ThemeCustomizer.tsx`, `ThemeImportExport.tsx`,
   `AppearanceScheduleSettings.tsx`; themes in `shared/theme/` and
   `renderer/theme/`; backgrounds in `renderer/scene/`.
-- Chat: `ChatSection.tsx`, `DictationSection.tsx`, `LaunchPromptSection.tsx`,
-  `SmartDecisionsSection.tsx`, `ContinueAfterRestartSection.tsx`.
+- Chat: `chat/ChatPage.tsx`, `SmartHelperLine.tsx`, `ScheduledWorkLine.tsx`,
+  `ChatAppearancePreview.tsx`.
+- Voice: `VoiceSettingsSection.tsx`, `VoiceConversationSection.tsx`,
+  `DictationSection.tsx`.
 - Providers: `ProvidersSection.tsx`, `providers/ProviderDetailPage.tsx`,
   `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
@@ -294,16 +312,21 @@ Renderer components are under `renderer/components/`.
   `WebAccountCloudCards.tsx`, `cloudDashboard/CloudDashboard.tsx`.
 - Passwords & Secrets: `passwords/PasswordsSection.tsx`, `PasswordDialogs.tsx`
   ([Passwords & Secrets](../passwords/README.md)).
-- Lanes: `lanes/LanesSettingsPage.tsx`, `NewLaneSettingsSection.tsx`,
+- Lanes & pull requests: `lanes/LanesPage.tsx`, `LaneBranches.tsx` (the lanes
+  as branches), `LaneList.tsx`, `NewLaneSettingsSection.tsx`,
   `BranchVarsEditor.tsx` (Branch names -> Custom: one row per custom
   `{variable}` with its source, and "If a variable is missing"),
   `LaneTemplatesSection.tsx`.
-- Deleted & Archived: `RecentlyDeletedSection.tsx`, `ArchiveSection.tsx`,
+- Deleted & Archived: `lanes/DeletedArchivedPage.tsx`, `RecentlyDeletedSection.tsx`, `ArchiveSection.tsx`,
   `EveryCopyList.tsx`, `state/everyCopyRead.ts`.
-- Disk space: `health/`, `storage/`, `SessionLifecycleSection.tsx`,
-  `ProjectSection.tsx` ([Storage and recovery](../storage-and-recovery/README.md)).
-- Notifications: `NotificationsSection.tsx`, `ActivitySettingsControls.tsx`,
-  `AiFeaturesSection.tsx` (scheduled-work pause and list).
+- Disk space: `storage/DiskSpacePage.tsx` (this project, all projects, the
+  whole computer), `SpaceFolder.tsx`, `useProjectSpace.ts`,
+  `health/HealthCleanups.tsx` ([Storage and recovery](../storage-and-recovery/README.md)).
+- Your projects: `projects/ProjectsSettingsPage.tsx`, `ImportAppsSection.tsx`;
+  This project: `location/LocationPage.tsx`, `ProjectSection.tsx`, `health/`.
+- Notifications: `notifications/NotificationsPage.tsx`, `QuietRing.tsx` (quiet
+  hours), `EventRows.tsx`, `TargetsLine.tsx`, `ActivitySettingsControls.tsx`
+  (the reads and writes).
 - Usage: `AdeUsageSection.tsx`, `BudgetCapEditor.tsx` and `usage/`
   ([usage-tracking.md](./usage-tracking.md)).
 - Connections: `SyncDevicesSection.tsx`, `app/ConnectionsPanel.tsx`
@@ -359,7 +382,7 @@ Renderer components are under `renderer/components/`.
 
 - `shared/types/config.ts` (config schema), `shared/types/core.ts`
   (`AutoUpdatePreferences`, `DEFAULT_AUTO_UPDATE_PREFERENCES`:
-  `automaticInstall: false`, `onlyWhenIdle: true`), `shared/types/git.ts`
+  `installTiming: "when-idle"`), `shared/types/git.ts`
   (`GitHubStatus`), `shared/types/providerInstances.ts`,
   `shared/types/apiCredentials.ts`, `shared/types/projectSecrets.ts`.
 - `shared/ipc.ts` and `preload/preload.ts`: `ade.onboarding.*`,

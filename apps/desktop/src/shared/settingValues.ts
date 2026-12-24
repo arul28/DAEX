@@ -36,6 +36,7 @@ import {
   BUILT_IN_BROWSER_TAB_LIMIT_MAX,
   BUILT_IN_BROWSER_TAB_LIMIT_MIN,
 } from "./types/builtInBrowser";
+import { UPDATE_INSTALL_TIMINGS } from "./updateInstallTiming";
 import { MAX_WORK_GRID_TILES } from "./workGridLimits";
 
 export type SettingValueKind =
@@ -109,47 +110,47 @@ const APPEARANCE: SettingValueSpec[] = [
   spec("appearance.terminal.size", "Terminal text size", number(10, 18, 0.5), computer("appearance.terminalFontSize"), { entryId: "appearance.terminal" }),
   spec("appearance.terminal.line-height", "Terminal line height", number(1, 1.6, 0.01), computer("appearance.terminalLineHeight"), { entryId: "appearance.terminal" }),
   spec("appearance.terminal.scrollback", "Terminal scrollback lines", number(2_000, 30_000), computer("appearance.terminalScrollback"), { entryId: "appearance.terminal" }),
-  spec("apple.realistic-body", "Realistic body (Apple)", toggle, computer("apple.realisticBody"), { entryId: "appearance.apple-realistic-body" }),
-  spec("apple.tap-rings", "Tap rings in recordings (Apple)", toggle, computer("apple.recordingOverlays.tapRings"), { entryId: "appearance.apple-tap-rings" }),
-  spec("apple.typed-badges", "Typed text in recordings (Apple)", toggle, computer("apple.recordingOverlays.keyBadges"), { entryId: "appearance.apple-typed-badges" }),
-  spec("apple.auto-record", "Record agent input (Apple)", toggle, computer("apple.autoRecordAgentInput")),
-  spec("apple.remote-bitrate", "Remote viewer bitrate cap, kbit/s (Apple)", number(APPLE_REMOTE_BITRATE_KBPS_MIN, APPLE_REMOTE_BITRATE_KBPS_MAX), computer("apple.remoteBitrateKbpsCap"), { entryId: "appearance.apple-remote-bitrate" }),
-  spec("apple.recordings-warn", "Recordings storage warning, GB (Apple)", gigabytes, computer("apple.recordingsWarnBytes"), { entryId: "appearance.apple-recordings-warn" }),
-  spec("appearance.focus-grid-chats", "Focus grid chats per page (0 is automatic)", number(0, MAX_WORK_GRID_TILES), computer("appearance.focusGridMaxChats")),
+  spec("apple.realistic-body", "Draw the phone around the screen (iPhone)", toggle, computer("apple.realisticBody"), { entryId: "appearance.apple-realistic-body" }),
+  spec("apple.tap-rings", "Show taps (iPhone)", toggle, computer("apple.recordingOverlays.tapRings"), { entryId: "appearance.apple-tap-rings" }),
+  spec("apple.typed-badges", "Show typed text (iPhone)", toggle, computer("apple.recordingOverlays.keyBadges"), { entryId: "appearance.apple-typed-badges" }),
+  spec("apple.auto-record", "Record when an agent drives (iPhone)", toggle, computer("apple.autoRecordAgentInput")),
+  spec("apple.remote-bitrate", "Picture quality from another device, kbit/s (iPhone)", number(APPLE_REMOTE_BITRATE_KBPS_MIN, APPLE_REMOTE_BITRATE_KBPS_MAX), computer("apple.remoteBitrateKbpsCap"), { entryId: "appearance.apple-remote-bitrate" }),
+  spec("apple.recordings-warn", "Warn when recordings pass, GB (iPhone)", gigabytes, computer("apple.recordingsWarnBytes"), { entryId: "appearance.apple-recordings-warn" }),
+  spec("appearance.focus-grid-chats", "Focus grid, chats per page (0 is automatic)", number(0, MAX_WORK_GRID_TILES), computer("appearance.focusGridMaxChats")),
   spec("integrations.linear-top-bar", "Linear in the top bar", toggle, computer("topBar.linear")),
   spec("integrations.github-issues-top-bar", "GitHub issues in the top bar", toggle, computer("topBar.github")),
   spec("integrations.jira-top-bar", "Jira in the top bar", toggle, computer("topBar.jira")),
-  spec("android.tap-rings", "Tap rings in recordings (Android)", toggle, android("tapRings")),
-  spec("android.typed-badges", "Typed text in recordings (Android)", toggle, android("keyBadges")),
-  spec("android.auto-record", "Record agent input (Android)", toggle, android("autoRecordAgentInput")),
-  spec("android.remote-bitrate", "Remote viewer bitrate cap, kbit/s (Android)", number(APPLE_REMOTE_BITRATE_KBPS_MIN, APPLE_REMOTE_BITRATE_KBPS_MAX), android("remoteBitrateKbpsCap")),
-  spec("android.recordings-warn", "Recordings storage warning, GB (Android)", gigabytes, android("recordingsWarnBytes")),
-  spec("android.realistic-body", "Realistic body (Android)", toggle, computer("android.realisticBody")),
+  spec("android.tap-rings", "Show taps (Android)", toggle, android("tapRings")),
+  spec("android.typed-badges", "Show typed text (Android)", toggle, android("keyBadges")),
+  spec("android.auto-record", "Record when an agent drives (Android)", toggle, android("autoRecordAgentInput")),
+  spec("android.remote-bitrate", "Picture quality from another device, kbit/s (Android)", number(APPLE_REMOTE_BITRATE_KBPS_MIN, APPLE_REMOTE_BITRATE_KBPS_MAX), android("remoteBitrateKbpsCap")),
+  spec("android.recordings-warn", "Warn when recordings pass, GB (Android)", gigabytes, android("recordingsWarnBytes")),
+  spec("android.realistic-body", "Draw the phone around the screen (Android)", toggle, computer("android.realisticBody")),
 ];
 
 const CHAT: SettingValueSpec[] = [
-  spec("appearance.chat-font-size", "Chat font size", number(12, 24), account("chatFontSizePx")),
-  spec("appearance.transcript-density", "Transcript density", choice("compact", "comfortable", "spacious"), account("chatTranscriptDensity")),
-  spec("appearance.chat-tint", "Runtime color", choice("neutral", "colored"), account("chatChromeTint")),
-  spec("appearance.chat-bubble", "Your message bubble", choice("gradient", "solid"), account("chatUserBubbleFill"), { entryId: "appearance.chat-tint" }),
+  spec("appearance.chat-font-size", "Chat text size", number(12, 24), account("chatFontSizePx")),
+  spec("appearance.transcript-density", "Space between messages", choice("compact", "comfortable", "spacious"), account("chatTranscriptDensity")),
+  spec("appearance.chat-tint", "Color of each agent", choice("neutral", "colored"), account("chatChromeTint")),
+  spec("appearance.chat-bubble", "Your messages", choice("gradient", "solid"), account("chatUserBubbleFill")),
   spec("appearance.chat-corners", "Chat corners", choice("soft", "default", "sharp"), account("chatShellGeometry")),
-  spec("appearance.code-block-copy", "Code block copy button", choice("top", "bottom", "auto"), account("codeBlockCopyButtonPosition")),
+  spec("appearance.code-block-copy", "Copy button on code", choice("top", "bottom", "auto"), account("codeBlockCopyButtonPosition")),
   spec("appearance.message-minimap", "Message minimap", toggle, account("chatUserMinimapEnabled")),
   spec("appearance.drafts", "Drafts button", toggle, account("promptStashButtonEnabled")),
-  spec("appearance.launch-prompt", "Copy prompts to clipboard", toggle, account("promptClipboardCopyEnabled")),
+  spec("appearance.launch-prompt", "Copy each prompt I send", toggle, account("promptClipboardCopyEnabled")),
   spec("agents.dictation", "Dictation", toggle, account("voiceInputEnabled")),
   spec("chat.voice-conversations", "Voice calls", toggle, account("codexVoice", "enabled")),
   spec("chat.fast-mode", "Fast mode", toggle, account(FAST_MODE_SETTING_KEY), { ask: "money" }),
   spec("chat.send-with-enter", "Send with Enter", toggle, chatConfig("sendOnEnter")),
-  spec("chat.prompt-suggestions", "Next prompt suggestions", toggle, chatConfig("promptSuggestionsEnabled")),
-  spec("chat.prompt-suggestions.codex", "Next prompt suggestions in Codex chats", toggle, chatConfig("codexPromptSuggestionsEnabled"), { entryId: "chat.prompt-suggestions" }),
-  spec("chat.smart-decisions", "Smart decisions", toggle, chatConfig("smartDecisionsEnabled")),
-  spec("chat.smart-chat-status", "Waiting on you", toggle, chatConfig("smartChatStatusEnabled")),
-  spec("chat.smart-plain-terminals", "Also check plain terminals", toggle, chatConfig("smartPlainTerminalsEnabled")),
-  spec("chat.smart-settle-nudge", "Settle finished chats", toggle, chatConfig("smartSettleNudgeEnabled")),
-  spec("chat.smart-palette", "Command palette suggestions", toggle, chatConfig("smartPaletteEnabled")),
-  spec("chat.smart-lane-emoji", "Lane emoji", toggle, chatConfig("smartLaneEmojiEnabled")),
-  spec("chat.model-hint", "Model and effort hint", choice("model_and_effort", "effort_only", "off"), chatConfig("modelHintMode")),
+  spec("chat.prompt-suggestions", "Suggest my next message", toggle, chatConfig("promptSuggestionsEnabled")),
+  spec("chat.prompt-suggestions.codex", "Suggest my next message in Codex chats", toggle, chatConfig("codexPromptSuggestionsEnabled"), { entryId: "chat.prompt-suggestions" }),
+  spec("chat.smart-decisions", "Smart helper", toggle, chatConfig("smartDecisionsEnabled")),
+  spec("chat.smart-chat-status", "Tell when a chat waits on you", toggle, chatConfig("smartChatStatusEnabled")),
+  spec("chat.smart-plain-terminals", "Check plain terminals too", toggle, chatConfig("smartPlainTerminalsEnabled")),
+  spec("chat.smart-settle-nudge", "Suggest settling finished chats", toggle, chatConfig("smartSettleNudgeEnabled")),
+  spec("chat.smart-palette", "Suggest a command in the command palette", toggle, chatConfig("smartPaletteEnabled")),
+  spec("chat.smart-lane-emoji", "Pick an emoji for a new lane", toggle, chatConfig("smartLaneEmojiEnabled")),
+  spec("chat.model-hint", "Suggest a model for a new chat", choice("model_and_effort", "effort_only", "off"), chatConfig("modelHintMode")),
   spec("chat.agent-questions", "Let agents ask you questions", toggle, chatConfig("autoAllowAskUser"), { ask: "reach" }),
   spec("chat.pi-extensions", "Use your Pi extensions", toggle, chatConfig("piExtensionsEnabled"), { ask: "reach" }),
   spec("chat.claude-mods", "Show what Claude mods draw", toggle, chatConfig("claudePluginUiEnabled")),
@@ -160,11 +161,11 @@ const CHAT: SettingValueSpec[] = [
 
 const LANES: SettingValueSpec[] = [
   spec("lanes-git.new-lane-branch-pattern", "Branch names", { type: "text", max: 120 }, { in: "service", service: "lanes", part: "branch-names" }),
-  spec("lanes-git.new-lane-start", "New lanes start from", { type: "text", max: 200 }, { in: "service", service: "lanes", part: "start" }),
-  spec("lanes-git.new-lane-start.on", "New lanes start on", choice("remote", "local"), { in: "service", service: "lanes", part: "start-on" }, { entryId: "lanes-git.new-lane-start" }),
+  spec("lanes-git.new-lane-start", "Start new lanes from", { type: "text", max: 200 }, { in: "service", service: "lanes", part: "start" }),
+  spec("lanes-git.new-lane-start.on", "Start new lanes from the remote or local copy", choice("remote", "local"), { in: "service", service: "lanes", part: "start-on" }, { entryId: "lanes-git.new-lane-start" }),
   spec("lanes-git.lane-templates", "Template for new lanes", { type: "text", max: 200, none: "none" }, { in: "service", service: "lanes", part: "template" }),
-  spec("lanes-git.pr-chat-transcripts", "PR chat transcripts", toggle, project("github", "prTranscriptGists", "enabled"), { ask: "publishing" }),
-  spec("lanes-git.pr-deeplink-footer", `Open in ${BRAND.NAME} links on PRs`, toggle, project("github", "prDeeplinkFooter")),
+  spec("lanes-git.pr-chat-transcripts", "Attach the chat to pull requests", toggle, project("github", "prTranscriptGists", "enabled"), { ask: "publishing" }),
+  spec("lanes-git.pr-deeplink-footer", `${BRAND.NAME} link on pull requests`, toggle, project("github", "prDeeplinkFooter")),
   spec("lanes-git.pr-check-interval", "Check pull requests every, seconds", number(30, 300), project("github", "prPollingIntervalSeconds")),
   spec("location.project-name", "Project name", { type: "text", max: 80, none: "default" }, { in: "service", service: "project-name", part: "name" }),
   spec("integrations.jira-projects", "Jira projects for this project", {
@@ -190,18 +191,17 @@ const CLEANUP: SettingValueSpec[] = [
 ];
 
 const COMPUTER: SettingValueSpec[] = [
-  spec("storage.session-lifecycle", "Settle chats when the lane's PR merges", toggle, { in: "service", service: "sessions", part: "autoSettleLaneSessionsOnPrMerge" }, { ask: "data" }),
-  spec("storage.session-lifecycle.stop", "Stop a lane's servers and shells when it settles", toggle, { in: "service", service: "sessions", part: "releaseLaneResourcesOnSettle" }, { entryId: "storage.session-lifecycle", ask: "computer" }),
+  spec("storage.session-lifecycle", "Settle chats when a pull request merges", toggle, { in: "service", service: "sessions", part: "autoSettleLaneSessionsOnPrMerge" }, { ask: "data" }),
+  spec("storage.session-lifecycle.stop", "Turn off what settled chats used", toggle, { in: "service", service: "sessions", part: "releaseLaneResourcesOnSettle" }, { entryId: "lanes-git.release-settled", ask: "computer" }),
   spec("general.keep-awake", "Keep this computer awake", { type: "choice", values: KEEP_AWAKE_LEVELS }, { in: "service", service: "keep-awake", part: "level" }, { ask: "computer" }),
-  spec("behaviour.terminal-shell", "Default terminal shell", { type: "text", max: 200, none: "automatic" }, { in: "service", service: "terminal-shell", part: "shell" }),
+  spec("behaviour.terminal-shell", "Terminal shell", { type: "text", max: 200, none: "automatic" }, { in: "service", service: "terminal-shell", part: "shell" }),
 ];
 
 const APP: SettingValueSpec[] = [
   spec("general.browser-settings", "Browser tabs per project", number(BUILT_IN_BROWSER_TAB_LIMIT_MIN, BUILT_IN_BROWSER_TAB_LIMIT_MAX), app("browser.tabLimit")),
-  spec("general.browser-settings.downloads", "Browser download folder", { type: "text", max: 1_000, none: "default" }, app("browser.downloadDir"), { entryId: "general.browser-settings", ask: "computer" }),
-  spec("general.browser-settings.search", "Browser search engine", { type: "choice", values: BUILT_IN_BROWSER_SEARCH_ENGINES.map((engine) => engine.id) }, app("browser.searchEngine"), { entryId: "general.browser-settings" }),
-  spec("general.auto-updates", "Install updates automatically", toggle, app("updates.automatic"), { ask: "computer" }),
-  spec("general.auto-updates.idle", "Update only when no agent is working", toggle, app("updates.onlyWhenIdle"), { entryId: "general.auto-updates", ask: "computer" }),
+  spec("general.browser-settings.downloads", "Browser download folder", { type: "text", max: 1_000, none: "default" }, app("browser.downloadDir"), { entryId: "general.browser-downloads", ask: "computer" }),
+  spec("general.browser-settings.search", "Browser search engine", { type: "choice", values: BUILT_IN_BROWSER_SEARCH_ENGINES.map((engine) => engine.id) }, app("browser.searchEngine"), { entryId: "general.browser-search" }),
+  spec("updates.install", "Install updates", { type: "choice", values: UPDATE_INSTALL_TIMINGS }, app("updates.install"), { entryId: "general.auto-updates", ask: "computer" }),
   spec("general.quit-confirmation", "Ask before quitting", toggle, app("quit.ask"), { ask: "computer" }),
   spec("keyboard.quick-prompt", "Quick prompt", toggle, app("quickPrompt.enabled"), { ask: "computer" }),
   spec("keyboard.quick-prompt.key", "Quick prompt key", { type: "text", max: 64, example: "a key, like Alt+Space" }, app("quickPrompt.key"), { entryId: "keyboard.quick-prompt", ask: "computer" }),
@@ -280,7 +280,13 @@ export const SETTING_VALUES: readonly SettingValueSpec[] = [
   ...LANES, ...CHAT, ...APPEARANCE, ...NOTIFICATIONS, ...CLEANUP, ...COMPUTER, ...APP, ...QUICK_SLOTS, ...SHORTCUTS,
 ];
 
-const BY_ID = new Map(SETTING_VALUES.map((entry) => [entry.id.toLowerCase(), entry]));
+/** Names from before `updates.install`. They still work, and no list shows them. */
+const RENAMED: readonly SettingValueSpec[] = [
+  spec("general.auto-updates", "Install updates automatically", toggle, app("updates.automatic"), { ask: "computer" }),
+  spec("general.auto-updates.idle", "Update only when no agent is working", toggle, app("updates.onlyWhenIdle"), { entryId: "general.auto-updates", ask: "computer" }),
+];
+
+const BY_ID = new Map([...RENAMED, ...SETTING_VALUES].map((entry) => [entry.id.toLowerCase(), entry]));
 
 export function settingValueSpec(id: string): SettingValueSpec | null {
   return BY_ID.get(id.trim().toLowerCase()) ?? null;

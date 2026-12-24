@@ -6932,6 +6932,10 @@ button, [role="button"] {
   container: settings-page / inline-size;
 }
 
+/* Pages of rows: the title and the content keep one reading measure. */
+.ade-settings-page--column[data-measure="narrow"] { max-width: 860px; }
+.ade-settings-page-actions { display: flex; align-items: center; gap: 8px; }
+
 @container settings-page (max-width: 999px) {
   .ade-settings-page--column > .ade-settings-page-header {
     max-width: 860px;
@@ -6950,104 +6954,6 @@ button, [role="button"] {
   color: var(--tone);
   background: color-mix(in srgb, var(--tone) 15%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 22%, transparent);
-}
-
-/* Section pages (General, Lanes, Integrations, Diagnostics): one column of
-   named blocks. A block is led by a quiet mono label on a hairline, then its
-   sections run at the modern settings rhythm (36px apart, see
-   settingsModern.css). */
-.ade-settings-flow {
-  container: modernpage / inline-size;
-  display: flex;
-  flex-direction: column;
-  gap: 40px;
-  min-width: 0;
-}
-
-.ade-settings-group-block {
-  display: flex;
-  flex-direction: column;
-  gap: 36px;
-  scroll-margin-top: 12px;
-  min-width: 0;
-}
-
-.ade-settings-group-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: -22px;
-}
-
-.ade-settings-group-head::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
-}
-
-.ade-settings-group-title {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  line-height: 14px;
-  font-weight: 500;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
-  color: var(--kit-text-3);
-}
-
-/* The danger zone says so before anything in it is read. */
-.ade-settings-group-block[data-tone="red"] .ade-settings-group-title {
-  color: var(--color-error);
-}
-
-.ade-settings-group-block[data-tone="red"] .ade-settings-group-head::after {
-  background: color-mix(in srgb, var(--color-error) 30%, transparent);
-}
-
-.ade-settings-rail svg {
-  width: 14px;
-  height: 14px;
-}
-
-.ade-settings-flow-item {
-  display: flex;
-  flex-direction: column;
-  gap: 36px;
-  min-width: 0;
-}
-
-/* A section that renders nothing on this machine (or in this build) must not
-   leave a blank gap the height of the page rhythm. */
-.ade-settings-flow-item:empty {
-  display: none;
-}
-
-/* A sticky list of the page's own sections, beside the content on a page wide
-   enough for it. Below that width the list is not drawn at all. */
-.ade-settings-layout {
-  display: flex;
-  flex-direction: column;
-  gap: 32px;
-}
-
-.ade-settings-rail {
-  display: none;
-}
-
-@container settings-column (min-width: 1000px) {
-  .ade-settings-layout {
-    display: grid;
-    grid-template-columns: 176px minmax(0, 1fr);
-    align-items: start;
-    gap: 40px;
-  }
-  .ade-settings-rail {
-    display: block;
-    position: sticky;
-    top: 8px;
-  }
 }
 
 /* Settings buttons: sized to their label, one height (30px) everywhere. */

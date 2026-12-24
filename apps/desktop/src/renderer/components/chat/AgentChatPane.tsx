@@ -933,7 +933,7 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
-import { useLaneCatalogMachines } from "../../state/upstreamLanes";
+import { useIsUpstreamChat, useLaneCatalogMachines } from "../../state/upstreamLanes";
 import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -5793,6 +5793,7 @@ function AgentChatPaneContent({
   const projectInfoByRoot = useAppStore((s) => s.projectInfoByRoot);
   const laneCacheByProject = useAppStore((s) => s.laneCacheByProject);
   const crossMachineLanesByMachineId = useLaneCatalogMachines();
+  const isUpstreamChat = useIsUpstreamChat(laneId);
   /**
    * The machines the union intends to read. `null` while it has not resolved
    * that set yet; once it has, a machine missing from it will never get a lane
@@ -28336,12 +28337,14 @@ function AgentChatPaneContent({
   // ADE Free Models (`shared/adeFreeModels.ts`) come from the account, on any
   // machine: offered in a chat a person watches, never in CLI mode, a
   // subagent's composer, a parallel set, Cursor Cloud or the CTO (which runs
-  // unattended, and these models answer only while someone has the chat open).
+  // unattended, and these models answer only while someone has the chat open),
+  // nor in an Upstream chat, as its launch never does.
   const offersAdeFreeModels = workDraftKind !== "cli"
     && !subagentView
     && !parallelChatMode
     && !cursorCloudSessionActive
-    && !isPersistentIdentitySurface;
+    && !isPersistentIdentitySurface
+    && !isUpstreamChat;
   // A new chat on ADE Cloud runs OpenCode on its new computer, not on the
   // tab's machine: the picker never says OpenCode is needed there.
   const composerOpenCodeAssumed = adeCloudMode && !selectedSessionId;

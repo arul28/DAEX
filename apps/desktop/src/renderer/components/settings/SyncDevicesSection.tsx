@@ -765,7 +765,7 @@ function connectionProblem(status: SyncRoleSnapshot, host: boolean): string | nu
     if (status.routeHealth?.accountDirectory?.state === "sync_not_started") {
       return `No ${BRAND.NAME} on this computer is hosting sync right now`;
     }
-    return `This machine connects through your main ${BRAND.NAME} host`;
+    return `This computer connects through your main ${BRAND.NAME} host`;
   }
   // The CRDT failure renders as its own alert block below, with the runtime's
   // full explanation — repeating a one-liner here would just duplicate it.

@@ -9,6 +9,7 @@ import {
 } from "../shared/types/recovery";
 import type { MachineResetPlan } from "../shared/types/machineReset";
 import type {
+  RemoteRuntimeConnectionSnapshot,
   AppInfo,
   AutoUpdateSnapshot,
   LocalRuntimeStatus,
@@ -621,8 +622,54 @@ type MockUpdateAde = {
   };
 };
 
+/** `?mockUpdate=waiting`: a packaged build whose downloaded update waits for three agents, and Studio Mac waits too. */
+function applyBrowserMockUpdateWaiting(ade: MockUpdateAde): void {
+  if (urlParam("mockUpdate") !== "waiting") return;
+  const { updateGetState } = ade;
+  const { getInfo } = ade.app;
+  ade.updateGetState = async () => ({
+    ...(await updateGetState()),
+    status: "ready",
+    currentVersion: "1.2.152",
+    version: "1.2.153",
+    latestKnownVersion: "1.2.153",
+    latestByTrack: { stable: "1.2.153", beta: null },
+    lastCheckedAt: Date.now() - 6 * 60_000,
+    track: { selected: "stable", running: "stable", switching: null },
+    waitingFor: { reason: "agents", count: 3 },
+  });
+  ade.app.getInfo = async () => ({ ...(await getInfo()), appVersion: "1.2.152", isPackaged: true });
+  ade.app.updateTrack = "stable";
+  const getConnectionSnapshot = ade.remoteRuntime.getConnectionSnapshot as unknown as () => Promise<RemoteRuntimeConnectionSnapshot>;
+  ade.remoteRuntime.getConnectionSnapshot = (async () => {
+    const snapshot = await getConnectionSnapshot();
+    return {
+      ...snapshot,
+      connections: snapshot.connections.map((connection) => ({
+        ...connection,
+        version: "1.2.152",
+        appVersion: "1.2.152",
+        capabilities: { ...connection.capabilities, remoteUpdate: true },
+        updateReadyVersion: "1.2.153",
+        updateWaitingFor: { reason: "typing" as const },
+      })),
+    };
+  }) as never;
+  ade.remoteRuntime.updateAndRestart = (async (_id: string, targetVersion?: string | null) => ({
+    ok: true,
+    updateApplied: true,
+    currentVersion: "1.2.152",
+    targetVersion: targetVersion ?? null,
+    steps: [],
+    message: `Updating to ${targetVersion ?? "the newest version"}, then it connects again`,
+    route: "standalone",
+    pendingVersion: targetVersion ?? null,
+  })) as never;
+}
+
 export function applyBrowserMockUpdateAndFallback(ade: MockUpdateAde): void {
   applyBrowserMockUpdateScenario(ade);
+  applyBrowserMockUpdateWaiting(ade);
   const updateError = urlParam("adeUpdateError");
   if (updateError === "stuck" || updateError === "offline") {
     const baseGetState = ade.updateGetState;
