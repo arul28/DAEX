@@ -85823,25 +85823,27 @@ export function createAgentChatService(args: {
       }
     }
     await prepareSessionLaunch(managed);
-    // Another send's turn still starting: wait, so a routed send steers into
-    // it and any other queues behind it in the provider's runner. Neither
-    // opens a start of its own (Pi's start is not shared). Only routed sends
-    // (`routeActiveToSteer`) wait on `pendingTurnStarts`. Codex has no such
-    // runner, so a plain send during a Codex start is routed too, unless it
-    // awaits its own dispatch: that one is refused before it shows, so its
-    // caller keeps it and it cannot race replay restoration.
+    // A routed send joins or queues behind the turn that runs or still starts;
+    // any other one keeps to the provider's runner. Neither opens a start of
+    // its own (Pi's start is not shared). A person's message is always routed:
+    // the window that sent it may not know the turn (the phone or another
+    // window started it), and refused here it would be lost. Codex has no
+    // runner, so there any send during a start is routed. A send that awaits
+    // its own dispatch never is: it is refused before it shows, so its caller
+    // keeps it and it cannot race replay restoration.
     const callerTurnStart = options?.pendingTurnStart ?? null;
     if (stopStillRuns(managed.session.id)) await waitForRunningStop(managed.session.id);
     const isCodex = managed.session.provider === "codex";
-    const followsCodexStart = isCodex && !callerTurnStart && !options?.awaitDispatch && !options?.awaitBackendDispatch;
+    const awaitsOwnTurn = Boolean(callerTurnStart || options?.awaitDispatch || options?.awaitBackendDispatch);
     const routeActiveToSteer = options?.routeActiveToSteer === true
-      || (followsCodexStart && (cameDuringStart || hasTurnStartInFlight(managed.session.id)));
+      || (!awaitsOwnTurn && (args.sentByUser === true
+        || (isCodex && (cameDuringStart || hasTurnStartInFlight(managed.session.id)))));
     if (routeActiveToSteer) {
       // Again after each wait: another send that waited may have claimed the next start.
       while (hasTurnStartInFlight(managed.session.id, callerTurnStart?.token)) {
         await waitForTurnStartInFlight(managed.session.id, callerTurnStart?.token, options?.queueClearsAtStart);
       }
-    } else if (!followsCodexStart) {
+    } else if (!isCodex || awaitsOwnTurn) {
       await waitForTurnShownBeforeRuntime(managed.session.id);
       if (isCodex && !callerTurnStart && pendingTurnStarts.has(managed.session.id)) {
         throw turnInFlightError("A turn is already active. Use steer or interrupt.");

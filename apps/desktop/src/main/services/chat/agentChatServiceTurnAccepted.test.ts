@@ -1,11 +1,15 @@
 import {
   type AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
+  createAcpSessionPool,
+  createMockAcpAgent,
   createService,
   mockState,
+  respondWithSession,
   tmpRoot,
 } from "./agentChatService.testHarness";
 import { createStorageSendHold, HELD_SEND_LIMIT_MS } from "./chatStorageWait";
+import { acquireCopilotSdkConnection } from "./copilotSdkPool";
 import { setUnansweringRoots, StorageNotAnsweringError } from "../state/unansweringRoots";
 import { TURN_ACCEPTED_START_TIMEOUT_MS } from "./agentChatService";
 import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
@@ -14,7 +18,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 type ChatService = ReturnType<typeof createService>["service"];
 
+/** The harness's fake pool, read before any test resets the mock. */
+const openCopilotPool = vi.mocked(acquireCopilotSdkConnection).getMockImplementation()!;
+
 afterEach(() => {
+  vi.unstubAllEnvs();
   installProviderLoginGate(null);
   setUnansweringRoots([]);
 });
@@ -756,6 +764,75 @@ describe("Codex still starts the first message", () => {
     expect(events.flatMap((event) => event.type === "error" ? [event.message] : [])).toEqual(start === "fails" ? ["input rejected"] : []);
     expect(events.flatMap((event) => event.type === "done" ? [event.status] : [])).toEqual(ends);
     if (start.includes("closes")) expect((await service.getSessionSummary(sessionId))?.status).toBe("ended");
+  });
+});
+
+// The phone or a second window began the turn, so this window does not know it
+// runs and sends a plain message. Claude lost the words; Codex left them in the
+// chat under an error, and never got them.
+describe("a person's plain message into a running turn", () => {
+  const never = () => new Promise<never>(() => {});
+  it.each([
+    {
+      provider: "codex", model: "gpt-5.4",
+      hold: () => mockState.codexResponseOverrides.set("initialize", { userAgent: "codex/0.177.4" }),
+    },
+    {
+      provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5",
+      hold: () => vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn(async () => undefined),
+        stream: vi.fn(() => (async function* () { yield { type: "system", subtype: "init", session_id: "s", slash_commands: [] }; await never(); })()),
+        close: vi.fn(), sessionId: "s", setPermissionMode: vi.fn(async () => undefined),
+      } as never),
+    },
+    {
+      provider: "copilot", model: "auto", modelId: "github-copilot/auto",
+      hold: () => vi.mocked(acquireCopilotSdkConnection).mockImplementationOnce(async (...args: Parameters<typeof acquireCopilotSdkConnection>) => {
+        const opened = await openCopilotPool(...args);
+        vi.mocked(opened.pooled.send).mockImplementation(async () => "copilot-message");
+        return opened;
+      }),
+    },
+    {
+      provider: "cursor", model: "auto", modelId: "cursor/auto",
+      hold: () => { vi.stubEnv("CURSOR_API_KEY", "cursor-test-key"); mockState.cursorSendPromptGate = never(); },
+    },
+    { provider: "droid", model: "claude-opus-4-6", modelId: "droid/claude-opus-4-6", hold: () => { mockState.droidPromptGate = never(); } },
+    {
+      provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4",
+      hold: () => {
+        mockState.openCodeSessionCreateBarrier = vi.waitFor(() => {
+          const { client, publish } = mockState.openCodeServer!;
+          client.session.prompt.mockImplementation(async ({ sessionID }: { sessionID: string }) => {
+            publish({ type: "session.execution.started", data: { sessionID } });
+            return {};
+          });
+        });
+      },
+    },
+    { provider: "grok", model: "grok-4.6", modelId: "xai/grok-4-6" },
+  ])("$provider takes it once, in the queue", async ({ provider, model, modelId, hold }) => {
+    hold?.();
+    const acp = createMockAcpAgent();
+    acp.on("session/new", respondWithSession("acp-session-1", {}));
+    acp.on("session/set_config_option", () => ({ result: {} }));
+    acp.on("session/prompt", never);
+    const events: AgentChatEventEnvelope["event"][] = [];
+    const { service } = createService({
+      onEvent: ({ event }: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => acp.child,
+      acpSessionPool: createAcpSessionPool(),
+    });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider, model, modelId } as never);
+    await service.sendMessage({ sessionId, text: "first" }, { awaitDispatch: true });
+
+    await expect(service.sendMessage({ sessionId, text: "second", sentByUser: true, clientSendId: "send-2" }))
+      .resolves.toMatchObject({ queued: true });
+    // The window knows its message by the id, so it does not draw it twice.
+    expect(events.flatMap((event) => event.type === "user_message" ? [[event.text, event.deliveryState, event.clientSendId]] : []))
+      .toEqual([["first", undefined, undefined], ["second", "queued", "send-2"]]);
+    expect(events.filter(({ type }) => type === "error" || type === "done")).toEqual([]);
+    service.forceDisposeAll();
   });
 });
 
