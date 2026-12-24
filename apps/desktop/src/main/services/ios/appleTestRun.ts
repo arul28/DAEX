@@ -4,7 +4,8 @@ import type { spawn } from "node:child_process";
 import type { AppleRunTestsArgs, AppleTestFailure } from "../../../shared/types/iosSimulator";
 import type { AppleTestRunOutcome } from "../../../shared/types/appleDeviceStatus";
 import type { Logger } from "../logging/logger";
-import { signalChildProcessTree } from "../shared/utils";
+import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd } from "../shared/commandEnd";
+import { signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTestSummary";
 
 /**
@@ -22,6 +23,12 @@ import { readXcresultTestSummary, type XcresultTestSummary } from "./xcresultTes
 
 const APPLE_TEST_RUN_DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const APPLE_TEST_RUN_MAX_TIMEOUT_MS = 2 * 60 * 60_000;
+/** After xcodebuild exits, the run ends when no new line comes for this long. */
+const LEFT_OUTPUT_QUIET_MS = 2_000;
+/** The longest wait for more output after xcodebuild exits. */
+const LEFT_OUTPUT_MAX_MS = 60_000;
+/** From the polite stop at the limit to the kill: xcodebuild closes its result bundle meanwhile. */
+const STOP_GRACE_MS = 30_000;
 /** A lane keeps its newest three result bundles (hundreds of megabytes each) and ten logs. */
 const KEEP_RESULT_BUNDLES = 3;
 const KEEP_LOGS = 10;
@@ -770,27 +777,62 @@ export async function runXcodebuildTests(input: {
   const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
     let timedOut = false;
     const log = fs.createWriteStream(logPath);
+    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const readOn = (): void => {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
     // A full disk mid-run must not become an uncaught error in the brain; the
     // run's own result still comes from xcodebuild's exit code.
-    log.on("error", () => undefined);
-    const child = input.spawnProcess("xcodebuild", argv, { cwd: input.projectRoot, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    child.stdout?.pipe(log, { end: false });
-    child.stderr?.pipe(log, { end: false });
+    log.on("error", readOn).on("drain", readOn);
+    // A slow disk holds xcodebuild up instead of filling the brain's memory.
+    const keep = (chunk: Buffer): void => {
+      if (log.write(chunk) || log.destroyed) return;
+      child.stdout?.pause();
+      child.stderr?.pause();
+    };
+    // xcodebuild leads its own group. The whole group, also when xcodebuild itself has already exited.
+    const signalRun = (signal: NodeJS.Signals): void => {
+      try {
+        signalProcessGroup(child.pid ?? 0, signal);
+      } catch {
+        // Nothing of it is left.
+      }
+    };
     let exitCode: number | null;
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        let killTimer: NodeJS.Timeout | undefined;
+        const stopTimers = (): void => {
+          clearTimeout(limitTimer);
+          clearTimeout(killTimer);
+        };
+        const watch = watchCommandEnd(child, {
+          quietMs: LEFT_OUTPUT_QUIET_MS,
+          maxMs: LEFT_OUTPUT_MAX_MS,
+          onStdout: keep,
+          onStderr: keep,
+          onError: (error) => {
+            stopTimers();
+            reject(error);
+          },
+          onEnd: ({ code }) => {
+            stopTimers();
+            // What ignored the polite stop goes now. A run that ended by itself kills nothing.
+            if (timedOut) signalRun("SIGKILL");
+            resolve(code);
+          },
+        });
+        const limitTimer = setTimeout(() => {
+          // xcodebuild itself is done: its own result counts.
+          if (watch.stopWaiting()) return;
           timedOut = true;
-          signalChildProcessTree(child, "SIGTERM");
+          signalRun("SIGTERM");
+          killTimer = setTimeout(() => {
+            signalRun("SIGKILL");
+            killTimer = setTimeout(() => watch.endNow(), KILLED_OUTPUT_WAIT_MS);
+          }, STOP_GRACE_MS);
         }, timeoutMs);
-        child.once("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
-        child.once("close", (code) => {
-          clearTimeout(timer);
-          resolve(typeof code === "number" ? code : null);
-        });
       });
     } finally {
       // Closed or failed, either ends the wait: a stream that errored never closes cleanly.

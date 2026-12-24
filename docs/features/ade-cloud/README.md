@@ -771,19 +771,51 @@ for the current branch tips.
   in the repository (`listFreedLaneSaves`). They are the lane's work: the
   backup saves them, and they count as not on GitHub (`readUnsavedWork`,
   `setAside`) until the lane gets them back or the 30 days end.
+- **A local branch that no lane names** (made by hand, or kept when its lane was
+  deleted) is work too, while it has commits that no branch or pull request on
+  GitHub, no lane's own branch and no squash merge holds (`unownedBranches.ts`,
+  a fixed number of git calls a round). The save makes one more entry for it,
+  `branch:<hash>`, after the lanes: the time can end during a long list of old
+  branches. The work check (`cloudPushWork.ts`) and the
+  dashboard name it; a free never pushes it. When GitHub doesn't say which pull
+  requests it has, or git can't tell, the branch counts as not saved.
+- **A staged version that was edited further** (`git add`, then another edit) is
+  in neither the last commit nor the files. It is one more entry,
+  `staged:<hash>`: one commit on the lane's last commit, the same one in each
+  round (`readStagedVersionCommit`). The lane's own backup does not change, so
+  an older DAEX restores it. The lane is saved only when this entry is. It comes
+  back with its own lane only, as the branch `<branch>-staged` (`-staged-2` when
+  that name is taken), and never moves a branch that exists. Files with a merge
+  conflict have no staged version; the others beside them do. When the person
+  deletes the lane, its staged copy goes too; a `branch:` copy stays in Settings.
+  DAEX never pushes it: the work check names it, and a free puts it on that
+  branch before it commits the files. A deleted lane's save keeps it too, and a
+  move keeps the old computer.
+- **A save never lets go of the only copy** of work that a local branch has: a
+  commit, or a file with the same content. When an upload would replace it, the
+  save first stores it as `branch:kept-<hash>`, which comes back as
+  `<branch>-kept` and goes once GitHub or another backup has the work. In a round
+  that didn't read or save everything, only backups that pass the same check are
+  deleted, so an edit the person undid doesn't come back.
 - **A lane whose folder left its branch** is clean only when the branch and the
   folder's commit are both on GitHub.
 - **A new file staged past the ignore rules** (`git add -f`) stays staged after a
   restore, so the next save still sees it.
 
-- After each save, `POST /cloud/backups/report` names every lane; it is `current`
-  only when every lane is clean or saved. The sleep request names the report,
+- After each save, `POST /cloud/backups/report` names every lane and those branches; it is
+  `current` only when each is clean or saved. A report holds 200 lines: above
+  that, saved branches are left out first, then clean lanes. The sleep request names the report,
   then `backup_rest_at` is set; any start clears it.
 - Every cleanup uses `saveBeforeDelete`. Non-idle cleanups first run
   `prepare-stop --for-delete`, which freezes new turns and terminals
   (`cloudDeleteFreeze.ts`) so nothing is written after the save.
 - **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
-  unless the lane has its own diverging work.
+  unless the lane has its own diverging work. After that,
+  `restoreUnownedBranches` makes the old computer's other branches again from
+  its backups of the same project. A branch that exists is never touched, a
+  failure never stops the lane, and such a backup goes as a lane's does: marked
+  restored, then deleted once the new computer's own copy is stored. A lane
+  moved to the person's own computer deletes it as soon as the branch is there.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
   desktop open it as a new `ade-saved/...` branch.
 - **What people are told**: backups are always on, with no switch. The **Saved

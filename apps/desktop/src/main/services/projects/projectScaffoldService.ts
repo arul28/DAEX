@@ -276,15 +276,18 @@ async function isCompleteCheckoutOf(rootPath: string, target: Pick<CloneTarget, 
   return hasCompleteCheckout(rootPath, logger);
 }
 
-export async function hasCompleteCheckout(rootPath: string, logger?: Pick<Logger, "warn">): Promise<boolean> {
+/** `orThrow`: no answer from Git is an error, not "incomplete". */
+export async function hasCompleteCheckout(rootPath: string, logger?: Pick<Logger, "warn">, orThrow = false): Promise<boolean> {
   // `git clone` writes HEAD before it checks files out; the index appears only
   // when the checkout finishes, and `index.lock` is there while it runs.
   const gitDir = resolveGitMetadataDirectory(rootPath);
   if (!gitDir || !fs.existsSync(path.join(gitDir, "index")) || fs.existsSync(path.join(gitDir, "index.lock"))) return false;
   try {
     const head = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { cwd: rootPath, timeoutMs: 10_000 });
+    if (orThrow && head.timedOut) throw new Error("Git gave no answer.");
     return head.exitCode === 0;
   } catch (error) {
+    if (orThrow) throw error;
     // A real checkout then answers target_exists; say why.
     logger?.warn("project_scaffold.clone_reuse_check_failed", { failed: error instanceof Error });
     return false;

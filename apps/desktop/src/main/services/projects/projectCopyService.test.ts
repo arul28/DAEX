@@ -117,3 +117,24 @@ it("installs a copy of a project with no commit, and finds it again after a rest
     fs.rmSync(parentDir, { recursive: true, force: true });
   }
 });
+
+it("finds a copy whose origin an included file names, and makes no second one when Git can't read it", async () => {
+  const { service, input, target, cleanup } = copyFixture("https://github.com/example/project.git");
+  try {
+    const git = (...command: string[]) => runGitOrThrow(command, { cwd: target, timeoutMs: 10_000 });
+    fs.mkdirSync(target);
+    await git("init", "-b", "main");
+    await git("-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--no-gpg-sign", "--allow-empty", "-m", "start");
+    await git("read-tree", "HEAD");
+    const origin = path.join(target, ".git", "origin.config");
+    fs.writeFileSync(origin, `[remote "origin"]\n\turl = ${input.url}\n`);
+    await git("config", "include.path", "origin.config");
+    await service.command("projects.setDefaultFolder", { dir: input.parentDir });
+    const plan = () => service.command("projects.planCopy", { source: { explicitCloneUrl: input.url }, projectName: input.name });
+    expect(await plan()).toMatchObject({ placement: "found", displayPath: target });
+    fs.appendFileSync(origin, "[broken\n");
+    expect(await plan()).toMatchObject({ placement: "blocked", displayPath: target });
+  } finally {
+    cleanup();
+  }
+});

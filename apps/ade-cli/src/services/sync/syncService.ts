@@ -1000,7 +1000,9 @@ export function createSyncService(args: SyncServiceArgs) {
       if (forceHostRole) return;
       if (status.savedDraft) {
         const token = readToken();
-        if (token) {
+        // A connection borrowed from another project stays that project's: its pairing and its tag are not this one's to write.
+        const raw = readSavedDraftFile();
+        if (token && (!raw || savedDraftAppliesToProject(raw))) {
           writeSavedDraft({
             host: status.savedDraft.host,
             port: status.savedDraft.port,
@@ -1588,10 +1590,14 @@ export function createSyncService(args: SyncServiceArgs) {
         });
         return null;
       }
+      // The token file holds the secret of the saved connection, so it goes out the way that connection pairs.
+      const { authKind, pairedDeviceId } = saved as SyncDesktopConnectionDraft;
       return {
         host,
         port,
         token,
+        authKind: authKind === "paired" ? "paired" : "bootstrap",
+        pairedDeviceId: typeof pairedDeviceId === "string" ? pairedDeviceId : null,
         lastRemoteDbVersion:
           syncPeerService.getStatus().lastRemoteDbVersion ?? 0,
       };

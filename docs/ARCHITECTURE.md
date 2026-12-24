@@ -756,7 +756,7 @@ Entry points live under `apps/desktop/src/main/services/ai/` and
 
 | File (`services/ai/tools/`) | Domain |
 |------|--------|
-| `universalTools.ts` | Mutating tools (`bash`, `writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
+| `universalTools.ts` | Mutating tools (`writeFile`, `editFile`), read and search tools, web tools, todos, ask-user. |
 | `ctoOperatorTools.ts` | CTO-only tools, registered through `createCtoRuntimeToolMap` (the `daex-cto` SDK MCP server for Claude, the `daex_cto` namespace for Codex, an HTTP MCP lease for Cursor, Droid and OpenCode). Git mutations need an explicit `laneId`. |
 | `readFileRange.ts`, `globSearch.ts`, `grepSearch.ts` | Read-only file tools. |
 | `webFetch.ts`, `webSearch.ts` | Outbound web access. |

@@ -36,7 +36,7 @@ import type { AdeDb } from "../state/kvDb";
 import { writeFileAtomic } from "../state/durableFile";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
 import { CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES } from "./crossMachineForkTransport";
-import { packHandoffGitBundle, readHandoffWorkingTreeSha, validateHandoffGitBundle } from "./handoffGitBundle";
+import { packHandoffGitBundle, readHandoffWorkingTreeSha, readStagedVersionCommit, validateHandoffGitBundle } from "./handoffGitBundle";
 import {
   crossMachineBatchMoveApproval,
   isCrossMachineBatchSettled,
@@ -771,6 +771,9 @@ export function createCrossMachineBatchSource(deps: {
       const tree = await readHandoffWorkingTreeSha({ worktreePath: summary.worktreePath });
       if (tree !== item.carriedTreeSha) {
         return { changed: true, reason: `${label} has file changes the move did not carry.` };
+      }
+      if (await readStagedVersionCommit({ worktreePath: summary.worktreePath })) {
+        return { changed: true, reason: `${label} has a staged version of a file that the move did not carry.` };
       }
       // Work the tree above can't show: inside a submodule, on the lane's own branch when its folder left it, or set aside.
       const submodule = await describeUnsavedSubmoduleWork(summary.worktreePath);

@@ -39410,7 +39410,9 @@ async function runServe(
         const api = await accountCloudApi();
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return null;
-        const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger });
+        // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+        const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger })
+          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, projectRoot, logger: headlessProjectLogger }));
         return outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;

@@ -2364,16 +2364,10 @@ export type WorkerSafetyPolicy = {
 };
 
 export type WorkerSandboxConfig = {
-  /** Regex patterns for bash commands that are always blocked */
-  blockedCommands: string[];
-  /** Regex patterns for bash commands that are always allowed */
-  safeCommands: string[];
   /** Regex patterns for files that cannot be modified */
   protectedFiles: string[];
   /** Paths workers can access, relative to project root (default: ["./"]) */
   allowedPaths: string[];
-  /** If true, commands not matching safe or blocked lists are blocked (default: false) */
-  blockByDefault: boolean;
 };
 
 export type AiConflictResolutionConfig = {

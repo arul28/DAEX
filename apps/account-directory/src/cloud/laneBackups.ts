@@ -20,6 +20,7 @@ import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } fro
 import { callingComputer, segmentsAfter } from "./sessionCopies";
 import { sweep, sweepStatement, type SweepTarget } from "./storageSweeps";
 import { logCloud, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
+import { sha256Hex } from "../githubApp/seal";
 import { readBoundedBytes } from "../sinkUtils";
 
 /**
@@ -142,7 +143,8 @@ export function readBackupFacts(value: unknown): CloudLaneBackupFacts | null {
   const files = count(record.files, 10_000_000);
   if (!headSha || !baseSha || snapshotSha === undefined || commits == null || files == null) return null;
   return {
-    branchRef: clip(record.branchRef, 300),
+    // As it is: a name can end in a no-break space, and without it names another branch.
+    branchRef: typeof record.branchRef === "string" && record.branchRef ? record.branchRef.slice(0, 300) : null,
     laneName: clip(record.laneName, 200),
     projectKey: clip(record.projectKey, 300),
     headSha,
@@ -645,13 +647,19 @@ async function handleList(url: URL, env: CloudEnv, userId: string, now: number):
     where.push("(machine_key = ? or restored_by_machine_key = ?)");
     binds.push(machineKey, machineKey);
   }
+  const before = Number(url.searchParams.get("before"));
+  if (before > 0) {
+    where.push("saved_at <= ?");
+    binds.push(before);
+  }
   const rows = (await env.DB.prepare(`select * from cloud_lane_backups where ${where.join(" and ")} order by saved_at desc limit ?`)
     .bind(...binds, LIST_LIMIT).all<BackupRow>()).results ?? [];
   if (rows.length === 0) return json({ backups: [] });
   const keys = await userKeys(env, userId, now);
   if (!keys) return unavailable();
+  const next = rows.length === LIST_LIMIT ? rows[LIST_LIMIT - 1]!.saved_at : null;
   const backups = (await Promise.all(rows.map((row) => manifestOf(keys, row)))).filter((entry): entry is CloudLaneBackup => entry != null);
-  return json({ backups });
+  return json({ backups, ...(next ? { next } : {}) });
 }
 
 /** `/cloud/backups[/...]`. The caller passed the access gate. */
@@ -743,12 +751,20 @@ async function deleteBackupsForMachines(env: CloudEnv, userId: string, machineKe
   return removed;
 }
 
-/** Every backup of one lane, on every machine key, goes (the person deleted the lane). */
-export async function deleteBackupsForLane(env: CloudEnv, userId: string, laneId: string): Promise<number> {
+/** The id a computer gives the staged version of a lane (`stagedVersionId` in `unownedBranches.ts`). */
+const stagedVersionIdOf = async (laneId: string): Promise<string> => `staged:${(await sha256Hex(laneId)).slice(0, 32)}`;
+
+/**
+ * Every backup of one lane, on every machine key, goes, and with `staged` the
+ * ones of its staged version (the person deleted the lane). Copies of branches
+ * that no lane names (`branch:`) are not a lane's, and stay.
+ */
+export async function deleteBackupsForLane(env: CloudEnv, userId: string, laneId: string, staged = true): Promise<number> {
+  const ids = [laneId, staged ? await stagedVersionIdOf(laneId) : laneId];
   let removed = 0;
   for (;;) {
-    const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and lane_id = ? limit 500")
-      .bind(userId, laneId).all<BackupRow>()).results ?? [];
+    const rows = (await env.DB.prepare("select user_id, machine_key, lane_id from cloud_lane_backups where user_id = ? and lane_id in (?, ?) limit 500")
+      .bind(userId, ...ids).all<BackupRow>()).results ?? [];
     await deleteBackups(env, rows);
     removed += rows.length;
     if (rows.length < 500) break;

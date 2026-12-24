@@ -3,7 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { gitStdoutOrThrow, GitTimeoutError, runGit, runGitOrThrow } from "../git/git";
 import { GIT_TREE_WRITE_TIMEOUT_MS } from "../git/gitTimeouts";
+import { copyGitIndex } from "../git/privateIndex";
 import { describeUnsavedNestedRepoWork, describeWorkInOtherRepos } from "../git/worktreeState";
+import { readStagedVersionCommit, stagedBranchName } from "../chat/handoffGitBundle";
 import type { Logger } from "../logging/logger";
 import { DELETED_LANE_KEEP_DAYS } from "../../../shared/laneCleanup";
 import { DEFAULT_LANE_BRANCH_PREFIX, laneBranchSlug } from "../../../shared/laneBranchName";
@@ -17,7 +19,8 @@ import { BRAND } from "../../../shared/brand";
  * deleting the branch drops commits no other branch or remote holds. Before
  * either happens the delete writes one commit holding everything (the branch
  * tip as its parent, the working tree, staged or not, untracked included, as
- * its tree) under `refs/ade/deleted-lanes/<epochMs>-<laneId>`. Git keeps the
+ * its tree) under `refs/ade/deleted-lanes/<epochMs>-<laneId>`. A staged version
+ * that the files no longer hold is one more parent. Git keeps the
  * commits alive through that ref; Recently deleted lists it and restores it
  * as a new lane. Refs older than DELETED_LANE_KEEP_DAYS are pruned.
  */
@@ -159,7 +162,7 @@ async function writeWorkingTree(worktreePath: string): Promise<string> {
       const absolute = path.isAbsolute(indexPath) ? indexPath : path.join(worktreePath, indexPath);
       // A copy keeps git's stat cache, so only changed files are hashed again.
       try {
-        await fs.promises.copyFile(absolute, tempIndex);
+        copyGitIndex(absolute, tempIndex);
       } catch {
         // No index yet (a fresh checkout): `add -A` builds one from scratch.
       }
@@ -240,6 +243,9 @@ export async function saveDeletedLaneSnapshot(args: {
     extraTips.push({ label: "previous", commit: branchTip });
   }
   if (!uncommitted && !tipAtRisk && extraTips.length === 0) return null;
+  // The files as they are on disk do not hold a version that was staged and then edited further.
+  const staged = uncommitted && args.worktreePath ? await readStagedVersionCommit({ worktreePath: args.worktreePath }) : null;
+  if (staged) extraTips.push({ label: "staged", commit: staged });
 
   const tree = uncommitted && args.worktreePath
     ? await writeWorkingTree(args.worktreePath).catch((error: unknown) => {
@@ -301,7 +307,7 @@ function readTrailer(body: string, key: string): string | null {
 
 function readExtraTips(body: string): DeletedLaneTip[] {
   const tips: DeletedLaneTip[] = [];
-  for (const match of body.matchAll(new RegExp(`^${trailerKeyPattern(TRAILER.extraTip)}: (remote|previous) ([0-9a-f]+)$`, "gm"))) {
+  for (const match of body.matchAll(new RegExp(`^${trailerKeyPattern(TRAILER.extraTip)}: (remote|previous|staged) ([0-9a-f]+)$`, "gm"))) {
     tips.push({ label: match[1] as DeletedLaneTip["label"], commit: match[2]! });
   }
   return tips;
@@ -426,6 +432,16 @@ export async function applySavedLaneFiles(
   });
 }
 
+/** The staged version a save kept, on a branch of its own unless a branch has it. */
+async function makeStagedBranch(projectRoot: string, snapshot: DeletedLaneSnapshot): Promise<void> {
+  const staged = snapshot.extraTips.find((tip) => tip.label === "staged");
+  if (!staged) return;
+  const holding = await runGitOrThrow(["for-each-ref", "--count=1", `--contains=${staged.commit}`, "refs/heads"], { cwd: projectRoot, timeoutMs: READ_TIMEOUT_MS });
+  if (holding.trim()) return;
+  const name = await freeBranchName(projectRoot, stagedBranchName(snapshot.branchName));
+  await runGitOrThrow(["branch", "--no-track", name, staged.commit], { cwd: projectRoot, timeoutMs: READ_TIMEOUT_MS });
+}
+
 /** Drops the save once everything came back; otherwise it stays to try again. */
 export async function finishLaneRestore(
   projectRoot: string,
@@ -435,7 +451,7 @@ export async function finishLaneRestore(
   result: RestoredLaneFiles,
 ): Promise<void> {
   if (result.restored) {
-    await removeDeletedLaneSnapshot(projectRoot, snapshot.id).catch((error) => {
+    await makeStagedBranch(projectRoot, snapshot).then(() => removeDeletedLaneSnapshot(projectRoot, snapshot.id)).catch((error) => {
       logger.warn("lane.deleted_snapshot.remove_after_restore_failed", { id: snapshot.id, error: error instanceof Error ? error.message : String(error) });
     });
   } else {

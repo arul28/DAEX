@@ -121,6 +121,8 @@ function installGitStub(args: {
     if (command[0] === "rev-list" && command[1] === "--left-right") return gitResult(0, "0\t0\n");
     if (command[0] === "rev-parse" && command.includes("@{upstream}")) return gitResult(1);
     if (command[0] === "rev-parse" && command.includes("--git-dir")) return gitResult(1);
+    // No index file there: nothing is staged.
+    if (command[0] === "rev-parse" && command.includes("--git-path")) return gitResult(0, path.join(".git", command.at(-1)!));
     return gitResult(0);
   });
   vi.mocked(runGitOrThrow).mockImplementation(async (command: string[], options?: { cwd?: string }) => {

@@ -314,6 +314,25 @@ describe("resolvePathWithinRoot", () => {
     }
   });
 
+  // A network share is outside the root: its path alone decides that.
+  it.each([
+    "\\\\unreachable-host\\share\\x.txt",
+    "\\\\?\\UNC\\unreachable-host\\share\\x.txt",
+    "\\\\.\\UNC\\unreachable-host\\share\\x.txt",
+    "//?/UNC/unreachable-host/share/x.txt",
+  ])("on Windows refuses the network share %s without opening it", (share) => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const calls = (["realpathSync", "lstatSync", "readlinkSync"] as const).map((name) => vi.spyOn(fs, name));
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      expect(() => resolvePathWithinRoot("C:\\projects\\repo", share, { allowMissing: true })).toThrow("Path escapes root");
+      expect(calls.flatMap((call) => call.mock.calls)).toEqual([]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      for (const call of calls) call.mockRestore();
+    }
+  });
+
   it("rejects relative symlink traversals hidden by .. segments", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-utils-root-"));
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-utils-outside-"));
