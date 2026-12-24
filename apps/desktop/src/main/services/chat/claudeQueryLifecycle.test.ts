@@ -518,7 +518,8 @@ describe("Claude query lifecycle", () => {
     logger.info.mockClear();
     logger.debug.mockClear();
     if (phase === "start") asked.mockClear();
-    const turn = service.runSessionTurn({ sessionId, text: "Start again." }).catch(() => undefined);
+    // This send waits until Claude takes the message, so it hears the stopped turn's failure.
+    const turn = service.sendMessage({ sessionId, text: "Start again." }, { awaitBackendDispatch: true }).catch(() => undefined);
     await vi.waitFor(() => {
       expect(asked).toHaveBeenCalled();
       if (phase === "warm-up") expect(logger.info).toHaveBeenCalledWith("agent_chat.claude_turn_waiting_for_warmup", expect.anything());
@@ -553,6 +554,8 @@ describe("Claude query lifecycle", () => {
     for (const mode of stops) await service.interrupt({ sessionId, mode });
     answer();
     await turn;
+    // The failed send must not take the state of the turn that runs next.
+    if (runs.length) expect((await service.getSessionSummary(sessionId))?.status).toBe("active");
     const seenEnds = () => events.flatMap(({ event }) => (event.type === "done" ? [event.status] : []));
     await vi.waitFor(() => {
       expect(seenEnds()).toEqual(ends);
@@ -564,6 +567,7 @@ describe("Claude query lifecycle", () => {
     const texts = ["Start again.", "Waiting message.", "Next message."];
     expect(received.flatMap((message) => texts.filter((text) => message.includes(text)))).toEqual([...runs, "Next message."]);
     expect(seenEnds()).toEqual([...ends, "completed"]);
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
   });
 
   it("does not emit an orphan notice when reset has no open background task", async () => {
