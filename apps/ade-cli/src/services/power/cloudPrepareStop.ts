@@ -109,6 +109,9 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
   const interruptedChats = counts.reduce((total, count) => total + count.chats, 0);
   const interruptedClis = counts.reduce((total, count) => total + count.clis, 0);
 
+  // A kept card can be answered while the backups are saved, or work behind it (a dev server) can go on writing.
+  const keptCard = keepCards && chatFacts(args.runtimes).some((fact) => fact.waitingOnPerson);
+
   // Turns take a moment to wind down and record that they were stopped.
   const waitUntil = deadline - FLUSH_RESERVE_MS;
   while (!args.keepTurns && stillBusy(args.runtimes, keepCards) > 0 && Date.now() < waitUntil) {
@@ -145,8 +148,8 @@ async function prepare(args: Parameters<typeof prepareCloudComputerToStop>[0]): 
     chatsUploaded: flush.uploaded,
     sessionsSaved: rest.sessions,
     gitSaved: rest.git,
-    // Work behind a kept card (a dev server) can still write files after the save: the computer sleeps, but not saved.
-    backups: keepCards && chatFacts(args.runtimes).some((fact) => fact.backgroundWork) ? null : rest.backups ?? null,
+    // So the computer sleeps, but its saved work never counts as complete: a move wakes it first.
+    backups: keptCard ? null : rest.backups ?? null,
     frozen: (args.forDelete === true || args.forSleep === true) && prepareConfirmed(counted),
   };
 }
