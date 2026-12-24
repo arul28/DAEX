@@ -119,7 +119,7 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     pick: Omit<DevicePick, "at">,
     scope: DevicePickScope,
     writer: ApplePlanWriterKind,
-    options: { keepNearer?: boolean } = {},
+    options: { keepChat?: boolean } = {},
   ): ResolvedDevicePick => {
     const { kind, chatSessionId, laneId } = target;
     const self = deps.selfKey();
@@ -149,13 +149,13 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     if (to === "lane") deps.prefs.setPreference({ ...prefs, laneId: lane, ...value }, { writer });
     if (to === "project") deps.prefs.setPreference({ ...prefs, laneId: null, ...value }, { writer });
     if (to === "everywhere") deps.everywhere!.write(kind, kept);
-    if (!options.keepNearer) {
+    if (!options.keepChat) {
       for (const id of chain) if (deps.chats.pickOf(id, kind)) deps.chats.savePick(id, kind, null);
-      if (deps.hasProjectStore) {
-        const nearerLanes = lanesOf(chain, laneId).filter((id) => to !== "lane" || id !== lane);
-        for (const id of nearerLanes) if (saved(id, kind)) deps.prefs.clearPreference({ ...prefs, laneId: id }, { writer });
-        if (to === "everywhere" && saved(null, kind)) deps.prefs.clearPreference({ ...prefs, laneId: null }, { writer });
-      }
+    }
+    if (deps.hasProjectStore) {
+      const nearerLanes = lanesOf(chain, laneId).filter((id) => to !== "lane" || id !== lane);
+      for (const id of nearerLanes) if (saved(id, kind)) deps.prefs.clearPreference({ ...prefs, laneId: id }, { writer });
+      if (to === "everywhere" && saved(null, kind)) deps.prefs.clearPreference({ ...prefs, laneId: null }, { writer });
     }
     return { ...kept, place: pick.place, scope: to };
   };

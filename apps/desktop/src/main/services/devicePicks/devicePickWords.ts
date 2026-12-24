@@ -4,6 +4,8 @@ import {
   DEVICE_PICK_NOUN,
   DEVICE_PICK_QUESTION,
   DEVICE_PICK_SCOPE_PHRASE,
+  DEVICE_PLACE_CLOUD_IPHONE,
+  DEVICE_PLACE_CLOUD_LINUX,
   DEVICE_PLACE_CLOUD_MAC,
   placeMachineKey,
   type DevicePickKind,
@@ -40,21 +42,32 @@ export function devicePickNowhereMessage(kind: DevicePickKind): string {
   return `Not run: no computer of the person's can do ${DEVICE_PICK_NOUN[kind]} now, and ${BRAND.CLOUD_NAME} can't either. Carry on with the rest of the task, and tell them in one line what is missing.`;
 }
 
-/** How an agent's next command reaches the pick. Mac app work is typed with its computer; the others go there by themselves. */
-function runItThereWords(pick: ResolvedDevicePick, kind: DevicePickKind): string {
-  if (kind !== "mac") return `Run your command again without a --machine flag: ${BRAND.NAME} sends it there.`;
+/** How an agent's next command reaches the pick. Mac app work and tracked CLI sessions pass the flag; chats go there by themselves. */
+function runItThereWords(pick: ResolvedDevicePick, kind: DevicePickKind, autoRouted = true): string {
+  if (kind !== "mac" && autoRouted) return `Run your command again without a --machine flag: ${BRAND.NAME} sends it there.`;
   const key = placeMachineKey(pick.place);
-  const flag = key ? `with \`--machine ${key}\`` : pick.place === DEVICE_PLACE_CLOUD_MAC ? "with `--machine cloud --os mac`" : "without a --machine flag";
+  const flag = key
+    ? `with \`--machine ${key}\``
+    : pick.place === DEVICE_PLACE_CLOUD_MAC
+      ? "with `--machine cloud --os mac`"
+      : pick.place === DEVICE_PLACE_CLOUD_IPHONE || pick.place === DEVICE_PLACE_CLOUD_LINUX
+        ? "with `--machine cloud`"
+        : "without a --machine flag";
   return `Run your command again ${flag}.`;
 }
 
-export function devicePickPickedMessage(pick: ResolvedDevicePick, kind: DevicePickKind, resume: string | null): string {
+export function devicePickPickedMessage(
+  pick: ResolvedDevicePick,
+  kind: DevicePickKind,
+  resume: string | null,
+  autoRouted = true,
+): string {
   return [
     `The person answered "${DEVICE_PICK_QUESTION[kind]}": ${pick.label}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}.`,
     pick.price ? "They agreed to its price." : "",
     resume
       ? `Run \`${resume}\` now, then carry on with its steps.`
-      : runItThereWords(pick, kind),
+      : runItThereWords(pick, kind, autoRouted),
   ].filter(Boolean).join(" ");
 }
 
@@ -63,8 +76,8 @@ export function devicePickMovedMessage(pick: ResolvedDevicePick, kind: DevicePic
 }
 
 /** `daex devices ask` when the person's pick already answers it. */
-export function devicePickSavedMessage(pick: ResolvedDevicePick, kind: DevicePickKind): string {
-  return `The person already picked ${pick.label} for ${DEVICE_PICK_NOUN[kind]}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}. ${runItThereWords(pick, kind)}`;
+export function devicePickSavedMessage(pick: ResolvedDevicePick, kind: DevicePickKind, autoRouted = true): string {
+  return `The person already picked ${pick.label} for ${DEVICE_PICK_NOUN[kind]}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}. ${runItThereWords(pick, kind, autoRouted)}`;
 }
 
 /** The agent asked for another place, and the person kept or changed it since they last wrote. */
@@ -73,10 +86,10 @@ export function devicePickSettledMessage(pick: ResolvedDevicePick, kind: DeviceP
 }
 
 /** An agent aimed at another place than the one the person picked. */
-export function devicePickConflictMessage(pick: ResolvedDevicePick, kind: DevicePickKind): string {
+export function devicePickConflictMessage(pick: ResolvedDevicePick, kind: DevicePickKind, autoRouted = true): string {
   return [
     `Not run: the person picked ${pick.label} for ${DEVICE_PICK_NOUN[kind]}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}.`,
-    runItThereWords(pick, kind),
+    runItThereWords(pick, kind, autoRouted),
     `If ${pick.label} can't do this, ask them to change it: \`${BRAND.CLI} devices ask ${kind} --change --why "<reason>"\`.`,
   ].join(" ");
 }

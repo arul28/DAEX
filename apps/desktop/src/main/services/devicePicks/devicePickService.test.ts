@@ -50,6 +50,7 @@ function setUp(options: {
   restartOf?: { projectId: string; chatPicks: Map<string, DevicePick>; account: Map<DevicePickKind, DevicePick> };
   saveSimulatorModel?: DevicePickServiceDeps["saveSimulatorModel"];
   canSavePick?: (id: string) => boolean;
+  canTell?: (id: string) => boolean;
   failEverywhereWrite?: boolean;
 } = {}) {
   const old = options.restartOf;
@@ -120,7 +121,7 @@ function setUp(options: {
       closeStaleCards: () => {},
       openCards: (id) => open(id).map((card) => card.request),
       answerCard: async (id, itemId, answers) => { await open(id).find((card) => card.itemId === itemId)!.answer(answers); },
-      canTell: () => true,
+      canTell: options.canTell ?? (() => true),
       tell: (id, note) => { told.push(`${id}: ${note}`); },
       note: (id, note) => { notes.push(`${id}: ${note}`); },
       turnOf: (id) => turns.get(id) ?? null,
@@ -320,16 +321,32 @@ describe("the person's device pick", () => {
     expect(at.notes.filter((entry) => entry.startsWith("main:"))).toHaveLength(1);
     expect(at.cards).toHaveLength(1);
 
-    // A failed account-wide save keeps existing lane/chat picks intact; sessions without chat-scoped storage reject "next".
+    // "Use next time" at a wider scope pins this chat, while clearing nearer lane defaults that would hide the new default from future chats.
+    const wider = setUp();
+    wider.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+    const widerPrice = (await wider.service.host.panel("main", "ios")).places.find((place) => place.id === "cloud-iphone")!.price!;
+    await wider.service.host.set({ sessionId: "main", kind: "ios", place: "cloud-iphone", scope: "project", when: "next", confirmedPrice: widerPrice });
+    expect(wider.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "chat" });
+    expect(wider.service.resolve({ kind: "ios", chatSessionId: "next", laneId: "L1" })).toMatchObject({ place: "cloud-iphone", scope: "project" });
+
+    // A failed account-wide save keeps existing lane/chat picks intact; tracked CLI sessions reject "next" and receive explicit --machine flags.
     const failing = setUp({ failEverywhereWrite: true });
     failing.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
     await expect(failing.service.host.set({ sessionId: "main", kind: "ios", place: `machine:${STUDIO}`, scope: "everywhere", when: "now" })).rejects.toThrow(/account-wide/);
     expect(failing.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
 
-    const trackedCli = setUp({ canSavePick: () => false });
+    const trackedCli = setUp({ canSavePick: () => false, canTell: () => false });
     trackedCli.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
     await expect(trackedCli.service.host.set({ sessionId: "main", kind: "ios", place: "cloud-iphone", scope: "project", when: "next", confirmedPrice: await shown() })).rejects.toThrow(/Switch now/);
     expect(trackedCli.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
+    await expect(trackedCli.service.authorize({ kind: "ios", chatSessionId: "main", laneId: "L1", target: "here" })).rejects.toThrow(new RegExp(`--machine ${STUDIO}`));
+    expect(await trackedCli.service.host.askNow({ sessionId: "main", kind: "ios" })).toMatchObject({ state: "picked", message: expect.stringContaining(`--machine ${STUDIO}`) });
+    trackedCli.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: "cloud-iphone", label: "DAEX Cloud iPhone", price: null }, "lane", "device-picker");
+    await expect(trackedCli.service.authorize({ kind: "ios", chatSessionId: "main", laneId: "L1", target: "here" })).rejects.toThrow(/--machine cloud`/);
+    trackedCli.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: "cloud-mac", label: "DAEX Cloud Mac", price: null }, "lane", "device-picker");
+    await expect(trackedCli.service.authorize({ kind: "ios", chatSessionId: "main", laneId: "L1", target: "here" })).rejects.toThrow(/--machine cloud --os mac/);
+    trackedCli.store.save({ kind: "android", chatSessionId: "main", laneId: "L1" }, { place: "cloud-linux", label: "DAEX Cloud computer", price: null }, "lane", "device-picker");
+    await expect(trackedCli.service.authorize({ kind: "android", chatSessionId: "main", laneId: "L1", target: "here" })).rejects.toThrow(/--machine cloud`/);
   });
 
   it("a preview asks through the same card, and saves a simulator model only when the card offered it", async () => {

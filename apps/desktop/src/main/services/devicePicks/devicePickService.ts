@@ -482,7 +482,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     if (restoredCard) throw refusal({ state: "waiting", message: devicePickWaitingMessage(kind, chats.canTell(chatSessionId)) });
     if (!activeAsk && binding && !sameDevicePlace(binding.place, target)) {
       deps.track?.("blocked", kind);
-      throw new DevicePickRefusal(devicePickConflictMessage(binding, kind), "device_pick_elsewhere");
+      throw new DevicePickRefusal(devicePickConflictMessage(binding, kind, chats.canTell(chatSessionId)), "device_pick_elsewhere");
     }
     if (!activeAsk && await input.alwaysAllowed?.()) {
       noteUse(input, binding ?? { place: target, label: CLOUD_PLACE_LABEL[target] ?? target, scope: null });
@@ -514,7 +514,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     });
     if (outcome.state !== "picked") throw refusal(outcome);
     noteUse(input, outcome.pick);
-    if (!sameDevicePlace(outcome.pick.place, target)) throw new DevicePickRefusal(devicePickConflictMessage(outcome.pick, kind), "device_pick_elsewhere");
+    if (!sameDevicePlace(outcome.pick.place, target)) throw new DevicePickRefusal(devicePickConflictMessage(outcome.pick, kind, chats.canTell(chatSessionId)), "device_pick_elsewhere");
     return { picked: true };
   };
 
@@ -545,7 +545,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     });
     if (outcome.state !== "picked") return refusal(outcome);
     remember(settled, key, true);
-    return sameDevicePlace(outcome.pick.place, pick.place) ? null : new DevicePickRefusal(devicePickConflictMessage(outcome.pick, kind), "device_pick_elsewhere");
+    return sameDevicePlace(outcome.pick.place, pick.place) ? null : new DevicePickRefusal(devicePickConflictMessage(outcome.pick, kind, chats.canTell(chatSessionId)), "device_pick_elsewhere");
   };
 
   const priceHolds = (pick: Pick<ResolvedDevicePick, "price">, current: WherePlace): boolean =>
@@ -686,7 +686,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
         }
         store.save(target, { place: before.place, label: before.label, price: "price" in before && typeof before.price === "string" ? before.price : null }, "chat", "device-picker");
       }
-      store.save(target, pick, args.scope, "device-picker", { keepNearer: true });
+      store.save(target, pick, args.scope, "device-picker", { keepChat: true });
       const stays = store.resolve(target);
       if (stays) noteUse(target, stays, { inPlace: true, ...(before ? { next: { label: pick.label, scope: args.scope } } : {}) });
       deps.track?.("changed", args.kind);
@@ -726,7 +726,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
     const before = store.resolve(target);
     const answer = (pick: ResolvedDevicePick, message: string): DevicePickAskResult =>
       ({ state: "picked", message, pick: { place: pick.place, label: pick.label, scope: pick.scope } });
-    if (before && !change) return answer(before, devicePickSavedMessage(before, kind));
+    if (before && !change) return answer(before, devicePickSavedMessage(before, kind, chats.canTell(sessionId)));
     if (before && !why?.trim()) throw new AdeExpectedError(`Say why ${before.label} can't do it: --why "<reason>".`, "user");
     if (before && settled.has(key)) return answer(before, devicePickSettledMessage(before, kind));
     const outcome = await ask({
@@ -737,7 +737,7 @@ export function createDevicePickService(deps: DevicePickServiceDeps) {
       notice: before ? `${before.label} is your pick now.` : null,
     });
     if (before && outcome.state === "picked") remember(settled, key, true);
-    return outcome.state === "picked" ? answer(outcome.pick, devicePickPickedMessage(outcome.pick, kind, null)) : outcome;
+    return outcome.state === "picked" ? answer(outcome.pick, devicePickPickedMessage(outcome.pick, kind, null, chats.canTell(sessionId))) : outcome;
   };
 
   const personChose: DevicePickHost["personChose"] = ({ sessionId, kind, source }) => {
