@@ -33,7 +33,10 @@ import {
 
 /** Choices the account did not take, because another computer chose something else meanwhile. One row for each repository. */
 const KEPT_SCOPE = "kept";
-/** Templates the account has no room for. One row for each repository. `onAccount`: it holds an older version. */
+/**
+ * Templates the account has no room for. One row for each account and repository, with the account in its name: an older
+ * version hands the file to the next account without a look at these. `onAccount`: it holds an older version.
+ */
 const LARGE_SCOPE = "large";
 type LargeTemplate = { template: LaneTemplate; onAccount: boolean };
 /** The account that the copy, the changes and the kept choices in the file are for. */
@@ -115,20 +118,24 @@ export function createProjectNewLaneSettings(args: {
     legacy: () => ({}),
   });
 
+  const largeRow = (scope: string): string | null => {
+    const user = signedInAccount();
+    return user ? `${LARGE_SCOPE}|${user}|${scope}` : null;
+  };
   /** The large templates kept here beside `list`; one that another computer deleted from the account is gone. */
   const largeBeside = (scope: string, list: unknown): LargeTemplate[] => {
     try {
-      const rows = file.rows();
-      const user = signedInAccount();
-      if (!user || rows[OWNER] !== user) return [];
+      const row = largeRow(scope);
+      if (!row) return [];
       const inAccount = new Set((Array.isArray(list) ? list as LaneTemplate[] : []).map(({ id }) => id));
-      return ((rows[`${LARGE_SCOPE}|${scope}`] ?? []) as LargeTemplate[]).filter((large) => !large.onAccount || inAccount.has(large.template.id));
+      return ((file.rows()[row] ?? []) as LargeTemplate[]).filter((large) => !large.onAccount || inAccount.has(large.template.id));
     } catch {
       return [];
     }
   };
   const keepLarge = (scope: string, next: LargeTemplate[]): void => {
-    const row = `${LARGE_SCOPE}|${scope}`;
+    const row = largeRow(scope);
+    if (!row) return;
     const { [row]: was, ...rest } = file.rows();
     if (!isDeepStrictEqual(was ?? [], next)) file.replaceRows(next.length > 0 ? { ...rest, [row]: next } : rest);
   };
@@ -240,7 +247,7 @@ export function createProjectNewLaneSettings(args: {
     const next: Record<string, unknown> = { [OWNER]: userId };
     for (const [row, value] of Object.entries(rows)) {
       if (row === OWNER) continue;
-      const own = [HERE_SCOPE, ACCOUNT_COPY_SCOPE, KEPT_SCOPE, LARGE_SCOPE].some((scope) => row.startsWith(`${scope}|`));
+      const own = [HERE_SCOPE, ACCOUNT_COPY_SCOPE, KEPT_SCOPE].some((scope) => row.startsWith(`${scope}|`));
       if (row.startsWith(`${userId}|`)) next[row.slice(userId.length + 1)] = value;
       // Without an owner, nobody was signed in yet: this account takes them.
       else next[own && typeof owner === "string" ? `${owner}|${row}` : row] = value;
