@@ -639,6 +639,11 @@ export function cloudStatusAwake(status: string): boolean {
   return CLOUD_AWAKE_STATUSES.has(status);
 }
 
+/** Whether it uses credits now (the server's `isMeteredStatus`): not yet while it starts, no longer while it stops. */
+export function cloudStatusCharged(status: string): boolean {
+  return status === "running" || status === "restarting" || status === "updating";
+}
+
 /**
  * Asleep or stopped, or on its way to or from that: the box can't answer by
  * design, and wakes when it is used.

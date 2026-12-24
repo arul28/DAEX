@@ -7865,11 +7865,6 @@ struct AgentChatDismissPendingInputRequest: Codable, Equatable {
   var itemId: String
 }
 
-/// Spend one banked provider reset credit.
-struct UsageConsumeResetCreditRequest: Codable, Equatable {
-  var accountId: String
-}
-
 struct UsageConsumeResetCreditResponse: Codable, Equatable {
   var ok: Bool?
   var status: String?

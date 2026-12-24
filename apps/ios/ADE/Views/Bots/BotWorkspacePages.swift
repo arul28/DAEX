@@ -94,6 +94,8 @@ struct BotMovePage: View {
           ForEach(choices) { choice in choiceRow(choice) }
           if picked?.isCloud == true, let keptComputer {
             BotCloudSizeKept(computer: keptComputer)
+          } else if picked?.isCloud == true, !syncPublishes.service.cloudComputersKnown {
+            BotCloudComputersUnread()
           } else if picked?.isCloud == true, !cloudPhoneTiers(cloudStore.account?.catalog).isEmpty {
             BotCloudSizePick(sizeId: cloudSizeId) { cloudSizeId = $0 }
               .disabled(busy)
@@ -102,7 +104,7 @@ struct BotMovePage: View {
       }
 
       if bot.home?.isCloud == true {
-        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
+        ADESettingsSection("Size", hint: bot.home?.isUnmadeCloud == true && syncPublishes.service.cloudComputersKnown && bot.cloudComputer(in: syncPublishes.service.cloudServerInstances) == nil ? "Its computer starts with your first message." : nil) {
           BotCloudSizeRow(bot: bot)
         }
       }
@@ -121,7 +123,7 @@ struct BotMovePage: View {
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: tint))
-        .disabled(picked == nil || busy || (picked?.isCloud == true && keptComputer == nil && cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil))
+        .disabled(picked == nil || busy || (picked?.isCloud == true && keptComputer == nil && (!syncPublishes.service.cloudComputersKnown || cloudStore.startRefusal(cloudStartSize(tierId: cloudSizeId)) != nil)))
       }
     }
   }
