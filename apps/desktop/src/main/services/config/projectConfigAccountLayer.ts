@@ -518,6 +518,13 @@ export function createProjectConfigAccountLayer(args: {
     saved.mirroredValues[key.row] = value;
   };
 
+  /** The file holds this computer's own value and no notice does: the next move writes one, and until then the file keeps it. */
+  const waitsForNotice = (saved: LayerState, key: MovedKey, here: unknown, current: unknown): boolean => {
+    const own = key.coerce(here);
+    return own !== undefined && !isDeepStrictEqual(own, current) && !stillMirrored(saved, key, own)
+      && !saved.conflicts.some((entry) => entry.row === key.row);
+  };
+
   /** The person took the setting out of the file, or left only this computer's own parts of it. */
   const isCleared = (key: MovedKey, raw: unknown): boolean => raw === undefined
     || (key.coerce(raw) === undefined && key.localParts !== undefined && isDeepStrictEqual(raw, key.localOnly(raw)));
@@ -712,6 +719,10 @@ export function createProjectConfigAccountLayer(args: {
           continue;
         }
         if (current !== undefined) {
+          if (waitsForNotice(saved, key, key.read(file), current)) {
+            toFile = key.write(toFile, key.combine(before, raw));
+            continue;
+          }
           toFile = key.write(toFile, key.combine(current, raw));
           markMirrored(saved, key, current);
         }
@@ -786,7 +797,11 @@ export function createProjectConfigAccountLayer(args: {
           if (stillMirrored(pending, key, local)) continue;
           if (key.union && Array.isArray(current) && Array.isArray(local)) {
             const joined = key.coerce([...new Set([...current, ...local])]);
-            if (Array.isArray(joined) && joined.length === current.length) continue;
+            if (Array.isArray(joined) && joined.length === current.length) {
+              // The account has all of it, so `mirror` may replace it.
+              markMirrored(pending, key, local);
+              continue;
+            }
             if (Array.isArray(joined) && attempt(() => target.backend.set(target.scope, key.row, joined))) {
               result.joined.push(key.row);
               // The account holds this list now, so `mirror` may replace it.
@@ -893,10 +908,7 @@ export function createProjectConfigAccountLayer(args: {
             args.logger.info("projectConfig.account_move_conflict", { key: key.row });
           }
         }
-        // This computer's own value, with no notice that holds it: the next move writes one.
-        const own = key.coerce(here);
-        if (own !== undefined && !isDeepStrictEqual(own, value) && !stillMirrored(saved, key, own)
-          && !saved.conflicts.some((entry) => entry.row === key.row)) continue;
+        if (waitsForNotice(saved, key, here, value)) continue;
         markMirrored(saved, key, value);
         const combined = key.combine(value, here);
         if (isDeepStrictEqual(combined, here)) continue;

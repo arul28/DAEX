@@ -228,6 +228,8 @@ export function createAccountSettingsStore(args: {
           joined();
         }
         Object.assign(queued, on);
+        // On disk too: DAEX can stop before the answer.
+        cache.persist();
       }
       value = next;
       last = on;

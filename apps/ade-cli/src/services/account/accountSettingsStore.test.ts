@@ -172,31 +172,32 @@ describe("account settings store", () => {
       expect(desk.templates()).toEqual(laptop.templates());
     });
 
-    it("a joined list whose answer was lost is not replaced by the list from before", async () => {
+    it("a joined list is not replaced by the list from before when DAEX stops ahead of the answer", async () => {
       const desk = computer("desk");
       desk.save(template("a"));
       await desk.sync();
       const real = accountRelay();
-      let lost = false;
+      let stop: (() => void) | null = null;
+      const stopping = new Promise<void>((resolve) => { stop = resolve; });
       const laptop = computer("laptop", {
         ...real,
         async putAccountSettings(...args) {
           const answer = await real.putAccountSettings(...args);
-          if (!lost || answer?.results?.[0]?.status !== "written") return answer;
-          lost = false;
-          throw new Error("fetch failed");
+          if (answer?.results?.[0]?.status !== "written") return answer;
+          stop!();
+          return new Promise(() => {});
         },
       });
       await laptop.sync();
       desk.save(template("a"), template("desk"));
       await desk.sync();
       laptop.save(template("a"), template("laptop"));
-      lost = true;
-      await laptop.sync();
-      await laptop.sync();
-      expect(lost).toBe(false);
+      void laptop.sync();
+      await stopping;
+      const restarted = computer("laptop");
+      await restarted.sync();
       expect(row!.value).toEqual([template("a"), template("desk"), template("laptop")]);
-      expect(laptop.templates()).toEqual(row!.value);
+      expect(restarted.templates()).toEqual(row!.value);
     });
 
     it("keeps a joined list that is over the cap on this computer, and nothing of the account is lost", async () => {

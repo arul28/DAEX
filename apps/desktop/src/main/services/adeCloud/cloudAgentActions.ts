@@ -221,8 +221,8 @@ export type CloudAgentActionDeps = {
   laneLaunch?: (() => CloudLaneLaunchBrainHost | null) | null;
   /** The project's git origin, for a lane launch that doesn't name one. */
   projectOriginUrl?: (() => string | null) | null;
-  /** Whether that null is no answer (Git failed) and not "the project has none". */
-  projectOriginUnknown?: (() => Promise<boolean>) | null;
+  /** A second read after that null: the address after all, or `unknown` when Git gave no answer. */
+  inspectProjectOrigin?: (() => Promise<{ url: string | null; unknown: boolean } | null>) | null;
   /**
    * The person's saved size for new lanes (`cloudDefaultTier` in the account
    * settings), as stored: undefined when nothing is saved, null when this
@@ -1402,8 +1402,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       // Refused before the question, never after a yes: the launch itself,
       // then the account (hours, computers, disk), with the sentences
       // `cloud.status` and the composer show.
-      if (!saved && !startArgs.originUrl && await deps.projectOriginUnknown?.()) {
-        throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
+      if (!saved && !startArgs.originUrl) {
+        const read = await deps.inspectProjectOrigin?.();
+        if (read?.url) startArgs.originUrl = read.url;
+        else if (read?.unknown) throw new AdeExpectedError(PROJECT_ADDRESS_UNREADABLE, "environment");
       }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");

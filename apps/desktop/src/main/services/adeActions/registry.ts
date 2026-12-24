@@ -6334,10 +6334,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
     projectOriginUrl: () => (runtime.projectRoot ? readGitOriginUrl(runtime.projectRoot) : null),
-    projectOriginUnknown: async () => {
-      const read = runtime.projectRoot ? await inspectLocalProjectOrigin(runtime.projectRoot) : null;
-      return read !== null && (read.unknown || read.url !== null);
-    },
+    inspectProjectOrigin: async () => (runtime.projectRoot ? await inspectLocalProjectOrigin(runtime.projectRoot) : null),
     // The size the person picked for new lanes (Settings, the composer's size
     // button), synced through the account settings. No store: can't read it.
     savedDefaultTier: runtime.accountSettingsStore

@@ -631,6 +631,22 @@ describe("projectConfigService - settings that follow the account", () => {
     expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
   });
 
+  it("a value changed while signed out is not lost to a save of another setting, and a shorter list is brought up to date", () => {
+    const store = makeAccountStore();
+    makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 }, issueTrackers: { jira: { projectKeys: ["WEB", "API"] } } }).service.moveSettingsToAccount();
+    const b = makeComputer("b", store, { issueTrackers: { jira: { projectKeys: ["API"] } } });
+    b.service.moveSettingsToAccount();
+    expect(b.file().issueTrackers.jira.projectKeys).toEqual(["WEB", "API"]);
+
+    b.account.id = null;
+    b.edit((local) => { local.github = { prPollingIntervalSeconds: 45 }; });
+    b.account.id = "user_1";
+    b.edit((local) => { local.github.autoMapByBranch = true; });
+    b.service.moveSettingsToAccount();
+    b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(45);
+  });
+
   it("lane rules reach every computer in their order, and a rule taken off one is off all", () => {
     const store = makeAccountStore();
     const rule = (id: string) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides: { env: { MODE: id } } });

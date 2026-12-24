@@ -48,13 +48,8 @@ function cleanOrigin(value: string | null | undefined): string | null {
  * This computer's copy: the config file when it alone settles the value (no
  * process), else git. An `[include]` or per-worktree config can override the
  * origin of the main file, so only git answers then: a wrong origin would
- * clone another repository.
+ * clone another repository. `unknown`: Git, or ssh for an alias, gave no answer.
  */
-export async function readLocalProjectOrigin(rootPath: string, logger?: Pick<Logger, "warn">): Promise<string | null> {
-  return (await inspectLocalProjectOrigin(rootPath, logger)).url;
-}
-
-/** {@link readLocalProjectOrigin}, and `unknown` when Git, or ssh for an alias, gave no answer. */
 export async function inspectLocalProjectOrigin(
   rootPath: string,
   logger?: Pick<Logger, "warn">,

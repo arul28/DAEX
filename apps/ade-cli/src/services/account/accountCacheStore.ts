@@ -349,6 +349,8 @@ export type AccountCacheStore<
   TPending extends AccountCachePending,
 > = {
   readCache(): AccountCacheFile<TRow, TPending>;
+  /** Writes what `readCache()` holds to disk, after a change in place. */
+  persist(): boolean;
   /** Apply a local mutation only while its owner and cache generation remain current. */
   mutate(
     mutator: (
@@ -1278,6 +1280,7 @@ export function createAccountCacheStore<
 
   const store: AccountCacheStore<TRow, TPending> = {
     readCache,
+    persist,
     mutate,
     cachePath,
 
