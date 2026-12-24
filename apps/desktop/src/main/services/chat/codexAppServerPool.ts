@@ -80,6 +80,8 @@ export type CodexAppServerHost = {
    * another one. Returns how many clients remain.
    */
   detach(client: CodexAppServerClient, releasedThreadIds?: readonly string[]): number;
+  /** For an answer whose chat left: unsubscribes the thread that it loaded, unless a chat here owns it. */
+  releaseOrphanThread(line: CodexAppServerLine): void;
   clientCount(): number;
   /**
    * Removes this host from the shared pool so no new chat joins it, without
@@ -510,21 +512,23 @@ export function createCodexAppServerPool(args: {
         for (const route of responseRoutes.values()) {
           if (route.owner !== client) continue;
           route.owner = null;
-          route.onResponse = (line) => {
-            const thread = line.result && typeof line.result === "object"
-              ? (line.result as { thread?: { id?: unknown } }).thread
-              : undefined;
-            if (typeof thread?.id !== "string" || !thread.id) return;
-            releasedThreadIds.add(thread.id);
-            request("thread/unsubscribe", { threadId: thread.id }, ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS).catch((error: unknown) => {
-              args.logger?.warn("agent_chat.codex_shared_orphan_unsubscribe_failed", {
-                threadId: thread.id,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            });
-          };
+          route.onResponse = host.releaseOrphanThread;
         }
         return clients.length;
+      },
+      releaseOrphanThread: (line) => {
+        const thread = line.result && typeof line.result === "object"
+          ? (line.result as { thread?: { id?: unknown } }).thread
+          : undefined;
+        const threadId = thread?.id;
+        if (typeof threadId !== "string" || !threadId || clients.length === 0 || ownerOf(threadId)) return;
+        releasedThreadIds.add(threadId);
+        request("thread/unsubscribe", { threadId }, ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS).catch((error: unknown) => {
+          args.logger?.warn("agent_chat.codex_shared_orphan_unsubscribe_failed", {
+            threadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       },
       clientCount: () => clients.length,
       poison: () => {

@@ -60079,7 +60079,11 @@ export function createAgentChatService(args: {
       if (payload.id == null) return;
       const key = String(payload.id);
       const request = pending.get(key);
-      if (!request) return;
+      if (!request) {
+        // It waited for the drive while the chat left its process.
+        if (!codexHostByRuntime.has(runtime)) host.releaseOrphanThread(payload);
+        return;
+      }
       pending.delete(key);
 
       if (payload.error) {

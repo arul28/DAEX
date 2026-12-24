@@ -566,6 +566,23 @@ describe("a project drive that does not answer", () => {
     await expect(late).resolves.toMatchObject({ behavior: "deny" });
   });
 
+  it("unsubscribes a Codex thread whose answer waited for the drive while its chat closed", async () => {
+    const { service, sessionId } = await chatOn({ provider: "codex", model: "gpt-5.4" });
+    // It keeps the shared process alive.
+    await service.sendMessage({ sessionId, text: "Stay." }, { awaitDispatch: true });
+    const leaving = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+    mockState.delayedCodexMethods.add("thread/start");
+    void service.sendMessage({ sessionId: leaving.id, text: "Start." }).catch(() => undefined);
+    await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+    setUnansweringRoots([tmpRoot]);
+    mockState.flushCodexResponses();
+    await new Promise((resolve) => setImmediate(resolve));
+    await service.dispose({ sessionId: leaving.id });
+    setUnansweringRoots([]);
+    const unsubscribed = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/unsubscribe").map((payload) => payload.params);
+    await vi.waitFor(() => expect(unsubscribed()).toEqual([{ threadId: `thread-${mockState.codexThreadCounter}` }]));
+  });
+
   it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit", "the limit, for a turn with no id", "the limit, for a turn that Codex began"])(
     "holds what a running Codex agent sends: %s",
     async (end) => {
