@@ -459,6 +459,7 @@
 		B07A5C00000000000000000D /* BotPageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000E /* BotPageModel.swift */; };
 		B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000010 /* BotProfileSheet.swift */; };
 		B07A00000000000000000015 /* BotScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000016 /* BotScreen.swift */; };
+		B07A5C0000000000000001E1 /* BotCloudStartSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000001E2 /* BotCloudStartSection.swift */; };
 		B07A5C0000000000000000E4 /* BotScreenModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C0000000000000000E3 /* BotScreenModels.swift */; };
 		B07A0000000000000000A015 /* BotAppsPart.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000A016 /* BotAppsPart.swift */; };
 		B07A00000000000000000013 /* NewBotSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000014 /* NewBotSheet.swift */; };
@@ -1194,6 +1195,7 @@
 		B07A5C00000000000000000E /* BotPageModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotPageModel.swift; path = ADE/Views/Bots/BotPageModel.swift; sourceTree = "<group>"; };
 		B07A5C000000000000000010 /* BotProfileSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotProfileSheet.swift; path = ADE/Views/Bots/BotProfileSheet.swift; sourceTree = "<group>"; };
 		B07A00000000000000000016 /* BotScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreen.swift; path = ADE/Views/Bots/BotScreen.swift; sourceTree = "<group>"; };
+		B07A5C0000000000000001E2 /* BotCloudStartSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotCloudStartSection.swift; path = ADE/Views/Bots/BotCloudStartSection.swift; sourceTree = "<group>"; };
 		B07A5C0000000000000000E3 /* BotScreenModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreenModels.swift; path = ADE/Views/Bots/BotScreenModels.swift; sourceTree = "<group>"; };
 		B07A0000000000000000A016 /* BotAppsPart.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAppsPart.swift; path = ADE/Views/Bots/BotAppsPart.swift; sourceTree = "<group>"; };
 		B07A00000000000000000014 /* NewBotSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NewBotSheet.swift; path = ADE/Views/Bots/NewBotSheet.swift; sourceTree = "<group>"; };
@@ -1925,6 +1927,7 @@
 				B07A5C00000000000000000E /* BotPageModel.swift */,
 				B07A5C000000000000000010 /* BotProfileSheet.swift */,
 				B07A00000000000000000016 /* BotScreen.swift */,
+				B07A5C0000000000000001E2 /* BotCloudStartSection.swift */,
 				B07A5C0000000000000000E3 /* BotScreenModels.swift */,
 				B07A0000000000000000A016 /* BotAppsPart.swift */,
 				B07A00000000000000000014 /* NewBotSheet.swift */,
@@ -3501,6 +3504,7 @@
 				B07A5C00000000000000000D /* BotPageModel.swift in Sources */,
 				B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */,
 				B07A00000000000000000015 /* BotScreen.swift in Sources */,
+				B07A5C0000000000000001E1 /* BotCloudStartSection.swift in Sources */,
 				B07A5C0000000000000000E4 /* BotScreenModels.swift in Sources */,
 				B07A0000000000000000A015 /* BotAppsPart.swift in Sources */,
 				B07A00000000000000000013 /* NewBotSheet.swift in Sources */,

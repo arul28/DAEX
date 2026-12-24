@@ -21,6 +21,8 @@
  * window's project binding is not even an input here.
  */
 
+import { CLOUD_BOT_COMPUTER_GONE_CODE } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../shared/adeCloud/chatQueue";
 import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -29,7 +31,7 @@ import { HEAVY_REMOTE_READ_TIMEOUT_MS, SLOW_LINK_LIGHT_REMOTE_READ_TIMEOUT_MS } 
 import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
-import { isBotId, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
+import { isBotId, type BotComputerGoneSend, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
 import { BOTS_CALL_NON_WAKING_METHODS, BOTS_CALL_READ_METHODS } from "../adeActions/actionPolicy";
 
 /** Read-only and non-waking `bots.call` methods: never wake a resting DAEX Cloud scout. */
@@ -82,9 +84,8 @@ export function botsCallRpcTimeoutMs(method: string, args?: unknown): number {
   if (method === "chat.startScout") return BOTS_CALL_START_SCOUT_TIMEOUT_MS;
   if (method === "tidyMemory") return BOTS_CALL_TIDY_MEMORY_TIMEOUT_MS;
   if (method === "chat.saveTempAttachment") {
-    const encoded = args && typeof args === "object" && !Array.isArray(args) && typeof (args as { data?: unknown }).data === "string"
-      ? (args as { data: string }).data.length
-      : 0;
+    const { base64, data } = (args && typeof args === "object" ? args : {}) as { base64?: unknown; data?: unknown };
+    const encoded = typeof base64 === "string" ? base64.length : typeof data === "string" ? data.length : 0;
     return Math.min(BOTS_CALL_ATTACHMENT_MAX_TIMEOUT_MS, BOTS_CALL_HEAVY_WRITE_TIMEOUT_MS + Math.ceil(encoded / 16));
   }
   if (BOTS_CALL_HEAVY_READ_METHODS.has(method)) return HEAVY_REMOTE_READ_TIMEOUT_MS;
@@ -172,15 +173,17 @@ export function readBotsCallRequest(raw: unknown): BotsCallRequest {
 }
 
 /** A `chat.send` the account queue can carry: the scout's chat and plain text, nothing else. */
-function queueableSend(req: BotsCallRequest): { chatId: string; text: string } | null {
+function queueableSend(req: BotsCallRequest): { chatId: string; text: string; messageId: string | null } | null {
   if (req.method !== "chat.send") return null;
   const args = req.args;
   if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  const { sessionId, text, ...rest } = args as Record<string, unknown>;
+  const { sessionId, text, clientSendId, ...rest } = args as Record<string, unknown>;
   if (typeof sessionId !== "string" || !sessionId.trim() || typeof text !== "string" || !text.trim()) return null;
   // Attachments, a model change or any other option needs the computer itself.
   if (Object.values(rest).some((value) => value !== undefined && value !== null)) return null;
-  return { chatId: sessionId.trim(), text };
+  // The send's own id: the window's bubble and the queue's row are one message, and a retry never sends it twice.
+  const messageId = typeof clientSendId === "string" && CLOUD_QUEUE_MESSAGE_ID_PATTERN.test(clientSendId) ? clientSendId : null;
+  return { chatId: sessionId.trim(), text, messageId };
 }
 
 /**
@@ -276,13 +279,16 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
 
   const queueSend = async (
     machineKey: string,
-    send: { chatId: string; text: string },
-  ): Promise<BotQueuedSend | null> => {
+    send: { chatId: string; text: string; messageId: string | null },
+  ): Promise<BotQueuedSend | BotComputerGoneSend | null> => {
     const queue = deps.queueCloudSend?.() ?? null;
     if (!queue) return null;
-    const answer = await queue({ machineKey, chatId: send.chatId, messageId: deps.newMessageId(), text: send.text });
+    const answer = await queue({ machineKey, chatId: send.chatId, messageId: send.messageId ?? deps.newMessageId(), text: send.text });
     if (answer.state === "unsupported") return null;
-    if (answer.state === "refused") refuse(answer.message);
+    if (answer.state === "refused") {
+      if (answer.code === CLOUD_BOT_COMPUTER_GONE_CODE) return { queued: false, computerGone: true };
+      refuse(answer.message);
+    }
     return { queued: true, messageId: answer.messageId, wake: { state: answer.wake.state, launchId: answer.wake.launchId ?? null } };
   };
 

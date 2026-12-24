@@ -57,6 +57,14 @@ export function daexGitTokenRefusal(code: DaexGitTokenRefusalCode, message?: str
 const refuse = (code: DaexGitTokenRefusalCode, message?: string | null): DaexGitTokenAnswer =>
   ({ ok: false, refusal: daexGitTokenRefusal(code, message) });
 
+/** `ADE_ACCOUNT_TOKEN` can't give a sign-in, and a later try fails the same way. */
+class EnvTokenUnusableError extends Error {}
+
+/** Why the account gave no token: nobody can sign in where `ADE_ACCOUNT_TOKEN` is set, so that token is the advice. */
+const accountRefusal = (error: unknown): DaexGitTokenRefusal => error instanceof EnvTokenUnusableError
+  ? daexGitTokenRefusal("signed_out", `This computer signs in to ${BRAND.NAME} with ADE_ACCOUNT_TOKEN, and that token doesn't work any more. Replace it, then try again.`)
+  : daexGitTokenRefusal("unreachable");
+
 type CachedEntry = {
   result: DaexGitTokenResult;
   slug: string;
@@ -128,9 +136,10 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     let bearer: string;
     try {
       bearer = (await deps.getAccountAccessToken())?.trim() ?? "";
-    } catch {
-      deps.logger?.warn?.("daex_git_token.account_unavailable");
-      return refuse("unreachable");
+    } catch (error) {
+      const refusal = accountRefusal(error);
+      deps.logger?.warn?.("daex_git_token.account_unavailable", { code: refusal.code });
+      return { ok: false, refusal };
     }
     if (!bearer) return refuse("signed_out");
     if (sentIn.signIn !== signIn) return refuse("sign_in_changed");
@@ -296,9 +305,9 @@ export function createDaexGitTokenClient(deps: DaexGitTokenClientDeps) {
     let project: Awaited<ReturnType<typeof resolveProjectId>>;
     try {
       project = await resolveProjectId(cleanSlug);
-    } catch {
-      deps.logger?.warn?.("daex_git_token.project_lookup_failed", { scope });
-      project = { refusal: daexGitTokenRefusal("unreachable") };
+    } catch (error) {
+      project = { refusal: accountRefusal(error) };
+      deps.logger?.warn?.("daex_git_token.project_lookup_failed", { scope, code: project.refusal.code });
     }
     if ("refusal" in project) return { ok: false, refusal: project.refusal };
     if (signIn !== started) return refuse("sign_in_changed");
@@ -393,7 +402,10 @@ export function getDefaultDaexGitTokenClient(): DaexGitTokenClient | null {
 
 
 // The credential broker survives closing any individual project runtime.
-export function machineGitTokenClient(auth: MachineAuth, deps: DaexGitTokenClientDeps): DaexGitTokenClient {
+export function machineGitTokenClient(auth: MachineAuth, deps: DaexGitTokenClientDeps & {
+  /** Whether a failed token read can work on a later try (`isTransientAccountTokenError`). */
+  isTemporaryAccountError: (error: unknown) => boolean;
+}): DaexGitTokenClient {
   if (machineAuth === auth && defaultClient) return defaultClient;
   const client = createDaexGitTokenClient({
     ...deps,
@@ -403,7 +415,10 @@ export function machineGitTokenClient(auth: MachineAuth, deps: DaexGitTokenClien
       } catch (error) {
         // This very request can find out that the sign-in ended: that is signed out, not a lost network.
         const status = auth.getStatus?.();
-        if (status && !status.signedIn && status.source !== "env-token") return null;
+        // `ADE_ACCOUNT_TOKEN` reads as signed out until its first refresh, so there the error tells the two apart.
+        if (status?.source === "env-token") {
+          if (!deps.isTemporaryAccountError(error)) throw new EnvTokenUnusableError();
+        } else if (status && !status.signedIn) return null;
         throw error;
       }
     },

@@ -133,6 +133,7 @@ import type { CloudSignInAsk } from "./cloudMachineActions";
 import type { CloudMentionSnapshot } from "./cloudMentionSnapshot";
 import {
   CLOUD_EDGE_PATHS,
+  CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY,
   CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER,
   CLOUD_LAUNCH_ZEN_QUERY,
   cloudBotCopyPath,
@@ -620,6 +621,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
     activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1"), { conditional: true }),
+    /** One scout's newest computer start, in progress or failed in the last hour. An older server answers every launch: the caller filters. */
+    activeBotLaunches: (botId: string) =>
+      request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, `active=1&botId=${encodeURIComponent(botId)}`), { conditional: true }),
     /** The launch's messages, in order (row 1 is the first message). */
     launchMessages: (launchId: string) => request<{ messages: CloudLaunchMessage[] }>("GET", `${launchPath(launchId)}/messages`),
     /** A message for a chat launch whose chat doesn't exist yet; the same `messageId` is the same message. */
@@ -630,8 +634,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * `deleteComputer`: the person saw that someone used its computer (`computerInUse`) and chose to delete
      * that work too. Without it, a used computer is kept (`keptComputerId` on the answer).
      */
-    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean } = {}) =>
-      request<CloudLaunchRecord>("DELETE", options.deleteComputer ? launchUrl(launchPath(launchId), CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER) : launchUrl(launchPath(launchId))),
+    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean; /** The computer that yes is for. */ computerId?: string | null } = {}) =>
+      request<CloudLaunchRecord>("DELETE", launchUrl(
+        launchPath(launchId),
+        ...(options.deleteComputer ? [CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER] : []),
+        ...(options.deleteComputer && options.computerId ? [`${CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY}=${encodeURIComponent(options.computerId)}`] : []),
+      )),
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
     launchFreeModel: (launchId: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: {} }),
 

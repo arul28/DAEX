@@ -56,6 +56,9 @@ export function queuedMessageOpen(message: Pick<CloudChatQueuedMessage, "state">
   return message.state === "queued" || message.state === "sending" || message.state === "waiting_for_sign_in";
 }
 
+/** Pattern an account chat-queue message id must match (1 to 64 of `A-Za-z0-9_-`). */
+export const CLOUD_QUEUE_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
 /** A send id the server takes (1 to 64 of `A-Za-z0-9_-`). */
 export function newClientSendId(): string {
   const random = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"

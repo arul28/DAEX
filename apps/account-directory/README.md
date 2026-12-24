@@ -34,7 +34,10 @@ The Worker also hosts ADE's device-authorization bridge for headless sign-in:
   (the app then offers the `/device` page).
 - `GET /device/callback` exchanges the Clerk code and holds the token pair
   until `POST /device/token` redeems it once (with a `pairing_grant` when the
-  request declared a `machine_key`) or the code expires.
+  request declared a `machine_key`) or the code expires. The code of a DAEX
+  Cloud computer's join is only for the account that owns the computer
+  (`approvalOf`, asked again at `/device/token`); another account gets
+  a button that signs in with a different one (`prompt=login`), on the same code.
 
 ## Owner feedback sweeps
 
@@ -1104,9 +1107,9 @@ headers `authorization, content-type`.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `POST /cloud/launches` | web, phone, desktop | Starts a launch (`CloudLaunchStartRequest`). `project` may be `{ accountProjectId }`; `lane` and `sizeId` may be left out (a new lane named from the first message, Small). |
-| `GET /cloud/launches?active=1` | web, phone | The caller's launches still in progress, and the ones that failed in the last day, newest first, at most 50 (`CloudLaunchList`). |
-| `GET /cloud/launches/:id/messages` | web, phone, the computer | The launch's messages in order. Row 1 is the first message. |
-| `POST /cloud/launches/:id/messages` | web, phone | Queues a message while the chat doesn't exist yet (`{ messageId, text }`). The same id answers the same message. 409 `chat_ready` once it exists. |
+| `GET /cloud/launches?active=1` | web, phone, desktop | The caller's launches still in progress, and the ones that failed in the last day, newest first, at most 50 (`CloudLaunchList`). |
+| `GET /cloud/launches/:id/messages` | web, phone, desktop, the computer | The launch's messages in order. Row 1 is the first message. |
+| `POST /cloud/launches/:id/messages` | web, phone, desktop | Queues a message while the chat doesn't exist yet (`{ messageId, text }`). The same id answers the same message. 409 `chat_ready` once it exists. |
 | `POST /cloud/launches/:id/messages/:msg/claim` | the computer | Takes one queued message to send (`{ claimId }`). 409 `message_taken` otherwise. |
 | `PUT /cloud/launches/:id/messages/:msg` | the computer | Says the claimed message was sent, or not. |
 | `GET /cloud/sign-ins` | web | What the account vault holds for ADE Cloud: saved or not, never a value. |

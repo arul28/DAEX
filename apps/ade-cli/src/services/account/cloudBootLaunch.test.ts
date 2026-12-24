@@ -68,6 +68,16 @@ describe("takeCloudLaunch: a server copy's join file", () => {
     expect(kept).not.toContain("copy-code");
   });
 
+  it("a sign-in again leaves the computer's own launch as a plain restart does, now and at every later start", () => {
+    const env = { ...spentEnv(), ADE_HOST_INSTANCE_ID: "cloud:own1" };
+    const own = { launchId: SPENT, joinCode: "spent-code" };
+    expect(takeCloudLaunch(adeDir, logger, { ...env })).toEqual(own);
+    hand(JSON.stringify({ launchId: LAUNCH, join: "sign-in-code", signInOf: "user_1" }));
+    expect(takeCloudLaunch(adeDir, logger, { ...env })).toEqual({ launchId: LAUNCH, joinCode: "sign-in-code", signInOf: "user_1", ownLaunch: own });
+    expect(takeCloudLaunch(adeDir, logger, { ...env })).toEqual(own);
+    expect(fs.readdirSync(path.join(adeDir, "cloud"))).toEqual([]);
+  });
+
   it.each([
     ["no file", null],
     ["a damaged file", "{\"launchId\": \"not-a-launch\", \"join\""],

@@ -1,0 +1,194 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("@sentry/cloudflare", () => ({
+  captureMessage: vi.fn(),
+  captureException: vi.fn(),
+}));
+import { runBotComputerReleases } from "../src/cloud/botComputerRelease";
+import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/contract";
+import { failUnjoinedLaunches } from "../src/cloud/launches";
+import { createCloudProvider } from "../src/cloud/provider";
+import { handleCloudRequest } from "../src/cloud/routes";
+import {
+  buildCloudHarness,
+  computer,
+  DAY,
+  HOUR,
+  INSTANCE,
+  MINUTE,
+  NOW,
+  OWNER,
+  provide,
+  providerCalls,
+  seedAccount,
+  seedComputer,
+  type Harness,
+  type Row,
+} from "./cloudAccountHarness";
+import { mintToken } from "./jwks";
+
+const LAUNCH = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+const OTHER_LAUNCH = "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a";
+const BOT = `bot_${"a".repeat(26)}`;
+const OTHER_BOT = `bot_${"b".repeat(26)}`;
+const MADE = "madenew12345";
+
+let clock = NOW;
+let tokens: Record<string, string> = {};
+let harness: Harness;
+const originalFetch = globalThis.fetch;
+
+beforeEach(async () => {
+  clock = NOW;
+  tokens = { [OWNER]: await mintToken({ sub: OWNER }) };
+  vi.spyOn(Date, "now").mockImplementation(() => clock);
+  harness = buildCloudHarness({ getToken: (caller) => tokens[caller], getClock: () => clock });
+  harness.env.CLOUD_LAUNCH_JOIN_KEY = "join-key-test";
+  seedAccount(harness, OWNER);
+  harness.insert("cloud_settings", { key: "template_version", value: "ade@3", updated_at: NOW });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  globalThis.fetch = originalFetch;
+});
+
+describe("DAEX Scouts: cloud launch and release lifecycle", () => {
+  it("keeps a joined resting scout computer without a rest-save, and frees one that never joined once tombstoned", async () => {
+    type Facts = { deleted: string[]; cloudHomes: Array<{ botId: string; instanceId: string | null; machineKey: string | null }> };
+    let facts: Facts = { deleted: [BOT], cloudHomes: [] };
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      DIRECTORY_AUTH_SECRET: "directory-secret",
+      ACTIVITY_RELAY: {
+        fetch: async () => new Response(JSON.stringify({ ok: true, accounts: [{ userId: OWNER, ...facts }] }), { status: 200 }),
+      },
+    });
+    const release = () => runBotComputerReleases(harness.env as never, createCloudProvider("provider-key"), clock);
+    const deletes = (id: string) => providerCalls(harness, new RegExp(`DELETE .*/instances/${id}$`));
+
+    // A joined computer resting with no rest-save can hold unsaved work: always kept.
+    seedComputer(harness, {
+      status: "sleeping", awake_since: null, machine_key: "key-scout", bot_id: BOT,
+      backup_rest_at: null, backup_report_id: null, backup_report_state: null, status_changed_at: NOW - 2 * MINUTE,
+    });
+    harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", INSTANCE);
+    provide(harness, INSTANCE, "sleeping");
+    await release();
+    expect(deletes(INSTANCE)).toHaveLength(0);
+    clock = NOW + 10 * MINUTE;
+    await release();
+    expect([deletes(INSTANCE).length, computer(harness, INSTANCE).deleted_at]).toEqual([0, null]);
+
+    // A computer that never joined (`machine_key is null`) stays while not tombstoned (e.g. only moved)
+    // or while another delete claim holds it, then cancels its open launch and deletes once tombstoned.
+    const AWAKE = "awakebot1234";
+    seedComputer(harness, { instance_id: AWAKE, status: "running", awake_since: clock, machine_key: null, bot_id: OTHER_BOT });
+    harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", AWAKE);
+    harness.insert("cloud_launches", { launch_id: LAUNCH, user_id: OWNER, state: "joining", kind: "bot", bot_id: OTHER_BOT, instance_id: AWAKE, request_json: JSON.stringify({ kind: "bot", botId: OTHER_BOT }), created_at: clock, updated_at: clock, expires_at: clock + DAY });
+    provide(harness, AWAKE, "running");
+    await release();
+    expect(computer(harness, AWAKE).deleted_at).toBeNull();
+
+    // Another active delete claim prevents cancelling the open launch or deleting.
+    clock += 6 * MINUTE;
+    facts = { deleted: [BOT, OTHER_BOT], cloudHomes: [] };
+    harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", clock - MINUTE, AWAKE);
+    await release();
+    expect(computer(harness, AWAKE).deleted_at).toBeNull();
+    expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("joining");
+
+    // Once free of competing claims, the tombstoned never-joined computer cancels its launch and deletes.
+    clock += 6 * MINUTE;
+    harness.exec("update cloud_computers set idle_deleting_at = null where instance_id = ?", AWAKE);
+    await release();
+    expect(computer(harness, AWAKE).deleted_at).toBe(clock);
+    expect(harness.row("select state from cloud_launches where launch_id = ?", LAUNCH).state).toBe("cancelled");
+  });
+
+  it("supports Pricing v3 adProof, active discovery, move refusal, cancel copy, and resting wake for bot launches", async () => {
+    const turnOn = () => harness.insert("cloud_settings", { key: CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, value: "1.2.140", updated_at: NOW });
+    const launch = (launchId = LAUNCH, botId = BOT) => harness.send(OWNER, "POST", "/cloud/launches", { launchId, kind: "bot", bot: { botId, name: "Ops" } });
+    turnOn();
+    // Pricing v3 at 0 credits on Free: adProof lets a person's Small scout start, never a bot-created one.
+    Object.assign(harness.env, { PRICING_V3: "all", GRAVITY_API_KEY: "test-key", GRAVITY_ADS: "all" });
+    harness.insert("cloud_settings", { key: "pricing_v3", value: "all", updated_at: NOW });
+    harness.insert("cloud_settings", { key: "gravity_ads", value: "all", updated_at: NOW });
+    harness.exec("update cloud_accounts set included_milli = 0, used_milli = 0 where user_id = ?", OWNER);
+    harness.insert("cloud_sponsored_consent", { user_id: OWNER, consent: "granted", decided_at: NOW });
+    const sendUs = (body: Row) => {
+      const req = new Request("https://directory.test/cloud/launches", {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokens[OWNER]}`, "content-type": "application/json", "X-ADE-Pricing": "3" },
+        body: JSON.stringify(body),
+      });
+      Object.defineProperty(req, "cf", { value: { country: "US", regionCode: "TX" } });
+      return handleCloudRequest(req, harness.env);
+    };
+    const botMade = await sendUs({
+      launchId: LAUNCH, kind: "bot", bot: { botId: BOT, name: "Ops" },
+      madeBy: { kind: "bot", botId: `bot_${"z".repeat(26)}` },
+      adProof: { chatId: LAUNCH, messageId: "msg-bot-1" },
+    });
+    expect(botMade.status).toBe(402);
+    const personMade = await sendUs({
+      launchId: LAUNCH, kind: "bot", bot: { botId: BOT, name: "Ops" },
+      adProof: { chatId: LAUNCH, messageId: "msg-person-1" },
+    });
+    expect(personMade.status).toBe(201);
+
+    // Active discovery: `?active=1&botId=` returns this bot's live launch; without `botId` stays empty.
+    const withoutBot = await (await harness.send(OWNER, "GET", "/cloud/launches?active=1")).json() as { launches: unknown[] };
+    const withBot = await (await harness.send(OWNER, "GET", `/cloud/launches?active=1&botId=${BOT}`)).json() as { launches: Array<{ launchId: string; bot?: { botId: string } }> };
+    expect(withoutBot.launches).toEqual([]);
+    expect(withBot.launches).toEqual([expect.objectContaining({ launchId: LAUNCH, bot: { botId: BOT, projectOrigin: null } })]);
+
+    // Standard <-> Full move on a scout computer is refused before creating any job.
+    const moved = await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/move`, { moveId: "11111111-2222-4333-8444-555555555555", to: "full" });
+    expect([moved.status, ((await moved.json()) as { error?: { code?: string } }).error?.code]).toEqual([409, "bot_move_unsupported"]);
+    expect(harness.rows("select job_id from cloud_jobs")).toEqual([]);
+
+    // Cancelling an already-started bot launch uses scout copy, not lane copy.
+    expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "done" })).status).toBe(200);
+    const cancelledDone = await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}`);
+    expect(cancelledDone.status).toBe(409);
+    expect(((await cancelledDone.json()) as { error?: { message?: string } }).error?.message?.toLowerCase()).not.toContain("lane");
+    expect((await (await harness.send(OWNER, "GET", `/cloud/launches?active=1&botId=${BOT}`)).json() as { launches: unknown[] }).launches).toEqual([]);
+
+    // Resting existing scout computer: once its ad-price window ends, `kind: "bot"` launch wakes it under normal limits (402 at 0 credits without proof, 200 with credits).
+    clock = NOW + 2 * HOUR;
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null where instance_id = ?", MADE);
+    harness.net.instances.get(MADE)!.status = "sleeping";
+    const blockedWake = await launch(OTHER_LAUNCH);
+    expect(blockedWake.status).toBe(402);
+    harness.exec("update cloud_accounts set included_milli = 100000 where user_id = ?", OWNER);
+    const woken = await launch(OTHER_LAUNCH);
+    expect(woken.status).toBe(200);
+    expect(providerCalls(harness, new RegExp(`POST .*/instances/${MADE}/start$`))).toHaveLength(1);
+  });
+
+  it("fails stuck making bot launches and deletes orphaned computers of cancelled bot launches", async () => {
+    // Stuck `making` bot launch fails via `unmade` and shows in `?active=1&botId=` for 1h, not after.
+    const STUCK = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b";
+    harness.insert("cloud_launches", { launch_id: STUCK, user_id: OWNER, state: "making", kind: "bot", bot_id: OTHER_BOT, request_json: JSON.stringify({ kind: "bot", botId: OTHER_BOT }), created_at: clock, updated_at: clock, expires_at: clock + 7 * DAY });
+    clock += 20 * MINUTE;
+    await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
+    expect(harness.row("select state from cloud_launches where launch_id = ?", STUCK).state).toBe("failed");
+    expect((await (await harness.send(OWNER, "GET", `/cloud/launches?active=1&botId=${OTHER_BOT}`)).json() as { launches: Array<{ launchId: string }> }).launches.map((entry) => entry.launchId)).toEqual([STUCK]);
+    clock += 61 * MINUTE;
+    expect((await (await harness.send(OWNER, "GET", `/cloud/launches?active=1&botId=${OTHER_BOT}`)).json() as { launches: unknown[] }).launches).toEqual([]);
+
+    // Cancelled `making` bot launch whose computer is later adopted gets linked (`lostStartLinkStatement`) and deleted (`leftByCancel`).
+    const BOT3 = `bot_${"c".repeat(26)}`;
+    const CANCELLED = "6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c";
+    const ORPHAN = "orphanbot123";
+    harness.insert("cloud_launches", { launch_id: CANCELLED, user_id: OWNER, state: "cancelled", kind: "bot", bot_id: BOT3, request_json: JSON.stringify({ kind: "bot", botId: BOT3 }), created_at: clock, updated_at: clock, expires_at: clock + 7 * DAY });
+    seedComputer(harness, { instance_id: `pending:${CANCELLED}`, request_id: CANCELLED, status: "provisioning", machine_key: null, bot_id: BOT3 });
+    provide(harness, ORPHAN, "running", { ade_request_id: CANCELLED, ade_bot_id: BOT3 });
+    // Listing triggers adoption (`adoptionStatements` -> `lostStartLinkStatement`), linking the cancelled bot launch.
+    expect((await harness.send(OWNER, "GET", "/cloud/instances")).status).toBe(200);
+    expect(harness.row("select instance_id from cloud_launches where launch_id = ?", CANCELLED).instance_id).toBe(ORPHAN);
+    await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: clock });
+    expect(computer(harness, ORPHAN).deleted_at).toBe(clock);
+  });
+});

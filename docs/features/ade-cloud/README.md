@@ -74,7 +74,8 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
 - `cloudLaneLaunchService.ts`, `cloudLaneLaunchRecords.ts`,
   `cloudLaneLaunchSteps.ts`, `cloudLaneComputerStages.ts`,
   `cloudLaunchDesktopApproval.ts`, `cloudLaunchFileCopies.ts`,
-  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer.
+  `registerCloudLaneLaunchIpc.ts` - a new lane on its own computer;
+  `foundCloudLaunches.ts` - the ones other devices sent.
 - `cloudLaneAccount.ts` (shared with the brain), `cloudLaneLife.ts`,
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
@@ -523,7 +524,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   own session (`applySavedChanges` in `cloudChatUploader.ts`) and answers
   `/edits/applied`; an edit made meanwhile stays for the next read. A delete
   there is a normal delete: the chat and its subagents go to that computer's
-  Recently deleted for 30 days. An undo works until the computer has read the
+  Recently deleted for 30 days. A subagent that can be in another project of that
+  computer (another repository or lane) keeps a delete of its own, which that project
+  does when it next opens (`finishEdit`). An undo works until the computer has read the
   delete (`taken_at`). Until the computer answers, the edit has the last word over the
   rows that computer saves. A computer on a DAEX without `session_edits`
   (`CLOUD_COMPUTER_FEATURES`) never does one, so a delete waiting there ends
@@ -2417,10 +2420,35 @@ chat and as a push to the person's phones.
 ### The setup card is one code on the desktop and the web
 
 Both open the thread at once with `LaneSetupCard`, fed by `chatLaunchStore`
-through `window.ade.chatLaunch`. Only the host behind it differs: the desktop's
-main process (`cloudLaneLaunchService.ts`), or the browser tab
-(`renderer/webclient/adapter/cloudChatLaunches.ts`). The words, the rows and the
-hand-off to the computer's brain are shared (`shared/cloudLaunchCard.ts`).
+through `window.ade.chatLaunch`. Only the host behind it differs:
+
+| Launch | Host |
+| --- | --- |
+| Sent from the desktop app | Its main process, `cloudLaneLaunchService.ts` |
+| Sent from a browser tab, or found by one | The tab, `shared/cloudChatLaunchHost.ts` (its browser parts: `renderer/webclient/adapter/cloudChatLaunches.ts`) |
+| Found by the desktop app: sent on the web, a phone, by an agent or on another computer | Its main process, `foundCloudLaunches.ts`, with the same `shared/cloudChatLaunchHost.ts` |
+
+The words, the rows and the hand-off to the computer's brain are shared
+(`shared/cloudLaunchCard.ts`).
+
+- **The desktop looks for other devices' launches** when a window lists a
+  project's launches, when the app gets the focus again, and when the account's
+  project list changes (the new computer adds its copy there), at most every
+  10 s. Known limit: with the app in front all the time, a launch shows once its
+  computer has the repository, and one that failed before that shows at the next
+  focus. The list itself never waits for the account server: what is found comes
+  as events. A found launch connects in the background, so it wakes no computer.
+- **A failed setup can be skipped.** The server's record says that the lane is
+  there and only its setup failed (`cloudLaunchSetupFailed`), so the web, and
+  the desktop for a found launch, offer **Start anyway**. Nothing reaches the
+  computer until that press: it wakes the computer, takes its launch and starts
+  the agent. **Retry** before a hand-off begins again on a new computer.
+- **Nothing of one account stays for the next.** The desktop compares the
+  signed-in user before each list, call and read of found launches, so a
+  sign-out in a terminal counts too.
+- **A saved connection goes only with its computer.** A cancel or a Retry can
+  keep a computer someone used. The desktop forgets its connection after it read
+  that the account no longer has that computer.
 
 - **`running` is not "over".** The server's record says it from the moment the
   computer starts the lane, some time before it names the chat (`sessionId`).
@@ -2525,7 +2553,8 @@ and cloud automations send it with no computer. Routes:
   list too). A cancel keeps such a computer as well: the launch ends, and the
   answer names the kept computer (`keptComputerId`) and says so in its error.
   It deletes the computer only with `?deleteComputer=1`, which a client sends
-  after the person saw that warning and said yes: the setup card,
+  after the person saw that warning and said yes (`&computer=` names the
+  computer they saw; another one is kept): the setup card,
   `daex chat launch-cancel --machine cloud --delete-computer`
   (the person only), and `daex cloud jobs cancel`, whose approval shows it.
   Every other cancel sends none, and the desktop's own delete after a server
@@ -2817,8 +2846,10 @@ special case it reads as "offline", and its update as one that did not start.
   left on the sign-in file (`handCopyJoinCommand`: a DAEX from before 1.2.153
   can wait for it for ever), and restarts its brain, which ends
   the work that runs there. The brain joins with that code
-  (`POST /cloud/launches/:id/join`). The answer is `waking`, `signing_in`,
-  `needs_approval` (with an approval link) or `done`; a client asks again every
+  (`POST /cloud/launches/:id/join`), and then goes on with the launch that the
+  computer was made for, as after any restart (`takeCloudLaunch`). The answer is `waking`, `signing_in`,
+  `needs_approval` (with an approval link) or `done`, which needs a sign-in of the
+  computer's own account; a client asks again every
   4 s for at most 8 minutes. Only the first request wakes the computer. The
   later ones carry `started`, so one that the person put to sleep meanwhile
   stays asleep and the request answers `computer_asleep`. The code is never

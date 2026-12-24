@@ -16,7 +16,7 @@ import { isBotId, type BotAskArgs } from "../../../../desktop/src/shared/types/b
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 
 /** One kept ask, or (`personStart`) the person's first message to a new cloud scout, sent as their queued message. */
-export type DeferredAsk = { ask: BotAskArgs; at: number; personStart?: true };
+export type DeferredAsk = { ask: BotAskArgs; at: number; personStart?: true; clientSendId?: string | null };
 
 /** One try at a kept entry: a chat or the queue has it, it can never go, or it waits. */
 export type DeferredAttempt = "taken" | "dropped" | "kept";
@@ -30,17 +30,24 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const sameRequest = (left: DeferredAsk, right: DeferredAsk): boolean =>
   left.ask.botId === right.ask.botId && left.ask.requestId === right.ask.requestId;
+const sameEntry = (left: DeferredAsk, right: DeferredAsk): boolean => sameRequest(left, right) && left.at === right.at;
 
 export type BotDeferredQueue = {
   /** The entries kept now (younger than a day). */
   read(): DeferredAsk[];
   /** Keeps one entry, in place of any for the same scout and request. False when it could not be written. */
   keep(entry: DeferredAsk): boolean;
+  /** True while this very entry (same request, same time) is kept: false once the person took it back. */
+  holds(entry: DeferredAsk): boolean;
   /** Removes one entry (e.g. a first-start launch that failed immediately and reported back to the user). */
   remove(botId: string, requestId: string): boolean;
-  /** Removes all queued person-start entries for one scout (e.g. when the person cancels starting its cloud computer). */
-  removePersonStarts(botId: string): { ok: boolean; removed: number };
-  /** Tries every kept entry once; an entry leaves only when taken or dropped. One flush at a time. */
+  /** Removes one or all queued person-start entries for one scout, returning how many were removed and how many remain for that scout. */
+  removePersonStarts(botId: string, clientSendId?: string | null): { ok: boolean; removed: number; left: number };
+  /**
+   * Tries every kept entry once; an entry leaves only when taken or dropped.
+   * One flush at a time: a second call waits for the one that runs. A person's
+   * message never passes an earlier one that still waits for the same scout.
+   */
   flush(): Promise<void>;
 };
 
@@ -93,8 +100,14 @@ export function createBotDeferredQueue(args: {
   };
 
   const keep = (entry: DeferredAsk): boolean => {
-    const entries = read().filter((existing) => !sameRequest(existing, entry));
-    entries.push(entry);
+    const entries = read();
+    const existingIndex = entries.findIndex((existing) => sameRequest(existing, entry));
+    if (existingIndex !== -1) {
+      // Preserve order and original timestamp when a retry updates an already-held entry.
+      entries[existingIndex] = { ...entry, at: entries[existingIndex]!.at };
+    } else {
+      entries.push(entry);
+    }
     return write(entries);
   };
 
@@ -105,37 +118,52 @@ export function createBotDeferredQueue(args: {
     return write(next);
   };
 
-  const removePersonStarts = (botId: string): { ok: boolean; removed: number } => {
+  const removePersonStarts = (botId: string, clientSendId?: string | null): { ok: boolean; removed: number; left: number } => {
     const entries = read();
-    const next = entries.filter((existing) => !(existing.ask.botId === botId && existing.personStart));
+    const targetSendId = typeof clientSendId === "string" && clientSendId.trim() ? clientSendId.trim() : null;
+    const matchesTarget = (existing: DeferredAsk): boolean => {
+      if (existing.ask.botId !== botId || !existing.personStart) return false;
+      if (!targetSendId) return true;
+      return existing.clientSendId === targetSendId || existing.ask.requestId === `personstart-${botId}-${targetSendId}`;
+    };
+    const next = entries.filter((existing) => !matchesTarget(existing));
     const removed = entries.length - next.length;
     if (removed > 0 && !write(next)) {
-      return { ok: false, removed: 0 };
+      const left = entries.filter((existing) => existing.ask.botId === botId && existing.personStart).length;
+      return { ok: false, removed: 0, left };
     }
-    return { ok: true, removed };
+    const left = next.filter((existing) => existing.ask.botId === botId && existing.personStart).length;
+    return { ok: true, removed, left };
   };
 
-  let flushing = false;
-  const flush = async (): Promise<void> => {
-    if (flushing || args.isDisposed()) return;
+  const holds = (entry: DeferredAsk): boolean => read().some((existing) => sameEntry(existing, entry));
+
+  const flushOnce = async (): Promise<void> => {
     const entries = read();
     if (!entries.length) return;
-    flushing = true;
-    try {
-      const gone: DeferredAsk[] = [];
-      for (const entry of entries) {
-        const outcome = await args.attempt(entry).catch((): DeferredAttempt => "kept");
-        if (outcome !== "kept") gone.push(entry);
-      }
-      if (!gone.length) return;
-      // Read again: asks kept meanwhile stay. Only the very entries tried
-      // leave (same request and same time), never a newer keep of the request.
-      const left = read().filter((entry) => !gone.some((done) => sameRequest(done, entry) && done.at === entry.at));
-      write(left);
-    } finally {
-      flushing = false;
+    const gone: DeferredAsk[] = [];
+    const startWaits = new Set<string>();
+    for (const entry of entries) {
+      if (entry.personStart && startWaits.has(entry.ask.botId)) continue;
+      // Taken back while an earlier one was out.
+      if (!holds(entry)) continue;
+      const outcome = await args.attempt(entry).catch((): DeferredAttempt => "kept");
+      if (outcome !== "kept") gone.push(entry);
+      else if (entry.personStart) startWaits.add(entry.ask.botId);
     }
+    if (!gone.length) return;
+    // Read again: asks kept meanwhile stay. Only the very entries tried
+    // leave (same request and same time), never a newer keep of the request.
+    const left = read().filter((entry) => !gone.some((done) => sameEntry(done, entry)));
+    write(left);
   };
 
-  return { read, keep, remove, removePersonStarts, flush };
+  let flushing: Promise<void> | null = null;
+  const flush = (): Promise<void> => {
+    if (args.isDisposed()) return Promise.resolve();
+    flushing ??= Promise.resolve().then(flushOnce).finally(() => { flushing = null; });
+    return flushing;
+  };
+
+  return { read, keep, holds, remove, removePersonStarts, flush };
 }

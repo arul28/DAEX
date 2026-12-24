@@ -25,7 +25,7 @@ import { markFeatureFound } from "../onboarding/featureFound";
 type LaneServiceForCliLaunch = Pick<
   ReturnType<typeof createLaneService>,
   "getLaneWorktreePath" | "getLaneBaseAndBranch"
-> & Partial<Pick<ReturnType<typeof createLaneService>, "getCloudComputerLane" | "getPrimaryLane">>;
+> & Partial<Pick<ReturnType<typeof createLaneService>, "getArchivedCloudComputerLane" | "getCloudComputerLane" | "getPrimaryLane">>;
 
 type PtyServiceForCliLaunch = Pick<ReturnType<typeof createPtyService>, "create">;
 

@@ -206,6 +206,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   let snagTimer: ReturnType<typeof setTimeout> | null = null;
   let askTimer: ReturnType<typeof setTimeout> | null = null;
   let outgoingTimer: ReturnType<typeof setTimeout> | null = null;
+  let nextOutgoingRetryAt: number | null = null;
   /** The deleted scout whose number this computer is giving back. */
   let givingBack: BotId | null = null;
   let typing: { timer: ReturnType<typeof setInterval>; until: number } | null = null;
@@ -286,14 +287,25 @@ export function createBotTexting(deps: BotTextingDeps) {
     const sent = await send({ botId, kind: "text", text, key });
     if (disposed || state.botId !== botId) return sent;
     if (sent === "failed") {
-      outgoingTimer ??= setTimeout(() => {
-        outgoingTimer = null;
-        flushOutgoing(botId);
-      }, OUTGOING_RETRY_MS);
-      outgoingTimer.unref?.();
+      if (!outgoingTimer) {
+        nextOutgoingRetryAt = now() + OUTGOING_RETRY_MS;
+        outgoingTimer = setTimeout(() => {
+          outgoingTimer = null;
+          nextOutgoingRetryAt = null;
+          flushOutgoing(botId);
+        }, OUTGOING_RETRY_MS);
+        outgoingTimer.unref?.();
+      }
       return sent;
     }
     state.outgoing = state.outgoing.filter((entry) => entry.key !== key);
+    if (!state.outgoing.length) {
+      if (outgoingTimer) {
+        clearTimeout(outgoingTimer);
+        outgoingTimer = null;
+      }
+      nextOutgoingRetryAt = null;
+    }
     save();
     return sent;
   };
@@ -308,6 +320,7 @@ export function createBotTexting(deps: BotTextingDeps) {
   function flushOutgoing(botId: BotId): void {
     if (disposed || state.botId !== botId) return;
     state.outgoing = state.outgoing.filter((entry) => now() - entry.at < OUTGOING_KEEP_MS);
+    if (!state.outgoing.length) nextOutgoingRetryAt = null;
     save();
     for (const entry of state.outgoing) void sendKept(botId, entry);
   }
@@ -909,6 +922,11 @@ export function createBotTexting(deps: BotTextingDeps) {
     setUp,
     /** The relay hook this computer's texts wait on: a DAEX Cloud computer at rest wakes for it. */
     hookId: (): string | null => hookId,
+    /** When a held text reply next retries (or soon while one is in flight), so a cloud computer doesn't sleep before it goes out. */
+    nextWakeAt: (): number | null => {
+      if (disposed || !currentKey || !state.outgoing.length) return null;
+      return nextOutgoingRetryAt ?? now() + 1_000;
+    },
     /**
      * `daex scouts text` from the scout's own chat. Null when that chat isn't
      * the texted scout's here.
@@ -936,6 +954,7 @@ export function createBotTexting(deps: BotTextingDeps) {
     },
     dispose(): void {
       disposed = true;
+      nextOutgoingRetryAt = null;
       stopLine();
       for (const timer of [retryDrainTimer, snagTimer, askTimer, outgoingTimer]) if (timer) clearTimeout(timer);
     },

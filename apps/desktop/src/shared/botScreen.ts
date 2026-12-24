@@ -69,6 +69,8 @@ export const BOT_TOOL_ACTIONS = [
   "workTools.listHolds",
   "workTools.takeOver",
   "workTools.handBack",
+  // The person's answer to the scout's own size request card (`cloud.tier_request_answer`).
+  "cloud.answerTierRequest",
 ] as const;
 export type BotToolAction = (typeof BOT_TOOL_ACTIONS)[number];
 
