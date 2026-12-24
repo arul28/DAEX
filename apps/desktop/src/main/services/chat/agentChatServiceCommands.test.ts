@@ -460,6 +460,8 @@ describe("createAgentChatService", () => {
         vi.useRealTimers();
       }
       expect(ends()).toEqual([shellTurnId ?? expect.any(String)]);
+      // With no turn there is no output either: the chat says so, and does not only show the command as done.
+      expect(events.filter(({ event }) => event.type === "system_notice")).toHaveLength(shellTurnId ? 0 : 1);
       await service.sendMessage({ sessionId, text: "Continue after the shell command." }, { awaitDispatch: true });
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
     });
