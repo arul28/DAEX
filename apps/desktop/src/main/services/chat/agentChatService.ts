@@ -2714,6 +2714,7 @@ const UNATTENDED_QUESTION_MESSAGE = "This automation run has nobody to answer qu
 const CLAUDE_CARD_CLOSED_MESSAGE = "DAEX closed this approval before the user answered (the turn was stopped or the asking agent ended). Nobody denied it.";
 /** canUseTool's answer when Claude withdrew the request; the SDK discards it. */
 const CLAUDE_REQUEST_WITHDRAWN_MESSAGE = "Claude withdrew this request.";
+const STOPPED_BEFORE_TOOL = "Stopped before this tool ran.";
 /** Longer than a recurring Claude cron's default life (30 days), so a claim never lapses mid-schedule. */
 const SCHEDULED_WORK_CLAIM_RETENTION_MS = 31 * 24 * 60 * 60 * 1_000;
 /**
@@ -4143,6 +4144,8 @@ type CodexRuntime = {
   approvals: Map<string, PendingCodexApproval>;
   activeTurnId: string | null;
   startedTurnId: string | null;
+  /** The turn that Codex runs, while its `turn/started` waits for the drive. It goes with that line, or with the runtime. */
+  heldTurnId: string | null;
   awaitingTurnStart: boolean;
   /** Stop arrived while `turn/start` was in flight, with no turn yet to interrupt. */
   stopRequestedDuringTurnStart: boolean;
@@ -18847,7 +18850,8 @@ export function createAgentChatService(args: {
       const sessionId = managed.session.id;
       gate = createStorageEventGate({
         roots: () => storageRootsOf(sessionId),
-        turnRunning: () => runtimeMidTurn(managed) || managed.session.status === "active" || hasTurnStartInFlight(sessionId),
+        turnRunning: () => runtimeMidTurn(managed) || managed.session.status === "active" || hasTurnStartInFlight(sessionId)
+          || (managed.runtime?.kind === "codex" && managed.runtime.heldTurnId !== null),
         onLimit: (error, { lostEvents, reason }) => {
           logger.warn("agent_chat.held_events_dropped", { sessionId, provider: managed.session.provider, lostEvents, reason });
           if (lostEvents > 0) chatsWithLostEvents.add(managed);
@@ -18932,25 +18936,62 @@ export function createAgentChatService(args: {
     })();
   };
   /**
+   * Taken before a callback of Claude waits; says after the wait whether a Stop
+   * means that it must not act. Its own aborted signal always means that. For a
+   * background agent only the signal counts, because a Stop can spare it.
+   * `interrupted` is read after the wait: a turn that Claude began by itself
+   * since an older Stop can still be in the held line.
+   */
+  const claudeStopWatch = (managed: ManagedChatSession): ((caller: { signal?: AbortSignal; agentId?: string }) => boolean) => {
+    const claude = (): ClaudeRuntime | null => managed.runtime?.kind === "claude" ? managed.runtime : null;
+    const stopSeq = claude()?.stopSeq;
+    return ({ signal, agentId }) => signal?.aborted === true
+      || (!(agentId && signal) && (claude()?.stopSeq !== stopSeq || claude()?.interrupted === true));
+  };
+  /**
    * Claude Code gives up on most hooks after 600 seconds, and on these after 30
    * (Agent SDK docs, "Hook timeout"). A hook waits less than that.
    */
   const CLAUDE_SHORT_HOOKS = new Set(["UserPromptSubmit", "Interrupt", "PreModelSwitch", "PostModelSwitch"]);
   const CLAUDE_SHORT_HOOK_WAIT_MS = 20_000;
-  /** Makes each callback that Claude waits on wait for the drive first. */
+  /**
+   * Makes each callback that Claude waits on wait for the drive first. After a
+   * Stop, one that lets Claude act or that asks the person gives `refuse`'s
+   * answer. The other hooks only record what already happened, so they run.
+   */
   const holdClaudeCallbacks = (managed: ManagedChatSession, opts: ClaudeSDKOptions): void => {
-    const held = <A extends unknown[], R>(callback: (...args: A) => Promise<R>, limitMs = STORAGE_ANSWER_LIMIT_MS) =>
+    const held = <A extends unknown[], R>(
+      callback: (...args: A) => Promise<R>,
+      limitMs: number,
+      refuse?: (stopped: ReturnType<typeof claudeStopWatch>, ...args: A) => R | null,
+    ) =>
       (...args: A): Promise<R> => {
         const hold = claudeCallbackHold(managed, limitMs);
-        return hold ? hold.then(() => callback(...args)) : callback(...args);
+        if (!hold) return callback(...args);
+        const stopped = claudeStopWatch(managed);
+        return hold.then(() => refuse?.(stopped, ...args) ?? callback(...args));
       };
-    if (opts.canUseTool) opts.canUseTool = held(opts.canUseTool);
-    if (opts.onElicitation) opts.onElicitation = held(opts.onElicitation);
-    if (opts.onUserDialog) opts.onUserDialog = held(opts.onUserDialog);
+    if (opts.canUseTool) {
+      opts.canUseTool = held(opts.canUseTool, STORAGE_ANSWER_LIMIT_MS, (stopped, _tool, _input, { signal, agentID }) =>
+        stopped({ signal, agentId: agentID }) ? { behavior: "deny", message: CLAUDE_REQUEST_WITHDRAWN_MESSAGE } : null);
+    }
+    if (opts.onElicitation) {
+      opts.onElicitation = held(opts.onElicitation, STORAGE_ANSWER_LIMIT_MS, (stopped, _request, { signal }) =>
+        stopped({ signal }) ? { action: "cancel" } : null);
+    }
+    if (opts.onUserDialog) {
+      opts.onUserDialog = held(opts.onUserDialog, STORAGE_ANSWER_LIMIT_MS, (stopped, _request, { signal }) =>
+        stopped({ signal }) ? { behavior: "cancelled" } : null);
+    }
     for (const [event, matchers] of Object.entries(opts.hooks ?? {})) {
       const limitMs = CLAUDE_SHORT_HOOKS.has(event) ? CLAUDE_SHORT_HOOK_WAIT_MS : STORAGE_ANSWER_LIMIT_MS;
       for (const matcher of matchers ?? []) {
-        matcher.hooks = matcher.hooks.map((hook) => held(hook, limitMs));
+        matcher.hooks = matcher.hooks.map((hook) => held(hook, limitMs, (stopped, input, _toolUseId, { signal }) => {
+          const hookEventName = input.hook_event_name;
+          if (hookEventName !== "PreToolUse" && hookEventName !== "PreSkillShellCommand") return null;
+          if (!stopped({ signal, agentId: input.agent_id })) return null;
+          return { hookSpecificOutput: { hookEventName, permissionDecision: "deny", permissionDecisionReason: CLAUDE_REQUEST_WITHDRAWN_MESSAGE } };
+        }));
       }
     }
   };
@@ -38509,16 +38550,12 @@ export function createAgentChatService(args: {
         name,
         toolDefinition.description,
         toolDefinition.inputSchema as any,
-        async (args: unknown) => {
+        async (args: unknown, extra: unknown) => {
           const hold = claudeCallbackHold(managed, STORAGE_ANSWER_LIMIT_MS);
           if (hold) {
-            const stops = (): number | null => managed.runtime?.kind === "claude" ? managed.runtime.stopSeq : null;
-            const before = stops();
-            const stopped = managed.runtime?.kind === "claude" && managed.runtime.interrupted;
-            if (stopped) hold.catch(() => {});
-            else await hold;
-            // A Stop does not end the wait, and the tool must not act after it.
-            if (stopped || stops() !== before) throw new Error("Stopped before this tool ran.");
+            const stopped = claudeStopWatch(managed);
+            await hold;
+            if (stopped({ signal: (extra as { signal?: AbortSignal } | undefined)?.signal })) throw new Error(STOPPED_BEFORE_TOOL);
           }
           const parsed = await toolDefinition.inputSchema.safeParseAsync(args);
           if (!parsed.success) {
@@ -52795,6 +52832,32 @@ export function createAgentChatService(args: {
     return true;
   };
 
+  /** Answers a request that no card shows as a Stop answers an open card: nothing runs, and no card appears. */
+  const refuseCodexServerRequest = (runtime: CodexRuntime, { id, method }: JsonRpcEnvelope): void => {
+    if (id == null) return;
+    switch (method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("decline") });
+        return;
+      case "item/permissions/requestApproval":
+        runtime.sendResponse(id, { permissions: {}, scope: "turn" });
+        return;
+      case "mcpServer/elicitation/request":
+        runtime.sendResponse(id, { action: "cancel", content: null, _meta: null });
+        return;
+      case "item/tool/requestUserInput":
+      case "tool/requestUserInput":
+        runtime.sendResponse(id, { answers: {} });
+        return;
+      case "item/tool/call":
+        runtime.sendResponse(id, { success: false, contentItems: [{ type: "inputText", text: STOPPED_BEFORE_TOOL }] });
+        return;
+      default:
+        runtime.sendError(id, "Stopped before DAEX read this request.");
+    }
+  };
+
   const handleCodexServerRequest = (managed: ManagedChatSession, runtime: CodexRuntime, payload: JsonRpcEnvelope): void => {
     const method = typeof payload.method === "string" ? payload.method : "";
     const id = payload.id;
@@ -59487,7 +59550,7 @@ export function createAgentChatService(args: {
     codexHostByRuntime.delete(runtime);
     const { host, client } = seat;
     const ownThreadId = managed?.session.threadId ?? null;
-    const turnId = runtime.activeTurnId ?? runtime.startedTurnId ?? null;
+    const turnId = runtime.heldTurnId ?? runtime.activeTurnId ?? runtime.startedTurnId ?? null;
     const threadIds = [ownThreadId, ...runtime.codexSubagentThreads.keys()].filter((id): id is string => Boolean(id));
     const remaining = host.detach(client, threadIds);
     if (options?.unresponsive) {
@@ -59821,9 +59884,13 @@ export function createAgentChatService(args: {
     // order in which it came. A runtime that DAEX let go has no line to wait
     // in, and neither has one that only reads Codex's lists for no chat.
     const gate = eventGateOf(managed);
-    const holds = (): boolean => gate.isClosed() && codexHostByRuntime.has(runtime) && managedSessions.get(managed.session.id) === managed;
-    const inOrder = (step: () => void, options: { event?: boolean; payload?: unknown; atLimit?: (error: Error) => void } = {}): void => {
-      if (holds()) gate.run(step, { ...options, bytes: () => JSON.stringify(options.payload ?? "").length });
+    const hasLine = (): boolean => codexHostByRuntime.has(runtime) && managedSessions.get(managed.session.id) === managed;
+    const holds = (): boolean => gate.isClosed() && hasLine();
+    const inOrder = (
+      step: () => void,
+      options: { event?: boolean; payload?: unknown; atLimit?: (error: Error) => void; refuse?: () => void } = {},
+    ): void => {
+      if (hasLine()) gate.run(step, { ...options, bytes: () => JSON.stringify(options.payload ?? "").length });
       else step();
     };
     /** Set at the limit: a send that goes on after it starts nothing on this runtime. */
@@ -59843,6 +59910,7 @@ export function createAgentChatService(args: {
       approvals: new Map<string, PendingCodexApproval>(),
       activeTurnId: null,
       startedTurnId: null,
+      heldTurnId: null,
       awaitingTurnStart: false,
       stopRequestedDuringTurnStart: false,
       turnStartReserved: false,
@@ -60071,17 +60139,20 @@ export function createAgentChatService(args: {
       stoppedAtLimit = error;
       return () => {
         if (managed.runtime !== runtime) return;
-        if (managed.session.status === "active") {
-          runtime.activeTurnId ??= runtime.startedTurnId;
-          // Codex took the message without a turn id, and the line that names the turn was dropped.
-          if (runtime.awaitingTurnStart && !runtime.turnStartReserved && pending.size === 0) runtime.activeTurnId ??= randomUUID();
+        const active = managed.session.status === "active";
+        if (active) runtime.activeTurnId ??= runtime.startedTurnId;
+        // A send that waits on a request reports its failure itself.
+        const sendReports = runtime.turnStartReserved || (runtime.awaitingTurnStart && pending.size > 0);
+        if (!sendReports) {
+          runtime.activeTurnId ??= runtime.heldTurnId;
+          // Codex took the message without a turn id, and no line names the turn yet.
+          if (active && runtime.awaitingTurnStart) runtime.activeTurnId ??= randomUUID();
         }
         if (runtime.activeTurnId) {
           failThisRuntime(error.message);
           return;
         }
-        // No turn is open. A send that waits on a request reports its failure
-        // itself. A turn that Codex began by itself has only this line.
+        // No turn is open, or a send reports its failure itself.
         if (chatsWithLostEvents.has(managed)) tellLostEvents(managed, null);
         runtime.suppressExitError = true;
         rejectPendingCodexRequests(pending, error.message);
@@ -60159,15 +60230,30 @@ export function createAgentChatService(args: {
         && turnId !== runtime.startedTurnId;
     };
 
+    /** The turn of the chat's own thread that this line starts or ends. */
+    const ownTurnOf = (line: JsonRpcEnvelope, method: "turn/started" | "turn/completed"): string | null =>
+      line.method === method && extractCodexThreadId(line.params) === managed.session.threadId
+        ? extractCodexTurnId(line.params) ?? null
+        : null;
+
     const hostClient: CodexAppServerClient = {
       label: managed.session.id,
       ownsThread: (threadId) => managed.session.threadId === threadId || runtime.codexSubagentThreads.has(threadId),
       awaitingThread: () => !managed.session.threadId,
       acceptsSubagents: () => Boolean(runtime.activeTurnId || runtime.startedTurnId || runtime.awaitingTurnStart),
       holdsLines: () => gate.isHolding(),
+      noteHeldBytes: (bytes) => gate.noteBytes(bytes),
       deliver: (payload) => {
-        if (payload.method === "turn/started" && startsAnotherTurn(payload.params)) closeEventGate(managed);
-        inOrder(() => deliver(payload as JsonRpcEnvelope), { event: true, payload });
+        const line = payload as JsonRpcEnvelope;
+        const started = ownTurnOf(line, "turn/started");
+        if (started && startsAnotherTurn(line.params)) closeEventGate(managed);
+        if (started && holds()) runtime.heldTurnId = started;
+        // Codex is at rest again, so its events wait past the time limit.
+        else if (runtime.heldTurnId && ownTurnOf(line, "turn/completed") === runtime.heldTurnId) runtime.heldTurnId = null;
+        inOrder(() => {
+          if (started && runtime.heldTurnId === started) runtime.heldTurnId = null;
+          deliver(line);
+        }, { event: true, payload, ...(line.id != null ? { refuse: () => refuseCodexServerRequest(runtime, line) } : {}) });
       },
       onProcessError: (error) => inOrder(() => onProcessError(error), { event: true }),
       onProcessExit: (code, signal) => inOrder(() => onProcessExit(code, signal), { event: true }),

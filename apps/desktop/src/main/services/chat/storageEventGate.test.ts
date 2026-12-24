@@ -117,6 +117,39 @@ describe("the events of a running agent while its drive does not answer", () => 
     expect(ran.slice(3)).toEqual(["next turn"]);
   });
 
+  it("counts bytes only while their step waits: much output in all, and never too much at one time", async () => {
+    const { gate, ran, limits } = gateWith({ maxBytes: 10 });
+    const sized = (name: string, size: number, then?: () => void) =>
+      gate.run(() => { ran.push(name); then?.(); }, { event: true, bytes: () => size });
+    setUnansweringRoots([DRIVE]);
+    sized("a", 5, () => sized("c", 5));
+    sized("b", 1, () => sized("d", 5));
+    // What waits elsewhere goes with the last step.
+    gate.noteBytes(4);
+    setUnansweringRoots([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect([ran, limits]).toEqual([["a", "b", "c", "d"], []]);
+  });
+
+  it.each([
+    { end: "a Stop", act: (gate: ReturnType<typeof gateWith>["gate"]) => gate.open() },
+    { end: "a teardown", act: (gate: ReturnType<typeof gateWith>["gate"]) => void gate.clear() },
+    { end: "the limit", act: (gate: ReturnType<typeof gateWith>["gate"]) => gate.noteBytes(11) },
+  ])("lets the agent act only when the drive answers, and not at $end", async ({ act }) => {
+    const { gate, ran } = gateWith({ maxBytes: 10 });
+    const ask = (name: string) => gate.run(() => ran.push(name), { event: true, refuse: () => ran.push(`no ${name}`) });
+    setUnansweringRoots([DRIVE]);
+    ask("command");
+    act(gate);
+    expect(ran.filter((step) => step !== "limit")).toEqual(["no command"]);
+    // One that comes after the Stop, while the drive is still silent.
+    gate.open();
+    ask("tool");
+    setUnansweringRoots([]);
+    ask("next");
+    expect(ran.slice(-2)).toEqual(["no tool", "next"]);
+  });
+
   it("keeps what an agent at rest sent past the time limit, and settles the requests", async () => {
     const { gate, ran, limits, event } = gateWith({ turnRunning: () => false });
     setUnansweringRoots([DRIVE]);

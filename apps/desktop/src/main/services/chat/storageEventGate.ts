@@ -24,6 +24,9 @@ import {
  *
  * A Stop opens the gate: the line runs at once, against the silent drive, so
  * the Stop works as it does with no gate. Events in it can be lost.
+ *
+ * A held step that lets the agent act (`refuse`) runs only when the drive
+ * answers. A Stop, a limit and a teardown refuse it, and so does an open gate.
  */
 
 /** About ten times what a fast agent streams in the time limit. */
@@ -34,29 +37,37 @@ type HeldStep = {
   run: () => void;
   /** At the limit, in place of `run`. An event without it is dropped there. */
   atLimit?: (error: Error) => void;
+  /** In place of `run` when a Stop, a limit or a teardown ends the line. */
+  refuse?: () => void;
   isEvent: boolean;
+  /** Its own size and what `noteBytes` added. All of it goes with the step. */
+  bytes: number;
 };
 
 export type StorageEventGate = {
   /**
    * Runs `step` now, or in its place in the line. `event`: the limit drops it,
    * and its loss is a gap in the chat. Else it settles a request, at the limit too.
+   * `refuse`: the agent waits for this step before it acts (an approval, a tool).
    */
-  run(step: () => void, options?: { event?: boolean; bytes?: () => number; atLimit?: (error: Error) => void }): void;
+  run(
+    step: () => void,
+    options?: { event?: boolean; bytes?: () => number; atLimit?: (error: Error) => void; refuse?: () => void },
+  ): void;
   /**
    * For a reader that takes its next event only after this one: null when it
    * may go on now, else a promise for its place in the line, which rejects at
    * the limit. Use `const hold = gate.ready(); if (hold) await hold;`.
    */
   ready(): Promise<void> | null;
-  /** Counts bytes that an agent's own library keeps for a waiting reader. */
+  /** Counts bytes that wait elsewhere for this line (an agent's own library, a shared process). They go with its last step. */
   noteBytes(bytes: number): void;
   isHolding(): boolean;
   /** Whether a step would wait now. */
   isClosed(): boolean;
   /** Null when nothing is held, else a promise for the end of the line. */
   whenEmpty(): Promise<void> | null;
-  /** For a Stop: runs the line now, and holds nothing until the drive answers or `close`. */
+  /** For a Stop: runs the line now, refuses what lets the agent act, and holds nothing until the drive answers or `close`. */
   open(): void;
   /** A new turn starts: its events wait again. */
   close(): void;
@@ -127,6 +138,7 @@ export function createStorageEventGate(options: {
   const settleRequests = (error: Error): void => {
     const requests = line.filter((step) => !step.isEvent);
     line = line.filter((step) => step.isEvent);
+    for (const step of requests) bytes -= step.bytes;
     for (const step of requests) runCaught(() => (step.atLimit ?? step.run)(error));
   };
 
@@ -135,12 +147,12 @@ export function createStorageEventGate(options: {
     settleRequests(error);
     const dropped = takeLine();
     runCaught(() => options.onLimit(error, { lostEvents: dropped.length, reason }));
-    for (const step of dropped) step.atLimit?.(error);
+    for (const step of dropped) runCaught(() => (step.refuse ?? step.atLimit)?.(error));
     announceEmpty();
   };
 
-  const runLine = (): void => {
-    for (const step of takeLine()) runCaught(step.run);
+  const runLine = (stopped = false): void => {
+    for (const step of takeLine()) runCaught((stopped && step.refuse) || step.run);
     announceEmpty();
   };
 
@@ -169,7 +181,10 @@ export function createStorageEventGate(options: {
       if (markedRoot() !== null) continue;
       const step = line.shift();
       deadline = Date.now() + limitMs;
-      if (step) runCaught(step.run);
+      if (step) {
+        bytes -= step.bytes;
+        runCaught(step.run);
+      }
       // The step itself can have cleared the line, or started a new one.
       if (own.signal.aborted) return;
       if (line.length === 0) {
@@ -180,9 +195,9 @@ export function createStorageEventGate(options: {
     }
   };
 
-  const hold = (step: HeldStep, size: number): void => {
+  const hold = (step: HeldStep): void => {
     line.push(step);
-    bytes += size;
+    bytes += step.bytes;
     if (!pump) {
       // If the pump itself fails, the line goes on as if there were no gate: it never stays closed.
       void startPump().catch((error) => {
@@ -201,16 +216,23 @@ export function createStorageEventGate(options: {
   };
 
   return {
-    run(step, { event = false, bytes: sizeOf, atLimit } = {}) {
-      if (!mustWait()) step();
-      else hold({ run: step, atLimit, isEvent: event }, sizeOf?.() ?? 0);
+    run(step, { event = false, bytes: sizeOf, atLimit, refuse } = {}) {
+      // `opened` still counts after `mustWait` only while the drive is silent.
+      if (!mustWait()) (opened && refuse ? refuse : step)();
+      else hold({ run: step, atLimit, refuse, isEvent: event, bytes: sizeOf?.() ?? 0 });
     },
     ready() {
       if (!mustWait()) return null;
-      return new Promise<void>((resolve, reject) => hold({ run: resolve, atLimit: reject, isEvent: true }, 0));
+      return new Promise<void>((resolve, reject) => hold({ run: resolve, atLimit: reject, isEvent: true, bytes: 0 }));
     },
     noteBytes(size) {
       if (!pump) return;
+      const last = line.at(-1);
+      if (!last) {
+        hold({ run: () => {}, isEvent: true, bytes: size });
+        return;
+      }
+      last.bytes += size;
       bytes += size;
       if (bytes > maxBytes) giveUp("size");
     },
@@ -219,7 +241,7 @@ export function createStorageEventGate(options: {
     whenEmpty: () => (pump === null ? null : new Promise<void>((resolve) => emptyWaiters.push(resolve))),
     open() {
       opened = true;
-      if (pump) runLine();
+      if (pump) runLine(true);
     },
     close() {
       opened = false;
@@ -228,7 +250,8 @@ export function createStorageEventGate(options: {
       if (!pump) return 0;
       const dropped = takeLine();
       for (const step of dropped) {
-        if (!step.isEvent) setImmediate(() => runCaught(step.run));
+        if (step.refuse) runCaught(step.refuse);
+        else if (!step.isEvent) setImmediate(() => runCaught(step.run));
         else if (step.atLimit) step.run();
       }
       announceEmpty();

@@ -896,15 +896,22 @@ fails at once (see
 - **A running Claude or Codex agent goes on.** What it sends waits in one line
   for the chat (`storageEventGate.ts`) and is handled once and in order when the
   drive answers, before any waiting message. Codex's notifications, answers and
-  process end share the line, and a request gets its full time again after it. Claude's reader takes its next
-  message only after the held one, and its callbacks wait too (a model-switch hook
-  for 20 s, because Claude Code gives up on it after 30 s). With no mark, each event passes
-  in the same call.
+  process end share the line, and a request gets its full time again after it.
+  Claude's reader takes its next message only after the held one, and its
+  callbacks wait too (a model-switch hook for 20 s, because Claude Code gives up
+  on it after 30 s). With no mark, each event passes in the same call.
 - **A Stop during that wait opens the line.** What is held runs at once against
   the silent drive, and the Stop then works as it does without a line: one
   interrupt, one end, and the queue is cleared. If an event was lost, the chat
   says once that a part of the turn is missing. The next turn waits again.
-- **The line ends** after 2 minutes, or at 100,000 events or 64 MB. Answers to
+- **Nothing starts because of a Stop.** What the agent waits for before it acts
+  (an approval, a question, a DAEX tool) is refused at a Stop, a limit and a
+  teardown, and no card appears. For Claude `claudeStopWatch` decides after the
+  wait; a background agent that the Stop spared goes on unless its own request
+  was withdrawn. Claude's other hooks only record, so they run.
+- **The line ends** after 2 minutes of a turn, also of one that Codex began by
+  itself, or at 100,000 events or 64 MB that wait at one time (a shared Codex
+  process counts the lines of a child thread that no chat owns yet). Answers to
   DAEX's own requests still run, so no request stays open. The events are
   dropped, the agent stops, and the card's title says that a part of the turn is
   missing. An agent that sends nothing, or that is at rest, is not stopped.

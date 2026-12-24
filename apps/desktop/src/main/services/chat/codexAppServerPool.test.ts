@@ -233,6 +233,9 @@ describe("codexAppServerPool", () => {
     let holding = true;
     chatA.client.acceptsSubagents = () => true;
     chatA.client.holdsLines = () => holding;
+    // Its own limit covers these lines too. The pool drops none meanwhile.
+    const counted: number[] = [];
+    chatA.client.noteHeldBytes = (bytes) => counted.push(bytes);
     host.attach(chatA.client);
     host.attach(chatB.client);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -243,6 +246,8 @@ describe("codexAppServerPool", () => {
       await settle();
       await vi.advanceTimersByTimeAsync(110_000);
       expect(proc.written).toEqual([]);
+      expect(counted).toHaveLength(2);
+      expect(Math.min(...counted)).toBeGreaterThan(50);
 
       // The drive answers: the held notice registers the child.
       holding = false;

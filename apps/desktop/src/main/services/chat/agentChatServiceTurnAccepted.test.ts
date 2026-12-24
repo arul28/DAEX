@@ -272,7 +272,7 @@ describe("a project drive that does not answer", () => {
     return failSetup;
   };
   /** A Claude turn with a message on DAEX's own queue behind it. */
-  const claudeWithQueue = async ({ service, events }: StopChat) => {
+  const claudeWithQueue = async ({ service, events }: Pick<StopChat, "service" | "events">, { endsAtStop = true } = {}) => {
     let releaseTurn!: () => void;
     const turn = new Promise<void>((resolve) => { releaseTurn = resolve; });
     let streams = 0;
@@ -289,7 +289,7 @@ describe("a project drive that does not answer", () => {
       })()),
       close: vi.fn(() => releaseTurn()),
       interrupt: vi.fn(async () => {
-        releaseTurn();
+        if (endsAtStop) releaseTurn();
         return { still_queued: [] };
       }),
       sessionId: "sdk-queue",
@@ -520,7 +520,35 @@ describe("a project drive that does not answer", () => {
     expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
   });
 
-  it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit", "the limit, for a turn with no id"])(
+  it("lets no callback of Claude act after a Stop, except a background agent's that the Stop spared", async () => {
+    const chat = await openCodeChat();
+    const { id } = await claudeWithQueue(chat, { endsAtStop: false });
+    const { canUseTool, hooks } = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)![0] as {
+      canUseTool: (tool: string, input: object, options: object) => Promise<{ behavior: string }>;
+      hooks: Record<string, Array<{ hooks: Array<(input: object, toolUseId: string, options: object) => Promise<object>> }>>;
+    };
+    const live = new AbortController().signal;
+    const plan = (options: object) => canUseTool("EnterPlanMode", {}, { signal: live, toolUseID: "tool", ...options });
+    const hook = (event: string, input: object) =>
+      hooks[event]![0]!.hooks[0]!({ hook_event_name: event, tool_name: "Bash", tool_input: { command: "ls" }, ...input }, "tool", { signal: live });
+    const inPlanMode = () => chat.events.filter(({ event }) => event.type === "system_notice" && /entered plan mode/.test(event.message)).length;
+    chat.setDrive(false);
+    const main = [plan({}), plan({ agentID: "agent-1", signal: AbortSignal.abort() })];
+    const spared = plan({ agentID: "agent-1" });
+    const before = hook("PreToolUse", {});
+    const records = hook("PostCompact", { compact_summary: "Summary." });
+    await chat.service.interrupt({ sessionId: id, mode: "stop_only" });
+    // Claude can still ask before it hears the Stop.
+    main.push(plan({}));
+    chat.setDrive(true);
+    for (const answer of main) await expect(answer).resolves.toMatchObject({ behavior: "deny" });
+    await expect(before).resolves.toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    await expect(records).resolves.toEqual({ continue: true });
+    await expect(spared).resolves.toMatchObject({ behavior: "allow" });
+    expect(inPlanMode()).toBe(1);
+  });
+
+  it.each(["the drive answers", "a Stop", "a Stop that loses a step", "a Stop before a lost step", "the limit", "the limit, for a turn with no id", "the limit, for a turn that Codex began"])(
     "holds what a running Codex agent sends: %s",
     async (end) => {
       const { service, sessionId, setDrive, written } = await chatOn({ provider: "codex", model: "gpt-5.4" });
@@ -530,18 +558,23 @@ describe("a project drive that does not answer", () => {
       const interrupts = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/interrupt");
       const limit = end.startsWith("the limit");
       const named = end !== "the limit, for a turn with no id";
-      const start = () => notify("turn/started", { turn: { id: "turn-1" } });
+      const own = end === "the limit, for a turn that Codex began";
+      const start = (id = "turn-1") => notify("turn/started", { threadId: `thread-${mockState.codexThreadCounter}`, turn: { id } });
+      const asks = (id: number) => mockState.emitCodexPayload({
+        jsonrpc: "2.0", id, method: "item/commandExecution/requestApproval", params: { turnId: "turn-1", itemId: `item-${id}`, command: "ls" },
+      });
       if (!named) mockState.codexResponseOverrides.set("turn/start", { turn: {} });
       await service.sendMessage({ sessionId, text: "Start the work." }, { awaitDispatch: true });
       if (named) {
         start();
         say("one ");
+        if (own) notify("turn/completed", { turn: { id: "turn-1", status: "completed" } });
       }
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "Date"] });
       try {
         await vi.advanceTimersByTimeAsync(1_000);
         setDrive(false);
-        if (!named) start();
+        if (!named || own) start(own ? "turn-2" : "turn-1");
         const stop = end.startsWith("a Stop");
         const loses = /a (lost )?step$/.test(end);
         // Its handler reads the chat's row on the drive, so it fails while the gate is open.
@@ -550,14 +583,20 @@ describe("a project drive that does not answer", () => {
         if (end === "a Stop that loses a step") rename();
         say("three");
         if (stop) {
+          asks(901);
           // The person gets the answer now, and Codex hears it now.
           const stopping = service.interrupt({ sessionId });
           await vi.advanceTimersByTimeAsync(100);
           await stopping;
+          asks(902);
+          // Nothing may run because the person pressed Stop, and nothing asks them.
+          expect(mockState.codexRequestPayloads.filter((payload) => payload.id === 901 || payload.id === 902).map((payload) => payload.result))
+            .toEqual([{ decision: "decline" }, { decision: "decline" }]);
+          expect(written("approval_request")).toEqual([]);
           if (end === "a Stop before a lost step") rename();
         }
         expect(interrupts()).toHaveLength(stop ? 1 : 0);
-        notify("turn/completed", { turn: { id: "turn-1", status: stop ? "interrupted" : "completed" } });
+        if (!own) notify("turn/completed", { turn: { id: "turn-1", status: stop ? "interrupted" : "completed" } });
         await vi.advanceTimersByTimeAsync(limit ? 120_000 : 60_000);
         if (!limit) expect(written("done")).toHaveLength(stop ? 1 : 0);
         // It waits behind the held events, not beside them.
@@ -574,7 +613,10 @@ describe("a project drive that does not answer", () => {
               presentation: expect.objectContaining({ title: "The drive didn't answer. Part of this turn is missing." }),
             }),
           })]);
-          expect(written("done")).toEqual([expect.objectContaining({ status: "failed", ...(named ? { turnId: "turn-1" } : {}) })]);
+          expect(written("done")).toEqual([
+            ...(own ? [expect.objectContaining({ status: "completed", turnId: "turn-1" })] : []),
+            expect.objectContaining({ status: "failed", turnId: own ? "turn-2" : "turn-1" }),
+          ]);
           expect((await service.getSessionSummary(sessionId))?.status).toBe("idle");
           return;
         }

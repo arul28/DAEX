@@ -44,6 +44,8 @@ export type CodexAppServerClient = {
   acceptsSubagents?(): boolean;
   /** True while lines for this client wait for its drive: one of them can name a new thread. */
   holdsLines?(): boolean;
+  /** Counts a line that waits here for a client that holds lines. */
+  noteHeldBytes?(bytes: number): void;
   /** A notification or server request for this client. */
   deliver(line: CodexAppServerLine): void;
   onProcessError(error: Error): void;
@@ -132,9 +134,8 @@ export type CodexAppServerPool = {
 
 /** How long a line for a thread nobody owns yet waits for its chat's thread/start to return. */
 const UNCLAIMED_THREAD_LINE_TTL_MS = 10_000;
+/** Not while a client waits for its drive: `noteHeldBytes` then counts the lines, and that client's own limit ends the wait. */
 const UNCLAIMED_THREAD_LINE_MAX = 500;
-/** While a client waits for its drive, up to two minutes: as many as its own gate holds. */
-const UNCLAIMED_THREAD_LINE_MAX_HELD = 100_000;
 const ORPHANED_THREAD_UNSUBSCRIBE_TIMEOUT_MS = 10_000;
 /** Enough for a panic or a config error and the lines before it. */
 const CODEX_STDERR_TAIL_CHARS = 4_000;
@@ -273,8 +274,8 @@ export function createCodexAppServerPool(args: {
 
     const routeThreadLine = (threadId: string, line: CodexAppServerLine) => {
       if (line.method === "thread/closed") settleCloseWaiters(threadId, true);
-      if (unclaimed.some((entry) => entry.threadId === threadId)) flushUnclaimed(threadId);
       const owner = ownerOf(threadId);
+      if (owner && unclaimed.some((entry) => entry.threadId === threadId)) flushUnclaimed(threadId);
       if (owner) {
         releasedThreadIds.delete(threadId);
         owner.deliver(line);
@@ -305,9 +306,12 @@ export function createCodexAppServerPool(args: {
       // A `thread/start` or a subagent spawn can deliver early child lines before
       // the owning chat records the new thread id; hold them briefly so child
       // notifications and approval requests are not dropped or refused with -32001.
-      if (canBufferUnclaimed() && unclaimed.length < (aClientHoldsLines() ? UNCLAIMED_THREAD_LINE_MAX_HELD : UNCLAIMED_THREAD_LINE_MAX)) {
+      const holders = clients.filter((client) => client.holdsLines?.() === true);
+      if (canBufferUnclaimed() && (holders.length > 0 || unclaimed.length < UNCLAIMED_THREAD_LINE_MAX)) {
         unclaimed.push({ threadId, line, at: Date.now() });
         scheduleUnclaimedFlush();
+        const bytes = holders.length ? JSON.stringify(line).length : 0;
+        for (const client of holders) client.noteHeldBytes?.(bytes);
         return;
       }
       dropUnowned(threadId, line);
