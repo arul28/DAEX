@@ -252,8 +252,6 @@
   --shell-control-focus-fg: rgba(255, 255, 255, 0.85);
   --shell-control-focus-border: rgba(167, 139, 250, 0.2);
   --shell-control-focus-ring: rgba(167, 139, 250, 0.12);
-  --shell-control-kbd-bg: rgba(255, 255, 255, 0.04);
-  --shell-control-kbd-fg: rgba(255, 255, 255, 0.4);
 
   --shell-status-running: #34d399;
   --shell-status-attention: #fbbf24;
@@ -456,8 +454,6 @@
   --shell-control-focus-fg: var(--shell-control-hover-fg);
   --shell-control-focus-border: color-mix(in srgb, var(--color-accent) 32%, var(--shell-control-border));
   --shell-control-focus-ring: color-mix(in srgb, var(--color-accent) 26%, transparent);
-  --shell-control-kbd-bg: color-mix(in srgb, var(--color-surface) 80%, var(--color-bg));
-  --shell-control-kbd-fg: color-mix(in srgb, var(--color-muted-fg) 84%, var(--color-fg) 16%);
 
   --shell-status-running: #10b981;
   --shell-status-attention: #d97706;
@@ -788,6 +784,7 @@
 /* ═══════════════════════════════════════════════════════════
    Per-Tab Tint System
    ═══════════════════════════════════════════════════════════ */
+
 .tab-tint-lanes { --tab-tint-rgb: 245, 158, 11; }
 .tab-tint-files { --tab-tint-rgb: 113, 113, 122; }
 /* Neutral zinc — work surface matches rest of UI, not a second brand tint. */
