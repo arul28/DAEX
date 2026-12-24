@@ -411,6 +411,7 @@ const NO_NESTING: ReadonlyMap<string, string> = new Map();
 /** A pane locked to one chat has no spawned children in its session list. */
 const NO_SPAWNED_CHAT_SESSIONS: readonly AgentChatSessionSummary[] = [];
 const NO_PENDING_STEERS: PendingSteerEntry[] = [];
+const NO_PENDING_INPUTS: DerivedPendingInput[] = [];
 const NO_CHAT_EVENTS: AgentChatEventEnvelope[] = [];
 const NO_QUEUED_OPEN: Parameters<typeof useComposerSendStart>[0]["queuedOpen"] = [];
 
@@ -4231,6 +4232,9 @@ const NEVER_CHANGES = () => () => {};
 const NO_WORK_SLICE = { sessions: [], lanes: [], prs: [] };
 const EMPTY_REASONING_TIERS: string[] = [];
 const EMPTY_PROOF_ARTIFACTS: ComputerUseArtifactView[] = [];
+const NO_RUNTIME_MISSING: Partial<Record<ProviderFamily, true>> = {};
+const GRID_TILE_BANNER_STYLE: React.CSSProperties = { width: "100%", marginBottom: 6 };
+const COMPOSER_COLUMN_BANNER_STYLE: React.CSSProperties = { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
@@ -6629,6 +6633,7 @@ function AgentChatPaneContent({
   const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(
     () => readChatCompanionUiState(initialCompanionStateKey).terminalDrawerOpen,
   );
+  const toggleTerminalDrawer = useCallback(() => setTerminalDrawerOpen((current) => !current), []);
   const [terminalRevealRequest, setTerminalRevealRequest] = useState<{
     terminalId: string;
     ptyId: string;
@@ -9092,8 +9097,8 @@ function AgentChatPaneContent({
   }, [resolvedPendingInputsBySession, selectedSessionId]);
 
   const selectedPendingInputs = composerSessionId
-    ? (resolvedPendingInputsBySession[composerSessionId] ?? [])
-    : [];
+    ? (resolvedPendingInputsBySession[composerSessionId] ?? NO_PENDING_INPUTS)
+    : NO_PENDING_INPUTS;
   // Non-blocking cards — Codex steering and Codex async questions — share the
   // above-composer slot and leave the composer live. The partition is
   // `blocking === false` rather than "is it steering", because the placement
@@ -9523,7 +9528,7 @@ function AgentChatPaneContent({
     return ids;
   }, [resolvedPendingInputsBySession, selectedSessionId]), sameSetContents);
   // Steers wait for a turn; an asleep computer runs none.
-  const pendingSteers = selectedSessionId && selectedSessionId !== restingChatSessionId ? (pendingSteersBySession[selectedSessionId] ?? []) : NO_PENDING_STEERS;
+  const pendingSteers = selectedSessionId && selectedSessionId !== restingChatSessionId ? (pendingSteersBySession[selectedSessionId] ?? NO_PENDING_STEERS) : NO_PENDING_STEERS;
   /* The exact preset the composer is showing: a running chat's own preset (or
      the pick still waiting for Send), or the draft's. The launch must read its
      source-model ladder, not the harness's ladder, or a picked level is lost
@@ -27595,7 +27600,7 @@ function AgentChatPaneContent({
     <Suspense fallback={null}>
       <ChatTerminalDrawer
         open={terminalDrawerOpen}
-        onToggle={() => setTerminalDrawerOpen((current) => !current)}
+        onToggle={toggleTerminalDrawer}
         laneId={laneId}
         chatSessionId={selectedSessionId}
         revealRequest={terminalRevealRequest}
@@ -28704,7 +28709,7 @@ function AgentChatPaneContent({
             {...(adeCloudDraftAuthStatus ? { cursorAvailabilityMode: "all" as const } : {})}
             modelUnavailableMessage={cursorCloudSessionActive ? undefined : constrainedModelSelectionError ?? undefined}
             {...(adeCloudDraftAuthStatus
-              ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: {} }
+              ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: NO_RUNTIME_MISSING }
               : {
                 ...(restingModelPicker || !modelPickerProviderAuthStatus ? {} : { providerAuthStatus: modelPickerProviderAuthStatus }),
                 ...(modelPickerProviderRuntimeMissing && !restingModelPicker ? { providerRuntimeMissing: modelPickerProviderRuntimeMissing } : {}),
@@ -29210,9 +29215,7 @@ function AgentChatPaneContent({
     : null;
   // This chat's move to another machine (source side), and where it came from
   // (destination side), in the composer's column.
-  const composerBannerStyle = layoutVariant === "grid-tile"
-    ? { width: "100%", marginBottom: 6 }
-    : { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" };
+  const composerBannerStyle = layoutVariant === "grid-tile" ? GRID_TILE_BANNER_STYLE : COMPOSER_COLUMN_BANNER_STYLE;
   // A sponsored card docked above the prompt box (ADE Cloud chats whose format is `above_prompt`); empty otherwise.
   const sponsoredDock = sponsoredSlotHidden ? null : <SponsoredDockOutlet outlets={sponsoredOutlets} style={composerBannerStyle} />;
   const crossMachineMoveBanner = selectedSessionId && renderedSessionId === selectedSessionId && !chatScope ? (

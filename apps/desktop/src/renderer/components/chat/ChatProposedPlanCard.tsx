@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import type { PendingInputSubagent } from "../../../shared/types";
 import { AGENT_CARD_LABELS } from "../../../shared/agentCard";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import { ChatMarkdown } from "./chatMarkdown";
 import { PromptCard, PromptCardChip, usePromptCardAsker } from "./PromptCard";
 import {
@@ -45,7 +46,7 @@ type PlanActionId = "accept" | "decline" | "new_chat";
  * planning, and, when the plan can move to a chat of its own, Implement in a
  * new chat. The clicked button shows its in-progress words at once.
  */
-const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
+function ProposedPlanCard({
   source,
   chatProvider,
   subagent,
@@ -183,7 +184,14 @@ const ChatProposedPlanCard = React.memo(function ChatProposedPlanCard({
       ) : null}
     </PromptCard>
   );
-});
+}
+
+/**
+ * The composer rebuilds the decision handlers on every render, and it renders
+ * on every key while a card waits. A named function above, not an inline one:
+ * React Compiler skips a function expression passed to this wrapper.
+ */
+const ChatProposedPlanCard = memoWithLatestHandlers(ProposedPlanCard);
 
 export { ChatProposedPlanCard };
 export type { ChatProposedPlanCardProps };
