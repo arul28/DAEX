@@ -931,6 +931,8 @@ export type AccountMachinePublishedEvent = {
   wipedDeviceIds: string[];
   /** Device ids of computers this account removed (`sign_out = 1`): drop any pairing with them. */
   removedDeviceIds?: string[];
+  /** Number of reachable sync endpoints included in this publish (relay or direct). */
+  reachableEndpointCount?: number;
 };
 
 /** The account project list's cursor in a heartbeat answer; null when absent or malformed. */
@@ -2096,6 +2098,7 @@ export function createAccountMachinePublisherService(options: {
             accountProjectsCursor: accountProjectsCursorOf(answer),
             wipedDeviceIds: wipedDeviceIdsOf(answer),
             removedDeviceIds: removedDeviceIdsOf(answer),
+            reachableEndpointCount,
           });
         } catch (error) {
           // The account project sync is decoration on the heartbeat.

@@ -107,8 +107,9 @@ export function chatSeatOwnerId(
  * DAEX or another of their computers over its paired link) may do in the bots
  * scope: use a scout's tools as it uses a project chat's. That is the scout's
  * screen (`mac_desktop`: watch, start, take over, drive, stop) and its browser
- * tabs and take-overs (these `work_tools` actions), and answer its request to
- * be shown one (`acknowledgeShow`). What each action may do is the scope
+ * tabs and take-overs (these `work_tools` actions), answer its request to
+ * be shown one (`acknowledgeShow`), and finish a card in its chat
+ * (`PERSON_CARD_ACTIONS`). What each action may do is the scope
  * handler's to check, as for a lane's screen; here only the owner is. Its
  * chats, files and settings go through `bots.call`.
  */
@@ -124,6 +125,25 @@ const PERSON_SCREEN_OWNER_FREE = new Set<string>([
   "recheckPermissions",
   "requestPermission",
   "setupWindows",
+]);
+
+/**
+ * What the person's own cards in a scout's chat run on its home, as the same
+ * card in a project chat does: a sign-in (Linear, GitHub) and the list of
+ * saved values it offers.
+ */
+const PERSON_CARD_ACTIONS = new Set([
+  "linear_oauth.startSession",
+  "linear_oauth.getSession",
+  "github.startAppUserDeviceAuth",
+  "github.pollAppUserDeviceAuth",
+  "passwords.list",
+]);
+/** The card answers that name their chat, by the argument that names it: it must be one of this scope's. */
+const PERSON_CARD_ANSWERS: ReadonlyMap<string, string> = new Map([
+  ["passwords.answerLoginWithSaved", "sessionId"],
+  ["project_secret.answerWithSaved", "sessionId"],
+  ["cloud.tier_request_answer", "chatSessionId"],
 ]);
 
 /** The runtime events of a scout's tools that the person's client may hear. */
@@ -154,6 +174,9 @@ export function botsScopePersonToolRefusal(
   if (domain === "work_tools" && PERSON_CHAT_TOOL_ACTIONS.has(action)) {
     return here.hasChat(named("chatSessionId")) ? null : `No ${BRAND.BOT_NOUN} on this computer has that chat.`;
   }
+  if (PERSON_CARD_ACTIONS.has(`${domain}.${action}`)) return null;
+  const cardChat = PERSON_CARD_ANSWERS.get(`${domain}.${action}`);
+  if (cardChat) return here.hasChat(named(cardChat)) ? null : `No ${BRAND.BOT_NOUN} on this computer has that chat.`;
   return `In the ${BRAND.BOTS_NAME} scope you can use a ${BRAND.BOT_NOUN}'s screen and browser; `
     + `${domain || "that"}${action ? `.${action}` : ""} is the ${BRAND.BOT_NOUN}'s own to do.`;
 }

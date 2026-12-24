@@ -744,6 +744,7 @@ import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, r
 import {
   DAEX_APPS_MCP_SERVER_NAME,
   daexAppsScope,
+  findRenewableExpiredMcpServers,
   registryBridgeLaunch,
   buildRegistryBridgeContextEnv,
   daexAppsBridgeServer,
@@ -753,7 +754,7 @@ import {
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
 import { mcpShimLaunch } from "./mcpStdioShim";
-import { hasActiveComposioApps } from "../composio/composioAppsCache";
+import { hasActiveComposioApps, waitForComposioAppsWarm } from "../composio/composioAppsCache";
 import { readLocalMachineKey } from "../mcp/mcpRegistryCache";
 import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatContextPreview, type AdeChatMainText } from "./adeChatContextPreview";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
@@ -15758,11 +15759,13 @@ export function createAgentChatService(args: {
     }
     // The real vault reader: a server held back for a missing sign-in must
     // read as held back in the "changed since launch" check too.
+    const scoutBotId = !projectCtoBotSet() ? scoutIdOfSession(managed.session) : null;
     const registry = resolveMcpRegistryForLaunch({
       adeHome,
       projectRoot: args.projectRoot,
       provider: managed.session.provider,
       readSecret: (vaultKey) => args.readAccountSecret?.(vaultKey) ?? null,
+      ...(scoutBotId ? { scoutBotId } : {}),
     });
     return {
       servers: registry.servers ?? {},
@@ -15983,17 +15986,52 @@ export function createAgentChatService(args: {
 
   // Claude starts synchronously once the SDK is loaded. Do not introduce an
   // extra await between session creation and prewarm for chats without apps.
-  const withAppsBridge = (managed: ManagedChatSession): CallerMcpServers | null | Promise<CallerMcpServers> => {
-    const servers = callerMcpServersForLaunch(managed);
-    const apps = servers?.[DAEX_APPS_MCP_SERVER_NAME];
-    const scope = apps && daexAppsScope(apps);
-    const call = args.callAppsMcp;
-    if (!scope || !call) return servers;
-    const subjectId = scoutIdOfSession(managed.session);
-    return chatBridge(managed, "apps", () => leaseAppsBridge({
-      ...scope, subjectId, chatSessionId: managed.session.id,
-      trigger: process.env.ADE_TRIGGER_KIND || "person",
-    }, call)).then(config => ({ ...servers, [DAEX_APPS_MCP_SERVER_NAME]: config }));
+  const withAppsBridge = (managed: ManagedChatSession): CallerMcpServers | null | Promise<CallerMcpServers | null> => {
+    const adeHome = args.machineAdeHome?.trim() || "";
+    const skipRegistry = !adeHome
+      || managed.session.sideChatParentSessionId != null
+      || managed.session.strictMcpConfig === true
+      || managed.session.sessionProfile === "light";
+    const isPersonalChat = isPersonalSession(managed.session);
+    const scoutBotId = !projectCtoBotSet() ? scoutIdOfSession(managed.session) : null;
+    const renewable = !skipRegistry && !isPersonalChat && args.resolveMcpAuthToken
+      ? findRenewableExpiredMcpServers({
+          adeHome,
+          projectRoot: args.projectRoot,
+          provider: managed.session.provider,
+          readSecret: (vaultKey) => args.readAccountSecret?.(vaultKey) ?? null,
+          ...(scoutBotId ? { scoutBotId } : {}),
+        })
+      : [];
+    const appsWarm = !skipRegistry ? waitForComposioAppsWarm(adeHome, 3_000) : null;
+    const attachApps = (): CallerMcpServers | null | Promise<CallerMcpServers> => {
+      const servers = callerMcpServersForLaunch(managed);
+      const apps = servers?.[DAEX_APPS_MCP_SERVER_NAME];
+      const scope = apps && daexAppsScope(apps);
+      const call = args.callAppsMcp;
+      if (!scope || !call) return servers;
+      const subjectId = scoutIdOfSession(managed.session);
+      return chatBridge(managed, "apps", () => leaseAppsBridge({
+        ...scope, subjectId, chatSessionId: managed.session.id,
+        trigger: process.env.ADE_TRIGGER_KIND || "person",
+      }, call)).then(config => ({ ...servers, [DAEX_APPS_MCP_SERVER_NAME]: config }));
+    };
+    if (!renewable.length && !appsWarm) return attachApps();
+    const renewAll = renewable.length && args.resolveMcpAuthToken
+      ? Promise.race([
+          Promise.all(renewable.map((entry) =>
+            args.resolveMcpAuthToken!(entry.url, {
+              serverName: entry.name,
+              ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
+            }).catch(() => undefined),
+          )),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 10_000);
+            timer.unref?.();
+          }),
+        ])
+      : null;
+    return Promise.all([renewAll, appsWarm]).then(() => attachApps());
   };
 
   const providerMcpServers = async (managed: ManagedChatSession): Promise<CallerMcpServers | null> => {
@@ -62903,6 +62941,13 @@ export function createAgentChatService(args: {
         claudeSdkLoad.catch(() => {});
         const claudeDownload = chatPinnedToolDownload(null, "claude-code", "Claude Code");
         if (claudeDownload) await claudeDownload;
+        if (isAdeCloudComputer()) {
+          const loginGate = providerLoginGate("claude", {
+            ...(managed.session.instanceId ? { instanceId: managed.session.instanceId } : {}),
+          });
+          if (loginGate) await loginGate;
+          if (warmupStopped()) return;
+        }
         const accountSkillSync = waitForClaudeAccountSkillSync();
         if (accountSkillSync) await accountSkillSync;
         await chatUserMcp.prepareClaude({
@@ -97415,7 +97460,7 @@ export function createAgentChatService(args: {
    */
   const ensureIdentitySession = async (
     args: EnsureIdentitySessionArgs,
-    options?: { skipIntro?: boolean },
+    options?: { skipIntro?: boolean; deferReady?: boolean },
   ): Promise<AgentChatSession> => {
     const botId = typeof args.botId === "string" ? args.botId.trim() : "";
     if (botId && !isBotId(botId)) throw new Error(`Not a scout id: ${botId}`);
@@ -97425,7 +97470,7 @@ export function createAgentChatService(args: {
     identitySessionEnsures.set(ensureKey, run);
     try {
       const session = await run;
-      if (args.identityKey === "cto") {
+      if (args.identityKey === "cto" && !options?.deferReady) {
         const hooks = scoutServicesFor(args.botId).accountCopy;
         if (hooks) void hooks.applyCarriedRoutines().then(() => hooks.save("session_ready"));
         // An ask accepted while the scout was busy, or before a restart, starts now if it can.
@@ -97729,7 +97774,7 @@ export function createAgentChatService(args: {
       || (typeof pref?.model === "string" && pref.model.trim().length ? pref.model.trim() : "")
       || fallbackModelForProvider(provider);
 
-    const created = await createSession({
+    const created = await createSessionInternal({
       laneId: canonicalLaneId,
       provider,
       model: preferredModel,
@@ -97745,6 +97790,8 @@ export function createAgentChatService(args: {
       ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
       identityKey: args.identityKey,
       ...(newChatBotId ? { botId: newChatBotId } : {}),
+      // Scouts start no agent process until a message arrives.
+      ...(args.identityKey === "cto" ? { deferProviderWarmup: true } : {}),
     });
 
     const managed = ensureManagedSession(created.id);

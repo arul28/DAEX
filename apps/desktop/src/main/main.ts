@@ -444,6 +444,7 @@ import { normalizeProjectRootPath } from "../../../ade-cli/src/services/projects
 import {
   ACCOUNT_SESSION_CREDENTIAL_KEY,
   getSignedInAccountAccessToken,
+  isTransientAccountTokenError,
   requireSignedInAccountAccessToken,
   type AccountAuthService,
 } from "../../../ade-cli/src/services/account/accountAuthService";
@@ -3458,6 +3459,7 @@ app.whenReady().then(async () => {
     getMachineKey: () => ipcBridge?.getLocalMachineIdentity().machineKey ?? process.env.ADE_MACHINE_KEY,
     resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlugFromCache(machineAdeLayout.adeDir, auth.getStatus().userId, slug),
     getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
+    isTemporaryAccountError: isTransientAccountTokenError,
     getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
     logger,
   });

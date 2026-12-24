@@ -379,6 +379,15 @@ export function mcpOAuthTokenState(
   return "valid";
 }
 
+/** True when a stored OAuth sign-in for `server` has expired but carries a refresh token. */
+export function mcpOAuthTokenRenewable(
+  token: McpOAuthToken | null,
+  server: Pick<McpRegistryServer, "url">,
+  now: number = Date.now(),
+): boolean {
+  return Boolean(token?.refreshToken && mcpOAuthTokenState(token, server, now) === "expired");
+}
+
 /** Every vault key a server reads at launch, in the order its names are listed. */
 export function mcpSecretVaultKeys(server: McpRegistryServer): string[] {
   return [

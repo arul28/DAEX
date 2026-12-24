@@ -2562,6 +2562,9 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
       const requestedBinding = current.binding;
       const requestedBindingKey = requestedBinding.key;
       const requestedMachineName = current.machineName;
+      const withoutDeleted = (rows: TerminalSessionSummary[]) => (
+        requestedBinding.kind === "remote" ? withoutDeletesWaiting(requestedBinding.targetId, rows) : rows
+      );
       const requestToken = ++foreignSettledLoadingTokenSeq;
       const droppedDuringRequest = new Set<string>();
       inFlightForeignPagingDropsByToken.set(requestToken, {
@@ -2617,9 +2620,9 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
           const latest = foreignSettledPagingByMachineId.get(entry.machineId);
           if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
           if (!page.repeated) {
-            retainWorkHistoryOverlap(entry.machineId, requestedBinding, page.overlap, droppedDuringRequest);
+            retainWorkHistoryOverlap(entry.machineId, requestedBinding, withoutDeleted(page.overlap), droppedDuringRequest);
           }
-          mergeOlderForeignSessions(entry.machineId, requestedBinding, page.rows, droppedDuringRequest);
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, withoutDeleted(page.rows), droppedDuringRequest);
           const workHistoryExhausted = page.next == null;
           const workHistoryCursor = page.next ?? latest.workHistoryCursor;
           const settledExhausted = latest.exhausted || (workHistoryExhausted && !page.repeated);
@@ -2670,7 +2673,7 @@ export async function loadMoreForeignSettledSessions(): Promise<void> {
           const latest = foreignSettledPagingByMachineId.get(entry.machineId);
           if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
           const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
-          mergeOlderForeignSessions(entry.machineId, requestedBinding, decoded, droppedDuringRequest);
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, withoutDeleted(decoded), droppedDuringRequest);
           const pageOldestCursor = oldestSettledSessionCursor(decoded);
           const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
           const nextCursor = advanced ? pageOldestCursor : requestedCursor;
@@ -2972,7 +2975,7 @@ async function readMachine(
     // while this read was in flight, so its answer is about a different world.
     if (generation !== runtime.generation) return;
     const listed = decodeForeignSessions(sessionsAnswer.result);
-    const sessions = withoutDeletesWaiting(targetId, listed, sessionsAnswer.full);
+    const sessions = withoutDeletesWaiting(targetId, listed);
     if (sessionsAnswer.full) {
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }

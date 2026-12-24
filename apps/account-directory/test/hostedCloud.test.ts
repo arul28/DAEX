@@ -41,7 +41,7 @@ async function setup(mac = false) {
   const realFetch = globalThis.fetch;
   const starts: Record<string, unknown>[] = [];
   const githubReads: string[] = [];
-  const provider = { busy: false };
+  const provider = { busy: false, deletes: false };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.hostname === "127.0.0.1") return realFetch(input, init);
@@ -68,6 +68,7 @@ async function setup(mac = false) {
       starts.push({ path: url.pathname });
       return Response.json({ status: "running" });
     }
+    if (provider.deletes && init?.method === "DELETE") return Response.json({});
     throw new Error("Unexpected provider request " + url.pathname);
   });
   const send = (method: string, path: string, body?: unknown, extra?: Record<string, string>) =>
@@ -248,6 +249,51 @@ it.each(["on", "open"])("checks moves and resize against the %s gate and recent 
   expect(starts).toHaveLength(0);
 });
 
+it("after the computer stopped the launch, Retry makes a new one, and Cancel keeps only a computer somebody used, however often it is sent", async () => {
+  const { DB, exec, rows, project, provider, launch, send } = await setup();
+  provider.deletes = true;
+  const stopped = async () => {
+    const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
+    // An app asks the computer first: its report that the launch stopped is here before the app's own cancel.
+    const report = { state: "failed", error: "The launch was stopped on the computer.", stages: [{ id: "lane", status: "done" }, { id: "agent", status: "skipped" }] };
+    expect((await send("PUT", `/cloud/launches/${launchId}/stages`, report)).status).toBe(200);
+    return { launchId, instanceId };
+  };
+  const cancel = async (launchId: string, yes = "") => await (await send("DELETE", `/cloud/launches/${launchId}${yes}`)).json();
+  const deletedAt = (instanceId: string | null) => rows("select deleted_at from cloud_computers where instance_id = ?", instanceId)[0]!.deleted_at;
+
+  const unused = await stopped();
+  expect(await cancel(unused.launchId)).toMatchObject({ state: "cancelled", keptComputerId: null });
+  expect(deletedAt(unused.instanceId)).not.toBeNull();
+
+  const again = await stopped();
+  const retry = async () => await (await send("POST", "/cloud/launches", {
+    launchId: again.launchId, kind: "lane", os: "linux", checkoutMode: "new-lane", project: { origin: project.origin }, lane: { name: "Work" }, retry: true,
+  })).json() as CloudLaunchRecord;
+  // Somebody starts to use the computer between the Retry's check and its claim: nothing is deleted.
+  const prepare = DB.prepare.bind(DB);
+  const race = vi.spyOn(DB, "prepare").mockImplementation((sql) => {
+    if (sql.includes("set state = 'retrying'")) exec("update cloud_launches set computer_used_at = 1 where launch_id = ?", again.launchId);
+    return prepare(sql);
+  });
+  expect(await retry()).toMatchObject({ state: "failed", instanceId: again.instanceId });
+  race.mockRestore();
+  expect(deletedAt(again.instanceId)).toBeNull();
+  exec("update cloud_launches set computer_used_at = null where launch_id = ?", again.launchId);
+  const retried = await retry();
+  expect(retried.instanceId).toEqual(expect.any(String));
+  expect(retried.instanceId).not.toBe(again.instanceId);
+  expect(deletedAt(again.instanceId)).not.toBeNull();
+
+  const used = await stopped();
+  expect((await send("POST", `/cloud/instances/${used.instanceId}/use`, {})).status).toBe(200);
+  // A second window's Cancel, between the first one's two writes.
+  exec("update cloud_launches set state = 'cancelled', error = null where launch_id = ?", used.launchId);
+  // Then a yes to delete the work of the computer that a Retry replaced by this one.
+  for (const yes of ["", "?deleteComputer=1&computer=earlier"]) expect(await cancel(used.launchId, yes)).toMatchObject({ state: "cancelled", keptComputerId: used.instanceId });
+  expect(deletedAt(used.instanceId)).toBeNull();
+});
+
 it("a Mac that signed in outlives a chat that never started, and only a person's use ends its free wait", async () => {
   const { env, exec, rows, project, launch, send } = await setup(true);
   const { launchId, instanceId } = await (await launch(project.origin)).json() as CloudLaunchRecord;
@@ -304,6 +350,7 @@ it.each([
   { why: "not_found", was: "failed", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
   { why: "not_found", was: "making", refuse: "update daex_hosted_repos set state = 'pending_delete'" },
   { why: "rate_limited", was: "failed", refuse: null },
+  { why: "rate_limited", was: "draft", refuse: null },
 ])("a refused Retry leaves a failed launch and the messages that wait in it ($was, $why)", async ({ why, was, refuse }) => {
   const { exec, rows, project, provider, starts, launch, send } = await setup();
   const { launchId } = await (await launch(project.origin)).json() as CloudLaunchRecord;

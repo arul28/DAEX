@@ -253,6 +253,8 @@ struct CloudLaneStateLines: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var computerActions = CloudComputerActions.shared
+  @ObservedObject private var botsStore = BotsStore.shared
+  @Environment(\.workPageBotId) private var pageBotId
   private var syncService: SyncService { syncPublishes.service }
   @State private var keeping = false
   @State private var keepError: String?
@@ -263,6 +265,12 @@ struct CloudLaneStateLines: View {
   var body: some View {
     let replacementInstance = syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
     let instance = syncService.cloudServerInstance(fleetKey: fleetKey) ?? replacementInstance
+    let scout = pageBotId.flatMap { botsStore.bot($0) }
+      ?? botsStore.cloudScout(
+        instanceId: instance?.id,
+        machineKey: instance?.machineKey ?? fleetKey.flatMap { syncService.cloudAccountMachineKey(fleetKey: $0) }
+      )
+    let isScout = scout != nil || pageBotId != nil
     let deleting = store.deletingSoon(instanceId: instance?.id)
     // Kept after a failed save: its own words, never "deleted in N days … saved first".
     let held = deleting.flatMap { CloudIdleHeldWords($0, now: Date().timeIntervalSince1970 * 1000) }
@@ -283,6 +291,8 @@ struct CloudLaneStateLines: View {
       deletingDays: held == nil ? deleting.map { cloudDeletingSoonDays(deletesAt: $0.deletesAt) } : nil,
       held: held,
       deletingSizeLabel: cloudQueueSizeLabel(account: store.account),
+      scoutName: scout?.name,
+      isScout: isScout,
       deleted: deleted,
       computer: CloudLaneComputerWords(instance),
       context: context,
@@ -336,7 +346,7 @@ struct CloudLaneStateLines: View {
     }
     .sheet(isPresented: $statusSheetOpen) {
       if let fleetKey {
-        CloudLaneStatusSheet(fleetKey: fleetKey)
+        CloudLaneStatusSheet(fleetKey: fleetKey, displayName: scout?.name)
       }
     }
   }
@@ -355,6 +365,9 @@ struct CloudLaneStateLinesContent: View {
   var held: CloudIdleHeldWords? = nil
   /// The size a message after that delete starts the new computer at ("Small").
   var deletingSizeLabel: String? = nil
+  /// Scout owning this computer, when it belongs to a scout instead of a lane.
+  var scoutName: String? = nil
+  var isScout = false
   /// What the `.deleted` line says: what happened and what makes the new
   /// computer, or why ADE can't make one.
   var deleted: CloudDeletedComputerFacts = .unknown
@@ -698,13 +711,21 @@ struct CloudLaneStateLinesContent: View {
   }
 
   private func deletingSoonLine(days: Int) -> some View {
-    HStack(alignment: .center, spacing: 10) {
+    let when = "is deleted in \(days) \(days == 1 ? "day" : "days")"
+    let message: String
+    if isScout || nonEmptyTrimmed(scoutName) != nil {
+      let subject = nonEmptyTrimmed(scoutName) ?? "This \(Brand.botNoun)"
+      message = "\(subject)'s cloud computer \(when) because it isn't being used. Its memory, skills and routines stay in your \(Brand.name) account. Your next message makes a new computer."
+    } else {
+      message = "This lane's cloud computer \(when) because it is unused. Its work that isn't on GitHub is saved in \(Brand.cloudName) first, and the lane and its chats stay. Files git ignores, such as .env, aren't saved. After that, your next message makes a new computer\(deletingSizeLabel.map { " at \($0)" } ?? "")."
+    }
+    return HStack(alignment: .center, spacing: 10) {
       Image(systemName: "clock.badge.exclamationmark")
         .font(.system(size: 14, weight: .semibold))
         .foregroundStyle(ADEColor.warning)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
-        Text("This lane's cloud computer is deleted in \(days) \(days == 1 ? "day" : "days") because it is unused. Its work that isn't on GitHub is saved in \(Brand.cloudName) first, and the lane and its chats stay. Files git ignores, such as .env, aren't saved. After that, your next message makes a new computer\(deletingSizeLabel.map { " at \($0)" } ?? "").")
+        Text(message)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textPrimary)
           .fixedSize(horizontal: false, vertical: true)

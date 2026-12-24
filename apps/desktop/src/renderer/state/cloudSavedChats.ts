@@ -1230,7 +1230,7 @@ export function withSavedChatReads(
         reach?.movedMachineKeyFor?.(match) ?? movedCloudLaneLookup?.(match) ?? null;
       const location = locate(args.sessionId, pin);
       if (location?.computerGone) {
-        const movedKey = resolveMovedKey({ laneId: location.row.laneId ?? null, machineKey: location.machineKey });
+        const movedKey = resolveMovedKey({ laneId: location.row.laneId ?? null, fromInstanceId: location.row.instanceId, machineKey: location.machineKey });
         if (movedKey && reach?.queueSend && await reach.queueSend({ machineKey: movedKey, chatId: location.chatId, row: location.row }, args) === "sent") {
           return;
         }

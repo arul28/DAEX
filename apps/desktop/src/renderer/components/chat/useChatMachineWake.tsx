@@ -5,7 +5,9 @@ import { WOKEN_MACHINE_STILL_STARTING, wokenMachineConnectWaitMs } from "../../.
 import { cloudConnectionMachineKey, isCloudConnectionTarget, isSavedChatsMachineId, savedChatComputerGone } from "../../state/cloudSavedChats";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { useCloudViewOnScreen } from "../../state/crossMachineLanes";
+import { useAdeCloudFactsForMachine, useAdeCloudInstanceIdForMachine } from "../../state/adeCloudLaneIndex";
 import { cloudComputerResting, useCloudComputer } from "../remoteTargets/useCloudComputer";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { clearCloudMachineWakeFailure, useCloudMachineWakeFailure, useCloudMachineWakeInFlight } from "../../lib/cloudMachineWake";
 import { connectMachine } from "../../lib/machineConnect";
@@ -89,6 +91,10 @@ export function chatMachineMediaSentence(reach: ChatMachineReach, noun: string, 
 
 const ChatMachineWakeContext = createContext<ChatMachineWake | null>(null);
 
+function cloudStateResting(state: string | null | undefined): boolean {
+  return state === "asleep" || state === "stopped" || state === "starting" || state === "stopping";
+}
+
 /**
  * Whether the chat's machine is only asleep (a person's click may wake it) or
  * gone, as opposed to unreachable, worked out once for the chat: the proof
@@ -104,21 +110,35 @@ const ChatMachineWakeContext = createContext<ChatMachineWake | null>(null);
  */
 export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   const scope = useChatRuntimeScope();
-  const offline = scope.isRemote && !scope.online;
+  const isScout = scope.scoutRests !== undefined;
+  const offline = isScout ? scope.scoutRests === true : (scope.isRemote && !scope.online);
+  const online = isScout ? scope.scoutRests !== true : scope.online;
   // Non-reactive, as the composer reads it: it changes with the saved-chat
   // sync, which re-renders the chat anyway.
-  const gone = offline && scope.sessionId != null && savedChatComputerGone(scope.pin, scope.sessionId);
-  const targetId = scope.binding?.kind === "remote" ? scope.binding.targetId : null;
-  const cloud = targetId != null && (isCloudConnectionTarget(targetId) || isSavedChatsMachineId(targetId));
+  const gone = isScout
+    ? scope.computerGone
+    : (offline && scope.sessionId != null && savedChatComputerGone(scope.pin, scope.sessionId));
+  const scoutFacts = useAdeCloudFactsForMachine(isScout ? scope.cloudMachine : null);
+  const scoutInstanceId = useAdeCloudInstanceIdForMachine(isScout ? scope.cloudMachine : null);
+  const scoutCloud = isScout && Boolean(scoutFacts || scoutInstanceId || scope.cloudMachine?.hostname);
+  const scoutMachineKey = scoutCloud ? (scope.cloudMachine?.machineKey?.trim() || null) : null;
+  const targetId = isScout
+    ? (scoutCloud ? (scoutMachineKey || scope.cloudMachine?.targetId?.trim() || scope.cloudMachine?.hostname?.trim() || null) : null)
+    : (scope.homeBinding?.kind === "remote" ? scope.homeBinding.targetId : null);
+  const cloud = isScout
+    ? scoutCloud
+    : (targetId != null && (isCloudConnectionTarget(targetId) || isSavedChatsMachineId(targetId)));
   // An open chat on an ADE Cloud computer is watched for its sleep and its wake.
   useCloudViewOnScreen(cloud);
   // The target the list said is no cloud computer: not watched again.
   const [notCloudTargetId, setNotCloudTargetId] = useState<string | null>(null);
-  const { box, known, refresh } = useCloudComputer(scope.binding, offline && !gone && targetId !== notCloudTargetId);
+  const { box, known, refresh } = useCloudComputer(scope.homeBinding, !isScout && offline && !gone && targetId !== notCloudTargetId);
   useEffect(() => {
-    if (known && !box && targetId) setNotCloudTargetId(targetId);
-  }, [box, known, targetId]);
-  const resting = offline && !gone && cloudComputerResting(box);
+    if (!isScout && known && !box && targetId) setNotCloudTargetId(targetId);
+  }, [box, isScout, known, targetId]);
+  const resting = offline && !gone && (isScout
+    ? (scoutFacts != null ? cloudStateResting(scoutFacts.state) : scoutCloud)
+    : cloudComputerResting(box));
   // Both stamped with the target they are for: the single-chat view keeps
   // this provider mounted across chats, and another machine's chat must not
   // show this machine's wake or its late failure.
@@ -127,7 +147,7 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   // Opening the chat from a list wakes its computer (`wakeRestingCloudMachine`);
   // the computer reads "starting" while any wake runs. Either is this chat's
   // wake too, so the view shows its progress and its failure.
-  const machineKey = box?.machineKey ?? null;
+  const machineKey = isScout ? scoutMachineKey : (box?.machineKey ?? null);
   const listWaking = useCloudMachineWakeInFlight(machineKey);
   const listFailure = useCloudMachineWakeFailure(machineKey);
   const error = (failure && failure.targetId === targetId ? failure.message : null) ?? (resting ? listFailure : null);
@@ -139,21 +159,22 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   // `online` either way; a stale one read as a failed wake at the next sleep.
   useEffect(() => {
     if (machineKey) lastMachineKeyRef.current = { targetId, machineKey };
-    if (scope.online && lastMachineKeyRef.current?.targetId === targetId) {
+    if (online && lastMachineKeyRef.current?.targetId === targetId) {
       clearCloudMachineWakeFailure(lastMachineKeyRef.current.machineKey);
       setFailure((current) => (current?.targetId === targetId ? null : current));
     }
-  }, [machineKey, scope.online, targetId]);
+  }, [machineKey, online, targetId]);
   // A failed wake from here wins over the inferred progress: a computer stuck
   // in "starting" must still show the failure and its Try again.
+  const boxState = isScout ? scoutFacts?.state ?? null : box?.state ?? null;
   const waking = (targetId != null && wakingTargetId === targetId)
-    || (resting && error == null && (listWaking || box?.state === "starting"));
-  // `scope.online` follows the connection snapshot: main pushes
-  // `onConnectionSnapshotChanged` once the connect succeeds, and
+    || (resting && error == null && (listWaking || boxState === "starting"));
+  // `online` follows the connection snapshot (or a scout's resting flag): main
+  // pushes `onConnectionSnapshotChanged` once the connect succeeds, and
   // `crossMachineLanes.ts` (`applySnapshot` → `applyReachability`) sets the
   // machine's entry online, which the scope reads. A wake waits for that.
-  const onlineRef = useRef(scope.online);
-  onlineRef.current = scope.online;
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
   const targetRef = useRef(targetId);
   targetRef.current = targetId;
   const pendingRef = useRef<{ resolve: (online: boolean) => void; timer: number } | null>(null);
@@ -161,23 +182,28 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
   // meanwhile starts nothing.
   const inFlightTargetRef = useRef<string | null>(null);
 
-  const settle = useCallback((online: boolean) => {
+  const settle = useCallback((isOnline: boolean) => {
     const pending = pendingRef.current;
     if (!pending) return;
     pendingRef.current = null;
     window.clearTimeout(pending.timer);
-    pending.resolve(online);
+    pending.resolve(isOnline);
   }, []);
 
   useEffect(() => {
-    if (scope.online) settle(true);
-  }, [scope.online, settle]);
+    if (online) settle(true);
+  }, [online, settle]);
   // A chat that closes, or a switch to another machine's chat, drops the wait:
   // the cleanup runs before the effect above reads the new chat's `online`.
   useEffect(() => () => settle(false), [settle, targetId]);
 
+  const mac = isScout ? scoutFacts?.os === "mac" : box?.os === "mac";
+  const wakeInstanceId = isScout ? (scoutInstanceId ?? scope.cloudMachine?.hostname?.trim() ?? null) : (box?.instanceId ?? null);
+  const restart = isScout ? scoutFacts?.restart ?? null : cloudComputerRestartOf(box);
+  const refreshMachines = isScout ? refreshCloudMachines : refresh;
+
   const wake = useCallback(async (options?: ChatMachineWakeOptions): Promise<boolean> => {
-    const connect = window.ade?.remoteRuntime?.connect;
+    const connect = isScout ? undefined : window.ade?.remoteRuntime?.connect;
     // An ADE Cloud computer wakes through the account connect, the same call
     // a list's wake uses: on ADE Web a plain connect only dials, and a
     // sleeping computer does not answer it.
@@ -190,7 +216,7 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
       setFailure(null);
       if (machineKey) clearCloudMachineWakeFailure(machineKey);
       // A person's own button: the proof first (at most 1.5 s, never fails the wake).
-      if (options?.pressed) await noteCloudPersonStart(box?.instanceId);
+      if (options?.pressed) await noteCloudPersonStart(wakeInstanceId);
       try {
         if (machineKey && connectCloud) {
           await connectMachine(machineKey);
@@ -200,16 +226,15 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
       } catch (connectFailure) {
         console.warn("[cloud] waking the chat's machine failed", connectFailure);
         // A refusal carries the server's sentence (hours, a block, too many awake).
-        fail(cloudWakeFailureSentence(connectFailure, box?.os === "mac", cloudComputerRestartOf(box)));
-        refresh();
+        fail(cloudWakeFailureSentence(connectFailure, mac, restart));
+        refreshMachines();
         return false;
       }
-      refresh();
+      refreshMachines();
       // The person opened another machine's chat meanwhile: its `online` is not this wake's.
       if (targetRef.current !== targetId) return false;
       if (onlineRef.current) return true;
       // One timer for this click, not a poll: the snapshot settles it sooner.
-      const mac = box?.os === "mac";
       return await new Promise<boolean>((resolve) => {
         const timer = window.setTimeout(() => {
           fail(`Your ${BRAND.CLOUD_NAME} ${mac ? "Mac" : "computer"} hasn't answered yet. ${WOKEN_MACHINE_STILL_STARTING}`);
@@ -221,19 +246,21 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
       if (inFlightTargetRef.current === targetId) inFlightTargetRef.current = null;
       setWakingTargetId((current) => (current === targetId ? null : current));
     }
-  }, [box?.instanceId, box?.os, box?.status, box?.update?.state, machineKey, refresh, settle, targetId]);
+  }, [isScout, mac, machineKey, refreshMachines, restart, settle, targetId, wakeInstanceId]);
 
   const wakeThen = useCallback(async (run: () => void, options?: ChatMachineWakeOptions): Promise<boolean> => {
-    const online = await wake(options);
-    if (online) run();
-    return online;
+    const woke = await wake(options);
+    if (woke) run();
+    return woke;
   }, [wake]);
 
-  const mac = box?.os === "mac";
-  const signedOutInstanceId = offline && !gone && box?.signedOut ? box.instanceId : null;
+  // BotPage already shows the banner of a computer that lost its sign-in: no second banner.
+  const signedOutInstanceId = isScout ? null : (offline && !gone && box?.signedOut ? box.instanceId : null);
   const cloudMachineKey = !cloud || !targetId
     ? null
-    : cloudConnectionMachineKey(targetId) ?? savedChatsMachineKey(targetId) ?? machineKey;
+    : isScout
+      ? machineKey
+      : cloudConnectionMachineKey(targetId) ?? savedChatsMachineKey(targetId) ?? machineKey;
   const value = useMemo<ChatMachineWake>(
     () => ({ resting, gone, cloud, cloudMachineKey, signedOutInstanceId, mac, waking, error, wake, wakeThen }),
     [cloud, cloudMachineKey, error, gone, mac, resting, signedOutInstanceId, wake, wakeThen, waking],

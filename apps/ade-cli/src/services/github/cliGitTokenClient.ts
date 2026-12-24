@@ -1,6 +1,6 @@
 import path from "node:path";
 import { machineGitTokenClient, type DaexGitTokenClientDeps } from "../../../../desktop/src/main/services/codeHosts/daexGitTokenClient";
-import { requireSignedInAccountAccessToken, type AccountAuthService } from "../account/accountAuthService";
+import { isTransientAccountTokenError, requireSignedInAccountAccessToken, type AccountAuthService } from "../account/accountAuthService";
 import { getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
 import { resolveAccountProjectIdByDaexSlug } from "../projects/accountProjectSync";
 import { resolveMachineAdeLayout } from "../projects/machineLayout";
@@ -14,6 +14,7 @@ export function cliGitTokenClient(auth: AccountAuthService, logger: DaexGitToken
     }).getMachineIdentity().machineKey),
     resolveProjectIdBySlug: (slug) => resolveAccountProjectIdByDaexSlug(adeDir, auth.getStatus().userId, slug),
     getAccountAccessToken: (options) => requireSignedInAccountAccessToken(auth, options),
+    isTemporaryAccountError: isTransientAccountTokenError,
     getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
     logger,
   });

@@ -26,7 +26,7 @@ export function useChatLinkOpener(): ChatLinkOpener {
     if (!url) return;
     // The same text outside a chat (a PR's description) has no PR tool beside it.
     if (!scope.sessionId && !scoutLinks.scout) {
-      openLinkFromUi(url, modifiers, { runtimePin: scope.pin });
+      openLinkFromUi(url, modifiers, { runtimePin: scope.homePin });
       return;
     }
     openChatWebLink(url, modifiers, {

@@ -91,11 +91,12 @@ export type AdeCloudAccountCall =
    */
   | { call: "macView"; instanceId: string; control?: boolean }
   /** Starts a scout's DAEX Cloud computer (`POST /cloud/launches`, `kind: "bot"`). Works on web with no local brain. */
-  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null }
+  /** `messageId`: the id of the first message it starts for, when the person wrote one. */
+  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null }
   /** Reads a launch's live stage progress (`GET /cloud/launches/:id`). */
   | { call: "botLaunchStatus"; launchId: string }
-  /** Lists active launches on the account (`GET /cloud/launches`), so a reopened page resumes showing progress. */
-  | { call: "activeLaunches" }
+  /** A scout's launch in progress or just failed (`GET /cloud/launches?botId=`), so a reopened page shows it again. */
+  | { call: "activeLaunches"; botId: string }
   /** Cancels an in-flight launch (`DELETE /cloud/launches/:id`). */
   | { call: "cancelLaunch"; launchId: string }
   /** DAEX Upstream (`GET /cloud/upstream`): its projects, their open issues, and what this account started. */
@@ -399,16 +400,19 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       const launchId = id(call.launchId, "launch");
       const name = required(call.name, 60, "name");
       const projectOrigin = text(call.projectOrigin, ORIGIN_MAX);
+      const messageId = text(call.messageId, 64);
       return await api.startLaunch({
         launchId,
         kind: "bot",
         bot: { botId: call.botId, name, projectOrigin: projectOrigin ?? null },
+        ...(messageId ? { adProof: { chatId: launchId, messageId } } : {}),
       });
     }
     case "botLaunchStatus":
       return await api.launchStatus(id(call.launchId, "launch"));
     case "activeLaunches":
-      return await api.activeLaunches();
+      if (!isBotId(call.botId)) throw new InvalidCall(`That isn't a ${BRAND.BOT_NOUN}'s id.`);
+      return await api.activeBotLaunches(call.botId);
     case "cancelLaunch":
       return await api.cancelLaunch(id(call.launchId, "launch"));
     case "scoutTexts":

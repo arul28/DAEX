@@ -480,6 +480,13 @@ export type BotQueuedSend = {
   wake: { state: "awake" | "waking" | "launching" | "moving"; launchId: string | null };
 };
 
+/** A send to a scout whose DAEX Cloud computer was deleted: nothing took it, and it needs a new computer first. */
+export type BotComputerGoneSend = { queued: false; computerGone: true };
+
+export function isBotComputerGoneSend(value: unknown): value is BotComputerGoneSend {
+  return Boolean(value) && typeof value === "object" && (value as { computerGone?: unknown }).computerGone === true;
+}
+
 /** The account's queue took it. A message that joined a running turn answers `queued` too, with a `steerId` and no `messageId`. */
 export function isBotQueuedSend(value: unknown): value is BotQueuedSend {
   return Boolean(value) && typeof value === "object" && (value as { queued?: unknown }).queued === true

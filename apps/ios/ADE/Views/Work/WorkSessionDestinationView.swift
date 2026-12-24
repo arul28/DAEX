@@ -3535,7 +3535,7 @@ struct WorkSessionDestinationContent: View {
     WorkSessionDestinationCloudAndStateModifier(
       fleetKey: sessionCloudMachineKey,
       sessionId: sessionId,
-      restingStateInHeader: sessionChromeMode != .embedded,
+      restingStateInHeader: sessionChromeMode != .embedded || syncService.botChatId(for: sessionId) != nil,
       cloudMovedMachineKey: syncService.cloudMovedChatContext(sessionId: sessionId, from: chatContext)?.machineKey,
       cloudDeletedMachineKey: syncService.cloudDeletedChatContext(
         sessionId: sessionId,
