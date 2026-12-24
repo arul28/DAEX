@@ -3762,6 +3762,14 @@ describe("ADE Cloud idle cleanup", () => {
 
   /** Warned a day ago on Free, its announced time now, its last email sent: due unless something below stops it. */
   const dueRow: Row = { idle_warned_at: NOW - DAY, idle_deletes_at: NOW, idle_emailed_at: NOW - 6 * HOUR };
+
+  // Without its branch the lane's next computer starts on a fresh one, and the saved work of the old one stays behind.
+  it.each([[0, BRANCH], [1, null]])("a lane no desktop app named the branch of is kept on the one its computer published (main folder: %s)", async (isPrimary, branch) => {
+    seedIdle(4 * DAY, { ...dueRow, lane_branch: null });
+    harness.insert("account_lane_index", { user_id: OWNER, machine_key: "key-a", lane_id: "lane_pricing", name: "pricing-page", branch: BRANCH, is_primary: isPrimary, updated_at: NOW });
+    await run();
+    expect(harness.rows("select lane_id, branch_ref from cloud_lanes_without_computer")).toEqual([{ lane_id: "lane_pricing", branch_ref: branch }]);
+  });
   const notSaved: Row = { backup_rest_at: null, backup_report_state: "failed", backup_problems_json: JSON.stringify([{ laneId: "lane_pricing", laneName: "pricing-page", reason: "Git LFS files can't travel; push them first. ADE can't save this lane's work until then." }]) };
 
   it.each<[string, Row, () => Promise<void> | void, boolean]>([
