@@ -1070,8 +1070,10 @@ Select marks, `Next`/`Enter` advances, hover changes nothing, only the option
 list scrolls, minimize (`⌄`) is not decline (`×`). Keys: `1-9` pick, `↵`,
 `←→`, `esc` declines. The first `esc` in an answer field only leaves the field
 (declining clears the draft); `esc` again declines. The free-text answer **is** the composer's editor (chips,
-paste and attachments work); secret answers use a masked input. Responses go
-through `ade.agentChat.respondToInput`.
+paste and attachments work); secret answers use a masked input. A message you had
+started is set aside until the question closes. Reopening a chat keeps both: the
+composer waits for the chat to load (`pendingInputLoading`) before it decides that
+no question is open. Responses go through `ade.agentChat.respondToInput`.
 
 ### What an answer shows
 
