@@ -46,6 +46,8 @@ final class AccountCloudStore: ObservableObject {
     case queued(CloudChatQueuedMessage, wakeState: String)
     /// An older server has no queue: wake, then send as before.
     case routeMissing
+    /// A scout's cloud computer is gone: start a replacement `kind: "bot"` computer.
+    case botComputerGone
     /// The server said no; the sentence says why. Nothing was kept.
     case refused(String)
     case failed(String)
@@ -469,7 +471,7 @@ final class AccountCloudStore: ObservableObject {
   /// `messageId` (the composer's send id).
   /// `picks`: the model, level and Fast picked for the resting chat since its
   /// last send; the computer applies them before the message.
-  func queueSend(machineKey: String, chatId: String, messageId: String, text: String, files: [CloudQueuedFile] = [], compactFirst: Bool? = nil, picks: CloudChatPicks? = nil, using sync: SyncService) async -> SendOutcome {
+  func queueSend(machineKey: String, chatId: String, messageId: String, text: String, files: [CloudQueuedFile] = [], compactFirst: Bool? = nil, picks: CloudChatPicks? = nil, isBotChat: Bool = false, using sync: SyncService) async -> SendOutcome {
     let generation = accountGeneration
     guard let client = await sync.cloudServerClient() else { return .failed("Sign in to \(Brand.name) to send this message.") }
     let key = Self.chatKey(machineKey: machineKey, chatId: chatId)
@@ -508,8 +510,23 @@ final class AccountCloudStore: ObservableObject {
       if result.wake != nil { SyncService.shared?.noteCloudWakeRequested(accountMachineKey: machineKey) }
       return .queued(result.message, wakeState: result.wake?.state ?? "waking")
     } catch CloudServerClient.Failure.noAccess {
+      // Older servers return 404 `not_found` after manual deletion purged saved copies.
+      if isBotChat {
+        await sync.refreshCloudServerInstances()
+        guard generation == accountGeneration else { return .routeMissing }
+        return Self.botNoAccessSendOutcome(
+          machineKey: machineKey,
+          instances: sync.cloudServerInstances,
+          signedIn: AccountService.shared.isSignedIn,
+          listReadFinished: sync.cloudServerReadFinished,
+          lastReadFailed: sync.cloudServerLastReadFailed
+        )
+      }
       return .routeMissing
     } catch CloudServerClient.Failure.refused(let code, let message, _) {
+      if code == CloudRefusalCode.botComputerGone || (isBotChat && code == "computer_deleted") {
+        return .botComputerGone
+      }
       // An older computer the server can't update on wake: today's path.
       if code == "update_needed" { return .routeMissing }
       return .refused(cloudFreeGithubHoldRefusal(code: code) ?? message)
@@ -520,6 +537,24 @@ final class AccountCloudStore: ObservableObject {
     } catch {
       return .failed(cloudServerFailureMessage(error))
     }
+  }
+
+  /// Decides whether an HTTP 404 (`noAccess`) on a scout chat send means its
+  /// cloud computer is gone (`.botComputerGone`) or the queue route cannot be
+  /// used/verified (`.routeMissing`). Only returns `.botComputerGone` when
+  /// signed in and the computer list was really read without failure.
+  static func botNoAccessSendOutcome(
+    machineKey: String,
+    instances: [CloudServerInstance],
+    signedIn: Bool,
+    listReadFinished: Bool,
+    lastReadFailed: Bool
+  ) -> SendOutcome {
+    guard signedIn, listReadFinished, !lastReadFailed else { return .routeMissing }
+    let liveComputer = instances.first {
+      $0.machineKey?.lowercased() == machineKey.lowercased() && !$0.isGone
+    }
+    return liveComputer == nil ? .botComputerGone : .routeMissing
   }
 
   /// Picks (or, with nil, unpicks) the size of the computer that replaces this deleted one.

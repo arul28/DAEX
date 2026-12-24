@@ -13,7 +13,9 @@ import { githubPullFromUrl, openPrInFrontProject, openScoutTranscriptLink } from
 import { canHostVisitingPr, githubVisitingPrId, openVisitingPr, visitingPrHostOnScreen } from "./chatVisitingPrs";
 
 /** The chat (or terminal session) the click is in. */
-export type PullRequestOpenScope = Pick<ChatRuntimeScope, "sessionId" | "laneId" | "pin" | "binding" | "rootPath">;
+export type PullRequestOpenScope = Pick<ChatRuntimeScope, "sessionId" | "laneId" | "pin" | "binding" | "rootPath"> & {
+  homePin?: ChatRuntimeScope["homePin"];
+};
 
 /** Where the click is, with the lanes and sessions of its machine. */
 export type PullRequestOpenContext = {
@@ -58,7 +60,7 @@ export function openChatWebLink(
     onScoutsTab: boolean;
   },
 ): void {
-  const runtimePin = context.scope.pin;
+  const runtimePin = context.scope.homePin !== undefined ? context.scope.homePin : context.scope.pin;
   const isLatest = startLinkOpen();
   if (context.scout && !asksForWebPage(modifiers)
     && openScoutTranscriptLink(url, { onScoutsTab: context.onScoutsTab, runtimePin })) return;

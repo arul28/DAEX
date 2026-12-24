@@ -120,12 +120,24 @@ export const PROVIDER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
  * env variable when saved. A single provider's key is there only when ADE
  * Cloud uses the key for it.
  */
-export const SAVED_KEYS: ReadonlyArray<{ id: string; env: string; provider: ProviderLoginProvider | null }> = CLOUD_SIGN_INS
+/** Extra providers that also read another provider's saved env key (for idle restart & cache invalidation). */
+const EXTRA_SAVED_KEY_READERS: Partial<Record<string, readonly ProviderLoginProvider[]>> = {
+  codex: ["opencode", "pi"],
+  grok: ["opencode", "pi"],
+};
+
+export const SAVED_KEYS: ReadonlyArray<{
+  id: string;
+  env: string;
+  provider: ProviderLoginProvider | null;
+  providers: readonly ProviderLoginProvider[];
+}> = CLOUD_SIGN_INS
   .filter((spec) => spec.method === "key")
   .map((spec) => ({
     id: spec.id,
     env: spec.env,
     provider: spec.providers.length === 1 ? spec.providers[0]! : null,
+    providers: [...new Set([...spec.providers, ...(EXTRA_SAVED_KEY_READERS[spec.id] ?? [])])],
   }));
 
 /** The `provider_api_key` vault keys a cloud computer reads for one ADE Cloud key, in order. */

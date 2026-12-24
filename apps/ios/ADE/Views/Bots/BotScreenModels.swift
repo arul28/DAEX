@@ -141,8 +141,9 @@ func botSessionSummary(from raw: Any, bot: BotSummary) -> AgentChatSessionSummar
 }
 
 /// The chat a scout's account status names, without asking its home: what a
-/// resting home shows, and a live one until it answers.
-func botRegistrySummary(_ bot: BotSummary, sessionId: String) -> AgentChatSessionSummary {
+/// resting home shows, and a live one until it answers. A resting cloud scout
+/// has no live turn running, even if its last synced status still says working.
+func botRegistrySummary(_ bot: BotSummary, sessionId: String, resting: Bool = false) -> AgentChatSessionSummary {
   AgentChatSessionSummary(
     sessionId: sessionId,
     laneId: "",
@@ -153,7 +154,7 @@ func botRegistrySummary(_ bot: BotSummary, sessionId: String) -> AgentChatSessio
     goal: nil,
     reasoningEffort: bot.brain?.reasoningEffort,
     botId: bot.id,
-    status: bot.status?.working == true ? "active" : "idle",
+    status: !resting && bot.status?.working == true ? "active" : "idle",
     startedAt: bot.record.createdAt,
     lastActivityAt: bot.status?.lastReplyAt ?? bot.record.createdAt
   )

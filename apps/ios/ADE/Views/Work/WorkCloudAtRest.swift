@@ -263,7 +263,7 @@ struct CloudSessionCopyScreen: View {
       draft = ""
       sendId = nil
       ADEHaptics.success()
-    case .routeMissing:
+    case .routeMissing, .botComputerGone:
       // An older server takes no messages for a CLI copy.
       sendError = "\(Brand.cloudName) can't continue this CLI yet. Continue it from \(Brand.name) on a computer."
     case .refused(let message):

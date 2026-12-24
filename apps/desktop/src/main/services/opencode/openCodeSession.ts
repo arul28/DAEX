@@ -21,6 +21,7 @@ import {
   sharedOpenCodeProfileFor,
 } from "./openCodeConfig";
 import { acquireOpenCodeServer, type OpenCodeServerLease, type OpenCodeServerOwnerKind } from "./openCodeServer";
+import { providerLoginGate } from "../providerLogins/providerLoginHooks";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -144,10 +145,16 @@ export function isOpenCodeNotFoundError(error: unknown): boolean {
 
 /** Download ADE's pinned OpenCode when this machine never used it, then require a binary. */
 export async function ensureOpenCodeAvailable(): Promise<void> {
+  const hadBinary = Boolean(resolveOpenCodeBinaryPath());
   const download = pinnedToolDownload("opencode");
   if (download) await download;
   if (!resolveOpenCodeBinaryPath()) {
     throw pinnedToolNotReadyError("opencode", "OpenCode");
+  }
+  if (!hadBinary) {
+    // OpenCode was missing when the pre-turn login gate ran; apply carried sign-in now.
+    const gate = providerLoginGate("opencode");
+    if (gate) await gate;
   }
 }
 

@@ -575,6 +575,41 @@ async function scoutChatTarget(env: CloudEnv, userId: string, machineKey: string
   };
 }
 
+/**
+ * Whether this account had a launched scout computer with `machineKey` (or
+ * `instanceId`) that is now deleted, with no live computer holding that key.
+ * Scoped to `userId` so foreign machine keys still answer 404.
+ */
+async function deletedScoutComputerFor(
+  env: CloudEnv,
+  userId: string,
+  machineKey: string,
+  instanceId: string | null,
+): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select 1 as gone from cloud_bot_computers b
+    join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
+    where b.user_id = ? and b.launched = 1
+      and (c.deleted_at is not null or c.mac_delete_after_save_at is not null)
+      and (lower(c.machine_key) = lower(?) or (? is not null and c.instance_id = ?))
+      and not exists (
+        select 1 from cloud_computers live
+        where live.user_id = ? and lower(live.machine_key) = lower(?)
+          and live.deleted_at is null and live.mac_delete_after_save_at is null
+      )
+    limit 1
+  `).bind(userId, machineKey, instanceId, instanceId, userId, machineKey).first<{ gone: number }>();
+  return row != null;
+}
+
+const botComputerGone = (isBotAsk: boolean): Response => fail(
+  CLOUD_BOT_COMPUTER_GONE_CODE,
+  isBotAsk
+    ? `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`
+    : `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Send your message again to start a new one.`,
+  409,
+);
+
 /** A move from a computer a move made, and so on: the queue follows at most this many. */
 const MOVE_HOPS = 4;
 
@@ -865,7 +900,13 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   if (botAsk && botAsk.hops > BOT_ASK_MAX_HOPS) return fail("bot_ask_too_deep", `This ask was passed between ${BRAND.BOTS_NOUN} too many times.`, 409);
 
   const chat = await resolveTarget(env, userId, machineKey, chatId);
-  if (!chat) return notFound();
+  if (!chat) {
+    // Manual delete purges saved copies; still tell scout senders the computer is gone so they relaunch.
+    if (!(await sessionDeleted(env, userId, chatId)) && await deletedScoutComputerFor(env, userId, machineKey, null)) {
+      return botComputerGone(Boolean(botAsk));
+    }
+    return notFound();
+  }
   // A required control this server can't keep: the app sends the message itself, with the controls (`update_needed`).
   // A CLI ignores controls, so its message goes without them.
   if (chat.kind !== "cli" && !cloudChatMessageRequiredControlsKept(body.settings, settings)) {
@@ -965,8 +1006,10 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // Another request with the same id may have stored the message first: the answer is about the stored one.
     return json({ message: await messageOf(env, keys, row), wake, ...controlsKeptOf(created ? input : await openBody(keys, row)) } satisfies CloudChatMessageAddResult, created ? 201 : 200);
   }
-  // A bot ask never gets here (checked above); a launch's start is a person's message's (`startServerLaunch`).
-  if (input.botAsk) return fail(CLOUD_BOT_COMPUTER_GONE_CODE, `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`, 409);
+  // A scout's computer is gone (idle cleanup, plan cleanup, manual delete, provider removal): never start a lane launch.
+  if (input.botAsk || await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) {
+    return botComputerGone(Boolean(input.botAsk));
+  }
   return await sendThroughLaunch(env, keys, userId, chat, input, deps);
 }
 

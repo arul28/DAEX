@@ -1127,9 +1127,21 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
   /**
    * This machine is the CTO's home now. Agree with the account's home record,
    * take the CTO from the copy when another machine wrote it last, then write
-   * the copy as the home.
+   * the copy as the home. Serialized so two callers never run concurrently: a
+   * second call waits for the first and then runs with its own hint.
    */
-  const adopt = async (input: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null; fromRetryTimer?: boolean }): Promise<CtoAdoptAccountCopyResult> => {
+  let adopting: Promise<unknown> | null = null;
+  const adopt = (input: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null; fromRetryTimer?: boolean }): Promise<CtoAdoptAccountCopyResult> => {
+    const prev = adopting;
+    const run = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(() => adoptOnce(input));
+    const tracked = run.finally(() => {
+      if (adopting === tracked) adopting = null;
+    });
+    adopting = tracked;
+    return run;
+  };
+
+  const adoptOnce = async (input: { home?: unknown; fromHome?: CtoAdoptFromHomeHint | null; fromRetryTimer?: boolean }): Promise<CtoAdoptAccountCopyResult> => {
     const scope = args.repoScope();
     if (scope && args.settings && !args.readBotHome && isCtoHomeMachineRecord(input.home)) {
       try {
@@ -1177,7 +1189,12 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
         || Boolean(effectiveFromHome.cloudInstanceId)
         || Boolean(effectiveFromHome.machineKey)
       );
-      if (fromOtherDevice && args.importConversation) {
+      // What this move brought here already: a second call (a cloud computer
+      // makes two) may still get the full conversation after a tail, but never
+      // holds the turns for it.
+      const taken = readTakenRecord();
+      const landedForMove = currentHome && taken?.forChosenAt === currentHome.chosenAt ? taken.transcript : null;
+      if (fromOtherDevice && args.importConversation && landedForMove !== "full") {
         // Never let a self-owned copy's `ownerDeviceId` or `sourceChat` shadow
         // the mover's `fromHome` hint (otherwise the transfer would pull from
         // this device instead of the scout's previous home).
@@ -1223,7 +1240,7 @@ export function createCtoAccountCopyService(args: CtoAccountCopyServiceArgs) {
           && imported?.outcome === "none"
           && !imported.confirmedEmpty
           && Boolean(effectiveFromHome?.sessionId);
-        if (importFailed || unconfirmedNone) {
+        if ((importFailed || unconfirmedNone) && landedForMove !== "tail") {
           moveInPendingFor = currentChosenAt;
           recordPendingHint(effectiveFromHome);
           if (!input.fromRetryTimer) retryAdoptLater();
